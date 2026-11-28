@@ -86,6 +86,14 @@ CLIENT_CONVERSATION_ROWS = (
         handle_free=True,
     ),
     ClientConversationRow(
+        key="openai/session",
+        read_value=_read_printable_ascii,
+        recognizes=lambda user_agent, _: _user_agent_starts_with(
+            user_agent, ["openai-mcp/"]
+        ),
+        handle_free=False,
+    ),
+    ClientConversationRow(
         key="sessionId",
         read_value=_read_uuid,
         recognizes=lambda user_agent, client_name: (
@@ -102,6 +110,25 @@ CLIENT_CONVERSATION_ROWS = (
                 user_agent, [f"{name}/" for name in _VSCODE_PRODUCT_NAMES]
             )
             or _client_name_is(client_name, _VSCODE_PRODUCT_NAMES)
+        ),
+        handle_free=False,
+    ),
+    ClientConversationRow(
+        key="com.anthropic/session",
+        read_value=_read_printable_ascii,
+        recognizes=lambda user_agent, client_name: (
+            (user_agent or "").lower() == "claude-user"
+            or _user_agent_starts_with(user_agent, ["claude-code/"])
+            or _client_name_is(client_name, ["Anthropic/ClaudeAI", "claude-code"])
+        ),
+        handle_free=False,
+    ),
+    ClientConversationRow(
+        key="gen_ai.conversation.id",
+        read_value=_read_printable_ascii,
+        recognizes=lambda user_agent, client_name: (
+            _user_agent_starts_with(user_agent, ["Cursor/"])
+            or _client_name_is(client_name, ["Cursor", "cursor-vscode"])
         ),
         handle_free=False,
     ),

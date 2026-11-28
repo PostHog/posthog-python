@@ -56,6 +56,12 @@ VSCODE_ID = "3f1c2b7e-8d4a-4c6b-9a1e-5f2d7c8b9a0e"
 VSCODE_SESSION = "ses_0571acb894e6753d33e37e5c2b327c59"
 HANDLE = "0190f0e8-7a6b-7c3d-9e4f-5a6b7c8d9e0f"
 HANDLE_SESSION = "ses_6df45f0102a182bcd5e8dd5dad6c65a0"
+OPENAI_ID = "v1/conv-example-0002"
+OPENAI_SESSION = "ses_2f5d376a108d1c81981437baef65d7fd"
+CLAUDE_ID = "conv-example-0003"
+CLAUDE_SESSION = "ses_c17a08a8c1b6d9f73938338cab87f78f"
+CURSOR_ID = "conv-example-0004"
+CURSOR_SESSION = "ses_881d659a466ca5f7ff38c86ae42f638f"
 VSCODE_CLIENT_INFO = {
     "io.modelcontextprotocol/clientInfo": {"name": "Visual Studio Code"},
     "io.modelcontextprotocol/protocolVersion": "2026-07-28",
@@ -129,14 +135,24 @@ async def call_on_fresh_pod(enable_conversation_id=True, **call_input):
     [
         ("openai-mcp/1.0.0 (ChatGPT)", None, "openai/session"),
         ("openai-mcp/1.0.0 ( chatgpt; web)", None, "openai/session"),
-        ("openai-mcp/1.0.0 (Codex)", None, None),
-        ("openai-mcp/1.0.0 (ChatGPT-Agent)", None, None),
+        ("openai-mcp/1.0.0 (Codex)", None, "openai/session"),
+        ("OpenAI-MCP/1.0.0 (ChatGPT-Agent)", None, "openai/session"),
+        ("openai-mcp/1.0.0", "codex-mcp-client", "openai/session"),
         ("Mozilla/5.0 openai-mcp/1.0.0 (ChatGPT)", None, None),
         ("CODEX-MCP-CLIENT/0.50.0", None, "sessionId"),
         (None, "codex-mcp-client", "sessionId"),
         ("Visual Studio Code/1.105.0", None, "vscode.conversationId"),
         (None, "visual studio code - insiders", "vscode.conversationId"),
         (CHATGPT, "codex-mcp-client", "openai/session"),
+        ("Claude-User", None, "com.anthropic/session"),
+        ("claude-code/2.0.0", None, "com.anthropic/session"),
+        (None, "Anthropic/ClaudeAI", "com.anthropic/session"),
+        (None, "claude-code", "com.anthropic/session"),
+        ("Claude-User-Agent/1.0", None, None),
+        ("cursor/2.0.0", None, "gen_ai.conversation.id"),
+        (None, "Cursor", "gen_ai.conversation.id"),
+        (None, "cursor-vscode", "gen_ai.conversation.id"),
+        ("Cursor", None, None),
         (OTHER, None, None),
     ],
 )
@@ -156,10 +172,17 @@ def test_recognize_client(user_agent, client_name, key):
         (0, {"openai/session": "tab\there"}, None),
         (0, {"openai/session": 42}, None),
         (0, "openai/session", None),
-        (1, {"sessionId": CODEX_ID}, CODEX_ID.lower()),
-        (1, {"sessionId": "00000000-0000-0000-0000-000000000000"}, None),
-        (1, {"sessionId": "not-a-uuid"}, None),
-        (2, {"vscode.conversationId": "chat-1"}, None),
+        (1, {"openai/session": OPENAI_ID}, OPENAI_ID),
+        (2, {"sessionId": CODEX_ID}, CODEX_ID.lower()),
+        (2, {"sessionId": "00000000-0000-0000-0000-000000000000"}, None),
+        (2, {"sessionId": "not-a-uuid"}, None),
+        (3, {"vscode.conversationId": "chat-1"}, None),
+        (4, {"com.anthropic/session": "x" * 128}, "x" * 128),
+        (4, {"com.anthropic/session": "x" * 129}, None),
+        (4, {"com.anthropic/session": "sess\n01"}, None),
+        (5, {"gen_ai.conversation.id": CURSOR_ID}, CURSOR_ID),
+        (5, {"gen_ai.conversation.id": ""}, None),
+        (5, {"com.anthropic/session": CLAUDE_ID}, None),
     ],
 )
 def test_read_client_conversation(row, meta, expected):
@@ -173,6 +196,10 @@ def test_read_client_conversation(row, meta, expected):
         ("openai/session", CHATGPT_ID, CHATGPT_SESSION),
         ("sessionId", CODEX_ID.lower(), CODEX_SESSION),
         ("vscode.conversationId", VSCODE_ID, VSCODE_SESSION),
+        ("openai/session", OPENAI_ID, OPENAI_SESSION),
+        ("com.anthropic/session", CLAUDE_ID, CLAUDE_SESSION),
+        ("com.anthropic/session", "x" * 128, "ses_fb723fab90ff245e513b2b33fb55249e"),
+        ("gen_ai.conversation.id", CURSOR_ID, CURSOR_SESSION),
     ],
 )
 def test_derivation_matches_the_spec_vectors(key, value, session_id):
@@ -200,8 +227,53 @@ def test_derivation_matches_the_spec_vectors(key, value, session_id):
             },
             VSCODE_SESSION,
         ),
+        (
+            {
+                "user_agent": "openai-mcp/1.0.0 (Codex)",
+                "meta": {"openai/session": OPENAI_ID, "sessionId": CODEX_ID},
+            },
+            OPENAI_SESSION,
+        ),
+        (
+            {"user_agent": "Claude-User", "meta": {"com.anthropic/session": CLAUDE_ID}},
+            CLAUDE_SESSION,
+        ),
+        (
+            {
+                "client_name": "claude-code",
+                "meta": {"com.anthropic/session": CLAUDE_ID},
+            },
+            CLAUDE_SESSION,
+        ),
+        (
+            {
+                "user_agent": "Cursor/2.0.0",
+                "meta": {"gen_ai.conversation.id": CURSOR_ID},
+            },
+            CURSOR_SESSION,
+        ),
+        (
+            {
+                "meta": {
+                    "io.modelcontextprotocol/clientInfo": {"name": "cursor-vscode"},
+                    "gen_ai.conversation.id": CURSOR_ID,
+                }
+            },
+            CURSOR_SESSION,
+        ),
     ],
-    ids=["chatgpt", "codex ua", "codex name", "vscode meta name", "insiders ua"],
+    ids=[
+        "chatgpt",
+        "codex ua",
+        "codex name",
+        "vscode meta name",
+        "insiders ua",
+        "other openai ua",
+        "claude ua",
+        "claude code name",
+        "cursor ua",
+        "cursor meta name",
+    ],
 )
 async def test_a_client_conversation_id_sets_the_session_without_a_handle(
     call_input, session_id, enable_conversation_id
@@ -236,16 +308,38 @@ async def test_a_client_conversation_id_wins_over(carried):
 
 
 @pytest.mark.parametrize(
-    "meta",
+    ("user_agent", "meta"),
     [
-        {"sessionId": "not-a-uuid"},
-        {"sessionId": "00000000-0000-0000-0000-000000000000"},
-        None,
+        (CODEX, {"sessionId": "not-a-uuid"}),
+        (CODEX, {"sessionId": "00000000-0000-0000-0000-000000000000"}),
+        (CODEX, None),
+        ("openai-mcp/1.0.0", None),
+        ("Claude-User", {"com.anthropic/session": ""}),
+        ("Claude-User", {"com.anthropic/session": "x" * 129}),
+        ("Claude-User", {"com.anthropic/session": "conv-éxample"}),
+        ("Claude-User", {"com.anthropic/session": 42}),
+        ("claude-code/2.0.0", None),
+        ("Claude-User", {"gen_ai.conversation.id": CURSOR_ID}),
+        ("Cursor/2.0.0", {"com.anthropic/session": CLAUDE_ID}),
+        ("Cursor/2.0.0", None),
     ],
-    ids=["not a uuid", "nil uuid", "absent"],
+    ids=[
+        "codex not a uuid",
+        "codex nil uuid",
+        "codex absent",
+        "other openai absent",
+        "claude empty",
+        "claude too long",
+        "claude non-ascii",
+        "claude not a string",
+        "claude code absent",
+        "claude sending cursor's key",
+        "cursor sending claude's key",
+        "cursor absent",
+    ],
 )
-async def test_an_invalid_codex_id_falls_back_to_a_handle(meta):
-    call, props = await call_on_fresh_pod(user_agent=CODEX, meta=meta)
+async def test_an_invalid_or_absent_id_falls_back_to_a_handle(user_agent, meta):
+    call, props = await call_on_fresh_pod(user_agent=user_agent, meta=meta)
 
     assert call.minted_conversation_id
     assert props["$mcp_session_source"] == "conversation"
