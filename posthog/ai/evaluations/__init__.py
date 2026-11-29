@@ -28,11 +28,16 @@ from ._client import (
     OfflineEvaluations,
 )
 from ._errors import EvaluationAPIError
+from ._mutations import ItemUpdate, ResultUpdate
 from ._scorer_types import (
     BooleanScorerConfig,
     CategoricalPassingRule,
     CategoricalScorerConfig,
     CategoricalScorerOption,
+    ExperimentScoreStatistic,
+    ExperimentScoreVersionPolicy,
+    ExperimentScorerComposition,
+    ExperimentScorerCompositionInput,
     NumericPassingRule,
     NumericScorerConfig,
     Scorer,
@@ -44,6 +49,7 @@ from ._scorer_types import (
     ScorerKind,
     ScorerOrder,
     ScorerPage,
+    ScorerScope,
     ScorerVersion,
     ScorerVersionPage,
 )
@@ -92,7 +98,12 @@ __all__ = [
     "Experiment",
     "ExperimentOptions",
     "ExperimentReceipt",
+    "ExperimentScoreStatistic",
+    "ExperimentScoreVersionPolicy",
+    "ExperimentScorerComposition",
+    "ExperimentScorerCompositionInput",
     "ItemReceipt",
+    "ItemUpdate",
     "JSONValue",
     "NumericPassingRule",
     "NumericScorerConfig",
@@ -100,6 +111,7 @@ __all__ = [
     "ResultOptions",
     "ResultReceipt",
     "ResultStatus",
+    "ResultUpdate",
     "RunSource",
     "ScoreValue",
     "Scorer",
@@ -111,6 +123,7 @@ __all__ = [
     "ScorerKind",
     "ScorerOrder",
     "ScorerPage",
+    "ScorerScope",
     "Scorers",
     "ScorerVersion",
     "ScorerVersionPage",

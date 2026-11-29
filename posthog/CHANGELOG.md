@@ -1,5 +1,91 @@
 # posthog
 
+## 8.4.0 — 2026-11-27
+
+### Minor changes
+
+- [32c0ab34](https://github.com/posthog/posthog-python/commit/32c0ab3494209a22b94503526bfaa58e622da90b) Support selecting a run-level scorer version when creating an offline evaluation experiment. Manage experiment formulas and their suite defaults through the sync and async scorer clients. — Thanks @Radu-Raicea!
+
+## 8.3.0 — 2026-11-26
+
+### Minor changes
+
+- [e104bb8a](https://github.com/posthog/posthog-python/commit/e104bb8abcce613811921fe52a816d9ef3471a03) `McpAnalytics.flush()`, on the handle `instrument()` returns, now flushes the posthog client after it waits for in-flight MCP captures, so the captured events are sent. It never raises: a failed client flush is logged. On a per-request runtime, `await analytics.flush()` alone is enough; you no longer need a separate `posthog.flush()`. — Thanks @lucasheriques!
+
+## 8.2.8 — 2026-11-26
+
+### Patch changes
+
+- [d569130a](https://github.com/posthog/posthog-python/commit/d569130acf358daa555a5ab331ca1d5bbc624d9c) Local flag evaluation treats a filter type it cannot evaluate, such as a cohort's `person_metadata` filter on first seen, as inconclusive instead of matching it against a person property with the same key. A later condition can still decide the flag, and otherwise it falls back to `/flags`. — Thanks @srednoff888-art for your first contribution 🎉!
+
+## 8.2.7 — 2026-11-25
+
+### Patch changes
+
+- [71d0e2a4](https://github.com/posthog/posthog-python/commit/71d0e2a4ec578df7eb2c973886fa861fa30f9c34) Record failed OpenAI Responses API stream events as generation errors in the sync and async clients. The original event still reaches the caller, and privacy mode preserves safe provider error codes while redacting the error message. — Thanks @Artyfowl1710 for your first contribution 🎉!
+
+## 8.2.6 — 2026-11-25
+
+### Patch changes
+
+- [b4945ca2](https://github.com/posthog/posthog-python/commit/b4945ca23d0de5db5ccf1a3f55b4009c398b1af0) `$ai_tools` masks the credentials in Gemini tool definitions with `[REDACTED]`, with or without privacy mode: every `api_key`, `api_auth`, `auth_config`, and `headers` inside a tool's config, such as `retrieval.external_api`, `google_maps`, `exa_ai_search`, `parallel_ai_search`, and `mcp_servers`. Function declarations are not masked. The tools you pass in are not modified. — Thanks @bernatixer!
+
+## 8.2.5 — 2026-11-25
+
+### Patch changes
+
+- [7366e5b2](https://github.com/posthog/posthog-python/commit/7366e5b229a85bb87aff47ebd049775ea6b867ee) `posthog.ai.anthropic`: keep server tool blocks (`server_tool_use`, `web_search_tool_result`, and other block types the wrapper doesn't format) in `$ai_output_choices` for streamed responses, with the server tool's streamed input. Non-streamed responses already recorded these blocks, so a streamed web search generation showed only the final text and lost the query and results. — Thanks @sarankumar1325!
+
+## 8.2.4 — 2026-11-25
+
+### Patch changes
+
+- [187b3771](https://github.com/posthog/posthog-python/commit/187b377174b9db1212f84f9a838f33e72d15f607) Spans that `PostHogSpanProcessor` and `PostHogTraceExporter` redact, in privacy mode or to mask remote MCP credentials, now keep the counts of attributes, events and links the SDK dropped under its span limits. The redacted copy previously reported 0, as the context copy did before #1266. — Thanks @fahad2932 for your first contribution 🎉!
+
+## 8.2.3 — 2026-11-24
+
+### Patch changes
+
+- [82c9004c](https://github.com/posthog/posthog-python/commit/82c9004c0f64dc0d437dbcc6a59ae73a63699c8b) `posthog.ai.langchain`: stop double-counting Gemini thinking tokens. langchain-google-genai reports `usage_metadata.output_tokens` with reasoning included (it adds `thoughts_token_count`), and PostHog prices Gemini 2.5/3 reasoning on top of `$ai_output_tokens`, so thinking was billed twice. For Gemini models whose output includes reasoning (input plus output reach `total_tokens`), the handler now reports `$ai_output_tokens` without it, as the Gemini wrapper does. Integrations that already report candidates only, such as ChatVertexAI, are unchanged. — Thanks @MaiAditya!
+
+## 8.2.2 — 2026-11-24
+
+### Patch changes
+
+- [6f4cccc3](https://github.com/posthog/posthog-python/commit/6f4cccc33b125656879c36f20dd153ee4dff25e9) `posthog.ai.claude_agent_sdk` and `posthog.ai.langchain`: tool spans now carry the tool's outcome, so per-tool failure rates can be computed. The Claude Agent SDK integration emits each tool `$ai_span` when its `ToolResultBlock` arrives, with `$ai_output_state`, `$ai_is_error`, `$ai_error` and `$ai_latency` (a tool use whose result never arrives is still emitted when the query or session ends). The LangChain callback handler sets `$ai_span_type: "tool"` on tool spans, marks a tool error handled by `handle_tool_error` (a `ToolMessage` with `status="error"`) with `$ai_is_error` and `$ai_error`, and keeps `tool_call_id`, `name` and an error `status` on tool messages in `$ai_input`. — Thanks @DanielVisca!
+
+## 8.2.1 — 2026-11-23
+
+### Patch changes
+
+- [d390aae7](https://github.com/posthog/posthog-python/commit/d390aae70244586923ed427e926f3a07dfbae63e) `posthog.ai.openai_agents`: report token counts on response spans when the Agents SDK runs with `trace_include_sensitive_data=False`. The SDK then leaves `span_data.response` unset but still records usage on `span_data.usage`, which the processor ignored, so those `$ai_generation` events had no input, output or cache-read tokens. — Thanks @MaiAditya!
+
+## 8.2.0 — 2026-11-23
+
+### Minor changes
+
+- [1186fe64](https://github.com/posthog/posthog-python/commit/1186fe64902754d633b56c0ef1ed5cd04242efa4) Add module-level `max_queue_size`, `max_retries`, `timeout`, `capture_ai_max_queue_size` and `capture_ai_timeout` settings, so the global client can size and tune its analytics and AI capture lanes like an explicit `Posthog` client. — Thanks @eli-r-ph!
+
+## 8.1.1 — 2026-11-23
+
+### Patch changes
+
+- [470a6413](https://github.com/posthog/posthog-python/commit/470a6413ae71a9b19388a4743818f75ed5968857) Use the context's distinct ID for streamed LLM analytics generations when no `posthog_distinct_id` is passed, as non-streamed calls already do. — Thanks @turnipdabeets!
+
+## 8.1.0 — 2026-11-20
+
+### Minor changes
+
+- [7eece541](https://github.com/posthog/posthog-python/commit/7eece541c823ce3f8d3e35516ea1eb801c5c2d94) Update and delete offline experiment items, reported scores, and payloads from sync and async clients using the current revision. — Thanks @Radu-Raicea!
+
+## 8.0.2 — 2026-11-18
+
+### Patch changes
+
+- [f6e999cc](https://github.com/posthog/posthog-python/commit/f6e999cc967d51500169498cbf353a0607e066ee) Use canonical numeric group keys for local feature-flag bucketing and fall back to remote evaluation for unsupported key types. — Thanks @Kayvan-Zahiri for your first contribution 🎉!
+- [e555292f](https://github.com/posthog/posthog-python/commit/e555292f8b776085bc5e2fbaf15f585301a817ba) `posthog.emails` sends emails, uploads attachments and reads email statuses through `/api/messaging/...`, which takes the project from the project secret API key. It no longer calls `/api/projects/@current/messaging/...`, since PostHog is removing the `@current` alias. Needs PostHog Cloud, or a self-hosted PostHog from 2026-11-18 or later. Older self-hosted versions answer these calls with a 404. — Thanks @rafaeelaudibert!
+- [6ee3e333](https://github.com/posthog/posthog-python/commit/6ee3e333cf2fa774833793a076f48458dcce3332) `posthog.exception_utils`: only mark frames as `in_app` when their path is inside the project root directory, so sibling directories sharing the root's name as a prefix (e.g. `/work/app-shared` for root `/work/app`) are no longer treated as application code. — Thanks @MaiAditya!
+
 ## 8.0.1 — 2026-11-17
 
 ### Patch changes

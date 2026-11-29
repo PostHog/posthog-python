@@ -6,30 +6,35 @@ Upload evaluations you have already run, manage reusable scorers and datasets, a
 
 Offline evaluations must be enabled for your PostHog project. Use the project's numeric ID and the app host (`https://us.posthog.com`, `https://eu.posthog.com`, or your self-hosted URL).
 
-| Operation | Credential and scopes |
+Use a project secret API key for the project ID you pass to the client, or a personal API key. Grant the scopes for the calls your script makes. Personal keys also need the user's resource access, including evaluation editor access for corrections. Dataset exports require a personal API key with `dataset:read`.
+
+| Operation | Required scopes |
 | --- | --- |
-| Create experiments, upload results, complete/fail | Personal API key or project secret key with `offline_evaluation_ingestion:write` |
-| Fetch scorers and versions | Personal API key with `llm_analytics:read` |
-| Validate a composite formula without saving | Personal API key with `llm_analytics:read` |
-| Calculate composites using previously stored inputs | Personal API key with ingestion access, `evaluation:read`, and `llm_analytics:read` |
-| Create/update scorers and create versions | Personal API key with `llm_analytics:write` |
-| Fetch datasets, items, and history | Personal API key with `dataset:read` |
-| Create/update/archive/restore datasets and items | Personal API key with `dataset:write` |
-| Read experiment tags | Personal API key with `evaluation:read` |
-| Replace experiment tags | Personal API key with `evaluation:write` |
+| Create experiments, upload results, complete/fail | `offline_evaluation_ingestion:write` |
+| Fetch scorers and versions | `llm_analytics:read` |
+| Validate a composite formula without saving | `llm_analytics:read` |
+| Calculate composites using previously stored inputs | `offline_evaluation_ingestion:write`, `evaluation:read`, and `llm_analytics:read` |
+| Create/update scorers and create versions | `llm_analytics:write` |
+| Fetch datasets, items, and history | `dataset:read` |
+| Create/update/archive/restore datasets and items | `dataset:write` |
+| Read experiment tags | `evaluation:read` |
+| Replace experiment tags | `evaluation:write` |
+| Read an item or result revision | `evaluation:read`. Result revision reads also require `llm_analytics:read`. |
+| Update an item or update/delete its payload | `evaluation:write` |
+| Delete an item, change/delete a result or its payload | `evaluation:write` and `llm_analytics:read` |
 
-A personal key can cover both scorer management and uploads. Project secret keys can upload using a known scorer-version UUID without scorer read access. All operations use the explicit project/environment; scorer names are not unique.
+A single key can cover both scorer management and uploads. An ingestion-only key can upload using a known scorer-version UUID without scorer read access. All operations use the explicit project/environment; scorer names are not unique.
 
-Dataset operations also require the datasets feature to be enabled. Dataset reads, scorer reads, and experiment uploads use their own scopes; an upload-only credential cannot fetch a dataset. Keep personal keys in server-side scripts or CI secrets.
+Dataset operations also require the datasets feature to be enabled. Dataset reads, scorer reads, and experiment uploads use their own scopes; an upload-only credential cannot fetch a dataset. Keep both types of key in server-side scripts or CI secrets.
 
 From this repository's root:
 
 ```bash
 export POSTHOG_PROJECT_ID=123
-export POSTHOG_SECRET_KEY='your-secret-key'
+export POSTHOG_SECRET_KEY="$POSTHOG_PROJECT_SECRET_API_KEY"
 export POSTHOG_HOST='https://us.posthog.com'
 
-# Optional one-time provisioning; requires a personal key.
+# Optional one-time provisioning; requires `llm_analytics:write`.
 uv run python examples/example-offline-evaluations/main.py --create-scorer
 
 # Use the stable scorer ID printed above; its current version is fetched once.
@@ -80,7 +85,7 @@ with OfflineEvaluations(
 
 Use one `EvaluationItem` for the application's execution and reuse it across scorer results. `upload_results([EvaluationResult(...), ...])` uploads a finite sequence, eagerly and sequentially. It splits at 1,000 items/results or 5 MiB of UTF-8 JSON per request, whichever comes first. Item payloads are limited to 1 MiB; result payloads to 256 KiB. Payload JSON supports at most 32 nested containers. The SDK raises for invalid values and oversized payloads without truncating them. Memory use scales with the sequence you supply, so submit caller-sized batches for large datasets.
 
-Set `model_version` on each item to compare executions from different models in one experiment. It identifies the application's model and overrides the default supplied to `create_experiment(model_version=...)`. Omit it or pass `None` to inherit that default on the server; without either value, the model remains unknown. Explicit model identifiers must be nonempty strings of at most 255 characters and are preserved without trimming. The declared model is immutable item content: changing, adding, or removing it after acceptance causes a `content_conflict`, even if the effective model is unchanged. Create a new item for a different model execution, and preserve the original declaration for retries.
+Set `model_version` on each item to compare executions from different models in one experiment. It identifies the application's model and overrides the default supplied to `create_experiment(model_version=...)`. Omit it or pass `None` to inherit that default on the server; without either value, the model remains unknown. Explicit model identifiers must be nonempty strings of at most 255 characters and are preserved without trimming. Re-uploading a retained item with a different declaration raises `content_conflict`. Use `update_item` to correct a recorded model, and create a new item for a different execution. Keep the original declaration for upload retries.
 
 `status="ok"` means the evaluator ran successfully. Its boolean, number, or category-list `value` is uploaded with its original polarity. Numeric scores use finite double-precision (binary64) values; integer inputs are rejected if conversion would change their value. Use `error`, `skipped`, or `not_applicable` without a value for other outcomes. `error_code` and a non-null `error_message` are valid only with `status="error"`.
 
@@ -98,7 +103,7 @@ The client context manager releases connections. Call `complete()` explicitly af
 
 Composite scorers calculate one score per item on the PostHog server from exact reported scorer versions. They can return numeric, boolean, or categorical values. This requires a backend with composite scorer support; ordinary uploads remain compatible with older backends.
 
-Provision a composite once, using a personal key with scorer write access. This example assumes `correctness_version_id` identifies a reported boolean scorer and `relevance_version_id` a reported numeric scorer:
+Provision a composite once, using a key with `llm_analytics:write`. This example assumes `correctness_version_id` identifies a reported boolean scorer and `relevance_version_id` a reported numeric scorer:
 
 ```python
 from posthog.ai.evaluations import ScorerComposition
@@ -146,13 +151,13 @@ experiment.complete()
 
 Calculation declarations contain only the item reference, scorer version, and `calculate=True`. Do not supply a value, reasoning, metadata, evaluator trace, or evaluation time. An item may also be referenced by its already accepted UUID.
 
-Project secret keys and ingestion-only personal keys must supply **every pinned input result in the same HTTP request**, including on retries. Previously uploaded inputs may be resubmitted with their original values and metadata. Reusing stored inputs without resubmitting them requires both `evaluation:read` and `llm_analytics:read`, in addition to ingestion access. Composite requests and retries also require current access to the composite and its inputs.
+Ingestion-only keys must supply **every pinned input result in the same HTTP request**, including on retries. Previously uploaded inputs may be resubmitted with their original values and metadata. Reusing stored inputs without resubmitting them requires both `evaluation:read` and `llm_analytics:read`, in addition to ingestion access. Composite requests and retries also require current access to the composite and its inputs.
 
 The SDK keeps all supplied results for a composite-bearing item together without fetching scorer definitions. It preserves order, so interleaved composite items can form a larger indivisible group. Group each item's results together for large batches. If a group exceeds 1,000 items/results or 5 MiB, the entire call fails locally before any upload. The SDK cannot check that your supplied inputs match the pinned formula without read access; the server validates this. Missing inputs reject the whole HTTP request. Inputs can appear before or after their composite in that request.
 
 HTTP success acknowledges persistence, not successful calculation. Input errors become `composite_input_error`; formula errors or invalid output values become `composite_formula_error`. Input statuses propagate in the order `error`, `skipped`, `not_applicable`. Check each receipt's `status` and `error_code`; no result-read permission is needed. For ordinary results on an older backend, `status=None` means the backend omitted the outcome. Composite acknowledgments require an outcome.
 
-All accepted composite outcomes count toward `expected_result_count`, including errors and skips. Derived results add no uploaded-result billing usage. Omitting a composite leaves it unrequested. Exact retries return the stored outcome, including after completion; formulas are not recalculated on retry or read. Persist declarations with `to_dict` and restore them with `from_dict` for exact recovery.
+All accepted composite outcomes count toward `expected_result_count`, including errors and skips. Derived results add no uploaded-result billing usage. Omitting a composite leaves it unrequested. An exact upload retry for a retained result returns its original outcome, even after an edit or experiment completion. The server does not recalculate formulas on retry or read. Persist declarations with `to_dict` and restore them with `from_dict` for exact recovery.
 
 Formulas support 1–16 reported inputs and at most 1,024 characters; aliases start with a lowercase letter and contain lowercase letters, digits, or underscores, up to 32 characters. Nested composites are unsupported. Use `number(flag)` for explicit boolean conversion and `"good" in categories` for categorical membership. Boolean inputs retain their raw meaning regardless of passing rules. Numeric composites support bounds and passing thresholds, but no non-null `step`. Formula syntax, input access, and output types are validated by the server; runtime values and bounds are checked during ingestion.
 
@@ -167,11 +172,44 @@ uv run python examples/example-offline-evaluations/main.py \
 
 The state file includes both reported and calculation declarations and the combined expected count. Reusing the file replays that saved run regardless of newly supplied scorer flags.
 
+## Experiment scores
+
+An experiment scorer combines item score statistics into one value for a completed run.
+Create a formula and assign it to a suite to apply it to future runs in this environment.
+
+```python
+formula = evaluations.scorers.create(
+    name="Overall quality",
+    scope="experiment",
+    kind="numeric",
+    config={"min": 0, "max": 1},
+    calculation="composite",
+    composition={
+        "expression": "correct",
+        "inputs": [
+            {
+                "alias": "correct",
+                "scorer_version_id": correctness.current_version_id,
+                "statistic": "pass_rate",
+            }
+        ],
+    },
+    apply_to_suite_keys=["agent-ci"],
+)
+
+experiment = evaluations.create_experiment(name="Baseline", suite_key="agent-ci")
+```
+
+Here `correctness` is an existing item scorer. Upload its item results normally and complete the run.
+The server pins the suite default on first creation. Pass
+`experiment_scorer_version_id=formula.current_version_id` to select a specific version.
+The experiment score appears in PostHog after the run completes.
+
 ## Datasets and reproducible evaluations
 
 Use `evaluations.datasets` to manage PostHog-hosted datasets with the same client configuration as scorers and experiments. Dataset names are unique within a project; keep the returned UUID for subsequent operations.
 
-Provision a dataset once with a personal key that has `dataset:write`:
+Provision a dataset once with a key that has `dataset:write`:
 
 ```python
 dataset = evaluations.datasets.create(
@@ -201,7 +239,7 @@ def capital_answer(question):
         question, "I don't know"
     )
 
-with OfflineEvaluations(project_id=123, secret_key=personal_api_key) as evaluations:
+with OfflineEvaluations(project_id=123, secret_key=secret_key) as evaluations:
     snapshot = evaluations.datasets.snapshot(dataset_id)  # Resolve latest once.
     scorer = evaluations.scorers.get(scorer_id)  # A boolean exact-match scorer.
     version_id = scorer.current_version_id
@@ -301,7 +339,7 @@ Await management methods and snapshot creation. Use `async for` on `iter_items()
 from posthog.ai.evaluations import AsyncOfflineEvaluations, EvaluationItem
 
 async with AsyncOfflineEvaluations(
-    project_id=123, secret_key=personal_api_key,
+    project_id=123, secret_key=secret_key,
 ) as evaluations:
     snapshot = await evaluations.datasets.snapshot(dataset_id)
     scorer = await evaluations.scorers.get(scorer_id)
@@ -421,9 +459,46 @@ print(experiment.get_tags())
 experiment.set_tags([])  # Remove all tags.
 ```
 
-Reading and writing experiment tags require the personal-key scopes listed above; an upload-only project secret key cannot manage tags. Tag updates do not change the saved `submission`, lifecycle `receipt`, or scorer versions. They are not retried automatically: after a lost acknowledgment, read the current tags before deciding whether to repeat the replacement, since another caller may have edited them.
+Reading and writing experiment tags require `evaluation:read` and `evaluation:write`, respectively; an upload-only project secret key cannot manage tags. Tag updates do not change the saved `submission`, lifecycle `receipt`, or scorer versions. They are not retried automatically: after a lost acknowledgment, read the current tags before deciding whether to repeat the replacement, since another caller may have edited them.
 
 The async client exposes the same API: await scorer methods and `experiment.get_tags()` / `experiment.set_tags(...)`.
+
+## Correcting or deleting accepted data
+
+Use the item and result IDs from the upload receipt. You can make corrections while an experiment is uploading or after it completes or fails. With `AsyncOfflineEvaluations`, await each read, update, and delete.
+
+```python
+experiment = evaluations.resume_experiment(experiment_id)
+item_id = receipt.items[0].id
+result_id = receipt.results[0].id
+
+revision = experiment.get_result_revision(result_id)
+revision = experiment.update_result(result_id, revision=revision, status="ok", value=False)
+experiment.update_result_payload(result_id, revision=revision, payload={"reasoning": "Reviewed by hand"})
+
+revision = experiment.get_item_revision(item_id)
+revision = experiment.update_item(item_id, revision=revision, model_version="v2")
+experiment.update_item_payload(item_id, revision=revision, payload={"expected_output": None})
+```
+
+Each update returns the server's current revision, including when a score already has the requested value. A payload shares its owner's revision. Changes to a result or its payload can also advance the item revision. A stale write raises `EvaluationAPIError` with HTTP 409 and code `revision_conflict`. After a conflict or lost response, inspect the current data before deciding whether to write again. The SDK sends each mutation once.
+
+If an update acknowledgment returns a revision below the one you submitted, the SDK raises `EvaluationAPIError` with code `invalid_response` and `persistence="unknown"`.
+
+Payload updates replace only the supplied top-level fields. Use `None` to store JSON null. Edits keep the original 30-day retention deadline. Editing an item's input, output, or expected output can mark existing scores stale. To correct a composite, edit its reported inputs and the server recomputes dependent scores.
+
+Passing `payload={}` stores an empty first payload or preserves the fields of an existing payload. Either write advances the owner's revision. A deleted or expired payload raises HTTP 409 `payload_unavailable` even for `{}`. When you change a result's status from `error` to another status, the server removes any stored `error_message` from its payload.
+
+| Method | What it permanently removes |
+| --- | --- |
+| `delete_item(item_id, revision=...)` | The item, its results, and their payloads |
+| `delete_result(result_id, revision=...)` | The result, its payload, and dependent composites |
+| `delete_item_payload(item_id, revision=...)` | The stored item payload |
+| `delete_result_payload(result_id, revision=...)` | The stored result payload |
+
+Deletes return `None` on acknowledgment. Deleting a payload advances its owner's revision. Deleting a result or its payload also advances the parent item's revision. Before editing an affected record that still exists, read its new revision with `get_item_revision` or `get_result_revision`.
+
+A deleted or expired payload cannot be restored on that record. Re-uploading a deleted item or result can recreate it while the experiment is open. A recreated reported result counts toward usage again.
 
 ## Receipts, errors, and recovery
 
