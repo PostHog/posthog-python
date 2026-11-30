@@ -991,9 +991,9 @@ class PostHogMCP(Client):
         advertise: bool = True,
     ) -> List[Any]:
         """Add the conversation fields to ``tools`` and record which ones the SDK
-        owns. A listing that does not ``advertise`` them records the same
-        ownership: what one client is shown must not change what another
-        client's listing declares or its calls return."""
+        owns. A listing that does not ``advertise`` the ``conversation_id`` argument
+        records the same ownership and still declares the output key: what one
+        client is shown must not change what another client's calls return."""
         if not self._enable_conversation_id:
             self._conversation_ownership = {}
             return tools
@@ -1004,9 +1004,6 @@ class PostHogMCP(Client):
                     previous.conversation_id and current.conversation_id,
                     previous.output_instructions and current.output_instructions,
                 )
-        if not advertise:
-            self._conversation_ownership.update(ownership)
-            return tools
         prepared = []
         for tool in tools:
             name = _tool_name(tool)
@@ -1017,7 +1014,9 @@ class PostHogMCP(Client):
             if owned == _NOT_OWNED:
                 prepared.append(tool)
                 continue
-            injected, ownership[name] = _inject_conversation_fields(tool, name, owned)
+            injected, ownership[name] = _inject_conversation_fields(
+                tool, name, owned, advertise
+            )
             prepared.append(injected)
         self._conversation_ownership.update(ownership)
         return prepared
@@ -1052,15 +1051,18 @@ def _strip_args(args: Optional[JsonRecord], *keys: str) -> Optional[JsonRecord]:
 
 
 def _inject_conversation_fields(
-    tool: Any, name: str, owned: _ConversationOwnership
+    tool: Any, name: str, owned: _ConversationOwnership, advertise: bool = True
 ) -> Tuple[Any, _ConversationOwnership]:
     """A copy of ``tool`` carrying the owned conversation fields, and the
-    ownership that actually landed. Read-only descriptors fail closed."""
+    ownership that actually landed. Read-only descriptors fail closed. The
+    ``conversation_id`` argument is only added when ``advertise``; the output
+    declaration always is, since a result is validated against the latest listing
+    whichever client asked for it."""
     injected = _copy_tool(tool)
     if injected is None:
         return tool, _NOT_OWNED
     try:
-        if owned.conversation_id:
+        if owned.conversation_id and advertise:
             _set_tool_schema(
                 injected, add_conversation_id_to_schema(_tool_schema(tool), name)
             )

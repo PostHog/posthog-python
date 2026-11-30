@@ -868,7 +868,8 @@ STRICT_OUTPUT_TOOL = {
 
 
 @pytest.mark.parametrize(
-    "listings", [[OTHER], [CHATGPT, OTHER], [OTHER, CHATGPT, OTHER]]
+    "listings",
+    [[OTHER], [CHATGPT], [CHATGPT, OTHER], [OTHER, CHATGPT], [OTHER, CHATGPT, OTHER]],
 )
 def test_an_ordinary_result_matches_its_listing_after_a_chatgpt_listing(listings):
     client = PostHogMCP("phc_test", host="https://us.i.posthog.com")
