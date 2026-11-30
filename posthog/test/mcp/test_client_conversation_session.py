@@ -131,34 +131,34 @@ async def call_on_fresh_pod(enable_conversation_id=True, **call_input):
 
 
 @pytest.mark.parametrize(
-    ("user_agent", "client_name", "key"),
+    ("user_agent", "client_name", "expected"),
     [
-        ("openai-mcp/1.0.0 (ChatGPT)", None, "openai/session"),
-        ("openai-mcp/1.0.0 ( chatgpt; web)", None, "openai/session"),
-        ("openai-mcp/1.0.0 (Codex)", None, "openai/session"),
-        ("OpenAI-MCP/1.0.0 (ChatGPT-Agent)", None, "openai/session"),
-        ("openai-mcp/1.0.0", "codex-mcp-client", "openai/session"),
+        ("openai-mcp/1.0.0 (ChatGPT)", None, ("openai/session", True)),
+        ("openai-mcp/1.0.0 ( chatgpt; web)", None, ("openai/session", True)),
+        ("openai-mcp/1.0.0 (Codex)", None, ("openai/session", False)),
+        ("OpenAI-MCP/1.0.0 (ChatGPT-Agent)", None, ("openai/session", False)),
+        ("openai-mcp/1.0.0", "codex-mcp-client", ("openai/session", False)),
         ("Mozilla/5.0 openai-mcp/1.0.0 (ChatGPT)", None, None),
-        ("CODEX-MCP-CLIENT/0.50.0", None, "sessionId"),
-        (None, "codex-mcp-client", "sessionId"),
-        ("Visual Studio Code/1.105.0", None, "vscode.conversationId"),
-        (None, "visual studio code - insiders", "vscode.conversationId"),
-        (CHATGPT, "codex-mcp-client", "openai/session"),
-        ("Claude-User", None, "com.anthropic/session"),
-        ("claude-code/2.0.0", None, "com.anthropic/session"),
-        (None, "Anthropic/ClaudeAI", "com.anthropic/session"),
-        (None, "claude-code", "com.anthropic/session"),
+        ("CODEX-MCP-CLIENT/0.50.0", None, ("sessionId", False)),
+        (None, "codex-mcp-client", ("sessionId", False)),
+        ("Visual Studio Code/1.105.0", None, ("vscode.conversationId", False)),
+        (None, "visual studio code - insiders", ("vscode.conversationId", False)),
+        (CHATGPT, "codex-mcp-client", ("openai/session", True)),
+        ("Claude-User", None, ("com.anthropic/session", False)),
+        ("claude-code/2.0.0", None, ("com.anthropic/session", False)),
+        (None, "Anthropic/ClaudeAI", ("com.anthropic/session", False)),
+        (None, "claude-code", ("com.anthropic/session", False)),
         ("Claude-User-Agent/1.0", None, None),
-        ("cursor/2.0.0", None, "gen_ai.conversation.id"),
-        (None, "Cursor", "gen_ai.conversation.id"),
-        (None, "cursor-vscode", "gen_ai.conversation.id"),
+        ("cursor/2.0.0", None, ("gen_ai.conversation.id", False)),
+        (None, "Cursor", ("gen_ai.conversation.id", False)),
+        (None, "cursor-vscode", ("gen_ai.conversation.id", False)),
         ("Cursor", None, None),
         (OTHER, None, None),
     ],
 )
-def test_recognize_client(user_agent, client_name, key):
+def test_recognize_client(user_agent, client_name, expected):
     row = recognize_client(user_agent, client_name)
-    assert (row.key if row else None) == key
+    assert ((row.key, row.handle_free) if row else None) == expected
 
 
 @pytest.mark.parametrize(
