@@ -57,6 +57,7 @@ from typing import (
     NamedTuple,
     Optional,
     Tuple,
+    TypeGuard,
     Union,
 )
 
@@ -420,6 +421,17 @@ def _parse_config(filters: Any) -> Union[_Config, _Unsupported]:
         return _Unsupported(rejected.kind, rejected.field)
 
 
+def _is_other_config_version(
+    config: Union[_Config, _Unsupported],
+) -> TypeGuard[_Unsupported]:
+    """Whether the document is of a config version other than 2.
+
+    Such a document is unsupported even when the flag is inactive. An inactive version
+    2 document is disabled without being read, so its other faults do not count.
+    """
+    return isinstance(config, _Unsupported) and config.field == "version"
+
+
 def _read_config(filters: Any) -> _Config:
     document = _object(filters, "filters")
     version = document.get("version")
@@ -765,7 +777,7 @@ def _evaluate(
     """Evaluate a parsed flag for one person.
 
     ``active`` is the flag's own ``active`` field. An inactive flag has no value, with
-    the reason ``flag_disabled``.
+    the reason ``flag_disabled``, unless its document is of another config version.
     """
     return _evaluate_with_hash(config, context, _draw, active=active)
 
@@ -778,6 +790,9 @@ def _evaluate_with_hash(
     active: bool = True,
 ) -> _Outcome:
     """Test seam: ``draw(use, seed, subject)`` replaces every hash an evaluation draws."""
+    if _is_other_config_version(config):
+        # Only a version 2 document makes the flag a disabled version 2 flag.
+        return config
     if not active:
         return _Evaluated(None, "flag_disabled")
     if isinstance(config, _Unsupported):
@@ -1516,8 +1531,9 @@ def _unresolved_reason(
     definition: Mapping[str, Any], parsed: Mapping[Any, _ParsedDefinition]
 ) -> Optional[UnresolvedFlagReason]:
     """The reason the definition alone leaves the flag unresolved, known on load."""
-    if definition.get("active") and isinstance(
-        _config_for(definition, parsed), _Unsupported
+    config = _config_for(definition, parsed)
+    if _is_other_config_version(config) or (
+        definition.get("active") and isinstance(config, _Unsupported)
     ):
         return UnresolvedFlagReason.UNSUPPORTED_DEFINITION
     return None
