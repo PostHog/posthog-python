@@ -1294,6 +1294,130 @@ def test_the_cache_keeps_the_identity_of_the_definitions(keys):
         reader.shutdown()
 
 
+class _SharedProvider(_Provider):
+    """A cache that other processes also write. This client fetches only while
+    ``fetch`` is set, and otherwise reads what was stored last."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fetch = True
+
+    def should_fetch_flag_definitions(self) -> bool:
+        return self.fetch
+
+    def on_flag_definitions_received(self, data: Dict[str, Any]) -> None:
+        super().on_flag_definitions_received(data)
+        self.stored = self.received[-1]
+
+
+def _unchanged_definitions_service(flags: List[Dict[str, Any]]):
+    """The definitions service while the definitions do not change: 304 for their
+    ETag."""
+
+    def get(*args: Any, etag: Optional[str] = None, **kwargs: Any) -> GetResponse:
+        if etag == '"feed"':
+            return GetResponse(data=None, etag=etag, not_modified=True)
+        return GetResponse(
+            data={
+                "flags": copy.deepcopy(flags),
+                "group_type_mapping": {},
+                "cohorts": {},
+            },
+            etag='"feed"',
+        )
+
+    return get
+
+
+LEGACY_SHELF = _v1_definition("legacy-shelf")
+
+
+@pytest.mark.parametrize(
+    "fetched, cached",
+    [
+        # This client's feed leaves config version 2 flags out, and a release that
+        # asks for them wrote them to the cache.
+        ([LEGACY_SHELF], {"flags": [LEGACY_SHELF], "flags_v2": [BOOLEAN]}),
+        # This client's feed has them, and a release that does not ask for them wrote
+        # the cache.
+        ([LEGACY_SHELF, BOOLEAN], {"flags": [LEGACY_SHELF]}),
+    ],
+    ids=["version_2_flags_in_the_cache", "version_2_flags_in_the_feed"],
+)
+def test_definitions_from_the_cache_do_not_keep_the_etag_of_other_definitions(
+    fetched, cached
+):
+    # Processes on other releases can write other definitions to a shared cache.
+    # The ETag of the definitions this client fetched does not describe them, so a 304
+    # for it must not keep them.
+    provider = _SharedProvider()
+    client = Client(
+        FAKE_TEST_API_KEY,
+        send=False,
+        secret_key="secret-key",
+        flag_definition_cache_provider=provider,
+    )
+    try:
+        with mock.patch(
+            "posthog.client.get", side_effect=_unchanged_definitions_service(fetched)
+        ) as get:
+            client._load_feature_flags()
+            provider.stored = {
+                **copy.deepcopy(cached),
+                "group_type_mapping": {},
+                "cohorts": {},
+            }
+            provider.fetch = False
+            client._load_feature_flags()
+            assert sorted(client.feature_flags_by_key or {}) == sorted(
+                flag["key"] for flag in [*cached["flags"], *cached.get("flags_v2", [])]
+            )
+            provider.fetch = True
+            client._load_feature_flags()
+
+        assert [request.kwargs["etag"] for request in get.call_args_list] == [
+            None,
+            None,
+        ]
+        assert sorted(client.feature_flags_by_key or {}) == sorted(
+            flag["key"] for flag in fetched
+        )
+        # The cache gets the fetched definitions back for the other readers.
+        assert len(provider.received) == 2
+        assert provider.received[1] == provider.received[0]
+    finally:
+        client.shutdown()
+
+
+def test_the_same_definitions_from_the_cache_keep_the_etag():
+    provider = _SharedProvider()
+    client = Client(
+        FAKE_TEST_API_KEY,
+        send=False,
+        secret_key="secret-key",
+        flag_definition_cache_provider=provider,
+    )
+    try:
+        with mock.patch(
+            "posthog.client.get",
+            side_effect=_unchanged_definitions_service([LEGACY_SHELF, BOOLEAN]),
+        ) as get:
+            client._load_feature_flags()
+            provider.fetch = False
+            client._load_feature_flags()
+            provider.fetch = True
+            client._load_feature_flags()
+
+        assert [request.kwargs["etag"] for request in get.call_args_list] == [
+            None,
+            '"feed"',
+        ]
+        assert len(provider.received) == 1
+        assert "reading-mode" in (client.feature_flags_by_key or {})
+    finally:
+        client.shutdown()
+
+
 def test_the_identity_of_version_1_definitions_is_unchanged():
     # Releases without the config version 2 evaluator share a flag cache with this
     # one, so they must give version 1 definitions the same identity.
