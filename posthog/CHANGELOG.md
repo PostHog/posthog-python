@@ -1,5 +1,11 @@
 # posthog
 
+## 8.4.2 — 2026-11-30
+
+### Patch changes
+
+- [13a4549e](https://github.com/posthog/posthog-python/commit/13a4549e46cf7939172a413028d0b74a5d4381ef) The prompt fetch error messages now say that a project secret API key (`phs_`) with the `llm_prompt:read` scope works as well as a personal API key. The server has accepted both since November 2026. — Thanks @jurajmajerik!
+
 ## 8.4.1 — 2026-11-30
 
 ### Patch changes
