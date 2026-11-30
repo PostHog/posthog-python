@@ -44,18 +44,8 @@ NOT_APPLICABLE = "not_applicable"
 SKIP_NOT_APPLICABLE = "the case is about the remote request boundary, not the evaluator"
 
 
-# Contract 12.0.0 makes a number invalid as the value of an ``exact`` filter, so the
-# copied document of this case is malformed. That contract changes the value to the
-# string "7" and keeps the expected match. Remove the entry when the fixtures are
-# copied from a release with contract 12.0.0 or later.
-SUPERSEDED_EXPECTATIONS = {
-    "v2_boolean.property.exact_scalar": {"status": "parse_error", "kind": "malformed"},
-}
-
-
 def _corpus_cases(name: str) -> Iterator[Dict[str, Any]]:
-    """Each case of a corpus, with the corpus defaults for its flag and context applied,
-    and the expected result of the contract this evaluator implements."""
+    """Each case of a corpus, with the corpus defaults for its flag and context applied."""
     corpus = _load(name)
     defaults = corpus.get("defaults", {})
     for case in corpus["cases"]:
@@ -64,7 +54,6 @@ def _corpus_cases(name: str) -> Iterator[Dict[str, Any]]:
             "corpus": name,
             "flag": case.get("flag", defaults.get("flag")),
             "context": {**defaults.get("context", {}), **case.get("context", {})},
-            "expected": SUPERSEDED_EXPECTATIONS.get(case["id"], case["expected"]),
         }
 
 
@@ -230,15 +219,6 @@ def test_a_corpus_case_evaluates_to_its_exact_expected_result(case):
         ]
 
 
-def test_a_superseded_expectation_is_for_a_case_the_copied_contract_still_has():
-    contract = _load("SOURCE.json")["contract_version"]
-    for case in CASES:
-        if case["id"] in SUPERSEDED_EXPECTATIONS:
-            assert int(contract.split(".")[0]) < 12
-            [prop] = case["config"]["rules"][0]["targeting"]["properties"]
-            assert prop["value"] == 7
-
-
 def test_the_replay_compares_every_rule_field():
     # A result without a rule matches an expectation without a ``rule`` member only
     # when it has none of the three rule fields.
@@ -260,9 +240,9 @@ def test_the_replay_covers_every_corpus_case():
         (case["corpus"], case["expected"]["status"]) for case in CASES
     )
     assert statuses == {
-        (BOOLEAN_CORPUS, "success"): 120,
+        (BOOLEAN_CORPUS, "success"): 121,
         (BOOLEAN_CORPUS, "error"): 9,
-        (BOOLEAN_CORPUS, "parse_error"): 3,
+        (BOOLEAN_CORPUS, "parse_error"): 9,
         (BOOLEAN_CORPUS, "omitted"): 3,
         (VALUE_CORPUS, "success"): 38,
         (VALUE_CORPUS, "parse_error"): 11,
@@ -276,9 +256,9 @@ def test_the_replay_covers_every_corpus_case():
         for row in (_local_outcome(case["expected"]) for case in CASES)
     )
     assert local_outcomes == {
-        ("conclusive", None): 225,
+        ("conclusive", None): 226,
         ("inconclusive", "missing_context"): 7,
-        ("inconclusive", "unsupported_definition"): 30,
+        ("inconclusive", "unsupported_definition"): 36,
         (NOT_APPLICABLE, None): 3,
     }
     assert sorted(case["id"] for case in SKIPPED) == [
@@ -296,7 +276,7 @@ def test_the_replay_covers_every_corpus_case():
         (BOOLEAN_CORPUS, "errors"): 6,
         (BOOLEAN_CORPUS, "hashing"): 21,
         (BOOLEAN_CORPUS, "white_box"): 10,
-        (BOOLEAN_CORPUS, "parser"): 2,
+        (BOOLEAN_CORPUS, "parser"): 9,
         (VALUE_CORPUS, "ordering"): 27,
         (VALUE_CORPUS, "values"): 11,
         (VALUE_CORPUS, "parser"): 11,
