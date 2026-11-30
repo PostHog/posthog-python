@@ -934,13 +934,15 @@ def _match_operator(
 
 
 def _check_json_text(value: Any) -> None:
-    """Decline a property value that the reference cannot hold as JSON.
+    """Decline a property value that the reference cannot hold as JSON, at any depth.
 
-    These are an integer outside 64 bits, a number that is not finite, a string or
+    These are a value of a type JSON does not have, an object key that is not a
+    string, an integer outside 64 bits, a number that is not finite, a string or
     object key with a lone surrogate, and a value nested deeper than the reference's
-    JSON reader reads. The version 1 helpers that write the JSON text would raise on
-    the extreme ones: an integer too long to write out, or nesting deeper than Python
-    recurses.
+    JSON reader reads. The request encoder changes or rejects such a value, so only the
+    flags service can decide the filter. The version 1 helpers that write the JSON text
+    would raise on the extreme ones: an integer too long to write out, or nesting
+    deeper than Python recurses.
     """
     pending = [(value, 1)]
     while pending:
@@ -948,12 +950,17 @@ def _check_json_text(value: Any) -> None:
         if isinstance(item, (dict, list)):
             if depth > _MAX_JSON_DEPTH:
                 raise _unusable_context("A property value is nested too deeply")
-            children = (*item, *item.values()) if isinstance(item, dict) else item
-            pending.extend((child, depth + 1) for child in children)
-        elif isinstance(item, str) and not _is_text(item):
-            raise _unusable_context("A property value is not valid Unicode text")
-        elif _is_wide_integer(item) or (_is_number(item) and not _is_json_scalar(item)):
-            raise _unusable_context("A property value is a number JSON cannot carry")
+            if isinstance(item, dict):
+                if not all(isinstance(key, str) and _is_text(key) for key in item):
+                    raise _unusable_context(
+                        "A property value has a key JSON cannot carry"
+                    )
+                item = item.values()
+            pending.extend((child, depth + 1) for child in item)
+        elif not _is_json_scalar(item) or _is_wide_integer(item):
+            raise _unusable_context(
+                f"A property value holds a {type(item).__name__} JSON cannot carry"
+            )
 
 
 def _match_any_substring(predicate: _Predicate, value: Any) -> bool:
@@ -991,14 +998,8 @@ def _to_number(value: Any) -> Optional[float]:
     """Read a JSON number or a numeric string as binary64, or ``None`` for anything else."""
     if isinstance(value, str):
         return float(value) if _NUMBER_PATTERN.fullmatch(value) else None
-    if not _is_number(value):
-        if value is None or isinstance(value, (bool, list, dict)):
-            return None
-        raise _unusable_context(
-            f"A property value of type {type(value).__name__} is not a JSON value"
-        )
-    # The caller checked that the number is finite binary64.
-    return float(value)
+    # The caller checked that the value is JSON, so a number is finite binary64.
+    return float(value) if _is_number(value) else None
 
 
 # --- Semantic versions ---------------------------------------------------------------
@@ -1345,15 +1346,14 @@ def _match_date(predicate: _Predicate, value: Any, context: _Context) -> bool:
 
 
 def _property_instant(value: Any, context: _Context) -> Optional[_Instant]:
-    """The instant a person property holds, or ``None`` when it holds no date."""
-    if value is None or isinstance(value, (bool, list, dict)):
-        return None
+    """The instant a person property holds, or ``None`` when it holds no date.
+
+    The caller checked that the value is JSON.
+    """
     if _is_number(value):
         return _epoch_instant(value)
     if not isinstance(value, str):
-        raise _unusable_context(
-            f"A property value of type {type(value).__name__} is not a JSON value"
-        )
+        return None
     # A number, also as a string, is Unix epoch seconds.
     if _NUMBER_PATTERN.fullmatch(value):
         return _epoch_instant(float(value))
