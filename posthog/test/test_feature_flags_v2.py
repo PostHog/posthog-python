@@ -81,6 +81,14 @@ SKIPPED = [
     if _local_outcome(case["expected"])["local_evaluation"] == NOT_APPLICABLE
 ]
 
+# Contract 12.0.0 makes a number invalid as the value of an ``exact`` filter, so the
+# copied document of this case is malformed. That contract changes the value to the
+# string "7" and keeps the expected match. Remove the entry when the fixtures are
+# copied from a release with contract 12.0.0 or later.
+SUPERSEDED_EXPECTATIONS = {
+    "v2_boolean.property.exact_scalar": {"status": "parse_error", "kind": "malformed"},
+}
+
 
 def _binary64(hexadecimal: str) -> float:
     return struct.unpack(">d", bytes.fromhex(hexadecimal))[0]
@@ -182,7 +190,7 @@ def _replay(case: Dict[str, Any]) -> Tuple[v2._Outcome, List[Tuple[str, str, str
     ids=lambda case: case["id"],
 )
 def test_a_corpus_case_evaluates_to_its_exact_expected_result(case):
-    expected = case["expected"]
+    expected = SUPERSEDED_EXPECTATIONS.get(case["id"], case["expected"])
     outcome, drawn = _replay(case)
 
     assert _same_json(_as_expectation(outcome), expected), outcome
@@ -217,6 +225,15 @@ def test_a_corpus_case_evaluates_to_its_exact_expected_result(case):
                 evidence["hash01_binary64_hex"],
             )
         ]
+
+
+def test_a_superseded_expectation_is_for_a_case_the_copied_contract_still_has():
+    contract = _load("SOURCE.json")["contract_version"]
+    for case in CASES:
+        if case["id"] in SUPERSEDED_EXPECTATIONS:
+            assert int(contract.split(".")[0]) < 12
+            [prop] = case["config"]["rules"][0]["targeting"]["properties"]
+            assert prop["value"] == 7
 
 
 def test_the_replay_compares_every_rule_field():
@@ -627,15 +644,108 @@ def test_a_document_over_a_count_limit_is_malformed(field, document):
     assert v2._parse_config(document) == v2._Unsupported("malformed", field)
 
 
+# A filter without a ``value`` member.
+MISSING = object()
+
+
+def _plan(operator: Optional[str], value: Any) -> Dict[str, Any]:
+    """A filter on ``plan``. ``None`` leaves the operator out, ``MISSING`` the value."""
+    prop: Dict[str, Any] = {"key": "plan", "type": "person"}
+    if operator is not None:
+        prop["operator"] = operator
+    if value is not MISSING:
+        prop["value"] = value
+    return prop
+
+
 @pytest.mark.parametrize(
     "operator, value",
     [
-        ("regex", 5),
+        # A number, also in a list or without an operator: the flags service compares
+        # its text, and the text depends on how the document spells the number.
+        ("exact", 7),
+        ("is_not", 7.0),
+        ("exact", 2**64 - 1),
+        ("exact", ["blue", 7]),
+        (None, 7),
+        # An object or a nested list, whose text depends on the language.
+        ("exact", {"color": "blue"}),
+        ("exact", ["blue", ["7"]]),
+        # No value, which the flags service reads as no match.
+        ("is_not", None),
+        ("exact", MISSING),
+        (None, None),
+        # An empty list, which the flags service reads as a test that the property is
+        # true.
+        ("exact", []),
+        # Not a string, for an operator that reads one.
+        ("icontains", True),
         ("icontains", ["a"]),
-        ("icontains_multi", "a"),
-        ("gt", True),
-        ("gt", None),
+        ("not_starts_with", 7),
+        ("regex", 5),
+        ("not_regex", None),
         ("semver_eq", 3),
+        ("semver_tilde", MISSING),
+        ("is_date_after", 1704067200),
+        # Not a list of strings.
+        ("icontains_multi", "a"),
+        ("icontains_multi", [1, True]),
+        ("not_icontains_multi", ["pro", None]),
+        ("icontains_multi", MISSING),
+        # Neither a number nor a string.
+        ("gt", True),
+        ("gte", ["5"]),
+        ("lt", {"value": 5}),
+        ("gt", None),
+        ("lte", MISSING),
+    ],
+)
+def test_a_filter_value_of_a_shape_its_operator_does_not_read_is_malformed(
+    operator, value
+):
+    outcome = _evaluate(_filters(_targeted(_plan(operator, value))), {"plan": "7"})
+
+    assert outcome == v2._Unsupported("malformed", "property.value")
+    # A local evaluator falls back to the flags service.
+    local = _local_outcome(_as_expectation(outcome))
+    assert local["unresolved_reason"] == "unsupported_definition"
+
+
+@pytest.mark.parametrize(
+    "operator, value, property_value",
+    [
+        ("exact", "7", "7"),
+        (None, "7", "7"),
+        ("exact", True, "true"),
+        ("is_not", ["7.0", "1e2", True], "7"),
+        ("exact", ["blue", False], False),
+        ("icontains", "7", "a7"),
+        ("icontains_multi", ["4", "2"], 42),
+        ("not_icontains_multi", [], "pro"),
+        ("gte", 7, "7"),
+        ("lt", "100", 7),
+        ("semver_gte", "3.8.0", "3.9.0"),
+        ("is_date_after", "2024-01-01", "2025-01-01"),
+        # The presence operators ignore the value, so any value or none is valid.
+        ("is_set", 7, "pro"),
+        ("is_set", {"any": ["value"]}, "pro"),
+        ("is_set", MISSING, "pro"),
+    ],
+)
+def test_a_filter_value_of_the_shape_its_operator_reads_is_evaluated(
+    operator, value, property_value
+):
+    filters = _filters(_targeted(_plan(operator, value)))
+
+    outcome = _evaluate(filters, {"plan": property_value})
+
+    assert isinstance(outcome, v2._Evaluated)
+    assert outcome.reason == "targeting_match"
+
+
+@pytest.mark.parametrize(
+    "operator, value",
+    [
         ("semver_eq", "v1.2.3"),
         ("semver_eq", "1.2.3+build"),
         ("semver_eq", "1.0.0-rc.01"),
@@ -643,7 +753,6 @@ def test_a_document_over_a_count_limit_is_malformed(field, document):
         ("semver_eq", "18446744073709551616.0.0"),
         ("semver_wildcard", "*"),
         ("semver_wildcard", "1.*.3"),
-        ("is_date_after", 1704067200),
     ],
 )
 def test_a_filter_value_its_operator_cannot_use_is_malformed(operator, value):
@@ -737,23 +846,12 @@ def test_an_object_value_is_returned_as_configured():
         ("icontains_multi", ["x", "RO"], "pro", True),
         ("not_icontains_multi", ["x", "RO"], "pro", False),
         ("icontains_multi", [], "pro", False),
-        ("icontains_multi", [1, True], "plan-1", True),
         ("starts_with", "pro", "pro\U0001f600", True),
-        # A filter integer outside 64 bits is read as binary64, as the flags service
-        # reads a flag document. An integer within them is read as itself.
-        ("exact", 10**20, "1e+20", True),
-        ("exact", 10**20, "100000000000000000000", False),
-        ("exact", [-(2**63) - 1], "-9.223372036854776e+18", True),
-        ("icontains_multi", [2**64], "1.8446744073709552e+19", True),
-        ("exact", 2**64 - 1, "18446744073709551615", True),
-        ("exact", -(2**63), "-9223372036854775808", True),
+        # A property integer within 64 bits is read as itself.
         ("exact", "18446744073709551615", 2**64 - 1, True),
         ("exact", "-9223372036854775808", -(2**63), True),
         ("regex", "^nu", None, True),
         ("regex", "", "anything", True),
-        # Without a filter value nothing matches, also for is_not.
-        ("exact", None, "pro", False),
-        ("is_not", None, "pro", False),
     ],
 )
 def test_a_text_operator_compares_json_text(
