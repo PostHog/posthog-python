@@ -44,8 +44,18 @@ NOT_APPLICABLE = "not_applicable"
 SKIP_NOT_APPLICABLE = "the case is about the remote request boundary, not the evaluator"
 
 
+# Contract 12.0.0 makes a number invalid as the value of an ``exact`` filter, so the
+# copied document of this case is malformed. That contract changes the value to the
+# string "7" and keeps the expected match. Remove the entry when the fixtures are
+# copied from a release with contract 12.0.0 or later.
+SUPERSEDED_EXPECTATIONS = {
+    "v2_boolean.property.exact_scalar": {"status": "parse_error", "kind": "malformed"},
+}
+
+
 def _corpus_cases(name: str) -> Iterator[Dict[str, Any]]:
-    """Each case of a corpus, with the corpus defaults for its flag and context applied."""
+    """Each case of a corpus, with the corpus defaults for its flag and context applied,
+    and the expected result of the contract this evaluator implements."""
     corpus = _load(name)
     defaults = corpus.get("defaults", {})
     for case in corpus["cases"]:
@@ -54,6 +64,7 @@ def _corpus_cases(name: str) -> Iterator[Dict[str, Any]]:
             "corpus": name,
             "flag": case.get("flag", defaults.get("flag")),
             "context": {**defaults.get("context", {}), **case.get("context", {})},
+            "expected": SUPERSEDED_EXPECTATIONS.get(case["id"], case["expected"]),
         }
 
 
@@ -80,14 +91,6 @@ SKIPPED = [
     for case in CASES
     if _local_outcome(case["expected"])["local_evaluation"] == NOT_APPLICABLE
 ]
-
-# Contract 12.0.0 makes a number invalid as the value of an ``exact`` filter, so the
-# copied document of this case is malformed. That contract changes the value to the
-# string "7" and keeps the expected match. Remove the entry when the fixtures are
-# copied from a release with contract 12.0.0 or later.
-SUPERSEDED_EXPECTATIONS = {
-    "v2_boolean.property.exact_scalar": {"status": "parse_error", "kind": "malformed"},
-}
 
 
 def _binary64(hexadecimal: str) -> float:
@@ -190,7 +193,7 @@ def _replay(case: Dict[str, Any]) -> Tuple[v2._Outcome, List[Tuple[str, str, str
     ids=lambda case: case["id"],
 )
 def test_a_corpus_case_evaluates_to_its_exact_expected_result(case):
-    expected = SUPERSEDED_EXPECTATIONS.get(case["id"], case["expected"])
+    expected = case["expected"]
     outcome, drawn = _replay(case)
 
     assert _same_json(_as_expectation(outcome), expected), outcome
@@ -257,9 +260,9 @@ def test_the_replay_covers_every_corpus_case():
         (case["corpus"], case["expected"]["status"]) for case in CASES
     )
     assert statuses == {
-        (BOOLEAN_CORPUS, "success"): 121,
+        (BOOLEAN_CORPUS, "success"): 120,
         (BOOLEAN_CORPUS, "error"): 9,
-        (BOOLEAN_CORPUS, "parse_error"): 2,
+        (BOOLEAN_CORPUS, "parse_error"): 3,
         (BOOLEAN_CORPUS, "omitted"): 3,
         (VALUE_CORPUS, "success"): 38,
         (VALUE_CORPUS, "parse_error"): 11,
@@ -273,9 +276,9 @@ def test_the_replay_covers_every_corpus_case():
         for row in (_local_outcome(case["expected"]) for case in CASES)
     )
     assert local_outcomes == {
-        ("conclusive", None): 226,
+        ("conclusive", None): 225,
         ("inconclusive", "missing_context"): 7,
-        ("inconclusive", "unsupported_definition"): 29,
+        ("inconclusive", "unsupported_definition"): 30,
         (NOT_APPLICABLE, None): 3,
     }
     assert sorted(case["id"] for case in SKIPPED) == [
