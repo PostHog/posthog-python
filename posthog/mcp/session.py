@@ -62,7 +62,7 @@ class PendingCustomEvents:
         self.settled: Optional[ResolvedSession] = None
         self.overflowed = False
         self.fallback: Optional[ResolvedSession] = None
-        # A tool's own threads may capture while its call settles.
+        # Threads running in the call's context may capture while it settles.
         self.lock = threading.Lock()
 
     def settle(self, session: ResolvedSession) -> List[Tuple[Context, Dict[str, Any]]]:

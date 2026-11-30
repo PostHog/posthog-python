@@ -51,7 +51,10 @@ with `enable_conversation_id` on. Each event records which source grouped it in
 `$mcp_session_source`: `client_metadata`, `conversation`, `transport`, or `generated`. Custom events
 from `McpAnalytics.capture()` inside a tool call carry that call's session, source and identity,
 and are sent when the call ends, like the call's own event, so a server that stops while a call is
-still running loses both. Calls outside a tool carry the instance's own session and source. The rules are the sdk-specs "Session
+still running loses both. A task or thread that copies the call's context (`asyncio.create_task`,
+`asyncio.to_thread`) keeps that session for as long as it runs; a bare `threading.Thread` or
+executor job does not copy it, so its events count as outside the tool. Calls outside a tool carry
+the instance's own session and source. The rules are the sdk-specs "Session
 identity" requirement, and posthog-js `docs/adr/0014` records the reasoning.
 
 

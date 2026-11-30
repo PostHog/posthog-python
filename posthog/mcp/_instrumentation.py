@@ -1402,9 +1402,10 @@ def mutate_tool_schema(
             log(f"WARN: could not set {schema_attribute} on tool {tool.name}")
     if data.options.enable_conversation_id:
         # The framework validates the next result against the latest listing, so
-        # a listing that declares nothing turns mirroring off until one declares.
-        data.tool_output_instructions[tool.name] = (
-            advertise_conversation_id and add_instructions_to_output_schema(tool)
+        # every listing declares the key whichever client asked: whether a call
+        # mirrors it is that call's own client's decision.
+        data.tool_output_instructions[tool.name] = add_instructions_to_output_schema(
+            tool
         )
 
 

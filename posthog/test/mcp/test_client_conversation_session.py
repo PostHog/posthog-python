@@ -1015,6 +1015,27 @@ async def test_a_chatgpt_listing_keeps_an_ordinary_strict_result_valid(kind):
     assert result["structuredContent"]["value"] == 7
 
 
+@pytest.mark.parametrize("kind", ["official", "fastmcp"])
+@pytest.mark.parametrize("listings", [(OTHER, CHATGPT), (CHATGPT, OTHER)])
+async def test_a_chatgpt_listing_does_not_stop_another_client_receiving_its_handle(
+    kind, listings
+):
+    client = FakeClient()
+    options = MCPAnalyticsOptions(enable_conversation_id=True)
+    async with fleet(
+        client, pods=1, kind=kind, options=options, register=register_strict_probe
+    ) as lb:
+        for request_id, user_agent in enumerate(listings, start=1):
+            await lb.post(rpc("tools/list", {}, request_id), _headers(user_agent))
+        response = await lb.post(
+            rpc("tools/call", {"name": "probe", "arguments": {}}, 3), _headers(OTHER)
+        )
+
+    result = response.json()["result"]
+    assert not result.get("isError"), response.text
+    assert "_mcp_instructions" in result["structuredContent"]
+
+
 @pytest.mark.parametrize("kind", KINDS)
 async def test_chatgpt_calls_without_their_id_stay_apart_on_a_shared_pod(kind):
     client = FakeClient()
