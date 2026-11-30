@@ -1320,11 +1320,12 @@ class _SharedProvider(_Provider):
         self.stored = self.received[-1]
 
 
-def _v2_feed_service(flags: List[Dict[str, Any]]):
-    """The definitions service with an unchanged v=2 feed: 304 for its ETag."""
+def _unchanged_definitions_service(flags: List[Dict[str, Any]]):
+    """The definitions service while the definitions do not change: 304 for their
+    ETag."""
 
     def get(*args: Any, etag: Optional[str] = None, **kwargs: Any) -> GetResponse:
-        if etag == '"feed-v2"':
+        if etag == '"feed"':
             return GetResponse(data=None, etag=etag, not_modified=True)
         return GetResponse(
             data={
@@ -1332,17 +1333,33 @@ def _v2_feed_service(flags: List[Dict[str, Any]]):
                 "group_type_mapping": {},
                 "cohorts": {},
             },
-            etag='"feed-v2"',
+            etag='"feed"',
         )
 
     return get
 
 
-def test_definitions_from_the_cache_do_not_keep_the_etag_of_other_definitions():
-    # A release that does not ask for v=2 writes the legacy feed, without config
-    # version 2 flags, to the shared cache. The ETag of the v=2 feed does not describe
-    # those definitions, so a 304 for it must not keep them.
-    legacy = _v1_definition("legacy-shelf")
+LEGACY_SHELF = _v1_definition("legacy-shelf")
+
+
+@pytest.mark.parametrize(
+    "fetched, cached",
+    [
+        # This client's feed leaves config version 2 flags out, and a release that
+        # asks for them wrote them to the cache.
+        ([LEGACY_SHELF], {"flags": [LEGACY_SHELF], "flags_v2": [BOOLEAN]}),
+        # This client's feed has them, and a release that does not ask for them wrote
+        # the cache.
+        ([LEGACY_SHELF, BOOLEAN], {"flags": [LEGACY_SHELF]}),
+    ],
+    ids=["version_2_flags_in_the_cache", "version_2_flags_in_the_feed"],
+)
+def test_definitions_from_the_cache_do_not_keep_the_etag_of_other_definitions(
+    fetched, cached
+):
+    # Processes on other releases can write other definitions to a shared cache.
+    # The ETag of the definitions this client fetched does not describe them, so a 304
+    # for it must not keep them.
     provider = _SharedProvider()
     client = Client(
         FAKE_TEST_API_KEY,
@@ -1352,17 +1369,19 @@ def test_definitions_from_the_cache_do_not_keep_the_etag_of_other_definitions():
     )
     try:
         with mock.patch(
-            "posthog.client.get", side_effect=_v2_feed_service([legacy, BOOLEAN])
+            "posthog.client.get", side_effect=_unchanged_definitions_service(fetched)
         ) as get:
             client._load_feature_flags()
             provider.stored = {
-                "flags": [legacy],
+                **copy.deepcopy(cached),
                 "group_type_mapping": {},
                 "cohorts": {},
             }
             provider.fetch = False
             client._load_feature_flags()
-            assert "reading-mode" not in (client.feature_flags_by_key or {})
+            assert sorted(client.feature_flags_by_key or {}) == sorted(
+                flag["key"] for flag in [*cached["flags"], *cached.get("flags_v2", [])]
+            )
             provider.fetch = True
             client._load_feature_flags()
 
@@ -1370,15 +1389,17 @@ def test_definitions_from_the_cache_do_not_keep_the_etag_of_other_definitions():
             None,
             None,
         ]
-        assert "reading-mode" in (client.feature_flags_by_key or {})
-        # The cache gets the whole feed back for the other readers.
-        assert provider.stored is not None and provider.stored["flags_v2"] == [BOOLEAN]
+        assert sorted(client.feature_flags_by_key or {}) == sorted(
+            flag["key"] for flag in fetched
+        )
+        # The cache gets the fetched definitions back for the other readers.
+        assert len(provider.received) == 2
+        assert provider.received[1] == provider.received[0]
     finally:
         client.shutdown()
 
 
 def test_the_same_definitions_from_the_cache_keep_the_etag():
-    legacy = _v1_definition("legacy-shelf")
     provider = _SharedProvider()
     client = Client(
         FAKE_TEST_API_KEY,
@@ -1388,7 +1409,8 @@ def test_the_same_definitions_from_the_cache_keep_the_etag():
     )
     try:
         with mock.patch(
-            "posthog.client.get", side_effect=_v2_feed_service([legacy, BOOLEAN])
+            "posthog.client.get",
+            side_effect=_unchanged_definitions_service([LEGACY_SHELF, BOOLEAN]),
         ) as get:
             client._load_feature_flags()
             provider.fetch = False
@@ -1398,7 +1420,7 @@ def test_the_same_definitions_from_the_cache_keep_the_etag():
 
         assert [request.kwargs["etag"] for request in get.call_args_list] == [
             None,
-            '"feed-v2"',
+            '"feed"',
         ]
         assert len(provider.received) == 1
         assert "reading-mode" in (client.feature_flags_by_key or {})

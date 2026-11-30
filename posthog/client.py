@@ -4243,8 +4243,8 @@ class Client(object):
         with self._flag_definition_publication_lock:
             if _from_cache and fingerprint != self._flag_definition_fingerprint:
                 # The ETag validates the definitions this client fetched. A 304 for it
-                # would keep other definitions read from the cache, such as the legacy
-                # feed an older release wrote, until the feed changes.
+                # would keep other definitions read from the cache, such as those
+                # another release wrote, until the feed changes.
                 self._flags_etag = None
             old_fingerprint = self._flag_definition_fingerprint
             self._set_feature_flags(flags, _parsed_v2_definitions)
