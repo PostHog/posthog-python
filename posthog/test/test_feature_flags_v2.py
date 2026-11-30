@@ -15,6 +15,7 @@ import datetime
 import itertools
 import struct
 import types
+from decimal import Decimal
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
 from zoneinfo import ZoneInfo
 
@@ -963,12 +964,42 @@ def test_a_long_string_that_is_not_a_number_is_read_in_linear_time(
         pytest.param("semver_eq", "1.2.3", "1.2.3\ud800", id="semver-surrogate"),
         pytest.param("gt", 5, "6\ud800", id="gt-surrogate"),
         pytest.param("is_date_after", "2025-06-15", "\ud800", id="date-surrogate"),
+        # A value or an object key that is not JSON, at any depth.
+        pytest.param("exact", "pro", Decimal("1.5"), id="exact-decimal"),
+        pytest.param(
+            "is_date_after", "2025-06-15", [Decimal("1.5")], id="date-nested-decimal"
+        ),
+        pytest.param("gt", 5, [object()], id="gt-nested-object"),
+        pytest.param("icontains", "pro", [NOW], id="icontains-nested-datetime"),
+        pytest.param("exact", "pro", [(1, 2)], id="exact-nested-tuple"),
+        pytest.param(
+            "is_date_before", "2025-06-15", {(1, 2): "a"}, id="date-tuple-key"
+        ),
+        pytest.param("icontains", "pro", {"a": {1: "pro"}}, id="icontains-integer-key"),
+        pytest.param(
+            "semver_eq", "1.2.3", {"v": Decimal("1")}, id="semver-nested-decimal"
+        ),
     ],
 )
 def test_a_property_value_json_cannot_carry_is_inconclusive(
     operator, filter_value, property_value
 ):
     assert _match(operator, filter_value, property_value) == "missing_context"
+
+
+def test_a_negated_filter_on_a_value_json_cannot_carry_is_inconclusive():
+    filters = _filters(
+        _targeted(
+            {
+                **_person("seen", "is_date_after", "2025-06-15T00:00:00Z"),
+                "negation": True,
+            }
+        )
+    )
+    context = v2._Context("user-1", {"seen": [Decimal("1.5")]}, True, True)
+    outcome = v2._evaluate(v2._parse_config(filters), context)
+    assert isinstance(outcome, v2._Inconclusive)
+    assert outcome.reason is UnresolvedFlagReason.MISSING_CONTEXT
 
 
 @pytest.mark.parametrize(
