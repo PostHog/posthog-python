@@ -4,9 +4,11 @@ import logging
 import time
 from threading import Thread
 
+from .ai_content_removal import fit_ai_event
 from posthog._logging import _configure_posthog_logging
 from posthog.capture_compression import CaptureCompression
 from posthog.capture_send import (
+    _CAPTURE_AI_V1_PATH,
     _CAPTURE_V1_PATH,
     _capture_loss_message,
     _send_v1_batch,
@@ -261,6 +263,24 @@ class Consumer(Thread):
                         queue.task_done()
                         pending_items -= 1
                         continue
+                    if (
+                        item_size > self.max_msg_size
+                        and self.endpoint == _CAPTURE_AI_V1_PATH
+                        and isinstance(item, dict)
+                    ):
+                        fitted = fit_ai_event(
+                            item,
+                            item_size,
+                            self.max_msg_size,
+                            lambda e: len(
+                                json.dumps(
+                                    e, cls=DatetimeSerializer, allow_nan=False
+                                ).encode()
+                            ),
+                            self.log,
+                        )
+                        if fitted is not None:
+                            item, item_size = fitted
                     if item_size > self.max_msg_size:
                         # Log only name and size: AI events may carry unredacted
                         # multimodal payloads that must not leak into logs.

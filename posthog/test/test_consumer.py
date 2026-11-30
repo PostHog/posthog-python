@@ -185,6 +185,64 @@ class TestConsumer(unittest.TestCase):
         self.assertTrue(q.empty())
         self.assertEqual(q.unfinished_tasks, 0)
 
+    def _ai_event(self, **properties) -> dict:
+        return {"event": "$ai_generation", "properties": properties}
+
+    def test_oversize_ai_event_is_sent_without_content(self) -> None:
+        q = Queue()
+        consumer = Consumer(
+            q, "", endpoint=_CAPTURE_AI_V1_PATH, max_msg_size=2048, flush_interval=0.05
+        )
+        event = self._ai_event(
+            **{"$ai_model": "gpt-x", "$ai_input": "secret prompt " * 500}
+        )
+        measured = len(json.dumps(event).encode())
+        q.put(event)
+
+        with self.assertLogs("posthog", level="WARNING") as logs:
+            batch = consumer.next()
+
+        self.assertEqual(len(batch), 1)
+        properties = batch[0]["properties"]
+        self.assertNotIn("$ai_input", properties)
+        self.assertEqual(properties["$ai_model"], "gpt-x")
+        self.assertEqual(properties["$ai_content_removal_reason"], "event_too_large")
+        self.assertEqual(properties["$ai_event_bytes_before_removal"], measured)
+        output = "\n".join(logs.output)
+        self.assertIn("$ai_generation", output)
+        self.assertIn(str(measured), output)
+        self.assertNotIn("secret prompt", output)
+        self.assertEqual(q.unfinished_tasks, 1)
+
+    def test_ai_event_still_oversize_without_content_is_dropped(self) -> None:
+        q = Queue()
+        consumer = Consumer(
+            q, "", endpoint=_CAPTURE_AI_V1_PATH, max_msg_size=2048, flush_interval=0.05
+        )
+        q.put(self._ai_event(**{"$ai_input": "x", "other": "y" * 4096}))
+
+        with self.assertLogs("posthog", level="ERROR"):
+            self.assertEqual(consumer.next(), [])
+        self.assertEqual(q.unfinished_tasks, 0)
+
+    def test_oversize_ai_event_without_content_is_dropped_unmarked(self) -> None:
+        q = Queue()
+        consumer = Consumer(
+            q, "", endpoint=_CAPTURE_AI_V1_PATH, max_msg_size=2048, flush_interval=0.05
+        )
+        q.put(self._ai_event(other="y" * 4096))
+
+        with self.assertLogs("posthog", level="ERROR"):
+            self.assertEqual(consumer.next(), [])
+
+    def test_oversize_ai_event_on_analytics_endpoint_is_dropped(self) -> None:
+        q = Queue()
+        consumer = Consumer(q, "", max_msg_size=2048)
+        q.put(self._ai_event(**{"$ai_input": "x" * 4096}))
+
+        with self.assertLogs("posthog", level="ERROR"):
+            self.assertEqual(consumer.next(), [])
+
     def test_next_balances_dequeued_work_if_batching_is_interrupted(self) -> None:
         q = Queue()
         consumer = Consumer(q, "")

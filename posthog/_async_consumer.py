@@ -10,9 +10,14 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from ._async_request import async_send_v1_batch
+from .ai_content_removal import fit_ai_event_async
 from .capture_compression import CaptureCompression
 from .capture_event import _EventDefaults
-from .capture_send import _CAPTURE_V1_PATH, _capture_loss_message
+from .capture_send import (
+    _CAPTURE_AI_V1_PATH,
+    _CAPTURE_V1_PATH,
+    _capture_loss_message,
+)
 from .consumer import BATCH_SIZE_LIMIT, MAX_MSG_SIZE
 from .request import DatetimeSerializer
 
@@ -239,6 +244,17 @@ class _AsyncConsumer:
                 self.log.error("unable to serialize queued event for sizing, dropping")
                 self.queue.task_done()
                 continue
+
+            if item_size > self.max_msg_size and self.endpoint == _CAPTURE_AI_V1_PATH:
+                fitted = await fit_ai_event_async(
+                    item,
+                    item_size,
+                    self.max_msg_size,
+                    _serialized_event_size,
+                    self.log,
+                )
+                if fitted is not None:
+                    item, item_size = fitted
 
             if item_size > self.max_msg_size:
                 # Log only name and size: AI events may carry unredacted

@@ -32,6 +32,7 @@ from uuid import UUID, uuid4
 
 from typing_extensions import Unpack
 
+from .ai_content_removal import fit_ai_event
 from posthog._async_utils import _BackgroundEventLoopRunner
 from posthog._disabled_lane_queue import _DisabledLaneQueue
 from posthog.args import (
@@ -3378,6 +3379,18 @@ class Client(object):
             except Exception:
                 self.log.error("Unable to serialize event for sizing, dropping.")
                 return None
+            if event_size > lane.max_msg_size and lane.endpoint == _CAPTURE_AI_V1_PATH:
+                fitted = fit_ai_event(
+                    msg,
+                    event_size,
+                    lane.max_msg_size,
+                    lambda e: len(
+                        json.dumps(e, cls=_DatetimeSerializer, allow_nan=False).encode()
+                    ),
+                    self.log,
+                )
+                if fitted is not None:
+                    msg, event_size = fitted
             if event_size > lane.max_msg_size:
                 # Log only name and size: AI events may carry unredacted
                 # multimodal payloads that must not leak into logs.

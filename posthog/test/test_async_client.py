@@ -395,6 +395,32 @@ async def test_capture_immediate_applies_its_lane_size_cap_after_before_send(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("extra", "sent"), [({}, True), ({"other": "y" * 4096}, False)]
+)
+async def test_capture_ai_immediate_strips_content_only_when_that_fits(extra, sent):
+    def before_send(event):
+        event["properties"]["$ai_input"] = "x" * 4096
+        event["properties"].update(extra)
+        return event
+
+    with patch_async_capture_send(new=mock.AsyncMock()) as send_batch:
+        client = AsyncPosthog(
+            "test-key", before_send=before_send, capture_ai_max_event_bytes=2048
+        )
+        result = await client.capture_ai_immediate("event", distinct_id="user-1")
+        await client.shutdown()
+
+    assert (result is not None) is sent
+    if sent:
+        properties = send_batch.await_args.args[2][0]["properties"]
+        assert "$ai_input" not in properties
+        assert properties["$ai_content_removal_reason"] == "event_too_large"
+    else:
+        assert send_batch.await_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("method_name", "path", "compression", "timeout"),
     [
         ("capture_immediate", _CAPTURE_V1_PATH, CaptureCompression.GZIP, 15),

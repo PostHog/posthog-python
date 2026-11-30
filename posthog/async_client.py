@@ -32,6 +32,7 @@ from ._async_request import (
     async_flags as _async_flags,
     async_remote_config as _async_remote_config,
 )
+from .ai_content_removal import fit_ai_event_async
 from .args import (
     ID_TYPES,
     ExceptionArg,
@@ -828,6 +829,17 @@ class AsyncClient:
                     "unable to serialize immediate event for sizing, dropping"
                 )
                 return None
+            if event_size > lane.max_msg_size and lane.endpoint == _CAPTURE_AI_V1_PATH:
+                fitted = await fit_ai_event_async(
+                    processed,
+                    event_size,
+                    lane.max_msg_size,
+                    _serialized_event_size,
+                    self.log,
+                )
+                if fitted is not None:
+                    processed, event_size = fitted
+                    error_batch = [processed]
             if event_size > lane.max_msg_size:
                 self.log.error(
                     "Event %s (%d bytes) exceeds the %dKiB limit for %s, dropping.",
