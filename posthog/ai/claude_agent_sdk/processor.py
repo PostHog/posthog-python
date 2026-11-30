@@ -35,6 +35,7 @@ from posthog.ai.utils import (
     _ai_event_options,
     _capture_processor_event,
     _resolve_ai_client,
+    _user_distinct_id,
     finalize_ai_content,
     with_privacy_mode as _with_privacy_mode,
 )
@@ -238,10 +239,10 @@ class PostHogClaudeAgentProcessor:
         if callable(self._distinct_id):
             if result:
                 val = self._distinct_id(result)
-                if val:
+                if _user_distinct_id(val):
                     return str(val)
             return None
-        elif self._distinct_id:
+        elif _user_distinct_id(self._distinct_id):
             return str(self._distinct_id)
         return None
 
@@ -779,10 +780,10 @@ class PostHogClaudeAgentProcessor:
         if callable(override):
             if result:
                 val = override(result)
-                if val:
+                if _user_distinct_id(val):
                     return str(val)
             return None
-        elif override:
+        elif _user_distinct_id(override):
             return str(override)
         # Fall back to instance default
         return self._get_distinct_id(result)
