@@ -9,6 +9,7 @@ from posthog.mcp import McpAnalytics
 from posthog.mcp._instrumentation import start_tools_list_lifecycle
 from posthog.mcp._internal import set_server_tracking_data
 from posthog.mcp import request_headers
+from posthog.mcp.constants import is_sessionless_protocol_version
 from posthog.mcp.session import derive_session_id_from_mcp_session, handshake_session
 from posthog.test.mcp._helpers import (
     MCP_MAJOR,
@@ -208,10 +209,19 @@ async def test_a_2026_07_28_request_does_not_ask_for_the_session_middleware():
     warn.assert_not_called()
 
 
-def _request_context(query=None, headers=None, client_params=None):
+def _request_context(
+    query=None,
+    headers=None,
+    client_params=None,
+    negotiated=None,
+    session_negotiated=None,
+):
     return SimpleNamespace(
+        protocol_version=negotiated,
         request=SimpleNamespace(headers=headers or {}, query_params=query or {}),
-        session=SimpleNamespace(client_params=client_params),
+        session=SimpleNamespace(
+            client_params=client_params, protocol_version=session_negotiated
+        ),
     )
 
 
@@ -244,7 +254,25 @@ SSE_SPELLINGS = [
             ),
             SSE_ID,
         ),
+        (
+            _request_context(
+                {"session_id": SSE_ID},
+                client_params=SimpleNamespace(protocol_version="2026-07-28"),
+                negotiated="2025-11-25",
+                session_negotiated="2025-11-25",
+            ),
+            SSE_ID,
+        ),
         (_request_context({"session_id": SSE_ID}), None),
+        (
+            _request_context(
+                {"session_id": SSE_ID},
+                client_params=SimpleNamespace(protocol_version="2026-07-28"),
+                negotiated="2026-07-28",
+                session_negotiated="2026-07-28",
+            ),
+            None,
+        ),
         (
             _request_context(
                 {"session_id": SSE_ID},
@@ -268,7 +296,9 @@ SSE_SPELLINGS = [
         "an SSE connection's query parameter",
         "an SSE connection's query parameter on mcp 2.x",
         "a 2026-07-28 request that mcp 1.x negotiated down",
+        "a 2026-07-28 offer that mcp 2.x negotiated down",
         "a query parameter on a stateless request",
+        "a query parameter on a 2026-07-28 request with a negotiated version",
         "a query parameter on a 2026-07-28 request",
         *[f"the SSE spelling {spelling!r}" for spelling in SSE_SPELLINGS],
         "an SSE query parameter that is not a UUID",
@@ -278,3 +308,21 @@ SSE_SPELLINGS = [
 )
 def test_the_transport_session_of_a_request(ctx, expected):
     assert request_headers.read_transport_session_id(ctx) == expected
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        ("2026-07-28", True),
+        ("2027-01-01", True),
+        ("draft", True),
+        ("2025-11-25", False),
+        ("2026-07-27", False),
+        ("zzz", False),
+        ("2026-7-28", False),
+        ("", False),
+        (None, False),
+    ],
+)
+def test_sessionless_protocol_versions_are_found_by_era(version, expected):
+    assert is_sessionless_protocol_version(version) is expected

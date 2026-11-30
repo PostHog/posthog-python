@@ -34,7 +34,7 @@ from __future__ import annotations
 from typing import Any, Dict, Optional
 from uuid import UUID
 
-from .constants import SESSIONLESS_PROTOCOL_VERSION
+from .constants import is_sessionless_protocol_version
 from .session_token import read_mcp_session_header
 
 __all__ = ["get_request_headers"]
@@ -98,13 +98,20 @@ def read_transport_session_id(extra: Any, *, handshake: bool = False) -> Optiona
 
 
 def _completed_a_handshake(ctx: Any) -> bool:
-    params = getattr(getattr(ctx, "session", None), "client_params", None)
+    session = getattr(ctx, "session", None)
+    params = getattr(session, "client_params", None)
     if params is None:
         return False
-    # Only mcp 2.x builds client params (snake_case) from a 2026-07-28 request's
-    # own envelope. mcp 1.x sets them solely from a real initialize, and keeps
-    # the version the client asked for even when it negotiated another.
-    return getattr(params, "protocol_version", None) != SESSIONLESS_PROTOCOL_VERSION
+    # The negotiated version first: both SDKs keep the version the client asked
+    # for on client params even when the handshake negotiated another. mcp 2.x
+    # builds client params (snake_case) from a sessionless request's own envelope,
+    # where the negotiated and requested versions agree.
+    version = (
+        getattr(ctx, "protocol_version", None)
+        or getattr(session, "protocol_version", None)
+        or getattr(params, "protocol_version", None)
+    )
+    return not is_sessionless_protocol_version(version)
 
 
 def _request_context(extra: Any) -> Any:

@@ -22,6 +22,8 @@ import os
 import sys
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any, Dict, List, Optional
+from urllib.parse import parse_qs, urlparse
+from uuid import UUID
 
 import httpx
 import pytest
@@ -685,7 +687,10 @@ async def sse_server(client: FakeClient):
         await asyncio.wait_for(serving, timeout=10)
 
 
-async def test_sse_transport_handshake_then_calls():
+@pytest.mark.parametrize("offered_version", [PROTOCOL_VERSION, "2026-07-28"])
+async def test_sse_transport_handshake_then_calls(offered_version):
+    from posthog.mcp.session import derive_session_id_from_mcp_session
+
     client = FakeClient()
     async with sse_server(client) as url:
         async with httpx.AsyncClient(base_url=url, timeout=20) as http:
@@ -707,7 +712,14 @@ async def test_sse_transport_handshake_then_calls():
                     assert response.status_code == 202, response.text
                     return json.loads(await next_data()) if request_id else None
 
-                await send("initialize", initialize_params("sse-client"), 1)
+                await send(
+                    "initialize",
+                    {
+                        **initialize_params("sse-client"),
+                        "protocolVersion": offered_version,
+                    },
+                    1,
+                )
                 await send("notifications/initialized", {})
                 await send("tools/list", {}, 2)
                 for request_id in (3, 4):
@@ -723,8 +735,12 @@ async def test_sse_transport_handshake_then_calls():
     (init,) = _events(client, "$mcp_initialize")
     calls = _events(client, "$mcp_tool_call")
     assert len(calls) == 2
-    assert {c["properties"]["$session_id"] for c in calls} == {
-        init["properties"]["$session_id"]
+    expected = derive_session_id_from_mcp_session(
+        UUID(hex=parse_qs(urlparse(endpoint).query)["session_id"][0]).hex
+    )
+    assert {e["properties"]["$session_id"] for e in [init, *calls]} == {expected}
+    assert {e["properties"]["$mcp_session_source"] for e in [init, *calls]} == {
+        "transport"
     }
 
 

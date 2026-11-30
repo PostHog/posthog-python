@@ -98,7 +98,9 @@ The MCP SDK answers `initialize` itself, so the SDK observes it from outside:
 - **MCP SDK 1.x.x over HTTP**: through `PostHogMcpStatelessSessionMiddleware`, which
   `instrument()` adds to the apps it autowires. If you mount the middleware
   yourself, pass the server: `app.add_middleware(PostHogMcpStatelessSessionMiddleware, server=mcp)`.
-  Without it, each request is a session of its own and reports no initialize.
+  On a stateless server without it, each request is a session of its own and reports
+  no initialize. A stateful server still groups by `Mcp-Session-Id` and uses the
+  session's first request.
   The deprecated SSE transport uses the session's first request.
   The middleware reads only requests that carry no `Mcp-Session-Id`, so an
   `initialize` that reuses an existing session id reports none.
@@ -551,8 +553,8 @@ like any other logger:
 logging.getLogger("posthog.mcp").setLevel(logging.ERROR)
 ```
 
-Neither fires for stdio, for a correctly-wired server, or for a conversation-anchored
-session. The instrument-time check can't see whether you added the middleware yourself
+Neither fires for stdio, for a correctly-wired server, for a conversation-anchored
+session, or for 2026-07-28 requests (which carry no protocol session). The instrument-time check can't see whether you added the middleware yourself
 (the app is already built by then), so ignore it if you did.
 
 Standalone `fastmcp` 4.x.x uses the MCP SDK 2.x.x handler registry. `instrument()` detects

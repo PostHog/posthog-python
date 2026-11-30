@@ -65,7 +65,7 @@ from ._model_parameters import (
     resolve_model,
 )
 from ._output_instructions import add_instructions_to_output_schema
-from .constants import SESSIONLESS_PROTOCOL_VERSION
+from .constants import is_sessionless_protocol_version
 from .logger import log, warn
 from .request_headers import get_request
 from ._sanitization import build_captured_mcp_parameters
@@ -522,7 +522,9 @@ async def _open_request(
     extra: Optional[Dict[str, Any]],
     protocol_version: Optional[str],
 ) -> None:
-    if session.source == "request" and protocol_version != SESSIONLESS_PROTOCOL_VERSION:
+    if session.source == "request" and not is_sessionless_protocol_version(
+        protocol_version
+    ):
         _warn_stateless_session_not_wired(data)
     await handle_identify(data, session.session_id, request, extra)
     await _maybe_emit_initialize(
