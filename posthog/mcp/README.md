@@ -42,8 +42,9 @@ The client's other events, request headers and feature flag requests keep report
 
 A valid echoed conversation handle takes precedence over transport sessions. A request that already carries a transport session or a PostHog session token does not mint a new handle or append a prompt-back block. Requests carrying neither use the conversation fallback.
 
-Some MCP clients name the conversation in each tool call's `params._meta`: ChatGPT's
-`openai/session`, Codex's `sessionId`, and VS Code's `vscode.conversationId`. The SDK reads each key
+Some MCP clients name the conversation in each tool call's `params._meta`: ChatGPT's and OpenAI's
+hosted connector's `openai/session`, Codex's `sessionId`, VS Code's `vscode.conversationId`, Claude's
+`com.anthropic/session`, and Cursor's `gen_ai.conversation.id`. The SDK reads each key
 only from a request whose `User-Agent` or client name identifies that client, and derives
 `$session_id` from it ahead of any conversation handle or transport session. ChatGPT sends its id on
 every call, so its `tools/list` has no `conversation_id` argument and its results get no handle, even
