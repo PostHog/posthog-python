@@ -774,7 +774,7 @@ def _evaluate_with_hash(
         # Every date of one evaluation counts back from the same time.
         now = datetime.datetime.now(datetime.timezone.utc)
         context = replace(context, now=now)
-    draws = _Draws(context.identifier[:_MAX_IDENTIFIER_LENGTH], draw)
+    draws = _Draws(context.identifier, draw)
     try:
         for index, rule in enumerate(config.rules):
             if not all(_matches(predicate, context) for predicate in rule.targeting):
@@ -787,11 +787,6 @@ def _evaluate_with_hash(
         return halt.outcome
     except InconclusiveMatchError as error:
         return _Inconclusive(error.reason, str(error))
-    except UnicodeEncodeError:
-        return _Inconclusive(
-            UnresolvedFlagReason.MISSING_CONTEXT,
-            "The identifier is not valid Unicode, so it cannot be hashed",
-        )
     return _Evaluated(config.default_value, "no_rule_match")
 
 
@@ -860,13 +855,25 @@ def _select_variant(hash01: float, variants: Tuple[_Variant, ...]) -> _Variant:
 
 
 class _Draws:
-    """The hashes one evaluation draws for its subject."""
+    """The hashes one evaluation draws for its identifier. The subject of a hash is
+    the identifier cut to its first characters."""
 
-    def __init__(self, subject: str, draw: Callable[[str, str, str], float]) -> None:
-        self._subject = subject
+    def __init__(self, identifier: str, draw: Callable[[str, str, str], float]) -> None:
+        self._identifier = identifier
+        self._subject = identifier[:_MAX_IDENTIFIER_LENGTH]
         self._draw = draw
+        self._identifier_is_text: Optional[bool] = None
 
     def draw(self, use: str, seed: str) -> float:
+        # UTF-8 has no encoding for a lone surrogate, so the flags service rejects a
+        # request whose identifier has one anywhere, before it cuts the identifier,
+        # and never hashes it. Checked once, and only when a rule draws a hash.
+        if self._identifier_is_text is None:
+            self._identifier_is_text = _is_text(self._identifier)
+        if not self._identifier_is_text:
+            raise _unusable_context(
+                "The identifier is not valid Unicode, so it cannot be hashed"
+            )
         return self._draw(use, seed, self._subject)
 
     def includes(self, use: str, seed: str, percentage: float) -> bool:

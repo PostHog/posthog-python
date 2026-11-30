@@ -808,6 +808,39 @@ def test_an_identifier_that_is_not_unicode_text_is_inconclusive_when_hashed():
     assert isinstance(not_hashed, v2._Evaluated)
 
 
+PERCENTAGE_ROLLOUT = {
+    **_targeted(),
+    "rule_type": "percentage_rollout",
+    "rollout_percentage": 50,
+    "on_rollout_miss": "continue",
+    "assignment_algorithm": "sha1_60_v1",
+    "seed": "layout-rollout",
+}
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [_experiment(rollout_percentage=50), PERCENTAGE_ROLLOUT],
+    ids=["experiment", "percentage_rollout"],
+)
+@pytest.mark.parametrize(
+    "identifier",
+    ["a" * 199 + "\ud800", "a" * 200 + "\ud800"],
+    ids=["before_the_truncation", "past_the_truncation"],
+)
+def test_a_lone_surrogate_anywhere_in_the_identifier_is_inconclusive_when_hashed(
+    rule, identifier
+):
+    # The flags service rejects a request whose identifier has a lone surrogate, before
+    # it cuts the identifier to the characters it hashes.
+    hashed = _evaluate(_filters(rule), identifier=identifier)
+    not_hashed = _evaluate(_filters(_targeted()), identifier=identifier)
+
+    assert isinstance(hashed, v2._Inconclusive)
+    assert hashed.reason is UnresolvedFlagReason.MISSING_CONTEXT
+    assert isinstance(not_hashed, v2._Evaluated)
+
+
 def test_an_object_value_is_returned_as_configured():
     layout = {"columns": 2, "panels": [{"id": "a", "ratio": 0.5}], "title": None}
     filters = _filters(
