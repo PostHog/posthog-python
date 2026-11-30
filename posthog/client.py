@@ -335,7 +335,7 @@ def _group_identify_distinct_id(passed, group_type, group_key) -> str:
 
 
 def add_context_tags(properties):
-    properties = properties or {}
+    properties = dict(properties or {})
     current_context = _get_current_context()
     if current_context:
         context_tags = current_context.collect_tags()
