@@ -57,6 +57,7 @@ from typing import (
     NamedTuple,
     Optional,
     Tuple,
+    TypeGuard,
     Union,
 )
 
@@ -420,6 +421,17 @@ def _parse_config(filters: Any) -> Union[_Config, _Unsupported]:
         return _Unsupported(rejected.kind, rejected.field)
 
 
+def _is_other_config_version(
+    config: Union[_Config, _Unsupported],
+) -> TypeGuard[_Unsupported]:
+    """Whether the document is of a config version other than 2.
+
+    Such a document is unsupported even when the flag is inactive. An inactive version
+    2 document is disabled without being read, so its other faults do not count.
+    """
+    return isinstance(config, _Unsupported) and config.field == "version"
+
+
 def _read_config(filters: Any) -> _Config:
     document = _object(filters, "filters")
     version = document.get("version")
@@ -765,7 +777,7 @@ def _evaluate(
     """Evaluate a parsed flag for one person.
 
     ``active`` is the flag's own ``active`` field. An inactive flag has no value, with
-    the reason ``flag_disabled``.
+    the reason ``flag_disabled``, unless its document is of another config version.
     """
     return _evaluate_with_hash(config, context, _draw, active=active)
 
@@ -778,6 +790,9 @@ def _evaluate_with_hash(
     active: bool = True,
 ) -> _Outcome:
     """Test seam: ``draw(use, seed, subject)`` replaces every hash an evaluation draws."""
+    if _is_other_config_version(config):
+        # Only a version 2 document makes the flag a disabled version 2 flag.
+        return config
     if not active:
         return _Evaluated(None, "flag_disabled")
     if isinstance(config, _Unsupported):
@@ -786,7 +801,7 @@ def _evaluate_with_hash(
         # Every date of one evaluation counts back from the same time.
         now = datetime.datetime.now(datetime.timezone.utc)
         context = replace(context, now=now)
-    draws = _Draws(context.identifier[:_MAX_IDENTIFIER_LENGTH], draw)
+    draws = _Draws(context.identifier, draw)
     try:
         for index, rule in enumerate(config.rules):
             if not all(_matches(predicate, context) for predicate in rule.targeting):
@@ -799,11 +814,6 @@ def _evaluate_with_hash(
         return halt.outcome
     except InconclusiveMatchError as error:
         return _Inconclusive(error.reason, str(error))
-    except UnicodeEncodeError:
-        return _Inconclusive(
-            UnresolvedFlagReason.MISSING_CONTEXT,
-            "The identifier is not valid Unicode, so it cannot be hashed",
-        )
     return _Evaluated(config.default_value, "no_rule_match")
 
 
@@ -872,13 +882,25 @@ def _select_variant(hash01: float, variants: Tuple[_Variant, ...]) -> _Variant:
 
 
 class _Draws:
-    """The hashes one evaluation draws for its subject."""
+    """The hashes one evaluation draws for its identifier. The subject of a hash is
+    the identifier cut to its first characters."""
 
-    def __init__(self, subject: str, draw: Callable[[str, str, str], float]) -> None:
-        self._subject = subject
+    def __init__(self, identifier: str, draw: Callable[[str, str, str], float]) -> None:
+        self._identifier = identifier
+        self._subject = identifier[:_MAX_IDENTIFIER_LENGTH]
         self._draw = draw
+        self._identifier_is_text: Optional[bool] = None
 
     def draw(self, use: str, seed: str) -> float:
+        # UTF-8 has no encoding for a lone surrogate, so the flags service rejects a
+        # request whose identifier has one anywhere, before it cuts the identifier,
+        # and never hashes it. Checked once, and only when a rule draws a hash.
+        if self._identifier_is_text is None:
+            self._identifier_is_text = _is_text(self._identifier)
+        if not self._identifier_is_text:
+            raise _unusable_context(
+                "The identifier is not valid Unicode, so it cannot be hashed"
+            )
         return self._draw(use, seed, self._subject)
 
     def includes(self, use: str, seed: str, percentage: float) -> bool:
@@ -1429,9 +1451,11 @@ def _relative_wall_clock(date: _RelativeDate, context: _Context) -> datetime.dat
     time, and each step clamps the day to the end of its month.
     """
     now = context.now or datetime.datetime.now(datetime.timezone.utc)
-    local = now.astimezone(_timezone(context)).replace(tzinfo=None)
+    timezone = _timezone(context)
     moved: Optional[datetime.datetime]
     try:
+        # Within one UTC offset of the datetime limits, now has no wall clock there.
+        local = now.astimezone(timezone).replace(tzinfo=None)
         if date.interval == "m":
             moved = _subtract_months(local, date.number)
         elif date.interval == "y":
@@ -1507,8 +1531,9 @@ def _unresolved_reason(
     definition: Mapping[str, Any], parsed: Mapping[Any, _ParsedDefinition]
 ) -> Optional[UnresolvedFlagReason]:
     """The reason the definition alone leaves the flag unresolved, known on load."""
-    if definition.get("active") and isinstance(
-        _config_for(definition, parsed), _Unsupported
+    config = _config_for(definition, parsed)
+    if _is_other_config_version(config) or (
+        definition.get("active") and isinstance(config, _Unsupported)
     ):
         return UnresolvedFlagReason.UNSUPPORTED_DEFINITION
     return None

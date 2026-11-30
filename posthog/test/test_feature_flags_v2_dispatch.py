@@ -554,6 +554,39 @@ def test_an_inactive_flag_is_disabled_without_evaluating_its_rules(
     ]
 
 
+@pytest.mark.parametrize("version", [3, "2", None, True, 0], ids=repr)
+def test_an_inactive_flag_of_another_config_version_is_unsupported(client, version):
+    # Only a version 2 document makes the flag a disabled config version 2 flag. A
+    # document of another config version is unsupported, active or not.
+    key = "paused-future"
+    filters = {**_filters(_targeted(True)), "version": version}
+    _load(
+        client, _v1_definition("legacy-shelf"), _definition(key, filters, active=False)
+    )
+
+    recording, events = _record_events(client)
+    with _no_remote_request(), recording:
+        result = _result(client, key, only_evaluate_locally=True)
+        snapshot = client.evaluate_flags(DISTINCT_ID, only_evaluate_locally=True)
+        assert snapshot.get_flag(key) is None
+
+    assert result is None
+    assert snapshot.unresolved_flags == {key: UNSUPPORTED}
+    assert snapshot.get_flag("legacy-shelf") is True
+    assert not any(
+        event.properties.get("$feature_flag_config_version") == 2
+        or event.properties.get("$feature_flag_reason_code") == "flag_disabled"
+        for event in events
+    )
+
+    response = _response(_record("targeting_match", "from-remote", key=key))
+    with _serving(response) as remote:
+        fallback = _result(client, key)
+
+    assert fallback is not None and fallback.get_value() == "from-remote"
+    assert remote.call_count == 1
+
+
 def test_experience_continuity_and_device_bucketing_do_not_apply(client):
     # The flags service evaluates a config version 2 flag with the person's distinct
     # ID only, so these version 1 settings do not stop a local result.
@@ -972,13 +1005,17 @@ def test_the_load_warning_names_a_config_version_2_dependency_and_document(clien
             BOOLEAN,
             _depends_on("after-reading-mode", "reading-mode", True),
             UNKNOWN_VERSION,
+            # Disabled without reading its document, so it never needs the server.
+            _definition("paused-shelf", UNKNOWN_RULE_FIELD["filters"], active=False),
+            # Of another config version, so unsupported even while inactive.
             _definition("paused-future", UNKNOWN_VERSION["filters"], active=False),
         )
         client._warn_unresolvable_flags()
 
     [message] = [call.args[0] for call in warning.call_args_list]
-    assert "(reason: unsupported_definition): after-reading-mode, future-format." in (
-        message
+    assert (
+        "(reason: unsupported_definition): after-reading-mode, future-format, "
+        "paused-future." in message
     )
 
 

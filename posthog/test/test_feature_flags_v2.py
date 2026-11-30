@@ -770,11 +770,20 @@ def test_an_absent_or_null_operator_is_exact():
         assert outcome.reason == "targeting_match"
 
 
-def test_an_inactive_flag_has_no_value_whatever_its_document_holds():
+def test_an_inactive_flag_has_no_value_whatever_its_version_2_document_holds():
     disabled = v2._Evaluated(None, "flag_disabled")
+    unknown_rule_field = _filters({**_targeted(), "schedule": "weekdays"})
 
     assert _evaluate(_filters(_targeted()), active=False) == disabled
-    assert _evaluate(_filters(version=3), active=False) == disabled
+    assert _evaluate(unknown_rule_field, active=False) == disabled
+
+
+@pytest.mark.parametrize("version", [3, "2", None, True, 0], ids=repr)
+def test_an_inactive_flag_of_another_config_version_is_unsupported(version):
+    # Only a version 2 document makes the flag a disabled version 2 flag.
+    unsupported = v2._Unsupported("unsupported", "version")
+
+    assert _evaluate(_filters(version=version), active=False) == unsupported
 
 
 def test_an_inconclusive_rule_stops_the_evaluation_before_a_later_rule():
@@ -806,6 +815,71 @@ def test_an_identifier_that_is_not_unicode_text_is_inconclusive_when_hashed():
     assert isinstance(hashed, v2._Inconclusive)
     assert hashed.reason is UnresolvedFlagReason.MISSING_CONTEXT
     assert isinstance(not_hashed, v2._Evaluated)
+
+
+PERCENTAGE_ROLLOUT = {
+    **_targeted(),
+    "rule_type": "percentage_rollout",
+    "rollout_percentage": 50,
+    "on_rollout_miss": "continue",
+    "assignment_algorithm": "sha1_60_v1",
+    "seed": "layout-rollout",
+}
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [_experiment(rollout_percentage=50), PERCENTAGE_ROLLOUT],
+    ids=["experiment", "percentage_rollout"],
+)
+@pytest.mark.parametrize(
+    "identifier",
+    ["a" * 199 + "\ud800", "a" * 200 + "\ud800"],
+    ids=["before_the_truncation", "past_the_truncation"],
+)
+def test_a_lone_surrogate_anywhere_in_the_identifier_is_inconclusive_when_hashed(
+    rule, identifier
+):
+    # The flags service rejects a request whose identifier has a lone surrogate, before
+    # it cuts the identifier to the characters it hashes.
+    hashed = _evaluate(_filters(rule), identifier=identifier)
+    not_hashed = _evaluate(_filters(_targeted()), identifier=identifier)
+
+    assert isinstance(hashed, v2._Inconclusive)
+    assert hashed.reason is UnresolvedFlagReason.MISSING_CONTEXT
+    assert isinstance(not_hashed, v2._Evaluated)
+
+
+@pytest.mark.parametrize(
+    "now, timezone",
+    [
+        (
+            datetime.datetime(9999, 12, 31, 23, 59, 59, 999999, datetime.timezone.utc),
+            ZoneInfo("Europe/Oslo"),
+        ),
+        (
+            datetime.datetime(1, 1, 1, tzinfo=datetime.timezone.utc),
+            ZoneInfo("America/New_York"),
+        ),
+    ],
+    ids=["after_the_last_wall_clock", "before_the_first_wall_clock"],
+)
+def test_a_relative_date_from_a_clock_past_the_wall_clock_limits_is_inconclusive(
+    now, timezone
+):
+    # The time is within one UTC offset of the datetime limits, so it has no wall clock
+    # in the project's timezone to count back from.
+    config = v2._parse_config(
+        _filters(_targeted(_person("seen", "is_date_after", "-7d")))
+    )
+    context = v2._Context(
+        "visitor-42", {"seen": "2025-06-15"}, True, True, timezone, now=now
+    )
+
+    outcome = v2._evaluate(config, context)
+
+    assert isinstance(outcome, v2._Inconclusive)
+    assert outcome.reason is UnresolvedFlagReason.MISSING_CONTEXT
 
 
 def test_an_object_value_is_returned_as_configured():
