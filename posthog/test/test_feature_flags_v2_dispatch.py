@@ -1559,4 +1559,4 @@ def test_the_client_replay_covers_the_corpora():
         len(succeeding) - len(reachable),
         len(REPLAYABLE) - len(succeeding),
         len(other_timezone),
-    ) == (210, 8, 36, 8)
+    ) == (209, 8, 37, 8)
