@@ -841,6 +841,38 @@ def test_a_lone_surrogate_anywhere_in_the_identifier_is_inconclusive_when_hashed
     assert isinstance(not_hashed, v2._Evaluated)
 
 
+@pytest.mark.parametrize(
+    "now, timezone",
+    [
+        (
+            datetime.datetime(9999, 12, 31, 23, 59, 59, 999999, datetime.timezone.utc),
+            ZoneInfo("Europe/Oslo"),
+        ),
+        (
+            datetime.datetime(1, 1, 1, tzinfo=datetime.timezone.utc),
+            ZoneInfo("America/New_York"),
+        ),
+    ],
+    ids=["after_the_last_wall_clock", "before_the_first_wall_clock"],
+)
+def test_a_relative_date_from_a_clock_past_the_wall_clock_limits_is_inconclusive(
+    now, timezone
+):
+    # The time is within one UTC offset of the datetime limits, so it has no wall clock
+    # in the project's timezone to count back from.
+    config = v2._parse_config(
+        _filters(_targeted(_person("seen", "is_date_after", "-7d")))
+    )
+    context = v2._Context(
+        "visitor-42", {"seen": "2025-06-15"}, True, True, timezone, now=now
+    )
+
+    outcome = v2._evaluate(config, context)
+
+    assert isinstance(outcome, v2._Inconclusive)
+    assert outcome.reason is UnresolvedFlagReason.MISSING_CONTEXT
+
+
 def test_an_object_value_is_returned_as_configured():
     layout = {"columns": 2, "panels": [{"id": "a", "ratio": 0.5}], "title": None}
     filters = _filters(

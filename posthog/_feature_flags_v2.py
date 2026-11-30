@@ -1424,9 +1424,11 @@ def _relative_wall_clock(date: _RelativeDate, context: _Context) -> datetime.dat
     time, and each step clamps the day to the end of its month.
     """
     now = context.now or datetime.datetime.now(datetime.timezone.utc)
-    local = now.astimezone(_timezone(context)).replace(tzinfo=None)
+    timezone = _timezone(context)
     moved: Optional[datetime.datetime]
     try:
+        # Within one UTC offset of the datetime limits, now has no wall clock there.
+        local = now.astimezone(timezone).replace(tzinfo=None)
         if date.interval == "m":
             moved = _subtract_months(local, date.number)
         elif date.interval == "y":
