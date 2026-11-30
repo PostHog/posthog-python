@@ -8,7 +8,8 @@ The flags service is the reference for every result this module returns.
 
 :func:`_parse_config` reads a ``filters`` document. The parser is closed: an unknown
 config version, rule type, property type, operator or field rejects the whole document,
-so a document is never partly evaluated. :func:`_evaluate` returns exactly one of:
+and so does a filter value of a shape its operator does not read. A document is never
+partly evaluated. :func:`_evaluate` returns exactly one of:
 
 - :class:`_Evaluated`: the value, its reason code and the rule that produced it.
 - :class:`_Inconclusive`: a rule's targeting needs something the evaluator does not
@@ -688,22 +689,10 @@ def _read_predicate(value: Any) -> _Predicate:
     if negation is not None and not isinstance(negation, bool):
         raise _malformed("property.negation")
     _check_unread_fields(prop)
-    filter_value = _narrow_wide_integers(prop.get("value"))
+    filter_value = prop.get("value")
     return _Predicate(
         key, name, filter_value, bool(negation), _read_operand(name, filter_value)
     )
-
-
-def _narrow_wide_integers(value: Any) -> Any:
-    """A filter value with each integer outside 64 bits read as binary64, as the
-    reference reads it. ``_check_json`` has bounded the nesting and the numbers."""
-    if _is_wide_integer(value):
-        return float(value)
-    if isinstance(value, list):
-        return [_narrow_wide_integers(item) for item in value]
-    if isinstance(value, dict):
-        return {key: _narrow_wide_integers(item) for key, item in value.items()}
-    return value
 
 
 def _check_unread_fields(prop: Mapping[str, Any]) -> None:
@@ -722,7 +711,13 @@ def _check_unread_fields(prop: Mapping[str, Any]) -> None:
 
 
 def _read_operand(name: str, value: Any) -> Any:
-    """Check a filter value against its operator, and read what the operator compares with."""
+    """Check a filter value against its operator, and read what the operator compares with.
+
+    Each operator but ``is_set`` and ``is_not_set`` needs a value of the shape it
+    reads, so a missing or null value is malformed. A number is a value only for a
+    number operator: the reference compares the text of the other values, and the text
+    of a number depends on how the document spells it.
+    """
     if name in _NUMBER_COMPARISONS:
         if isinstance(value, str) or _is_number(value):
             # A string that is not a number is an evaluation error, not a parse error.
@@ -734,10 +729,15 @@ def _read_operand(name: str, value: Any) -> Any:
         if isinstance(value, str):
             return _read_date_filter(value)
     elif name in _MULTI_TEXT_OPERATORS:
-        if isinstance(value, list):
+        if isinstance(value, list) and all(isinstance(item, str) for item in value):
             return None
     elif name in _REGEX_OPERATORS or name in _TEXT_OPERATORS:
         if isinstance(value, str):
+            return None
+    elif name in _EXACT_OPERATORS:
+        # The reference reads an empty list as a test that the property is true.
+        items = value if isinstance(value, list) else [value]
+        if items and all(isinstance(item, (str, bool)) for item in items):
             return None
     else:
         return None
@@ -910,8 +910,6 @@ def _match_operator(
     name = predicate.operator
     if name in _PRESENCE_OPERATORS:
         return present if name == "is_set" else not present
-    if predicate.value is None:
-        return False
     if not present:
         return name in _OPERATORS_MATCHING_ABSENCE
     _check_json_text(value)
