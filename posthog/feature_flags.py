@@ -402,9 +402,13 @@ def _assert_dependency_definitions_loaded(
 
 
 def _assert_dependency_formats_supported(dependency_chain, flags_by_key):
-    # A config version 1 flag cannot depend on a config version 2 flag. Reading one
-    # here as version 1 would give it a value, and a later condition must not answer
-    # for the flag either, so the whole flag goes to the server.
+    # A config version 1 flag cannot depend on a config version 2 flag: reading one
+    # here as version 1 would give it a value. Like a cohort missing from the local
+    # cohorts, the filter sends the whole flag to the server, unless an earlier filter
+    # of the same condition was inconclusive. That filter then takes precedence, as for
+    # any inconclusive filter, and a later condition can still answer for the flag.
+    # The flags service leaves a version 1 flag that depends on a version 2 flag out
+    # of the definitions feed, so this is a guard.
     for key in dependency_chain:
         if not _is_config_version_1(flags_by_key.get(key)):
             raise RequiresServerEvaluation(
