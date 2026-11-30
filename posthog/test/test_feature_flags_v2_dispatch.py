@@ -765,9 +765,11 @@ def test_a_rule_that_needs_a_missing_property_ends_the_evaluation(client):
 
 # One whole definitions feed: version 1 and config version 2 flags, active and
 # inactive, a cohort flag, a group flag, and three entries that the parser does not
-# support, each between supported ones. For each entry the contract states the
-# evaluator that reads it, what the reader does with it in each mode, and the result of
-# a config version 2 entry for the fixture's context.
+# support, each between supported ones. An inactive flag whose document the parser
+# does not support is disabled, and a field the feed does not define is ignored. For
+# each entry the contract states the evaluator that reads it, what the reader does
+# with it in each mode, and the result of a config version 2 entry for the fixture's
+# context.
 FEED = _load_contract_file("definitions_feed.json")
 FEED_ENTRIES = list(zip(FEED["feed"]["flags"], FEED["expectations"]))
 FEED_CONTEXT = FEED["context"]
@@ -1559,4 +1561,4 @@ def test_the_client_replay_covers_the_corpora():
         len(succeeding) - len(reachable),
         len(REPLAYABLE) - len(succeeding),
         len(other_timezone),
-    ) == (209, 8, 37, 8)
+    ) == (210, 8, 43, 8)
