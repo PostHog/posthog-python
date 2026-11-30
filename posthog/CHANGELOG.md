@@ -1,5 +1,11 @@
 # posthog
 
+## 8.4.3 — 2026-11-30
+
+### Patch changes
+
+- [017cef23](https://github.com/posthog/posthog-python/commit/017cef23e8bdcaefdfe9b4b38a75512691be1a51) Stop shipping the SDK test suite in the `posthog` and `posthoganalytics` wheels, build releases with `uv build` instead of the deprecated `setup.py` commands, and use `inspect.iscoroutinefunction` in the Django middleware fallback for environments without `asgiref`. — Thanks @marandaneto!
+
 ## 8.4.2 — 2026-11-30
 
 ### Patch changes
