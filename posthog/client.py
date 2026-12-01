@@ -6017,9 +6017,11 @@ class Client(object):
             person_property_keys_known_absent: Person property keys the caller knows are
                 absent for this person. Local evaluation treats a listed key as absent,
                 even when ``person_properties`` supplies a value for it: ``is_not_set``
-                and the negated operators match, and every other operator does not, with
-                no remote fallback. A listed ``$feature_enrollment/<flag key>`` means not
-                enrolled. Keys starting with ``__posthog_person_metadata__`` are ignored.
+                and the negated operators match, and the other supported operators do
+                not, with no remote fallback. An unknown operator or an omitted or null
+                condition value still falls back to ``/flags``. A listed
+                ``$feature_enrollment/<flag key>`` means not enrolled. Keys starting
+                with ``__posthog_person_metadata__`` are ignored.
                 Sent to ``/flags`` on remote evaluation. At most 1000 keys, counting
                 duplicates; a longer list raises ``ValueError`` and nothing is evaluated.
             group_property_keys_known_absent: Group property keys known to be absent,
