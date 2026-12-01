@@ -32,7 +32,7 @@ from ._async_request import (
     async_flags as _async_flags,
     async_remote_config as _async_remote_config,
 )
-from .ai_content_removal import fit_ai_event_async
+from ._ai_content_removal import fit_ai_event_async
 from .args import (
     ID_TYPES,
     ExceptionArg,
@@ -738,7 +738,13 @@ class AsyncClient:
 
         Takes the same arguments and returns the same value as ``capture()``.
         The event uses a separate queue with a larger per-event size cap. The
-        payload is sent as given, with no redaction or truncation.
+        payload is sent as given, with one exception: an event over
+        ``capture_ai_max_event_bytes`` is sent without ``$ai_input``,
+        ``$ai_output``, ``$ai_output_choices``, ``$ai_input_state``,
+        ``$ai_output_state`` and ``$ai_tools``, and with
+        ``$ai_content_removal_reason="event_too_large"`` and
+        ``$ai_event_bytes_before_removal`` added. It is dropped with an error
+        log if it is still too large.
         """
         self._log_non_ai_event(event)
         return self._capture(event, self._ai_lane, kwargs)

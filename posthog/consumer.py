@@ -4,7 +4,7 @@ import logging
 import time
 from threading import Thread
 
-from .ai_content_removal import fit_ai_event
+from ._ai_content_removal import fit_ai_event
 from posthog._logging import _configure_posthog_logging
 from posthog.capture_compression import CaptureCompression
 from posthog.capture_send import (

@@ -32,7 +32,7 @@ from uuid import UUID, uuid4
 
 from typing_extensions import Unpack
 
-from .ai_content_removal import fit_ai_event
+from ._ai_content_removal import fit_ai_event
 from posthog._async_utils import _BackgroundEventLoopRunner
 from posthog._disabled_lane_queue import _DisabledLaneQueue
 from posthog.args import (
@@ -1428,7 +1428,8 @@ class Client(object):
                 Defaults to 30, longer than ``timeout`` because AI batches are
                 much larger.
             capture_ai_max_event_bytes: Largest serialized AI event the SDK
-                sends; a larger one is dropped with an error log. Defaults to
+                sends. A larger event is sent without its content properties
+                when that fits, and otherwise dropped with an error log. Defaults to
                 the AI endpoint's ceiling plus envelope headroom, and may only
                 be lowered.
 
@@ -1799,9 +1800,11 @@ class Client(object):
             service_name=resource_attributes.get("service.name")
             or metrics_config.get("service_name"),
             resource_attributes=resource_attributes,
-            is_enabled=lambda: (client := weak_self()) is not None
-            and not client.disabled
-            and client.send,
+            is_enabled=lambda: (
+                (client := weak_self()) is not None
+                and not client.disabled
+                and client.send
+            ),
             export_interval_seconds=_validated_flush_interval(
                 metrics_config.get("flush_interval", _DEFAULT_FLUSH_INTERVAL_SECONDS)
             ),
@@ -2451,7 +2454,12 @@ class Client(object):
         client, or dropped by `before_send`). The event is queued on an
         isolated AI lane with its own consumer pool and a higher per-event
         size cap, posting to the dedicated AI ingestion endpoint. The payload
-        is sent as given — no redaction or truncation is applied here.
+        is sent as given, with one exception: an event over
+        `capture_ai_max_event_bytes` is sent without `$ai_input`, `$ai_output`,
+        `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and
+        `$ai_tools`, and with `$ai_content_removal_reason="event_too_large"`
+        and `$ai_event_bytes_before_removal` added. It is dropped with an
+        error log if it is still too large.
 
         Category:
             Capture

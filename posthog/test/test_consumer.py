@@ -262,6 +262,28 @@ class TestConsumer(unittest.TestCase):
         q.put(big_msg)
         self.assertEqual(consumer.next(), [big_msg])
 
+    def test_stripped_ai_event_requeued_at_batch_limit_is_warned_once(self) -> None:
+        q = Queue()
+        consumer = Consumer(
+            q, "", endpoint=_CAPTURE_AI_V1_PATH, max_msg_size=2048, flush_interval=0.05
+        )
+        with mock.patch("posthog.consumer.BATCH_SIZE_LIMIT", 600):
+            q.put({"event": "$ai_span", "properties": {"p": "a" * 500}})
+            q.put(
+                {
+                    "event": "$ai_generation",
+                    "properties": {"$ai_model": "m", "$ai_input": "x" * 4096},
+                }
+            )
+            with self.assertLogs("posthog", level="WARNING") as logs:
+                first = consumer.next()
+                second = consumer.next()
+        self.assertEqual([e["event"] for e in first], ["$ai_span"])
+        self.assertEqual(
+            second[0]["properties"]["$ai_content_removal_reason"], "event_too_large"
+        )
+        self.assertEqual(sum("without its content" in line for line in logs.output), 1)
+
     @parameterized.expand(
         [
             # A small event serializes to 18 bytes, the "big" one to 81.

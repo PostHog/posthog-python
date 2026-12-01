@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from ._async_request import async_send_v1_batch
-from .ai_content_removal import fit_ai_event_async
+from ._ai_content_removal import fit_ai_event_async
 from .capture_compression import CaptureCompression
 from .capture_event import _EventDefaults
 from .capture_send import (

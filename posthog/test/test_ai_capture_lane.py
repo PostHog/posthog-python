@@ -21,7 +21,7 @@ from posthog.client import Client
 from posthog.consumer import AI_MAX_MSG_SIZE, AI_MAX_PROPERTIES_SIZE, MAX_MSG_SIZE
 from posthog.capture_send import _CAPTURE_AI_V1_PATH, _CAPTURE_V1_PATH
 from posthog.version import VERSION
-from posthog.test.capture_helpers import patch_capture_send, sent_batch
+from posthog.test.capture_helpers import patch_capture_send, sent_batch, sent_events
 from posthog.test.test_utils import TEST_API_KEY
 
 
@@ -237,6 +237,22 @@ class TestLaneSizeCaps(unittest.TestCase):
             properties["$ai_event_bytes_before_removal"], 2 * 1024 * 1024
         )
         self.assertNotIn("xxxxxxxx", "\n".join(logs.output))
+
+    def test_background_lane_sends_stripped_and_keeps_caller_properties(self):
+        cap = 1024 * 1024
+        client = Client(
+            TEST_API_KEY, flush_interval=0.05, capture_ai_max_event_bytes=cap
+        )
+        props = {"$ai_model": "m", "$ai_input": "x" * (2 * cap)}
+        with patch_capture_send("consumer") as send:
+            uid = client.capture_ai("$ai_generation", distinct_id="d", properties=props)
+            client.flush()
+        client.shutdown()
+        events = sent_events(send)
+        self.assertEqual(len(events), 1)
+        self.assertNotIn("$ai_input", events[0]["properties"])
+        self.assertEqual(str(events[0]["uuid"]), str(uid))
+        self.assertEqual(set(props), {"$ai_model", "$ai_input"})
 
     def test_sync_mode_oversize_ai_event_overwrites_client_supplied_removal_properties(
         self,

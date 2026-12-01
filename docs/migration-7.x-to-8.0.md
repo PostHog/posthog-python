@@ -353,7 +353,7 @@ Capture v1 sends `$session_id` and `$window_id` as top-level event fields, not a
 
 - **Analytics events.** The SDK drops and logs an analytics event over 10 MiB, because no capture request can carry it. 7.x.x dropped events over 900 KiB.
 - **Capture's own limit.** Capture drops an event over its own per-event limit and reports it in `CaptureError.drops` as `event_too_big`.
-- **AI events.** The SDK drops and logs an AI event over `capture_ai_max_event_bytes`.
+- **AI events.** From 8.5.0, an AI event over `capture_ai_max_event_bytes` is sent without its content properties (`$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools`), with `$ai_content_removal_reason` and `$ai_event_bytes_before_removal` added. The SDK drops and logs it only when it is still too large. Earlier 8.x.x releases dropped it.
 - **Batches.** A batch stops before an event that would take it past 5 MiB. A larger event is sent alone.
 - **Queues.** `flush()` and `shutdown()` drain the analytics and AI queues at the same time.
 
