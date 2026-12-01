@@ -21,7 +21,8 @@ ROOT = Path(__file__).resolve().parents[2]
 TYPES = """args.OptionalCaptureArgs feature_flag_evaluations.FeatureFlagEvaluations types.FeatureFlagResult
 types.FeatureFlag types.FlagsAndPayloads types.UnresolvedFlagReason feature_flags.InconclusiveMatchError
 feature_flags.RequiresServerEvaluation capture_send.CaptureError tracing.span.Span emails.Emails
-emails.EmailError emails.SendEmailResult args.OptionalSetArgs emails.CodeEmailArgs""".split()
+emails.AsyncEmails emails.EmailError emails.SendEmailResult emails.EmailStatus args.OptionalSetArgs
+emails.TemplateEmailArgs emails.CodeEmailArgs emails.EmailTracking emails.EmailAttachment""".split()
 UTILS = """integrations.django.PosthogContextMiddleware integrations.drf.exception_handler
 integrations.drf.create_exception_handler integrations.flask.PosthogFlaskIntegration
 integrations.asgi.PosthogASGIMiddleware integrations.celery.PosthogCeleryIntegration
