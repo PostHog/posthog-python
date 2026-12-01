@@ -1525,6 +1525,9 @@ class Client(object):
         self.disabled = (
             disabled or not self.api_key or _is_personal_api_key(self.api_key)
         )
+        # Runtime consent switch, separate from the construction-time `disabled`
+        # kill switch: flipped by `opt_out_capturing()` / `opt_in_capturing()`.
+        self._opted_out = False
         self.disable_geoip = disable_geoip
         self._metrics_config = metrics
         self._metrics: Optional[PostHogMetrics] = None
@@ -3269,7 +3272,7 @@ class Client(object):
         if lane is None:
             lane = self._analytics_lane
 
-        if self.disabled:
+        if self.disabled or self._opted_out:
             return None
 
         timestamp = msg["timestamp"]
@@ -3617,6 +3620,72 @@ class Client(object):
             Tracing
         """
         return self._active_span_var.get()
+
+    def opt_out_capturing(self) -> None:
+        """
+        Stop capturing events on this client until `opt_in_capturing()` is called.
+
+        A runtime consent switch, unlike the construction-time ``disabled``
+        kill switch: while opted out, ``capture()``, ``capture_ai()``,
+        ``capture_exception()``, ``set()``, ``set_once()``, ``group_identify()``
+        and ``alias()`` return ``None`` without enqueueing anything or making a
+        network request. Feature flag evaluation is not gated, so flags keep
+        resolving while a user is opted out; only the ``$feature_flag_called``
+        event is dropped.
+
+        The state lives in memory for the lifetime of the client. Server SDKs
+        serve many users from one process, so scope the call to a process or
+        worker that handles a single opted-out subject rather than using it as
+        per-request consent. Events already queued before the call stay
+        deliverable.
+
+        Examples:
+            ```python
+            posthog.opt_out_capturing()
+            posthog.capture('event_name', distinct_id='user_id')  # dropped
+            ```
+
+        Category:
+            Client management
+        """
+        self._opted_out = True
+
+    def opt_in_capturing(self) -> None:
+        """
+        Resume capturing events on this client after `opt_out_capturing()`.
+
+        Only future calls are affected; events dropped while opted out are not
+        recreated. A client that is ``disabled`` stays disabled.
+
+        Examples:
+            ```python
+            posthog.opt_in_capturing()
+            posthog.capture('event_name', distinct_id='user_id')  # captured
+            ```
+
+        Category:
+            Client management
+        """
+        self._opted_out = False
+
+    def is_opted_out(self) -> bool:
+        """
+        Whether `opt_out_capturing()` is currently in effect on this client.
+
+        Reports only the runtime consent switch. It does not reflect the
+        construction-time ``disabled`` kill switch, which drops events
+        independently.
+
+        Examples:
+            ```python
+            if not posthog.is_opted_out():
+                posthog.capture('event_name', distinct_id='user_id')
+            ```
+
+        Category:
+            Client management
+        """
+        return self._opted_out
 
     def flush(self, timeout_seconds: Optional[float] = 10) -> None:
         """

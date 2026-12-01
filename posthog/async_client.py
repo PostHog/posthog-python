@@ -240,6 +240,9 @@ class AsyncClient:
         self.disabled = (
             disabled or not self.api_key or _is_personal_api_key(self.api_key)
         )
+        # Runtime consent switch, separate from the construction-time `disabled`
+        # kill switch: flipped by `opt_out_capturing()` / `opt_in_capturing()`.
+        self._opted_out = False
         self.disable_geoip = disable_geoip
         self.is_server = is_server
         self.historical_migration = historical_migration
@@ -573,7 +576,7 @@ class AsyncClient:
         property_allowlist=None,
         pinned_properties=None,
     ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
-        if self.disabled or not self._accepting:
+        if self.disabled or self._opted_out or not self._accepting:
             return None, None
 
         timestamp = msg.get("timestamp")
@@ -1431,6 +1434,31 @@ class AsyncClient:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(queue_join, workers_finished, return_exceptions=True)
+
+    def opt_out_capturing(self) -> None:
+        """Stop capturing events on this client until ``opt_in_capturing()`` is called.
+
+        A runtime consent switch, unlike the construction-time ``disabled`` kill
+        switch: while opted out, capture calls return ``None`` without enqueueing
+        anything or making a network request. Feature flag evaluation is not
+        gated; only the ``$feature_flag_called`` event is dropped. Events already
+        queued stay deliverable.
+        """
+        self._opted_out = True
+
+    def opt_in_capturing(self) -> None:
+        """Resume capturing events on this client after ``opt_out_capturing()``.
+
+        Only future calls are affected, and a ``disabled`` client stays disabled.
+        """
+        self._opted_out = False
+
+    def is_opted_out(self) -> bool:
+        """Whether ``opt_out_capturing()`` is currently in effect on this client.
+
+        Reports only the runtime consent switch, not the ``disabled`` kill switch.
+        """
+        return self._opted_out
 
     async def flush(self, timeout_seconds: Optional[float] = 10) -> None:
         """Drain queued analytics and AI events while keeping the client open.

@@ -301,6 +301,59 @@ posthog.capture(
 posthog.capture('$pageview', distinct_id="distinct_id_of_the_user", properties={'$current_url': 'https://example.com'})
 ```
 
+### `Client.opt_out_capturing`
+
+```python
+opt_out_capturing() -> None
+```
+
+Stop capturing events on this client until `opt_in_capturing()` is called.
+
+A runtime consent switch, unlike the construction-time `disabled` kill switch: while opted out, `capture()`, `capture_ai()`, `capture_exception()`, `set()`, `set_once()`, `group_identify()` and `alias()` return `None` without enqueueing anything or making a network request. Feature flag evaluation is not gated, so flags keep resolving while a user is opted out; only the `$feature_flag_called` event is dropped.
+
+The state lives in memory for the lifetime of the client. Server SDKs serve many users from one process, so scope the call to a process or worker that handles a single opted-out subject rather than using it as per-request consent. Events already queued before the call stay deliverable.
+
+**Examples:**
+
+```python
+posthog.opt_out_capturing()
+posthog.capture('event_name', distinct_id='user_id')  # dropped
+```
+
+### `Client.opt_in_capturing`
+
+```python
+opt_in_capturing() -> None
+```
+
+Resume capturing events on this client after `opt_out_capturing()`.
+
+Only future calls are affected; events dropped while opted out are not recreated. A client that is `disabled` stays disabled.
+
+**Examples:**
+
+```python
+posthog.opt_in_capturing()
+posthog.capture('event_name', distinct_id='user_id')  # captured
+```
+
+### `Client.is_opted_out`
+
+```python
+is_opted_out() -> bool
+```
+
+Whether `opt_out_capturing()` is currently in effect on this client.
+
+Reports only the runtime consent switch. It does not reflect the construction-time `disabled` kill switch, which drops events independently.
+
+**Examples:**
+
+```python
+if not posthog.is_opted_out():
+    posthog.capture('event_name', distinct_id='user_id')
+```
+
 ## Identify
 
 ### `Client.set`
@@ -1911,6 +1964,36 @@ async capture_immediate(event: str, **kwargs: Unpack[OptionalCaptureArgs]) -> Op
 
 Capture one event and wait until its delivery attempt completes.
 
+### `AsyncClient.opt_out_capturing`
+
+```python
+opt_out_capturing() -> None
+```
+
+Stop capturing events on this client until `opt_in_capturing()` is called.
+
+A runtime consent switch, unlike the construction-time `disabled` kill switch: while opted out, capture calls return `None` without enqueueing anything or making a network request. Feature flag evaluation is not gated; only the `$feature_flag_called` event is dropped. Events already queued stay deliverable.
+
+### `AsyncClient.opt_in_capturing`
+
+```python
+opt_in_capturing() -> None
+```
+
+Resume capturing events on this client after `opt_out_capturing()`.
+
+Only future calls are affected, and a `disabled` client stays disabled.
+
+### `AsyncClient.is_opted_out`
+
+```python
+is_opted_out() -> bool
+```
+
+Whether `opt_out_capturing()` is currently in effect on this client.
+
+Reports only the runtime consent switch, not the `disabled` kill switch.
+
 ### `AsyncClient.set`
 
 ```python
@@ -2957,6 +3040,62 @@ import posthog
 posthog.capture('event_name', distinct_id='user_id')
 # Before a serverless invocation returns; keep the global client open.
 posthog.flush(timeout_seconds=10)
+```
+
+### `posthog.opt_out_capturing`
+
+```python
+opt_out_capturing() -> None
+```
+
+Stop capturing events on the module-level client until `opt_in_capturing()` is called.
+
+A runtime consent switch, unlike the module-level `disabled` kill switch that is read at setup: while opted out, `capture()`, `capture_ai()`, `capture_exception()`, `set()`, `set_once()`, `group_identify()` and `alias()` return `None` without enqueueing anything or making a network request. Feature flag evaluation is not gated, so flags keep resolving while a user is opted out; only the `$feature_flag_called` event is dropped.
+
+The state lives in memory for the lifetime of the client. Server SDKs serve many users from one process, so scope the call to a process or worker that handles a single opted-out subject rather than using it as per-request consent. Events already queued before the call stay deliverable.
+
+**Examples:**
+
+```python
+import posthog
+posthog.opt_out_capturing()
+posthog.capture('event_name', distinct_id='user_id')  # dropped
+```
+
+### `posthog.opt_in_capturing`
+
+```python
+opt_in_capturing() -> None
+```
+
+Resume capturing events on the module-level client after `opt_out_capturing()`.
+
+Only future calls are affected; events dropped while opted out are not recreated. A client that is `disabled` stays disabled.
+
+**Examples:**
+
+```python
+import posthog
+posthog.opt_in_capturing()
+posthog.capture('event_name', distinct_id='user_id')  # captured
+```
+
+### `posthog.is_opted_out`
+
+```python
+is_opted_out() -> bool
+```
+
+Whether `opt_out_capturing()` is currently in effect on the module-level client.
+
+Reports only the runtime consent switch. It does not reflect the `disabled` kill switch, which drops events independently.
+
+**Examples:**
+
+```python
+import posthog
+if not posthog.is_opted_out():
+    posthog.capture('event_name', distinct_id='user_id')
 ```
 
 ### `posthog.join`

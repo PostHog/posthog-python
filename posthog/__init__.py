@@ -1402,6 +1402,76 @@ def flush(timeout_seconds: Optional[float] = 10) -> None:
     _proxy("flush", timeout_seconds=timeout_seconds)
 
 
+def opt_out_capturing() -> None:
+    """
+    Stop capturing events on the module-level client until `opt_in_capturing()` is called.
+
+    A runtime consent switch, unlike the module-level ``disabled`` kill switch
+    that is read at setup: while opted out, ``capture()``, ``capture_ai()``,
+    ``capture_exception()``, ``set()``, ``set_once()``, ``group_identify()``
+    and ``alias()`` return ``None`` without enqueueing anything or making a
+    network request. Feature flag evaluation is not gated, so flags keep
+    resolving while a user is opted out; only the ``$feature_flag_called``
+    event is dropped.
+
+    The state lives in memory for the lifetime of the client. Server SDKs
+    serve many users from one process, so scope the call to a process or worker
+    that handles a single opted-out subject rather than using it as per-request
+    consent. Events already queued before the call stay deliverable.
+
+    Examples:
+        ```python
+        import posthog
+        posthog.opt_out_capturing()
+        posthog.capture('event_name', distinct_id='user_id')  # dropped
+        ```
+
+    Category:
+        Client management
+    """
+    _proxy("opt_out_capturing")
+
+
+def opt_in_capturing() -> None:
+    """
+    Resume capturing events on the module-level client after `opt_out_capturing()`.
+
+    Only future calls are affected; events dropped while opted out are not
+    recreated. A client that is ``disabled`` stays disabled.
+
+    Examples:
+        ```python
+        import posthog
+        posthog.opt_in_capturing()
+        posthog.capture('event_name', distinct_id='user_id')  # captured
+        ```
+
+    Category:
+        Client management
+    """
+    _proxy("opt_in_capturing")
+
+
+def is_opted_out() -> bool:
+    """
+    Whether `opt_out_capturing()` is currently in effect on the module-level client.
+
+    Reports only the runtime consent switch. It does not reflect the
+    ``disabled`` kill switch, which drops events independently.
+
+    Examples:
+        ```python
+        import posthog
+        if not posthog.is_opted_out():
+            posthog.capture('event_name', distinct_id='user_id')
+        ```
+
+    Category:
+        Client management
+    """
+    return _proxy("is_opted_out")
+
+
 def join() -> None:
     """
     Attempt to process queued events and stop the client's background workers. Use `shutdown()` directly in most cases.
