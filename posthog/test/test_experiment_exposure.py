@@ -532,36 +532,32 @@ def test_flag_called_attribution_follows_the_record(source, expected, path):
 
 
 # A record whose reason names no rule, or that failed, reports no rule even when it
-# carries one. Neither sends an exposure. The last element says whether a successful
-# record is a valid server outcome, which the contract's event schema then accepts.
-# The schema accepts the call of every failed record.
+# carries one. Neither sends an exposure. The contract's event schema accepts every
+# call, including one with a reason code this SDK does not know.
 STRAY_RULE_CASES = [
-    ("no_rule_match", {}, True),
-    ("missing_group_key", {}, True),
-    ("flag_disabled", {}, True),
-    ("dependency_error", {"failed": True, "value": None}, True),
-    ("error", {"failed": True, "value": None}, True),
+    ("no_rule_match", {}),
+    ("missing_group_key", {}),
+    ("flag_disabled", {}),
+    ("dependency_error", {"failed": True, "value": None}),
+    ("error", {"failed": True, "value": None}),
     # A failed record reports no rule, whatever its reason code.
     (
         "experiment_split",
         {"failed": True, "value": None, "variant_key": "annual-first"},
-        True,
     ),
-    ("holdout", {"failed": True, "value": None}, False),
+    ("holdout", {"failed": True, "value": None}),
     # A reason code this SDK does not know.
-    ("future_reason", {}, False),
+    ("future_reason", {}),
 ]
 
 
 @pytest.mark.parametrize("path", ["get_feature_flag_result", "snapshot.get_flag"])
 @pytest.mark.parametrize(
-    "code, fields, valid_outcome",
+    "code, fields",
     STRAY_RULE_CASES,
-    ids=[f"{c}-{sorted(f)}" for c, f, _ in STRAY_RULE_CASES],
+    ids=[f"{c}-{sorted(f)}" for c, f in STRAY_RULE_CASES],
 )
-def test_rule_fields_are_sent_only_for_reasons_that_name_a_rule(
-    code, fields, valid_outcome, path
-):
+def test_rule_fields_are_sent_only_for_reasons_that_name_a_rule(code, fields, path):
     fields = {"value": False, **fields}
     record = _record(
         code, rule_type="experiment", rule_id=RULE, has_experiment=True, **fields
@@ -579,8 +575,7 @@ def test_rule_fields_are_sent_only_for_reasons_that_name_a_rule(
     if failed:
         assert called.properties["$feature_flag_response"] is None
         assert called.properties["$feature_flag_error"] == "evaluation_failed"
-    if failed or valid_outcome:
-        FLAG_CALLED_SCHEMA.validate(_projection(FLAG_CALLED_SCHEMA, called.properties))
+    FLAG_CALLED_SCHEMA.validate(_projection(FLAG_CALLED_SCHEMA, called.properties))
 
 
 @pytest.mark.parametrize("method", ["get_flag", "is_enabled"])
