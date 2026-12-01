@@ -1,5 +1,11 @@
 # posthog
 
+## 8.7.0 — 2026-12-01
+
+### Minor changes
+
+- [5af082f1](https://github.com/posthog/posthog-python/commit/5af082f11029a9d7514d4f1ae5b7ecdce0c1ac97) Add a module-level `compression` setting, so the global client can set analytics request-body compression like an explicit `Posthog` client's `capture_compression`. It takes precedence over `POSTHOG_CAPTURE_COMPRESSION`. It is not named `capture_compression` because that would shadow the `posthog.capture_compression` module. — Thanks @marandaneto!
+
 ## 8.6.1 — 2026-12-01
 
 ### Patch changes
