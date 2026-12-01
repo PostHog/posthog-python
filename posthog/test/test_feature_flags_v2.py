@@ -770,11 +770,20 @@ def test_an_absent_or_null_operator_is_exact():
         assert outcome.reason == "targeting_match"
 
 
-def test_an_inactive_flag_has_no_value_whatever_its_document_holds():
+def test_an_inactive_flag_has_no_value_whatever_its_version_2_document_holds():
     disabled = v2._Evaluated(None, "flag_disabled")
+    unknown_rule_field = _filters({**_targeted(), "schedule": "weekdays"})
 
     assert _evaluate(_filters(_targeted()), active=False) == disabled
-    assert _evaluate(_filters(version=3), active=False) == disabled
+    assert _evaluate(unknown_rule_field, active=False) == disabled
+
+
+@pytest.mark.parametrize("version", [3, "2", None, True, 0], ids=repr)
+def test_an_inactive_flag_of_another_config_version_is_unsupported(version):
+    # Only a version 2 document makes the flag a disabled version 2 flag.
+    unsupported = v2._Unsupported("unsupported", "version")
+
+    assert _evaluate(_filters(version=version), active=False) == unsupported
 
 
 def test_an_inconclusive_rule_stops_the_evaluation_before_a_later_rule():
