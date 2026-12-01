@@ -93,6 +93,63 @@ DEFERRED = [
     (r"^(?:ab|cd){2,3}$", "abcd\n"),
     (r"^(?:foo|bar)$", "foo\n"),
     (r"foo|bar$", "foo\n"),
+    # The rows of the sdk-specs scenario "Engine-divergent regex evaluation defers to
+    # the service".
+    (r"^\d+$", "١٢٣"),
+    (r"^\p{L}+$", "café"),
+    (r"^a\b$", "a"),
+    (r"^(a+)+$", "aaaaaaaaaaaaaaaaaaaaaaaaaaa\n"),
+    # A non-ASCII input under a shorthand class, even one the class would not match:
+    # each engine reads class membership from its own Unicode tables.
+    (r"^\d+$", "١"),
+    (r"^\D+$", "é"),
+    (r"^\w+$", "é"),
+    (r"^\w+$", "é١"),
+    (r"^\W+$", "é١"),
+    (r"^\s$", "\u2003"),
+    (r"^\s$", "\ufeff"),
+    (r"^\S+$", "é"),
+    (r"^[\d-]+$", "١-٢"),
+    (r"^[^\w]$", "é"),
+    (r"\d", "1é"),
+    # A non-ASCII pattern, as a character or as an escape.
+    ("^é+$", "éé"),
+    ("^é+$", "abc"),
+    ("[é]", "e"),
+    ("café", "café"),
+    (r"^\xe9$", "é"),
+    (r"^\x80", "x"),
+    # A repeated group that holds an assertion.
+    (r"(^)*a", "a"),
+    (r"(?:^a)*b", "b"),
+    (r"(?:$)+", "a"),
+    (r"(?:a|$){2}", "a"),
+    (r"(?:^)?a", "a"),
+    (r"((^a))+", "a"),
+    # A repeated group that holds an alternation: Python's backtracking takes time
+    # exponential in the input length when the alternatives overlap.
+    (r"^(a|a)+$", "a" * 22 + "b"),
+    (r"^(?:a|aa)+$", "aa"),
+    (r"^(?:ab|cd){2,3}$", "abcdab"),
+    (r"^(?:foo|bar)*$", "foobar"),
+    (r"^((a|b)c)+$", "acbc"),
+    # More than the expansion budget: 100 Unicode classes or 10,000 other atoms,
+    # after counted repetitions are multiplied out. The flags service rejects
+    # `\w{210}`, `\w{105}\w{105}` and `a{1000000}` as too large to compile.
+    (r"\w{210}", "a"),
+    (r"\w{105}\w{105}", "a"),
+    (r"a{1000000}", "a"),
+    (r"\w{101}", "a"),
+    (r"\w{100,}", "a"),
+    (r"\w{0,101}", "a"),
+    (r"\w{60}\d{41}", "a"),
+    (r"\w{50}|\w{50}|\w", "a"),
+    (r".{101}", "a"),
+    (r"[^a]{101}", "a"),
+    (r"[\w-]{101}", "a"),
+    (r"a{10001}", "a"),
+    (r"[a-z]{10001}", "a"),
+    (r"(?:ab){5000}", "ab"),
 ]
 
 LOCAL = [
@@ -100,18 +157,10 @@ LOCAL = [
     ("^pro$", "a pro plan", False),
     ("^pro$", "PRO", False),
     (r"^\d+$", "123", True),
-    (r"^\d+$", "١", True),
-    (r"^\D+$", "é", True),
     (r"^\w+$", "abc_123", True),
-    (r"^\w+$", "é١", True),
-    (r"^\W+$", "é١", False),
-    (r"^\s$", "\u2003", True),
-    (r"^\s$", "\ufeff", False),
     ("^.$", "😀", True),
-    ("^é+$", "éé", True),
     ("^.$", "\r", True),
     (r"^[\w.+-]+@example\.com$", "a.b+tag@example.com", True),
-    (r"^(?:ab|cd){2,3}$", "abcdab", True),
     (r"^\\p\{L\}$", r"\p{L}", True),
     (r"^\(\?i\)$", "(?i)", True),
     (r"^\x41+$", "AA", True),
@@ -156,7 +205,24 @@ LOCAL = [
     (r"^a+\$", "aa$\n", True),
     (r"^foo\$$", "foo$\n", False),
     (r"^a+", "aa\n", True),
-    (r"^(?:a|aa)+$", "aa", True),
+    # A non-ASCII input that no shorthand class reads.
+    ("^caf.$", "café", True),
+    ("^[^a]+$", "é١", True),
+    (r"^\x41.$", "Aé", True),
+    # Groups that are not repeated, or repeated without an alternation or assertion.
+    (r"(^|,)beta(,|$)", "alpha,beta", True),
+    (r"^(?:https?|ftp)://", "ftp://x", True),
+    (r"^(foo|bar)?baz$", "baz", True),
+    (r"^(?:foo|bar)$", "bar", True),
+    # Within the expansion budget.
+    (r"^\w{100}$", "a" * 100, True),
+    (r"^\w{99,}$", "a" * 99, True),
+    (r"^\w{50}|\w{50}$", "a" * 50, True),
+    (r"^[a-f0-9]{64}$", "0" * 64, True),
+    (r"^.{0,100}$", "", True),
+    (r"^\d{3}-\d{4}$", "555-0100", True),
+    (r"^a{10000}$", "a" * 10000, True),
+    (r"^(?:ab){3333}$", "ab", False),
 ]
 
 
@@ -208,19 +274,34 @@ def test_match_property_regex_compile_resource_failure_is_inconclusive(operator)
 
 @pytest.mark.parametrize("operator", ["regex", "not_regex"])
 @pytest.mark.parametrize("negation", [False, True])
-@pytest.mark.parametrize("pattern", [r"\p{L}+", r"(é+)+"])
+@pytest.mark.parametrize(
+    "pattern,value",
+    [
+        (r"\p{L}+", "é"),
+        (r"(é+)+", "é"),
+        (r"^\d+$", "١٢٣"),
+        (r"\w{210}", "a"),
+        (r"^(a|a)+$", "aab"),
+    ],
+)
 def test_match_property_regex_cohort_does_not_negate_inconclusive(
-    operator, negation, pattern
+    operator, negation, pattern, value
 ):
     prop = {**property_filter(pattern, operator), "negation": negation}
     with pytest.raises(InconclusiveMatchError):
-        match_property_group({"type": "AND", "values": [prop]}, {"value": "é"}, {})
+        match_property_group({"type": "AND", "values": [prop]}, {"value": value}, {})
 
 
 @pytest.mark.parametrize("operator", ["regex", "not_regex"])
 @pytest.mark.parametrize(
     "pattern,value",
-    [(r"\p{L}+", "é"), (r".*\bbot\b.*", "a" * 140), (r"^(a+)+$", "aa\n")],
+    [
+        (r"\p{L}+", "é"),
+        (r".*\bbot\b.*", "a" * 140),
+        (r"^(a+)+$", "aa\n"),
+        (r"^\d+$", "١٢٣"),
+        (r"\w{210}", "a"),
+    ],
 )
 def test_match_cohort_regex_not_in_does_not_negate_inconclusive(
     operator, pattern, value
@@ -238,20 +319,24 @@ def test_match_cohort_regex_not_in_does_not_negate_inconclusive(
 @pytest.mark.parametrize(
     "pattern,cases",
     [
-        (r"^\w+$", [("abc", True), ("a\u0301", "defer"), ("!", False), ("é١", True)]),
+        (
+            r"^\w+$",
+            [("abc", True), ("a\u0301", "defer"), ("!", False), ("é١", "defer")],
+        ),
         (
             r"^\s+$",
             [
                 (" ", True),
                 ("\x1c", "defer"),
-                ("\u2003", True),
+                ("\u2003", "defer"),
                 ("\u2003\x1c", "defer"),
-                ("\ufeff", False),
+                ("\ufeff", "defer"),
             ],
         ),
+        (r"^\d+$", [("123", True), ("١٢٣", "defer"), ("12a", False), ("1é", "defer")]),
         (r"^a+$", [("aa", True), ("aa\n", "defer"), ("b", False)]),
         (r"^.$", [("😀", True), ("\ud800", "defer"), ("\n", False), ("\r", True)]),
-        (r"^é+$", [("é", True), ("é\n", "defer"), ("foo", False)]),
+        (r"^é+$", [("é", "defer"), ("é\n", "defer"), ("foo", "defer")]),
         ("[", [("value", "invalid"), ("value\n", "invalid"), ("\ud800", "invalid")]),
         (r"\p{L}", [("abc", "defer"), ("é", "defer"), ("\n", "defer")]),
     ],
@@ -293,7 +378,7 @@ def test_regex_pattern_cache_reuses_metadata_not_match_results(regex_pattern_cac
     metadata = regex_pattern_cache("^cached$")
     assert regex_pattern_cache("^cached$") is metadata
     with pytest.raises(AttributeError):
-        metadata.uses_word_class = True
+        metadata.uses_shorthand_class = True
 
 
 def test_regex_pattern_cache_is_bounded_and_evicts_least_recently_used(
