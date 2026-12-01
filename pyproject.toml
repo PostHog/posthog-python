@@ -4,10 +4,16 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "posthog"
-version = "8.1.0"
+version = "8.6.0"
 description = "Integrate PostHog into any python application."
-authors = [{ name = "PostHog", email = "engineering@posthog.com" }]
-maintainers = [{ name = "PostHog", email = "engineering@posthog.com" }]
+authors = [
+    { name = "Posthog" },
+    { name = "PostHog", email = "engineering@posthog.com" },
+]
+maintainers = [
+    { name = "PostHog" },
+    { name = "PostHog", email = "engineering@posthog.com" },
+]
 license = "MIT"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -21,6 +27,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
 ]
 dependencies = [
     "requests>=2.7,<3.0",
@@ -144,15 +151,11 @@ packages = [
     "posthog.ai.otel",
     "posthog.mcp",
     "posthog.tracing",
-    "posthog.test",
-    "posthog.test.ai",
-    "posthog.test.ai.openai_agents",
-    "posthog.test.ai.claude_agent_sdk",
-    "posthog.test.ai.otel",
-    "posthog.test.mcp",
-    "posthog.test.tracing",
     "posthog.integrations",
 ]
+
+[tool.setuptools.exclude-package-data]
+posthog = ["test/**"]
 
 [tool.uv]
 exclude-newer = "7 days"
