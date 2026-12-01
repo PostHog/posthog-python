@@ -10,7 +10,6 @@ that case. Every flag, identity and property here is invented.
 
 import datetime
 from typing import Any, Dict, Iterator, List
-from unittest import mock
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -19,6 +18,11 @@ from freezegun import freeze_time
 
 from posthog.client import Client
 from posthog.feature_flags import InconclusiveMatchError, match_property
+from posthog.test.test_feature_flags_v2_dispatch import (
+    ABSENT,
+    UNKNOWN_TIMEZONES,
+    _no_remote_request,
+)
 from posthog.test.test_utils import FAKE_TEST_API_KEY
 from posthog.types import UnresolvedFlagReason
 
@@ -175,6 +179,35 @@ ROWS = {
         True,
     ),
     "relative_months": ("is_date_after", "-1m", "2024-02-29T12:30:00Z", False, True),
+    # What local evaluation cannot read is inconclusive as before.
+    "invalid_filter": (
+        "is_date_before",
+        "not-a-date",
+        "2024-03-30T23:30:00Z",
+        UNSUPPORTED,
+        UNSUPPORTED,
+    ),
+    "relative_filter_out_of_range": (
+        "is_date_before",
+        "-10000d",
+        "2024-03-30T23:30:00Z",
+        UNSUPPORTED,
+        UNSUPPORTED,
+    ),
+    "invalid_property": (
+        "is_date_before",
+        "2024-03-31",
+        "not-a-date",
+        MISSING_CONTEXT,
+        MISSING_CONTEXT,
+    ),
+    "property_number": (
+        "is_date_before",
+        "2024-03-31",
+        1711839600,
+        MISSING_CONTEXT,
+        MISSING_CONTEXT,
+    ),
 }
 
 
@@ -241,35 +274,6 @@ def test_the_date_scenarios_of_the_local_evaluation_spec(
     assert result is expected
 
 
-@pytest.mark.parametrize(
-    "value, joined_at, reason",
-    [
-        (
-            "not-a-date",
-            "2024-03-30T23:30:00Z",
-            UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
-        ),
-        (
-            "-10000d",
-            "2024-03-30T23:30:00Z",
-            UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
-        ),
-        ("2024-03-31", "not-a-date", UnresolvedFlagReason.MISSING_CONTEXT),
-        ("2024-03-31", 1711839600, UnresolvedFlagReason.MISSING_CONTEXT),
-    ],
-    ids=["filter", "relative_filter_out_of_range", "property", "property_number"],
-)
-def test_a_date_local_evaluation_cannot_read_is_inconclusive_as_before(
-    value, joined_at, reason
-):
-    prop = _date_filter("is_date_before", value)
-
-    for timezone in (OSLO, None):
-        with pytest.raises(InconclusiveMatchError) as error:
-            match_property(prop, {"joined_at": joined_at}, timezone=timezone)
-        assert error.value.reason == reason
-
-
 # The filter of a skipped wall clock is unusable whatever the call passes, so it
 # outranks a property the call left out.
 SKIPPED_FILTER = _date_filter("is_date_before", "2024-03-31 02:30:00")
@@ -325,9 +329,6 @@ FLAGS: List[Dict[str, Any]] = [
 ]
 COHORTS = {"7": {"type": "OR", "values": [{"type": "AND", "values": [DATE_FILTER]}]}}
 
-# A field the definitions response leaves out.
-ABSENT: Any = object()
-
 
 @pytest.fixture
 def client() -> Iterator[Client]:
@@ -336,9 +337,9 @@ def client() -> Iterator[Client]:
     client.shutdown()
 
 
-def _load(client: Client, timezone: Any) -> None:
+def _load(client: Client, timezone: Any, flags: List[Dict[str, Any]] = FLAGS) -> None:
     data: Dict[str, Any] = {
-        "flags": FLAGS,
+        "flags": flags,
         "group_type_mapping": {"0": "company"},
         "cohorts": COHORTS,
     }
@@ -348,7 +349,7 @@ def _load(client: Client, timezone: Any) -> None:
 
 
 def _local_values(client: Client) -> Dict[str, Any]:
-    with mock.patch("posthog.client.flags", side_effect=AssertionError("/flags")):
+    with _no_remote_request():
         snapshot = client.evaluate_flags(
             "reader-7",
             person_properties={"joined_at": JOINED_AT},
@@ -367,9 +368,7 @@ def test_every_kind_of_filter_reads_dates_in_the_project_timezone(client):
 
 
 @pytest.mark.parametrize(
-    "timezone",
-    [ABSENT, None, "", "Europe/Atlantis"],
-    ids=["absent", "null", "empty", "unresolvable"],
+    "timezone", list(UNKNOWN_TIMEZONES.values()), ids=list(UNKNOWN_TIMEZONES)
 )
 def test_without_a_known_timezone_dates_are_read_in_utc_as_before(client, timezone):
     _load(client, timezone)
@@ -385,16 +384,9 @@ def test_without_a_known_timezone_dates_are_read_in_utc_as_before(client, timezo
 def test_a_flag_on_a_skipped_wall_clock_is_unresolved_without_the_property(
     client, timezone, reason
 ):
-    data: Dict[str, Any] = {
-        "flags": [_flag("skipped-gate", SKIPPED_FILTER)],
-        "group_type_mapping": {},
-        "cohorts": {},
-    }
-    if timezone is not ABSENT:
-        data["timezone"] = timezone
-    client._update_flag_state(data)
+    _load(client, timezone, [_flag("skipped-gate", SKIPPED_FILTER)])
 
-    with mock.patch("posthog.client.flags", side_effect=AssertionError("/flags")):
+    with _no_remote_request():
         snapshot = client.evaluate_flags("reader-7", only_evaluate_locally=True)
 
     assert snapshot.unresolved_flags == {"skipped-gate": reason}

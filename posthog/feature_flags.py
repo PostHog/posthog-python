@@ -1481,9 +1481,7 @@ def _parse_semver_filter(operator, value) -> tuple:
         )
 
 
-def _assert_filter_supported(
-    property, timezone: Optional[datetime.tzinfo] = None
-) -> None:
+def _assert_filter_supported(property, timezone: Optional[datetime.tzinfo]) -> None:
     """Raise an unsupported_definition error when local evaluation can't use a
     property filter, whatever the call passes: an unknown operator, or a filter
     value the operator can't parse in the project's timezone."""
@@ -1653,13 +1651,7 @@ def _match_regex_property(operator, value, override_value) -> bool:
     return not regex_match if operator == "not_regex" else regex_match
 
 
-def _match_date_property(operator, value, override_value, timezone=None) -> bool:
-    if timezone is not None:
-        return _match_date_property_in_timezone(
-            operator, value, override_value, timezone
-        )
-
-    # The project's timezone is unknown: dates without an offset are read in UTC.
+def _match_date_property(operator, value, override_value) -> bool:
     parsed_date = _parse_date_filter(value)
 
     if isinstance(override_value, datetime.datetime):
@@ -1693,14 +1685,8 @@ def _compare_dates(operator, override_date, parsed_date) -> bool:
 def _match_date_property_in_timezone(
     operator, value, override_value, timezone: datetime.tzinfo
 ) -> bool:
-    """Compare dates as instants in the project's timezone, when it is known.
-
-    On both sides, a date or a date and time without an offset is a wall clock in
-    that timezone, and a relative date counts back on its wall clock. A wall clock
-    that a fall-back transition repeats is its earlier instant. One that a
-    spring-forward transition skips has no instant, so the comparison is
-    inconclusive.
-    """
+    """Compare dates as instants, with the dates without an offset and the relative
+    dates of both sides read in the project's timezone."""
     parsed_date = _parse_date_filter_in_timezone(value, timezone)
     override_date = _property_date_in_timezone(override_value, timezone)
     return _compare_dates(operator, override_date, parsed_date)
@@ -1711,10 +1697,9 @@ def _parse_date_filter_in_timezone(
 ) -> datetime.datetime:
     text = str(value)
     try:
-        now = datetime.datetime.now(datetime.timezone.utc).astimezone(timezone)
-        wall_clock = _count_back(text, now.replace(tzinfo=None))
+        now = datetime.datetime.now(timezone).replace(tzinfo=None)
         instant = _instant_in_timezone(
-            parse_datetime(text) if wall_clock is None else wall_clock, timezone
+            _count_back(text, now) or parse_datetime(text), timezone
         )
     except Exception as e:
         raise InconclusiveMatchError(
@@ -1810,8 +1795,12 @@ def _match_scalar_property(operator, value, override_value, timezone) -> bool:
         return _match_text_property(operator, value, override_value)
     if operator in ("regex", "not_regex"):
         return _match_regex_property(operator, value, override_value)
+    if operator in DATE_OPERATORS and timezone is not None:
+        return _match_date_property_in_timezone(
+            operator, value, override_value, timezone
+        )
     if operator in DATE_OPERATORS:
-        return _match_date_property(operator, value, override_value, timezone)
+        return _match_date_property(operator, value, override_value)
     if operator in SEMVER_OPERATORS:
         return _match_semver_property(operator, value, override_value)
     return _raise_unhandled_operator(operator)
@@ -2033,7 +2022,9 @@ def _is_unsupported_property(
     if property_type != "cohort":
         try:
             _assert_property_filter_type_supported(prop)
-            _assert_filter_supported(prop)
+            # Checked in UTC: a wall clock that the project's timezone skips is
+            # found when the flag is evaluated.
+            _assert_filter_supported(prop, None)
         except InconclusiveMatchError:
             return True
         return False
