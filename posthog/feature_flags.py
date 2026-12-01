@@ -1481,10 +1481,12 @@ def _parse_semver_filter(operator, value) -> tuple:
         )
 
 
-def _assert_filter_supported(property) -> None:
+def _assert_filter_supported(
+    property, timezone: Optional[datetime.tzinfo] = None
+) -> None:
     """Raise an unsupported_definition error when local evaluation can't use a
     property filter, whatever the call passes: an unknown operator, or a filter
-    value the operator can't parse."""
+    value the operator can't parse in the project's timezone."""
     operator = property.get("operator") or "exact"
     value = property.get("value")
     if operator not in PROPERTY_OPERATORS:
@@ -1498,16 +1500,20 @@ def _assert_filter_supported(property) -> None:
     elif operator in _TEXT_OPERATORS:
         _value_to_string(value, UnresolvedFlagReason.UNSUPPORTED_DEFINITION)
     else:
-        _assert_parsed_filter_supported(operator, value)
+        _assert_parsed_filter_supported(operator, value, timezone)
 
 
-def _assert_parsed_filter_supported(operator, value) -> None:
+def _assert_parsed_filter_supported(
+    operator, value, timezone: Optional[datetime.tzinfo]
+) -> None:
     if operator in ("regex", "not_regex"):
         pattern = str(value)
         if pattern:
             _compile_regex(pattern)
     elif operator in NUMERIC_OPERATORS:
         _parse_numeric_filter(value)
+    elif operator in DATE_OPERATORS and timezone is not None:
+        _parse_date_filter_in_timezone(value, timezone)
     elif operator in DATE_OPERATORS:
         _assert_date_filter_supported(str(value))
     elif operator in SEMVER_OPERATORS:
@@ -1528,7 +1534,7 @@ def match_property(
         # An unusable filter outranks missing context, so check the filter before
         # blaming the context.
         if e.reason == UnresolvedFlagReason.MISSING_CONTEXT:
-            _assert_filter_supported(property)
+            _assert_filter_supported(property, timezone)
         raise
 
 
@@ -1762,18 +1768,13 @@ def _instant_in_timezone(
     one that does not occur there, in a spring-forward gap, gives None."""
     if value.tzinfo is not None:
         return value
-    earlier = value.replace(tzinfo=timezone, fold=0)
-    later = value.replace(tzinfo=timezone, fold=1)
-    earlier_offset, later_offset = earlier.utcoffset(), later.utcoffset()
-    if (
-        earlier_offset is not None
-        and later_offset is not None
-        and earlier_offset < later_offset
-    ):
-        # The offset grows across a spring-forward gap, so this wall clock is in one.
-        return None
     # In UTC, so that a comparison with a datetime in the same zone uses the instant.
-    return earlier.astimezone(datetime.timezone.utc)
+    instant = value.replace(tzinfo=timezone, fold=0).astimezone(datetime.timezone.utc)
+    # A wall clock in a gap does not come back from its instant. This holds for a
+    # tzinfo that ignores fold too.
+    if instant.astimezone(timezone).replace(tzinfo=None) != value:
+        return None
+    return instant
 
 
 def _match_semver_property(operator, value, override_value) -> bool:

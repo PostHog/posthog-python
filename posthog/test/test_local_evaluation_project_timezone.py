@@ -14,6 +14,7 @@ from unittest import mock
 from zoneinfo import ZoneInfo
 
 import pytest
+from dateutil import tz as dateutil_tz
 from freezegun import freeze_time
 
 from posthog.client import Client
@@ -189,12 +190,16 @@ def _match(prop: Dict[str, Any], value: Any, timezone: Any) -> Any:
 @pytest.mark.parametrize(
     "operator, value, joined_at, in_oslo, in_utc", list(ROWS.values()), ids=list(ROWS)
 )
+# dateutil's tzinfo gives a wall clock in a gap one offset for either fold.
+@pytest.mark.parametrize(
+    "oslo", [OSLO, dateutil_tz.gettz("Europe/Oslo")], ids=["zoneinfo", "dateutil"]
+)
 def test_a_date_is_read_in_the_project_timezone_when_it_is_known(
-    operator, value, joined_at, in_oslo, in_utc
+    operator, value, joined_at, in_oslo, in_utc, oslo
 ):
     prop = _date_filter(operator, value)
 
-    assert _match(prop, joined_at, OSLO) is in_oslo
+    assert _match(prop, joined_at, oslo) is in_oslo
     assert _match(prop, joined_at, None) is in_utc
 
 
@@ -263,6 +268,21 @@ def test_a_date_local_evaluation_cannot_read_is_inconclusive_as_before(
         with pytest.raises(InconclusiveMatchError) as error:
             match_property(prop, {"joined_at": joined_at}, timezone=timezone)
         assert error.value.reason == reason
+
+
+# The filter of a skipped wall clock is unusable whatever the call passes, so it
+# outranks a property the call left out.
+SKIPPED_FILTER = _date_filter("is_date_before", "2024-03-31 02:30:00")
+
+
+@pytest.mark.parametrize(
+    "timezone, reason", [(OSLO, UNSUPPORTED), (None, MISSING_CONTEXT)], ids=str
+)
+def test_a_skipped_wall_clock_filter_outranks_an_omitted_property(timezone, reason):
+    with pytest.raises(InconclusiveMatchError) as error:
+        match_property(SKIPPED_FILTER, {}, timezone=timezone)
+
+    assert error.value.reason == reason
 
 
 # --- Through the client --------------------------------------------------------------
@@ -355,3 +375,26 @@ def test_without_a_known_timezone_dates_are_read_in_utc_as_before(client, timezo
     _load(client, timezone)
 
     assert _local_values(client) == {flag["key"]: True for flag in FLAGS}
+
+
+@pytest.mark.parametrize(
+    "timezone, reason",
+    [("Europe/Oslo", UNSUPPORTED), (ABSENT, MISSING_CONTEXT)],
+    ids=["oslo", "unknown"],
+)
+def test_a_flag_on_a_skipped_wall_clock_is_unresolved_without_the_property(
+    client, timezone, reason
+):
+    data: Dict[str, Any] = {
+        "flags": [_flag("skipped-gate", SKIPPED_FILTER)],
+        "group_type_mapping": {},
+        "cohorts": {},
+    }
+    if timezone is not ABSENT:
+        data["timezone"] = timezone
+    client._update_flag_state(data)
+
+    with mock.patch("posthog.client.flags", side_effect=AssertionError("/flags")):
+        snapshot = client.evaluate_flags("reader-7", only_evaluate_locally=True)
+
+    assert snapshot.unresolved_flags == {"skipped-gate": reason}
