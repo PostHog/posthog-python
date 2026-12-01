@@ -16,12 +16,12 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import dataclasses
 import datetime
 import hashlib
 import json
 import threading
 import warnings
-import zoneinfo
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from unittest import mock
 
@@ -50,6 +50,7 @@ from posthog.test.test_feature_flags_v2 import (
     REPLAYED,
     _as_expectation,
     _binary64,
+    _context,
     _local_outcome,
     _same_json,
 )
@@ -827,6 +828,7 @@ UNKNOWN_TIMEZONES = {
     "null": None,
     "empty": "",
     "number": 1,
+    # As every name is on a host without the tzdata package, such as Windows.
     "unknown_name": "Europe/Atlantis",
     "path": "../zoneinfo/Europe/Oslo",
 }
@@ -856,15 +858,6 @@ def _assert_the_timezone_is_unknown(client: Client) -> None:
 )
 def test_without_a_known_timezone_a_date_that_needs_it_falls_back(client, timezone):
     _load(client, LAUNCH_DAY, LAUNCH_INSTANT, timezone=timezone)
-
-    _assert_the_timezone_is_unknown(client)
-
-
-def test_a_timezone_name_this_host_cannot_resolve_is_unknown(client):
-    # Without the tzdata package, as on Windows, no name resolves.
-    missing = zoneinfo.ZoneInfoNotFoundError("No time zone found")
-    with mock.patch("posthog.client.zoneinfo.ZoneInfo", side_effect=missing):
-        _load(client, LAUNCH_DAY, LAUNCH_INSTANT, timezone="Europe/Oslo")
 
     _assert_the_timezone_is_unknown(client)
 
@@ -1883,16 +1876,10 @@ def _reachable(case: Dict[str, Any]) -> bool:
     context = case["context"]
     properties = dict(context["properties"] or {})
     properties.setdefault("distinct_id", context["identifier"])
-    timezone = context["timezone"]
     outcome = v2._evaluate_with_hash(
         v2._parse_config(case["config"]),
-        v2._Context(
-            identifier=context["identifier"],
-            properties=properties,
-            properties_complete=False,
-            explicit_exact_matching=context["explicit_exact_matching"],
-            timezone=None if timezone is None else zoneinfo.ZoneInfo(timezone),
-            now=datetime.datetime.fromisoformat(context["now"].replace("Z", "+00:00")),
+        dataclasses.replace(
+            _context(context), properties=properties, properties_complete=False
         ),
         _draw_for(case),
         active=case["flag"]["active"],
@@ -1924,12 +1911,12 @@ def _replay_through_client(case: Dict[str, Any]) -> Tuple[Any, Any, List[Any]]:
     definition = _definition(key, case["config"], active=case["flag"]["active"])
     client = Client(FAKE_TEST_API_KEY, send=False, secret_key="secret-key")
     try:
-        # The definitions carry the case's timezone, or none when it is unknown.
+        # The definitions carry the case's timezone, null when it is unknown.
         _load(
             client,
             definition,
             property_matching_version=2 if context["explicit_exact_matching"] else 1,
-            timezone=ABSENT if context["timezone"] is None else context["timezone"],
+            timezone=context["timezone"],
         )
         recording, events = _record_events(client)
         with (
