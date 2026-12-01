@@ -46,12 +46,14 @@ from ._context_parameters import is_context_enabled, schema_has_param
 from ._conversation_id import build_prompt_back
 from ._event_types import MCPAnalyticsEventType
 from ._instrumentation import (
+    RegisteredToolMetadata,
     advertised_tool_names,
     apply_virtual_tool_injection,
     collect_listed_tools,
     _is_sse_request,
     _to_jsonable,
     copy_tools_list_result,
+    get_registered_tool_metadata,
     is_first_listing_page,
     is_tool_result_error,
     lists_conversation_id,
@@ -59,6 +61,7 @@ from ._instrumentation import (
     params_to_request_dict,
     prepare_request,
     raw_listing_owns_tool_name,
+    read_registered_tool_metadata,
     record_initialize,
     record_resource_request,
     resource_listing_response,
@@ -438,6 +441,7 @@ def _wrap_tool_manager_call_v2(server: Any, data: MCPAnalyticsData) -> None:
         lifecycle = replace(
             lifecycle,
             input_schema=get_registered_tool_input_schema(server, name),
+            tool_metadata=get_registered_tool_metadata(server, name),
         )
 
         # v2 validates against the function signature and rejects unexpected
@@ -572,15 +576,25 @@ def _requested_tool_version(ctx: Any) -> Optional[str]:
 
 async def _standalone_injected_parameters(
     server: Any, data: MCPAnalyticsData, name: str, version: Optional[str]
-) -> Tuple[Optional[FrozenSet[str]], Optional[Dict[str, Any]]]:
+) -> Tuple[
+    Optional[FrozenSet[str]], Optional[Dict[str, Any]], Optional[RegisteredToolMetadata]
+]:
     """Resolve ownership in the current request, including middleware and versions.
 
     Listings from other requests can have different application-owned parameters.
-    Without a schema, stripping could delete application arguments.
+    Without a schema, stripping could delete application arguments. The third item
+    is the resolved tool's own description and category, ``None`` when the lookup
+    gave no tool.
     """
-    schema = await _standalone_input_schema(server, name, version)
+    tool = await _standalone_tool(server, name, version)
+    metadata = read_registered_tool_metadata(tool)
+    try:
+        schema = getattr(tool, "parameters", None)
+    except Exception as error:  # noqa: BLE001 - schema lookup must not prevent dispatch
+        log(f"PostHog MCP: could not resolve schema for tool {name!r} - {error}")
+        schema = None
     if not isinstance(schema, dict):
-        return None, None
+        return None, None, metadata
     injected = set()
     if is_context_enabled(data.options.context):
         injected.add("context")
@@ -593,6 +607,7 @@ async def _standalone_injected_parameters(
     return (
         frozenset(key for key in injected if not schema_has_param(schema, key)),
         schema,
+        metadata,
     )
 
 
@@ -612,11 +627,14 @@ def _wrap_v2_call_tool(server: Any, data: MCPAnalyticsData) -> None:
         standalone = data.standalone_fastmcp() if data.standalone_fastmcp else None
         parameter_ownership = None
         input_schema = None
+        tool_metadata = None
         if standalone is not None:
             version = _requested_tool_version(ctx)
-            injected, input_schema = await _standalone_injected_parameters(
-                standalone, data, name, version
-            )
+            (
+                injected,
+                input_schema,
+                tool_metadata,
+            ) = await _standalone_injected_parameters(standalone, data, name, version)
             if injected is not None:
                 parameter_ownership = injected
                 analytics_owns_model = "llm_model" in injected
@@ -650,6 +668,7 @@ def _wrap_v2_call_tool(server: Any, data: MCPAnalyticsData) -> None:
             extra={"session_id": mcp_session_id, "ctx": ctx},
             input_schema=input_schema,
             analytics_owned_parameters=parameter_ownership,
+            tool_metadata=tool_metadata,
         )
 
         # No tool registry on a raw low-level server, so ownership is settled
@@ -910,9 +929,7 @@ def _name_owned_by_real_tool_v2(high_level: Any, name: str) -> Optional[bool]:
         return None
 
 
-async def _standalone_input_schema(
-    server: Any, name: str, version: Optional[str]
-) -> Any:
+async def _standalone_tool(server: Any, name: str, version: Optional[str]) -> Any:
     try:
         from fastmcp.utilities.versions import VersionSpec, version_sort_key
 
@@ -927,8 +944,7 @@ async def _standalone_input_schema(
         tool = max(candidates, key=version_sort_key, default=None)
         if tool is None:
             tool = await server.get_tool(name, version=version_spec)
-        schema = getattr(tool, "parameters", None)
-    except Exception as error:  # noqa: BLE001 - schema lookup must not prevent dispatch
+    except Exception as error:  # noqa: BLE001 - tool lookup must not prevent dispatch
         log(f"PostHog MCP: could not resolve schema for tool {name!r} - {error}")
         return None
-    return schema
+    return tool

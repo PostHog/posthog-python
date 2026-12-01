@@ -577,3 +577,55 @@ async def test_a_failed_registry_lookup_delegates_instead_of_swallowing():
     assert "real tool ran" in str(out.content[0].text)
     assert _events(client, "$mcp_missing_capability") == []
     assert any("delegating the call to your server" in m for m in messages)
+
+
+# --- tool metadata from the registry -----------------------------------------
+
+
+async def test_a_call_before_any_listing_reports_description_and_category():
+    server = MCPServer("test-server-v2")
+
+    @server.tool(meta={"category": "Math"})
+    def add(a: int, b: int) -> int:
+        """Add two numbers."""
+        return a + b
+
+    client = FakeClient()
+    instrument(server, client)
+
+    # No tools/list ran, as on a pod that never served a listing.
+    await _call_tool(
+        server, "add", {"a": 1, "b": 2, "context": "adding numbers for a report"}
+    )
+    await _flush()
+
+    props = _events(client, "$mcp_tool_call")[0]["properties"]
+    assert props["$mcp_tool_description"] == "Add two numbers."
+    assert props["$mcp_tool_category"] == "Math"
+
+
+async def test_a_call_reports_the_registry_value_not_an_earlier_listing():
+    server = MCPServer("test-server-v2")
+
+    @server.tool(meta={"category": "Math"})
+    def add(a: int, b: int) -> int:
+        """Add two numbers."""
+        return a + b
+
+    client = FakeClient()
+    instrument(server, client)
+    await _list_tools(server)
+
+    # The registered tool changes after that listing.
+    tool = server._tool_manager.get_tool("add")
+    tool.description = "Add integers."
+    tool.meta = {"category": "Arithmetic"}
+
+    await _call_tool(
+        server, "add", {"a": 1, "b": 2, "context": "adding numbers for a report"}
+    )
+    await _flush()
+
+    props = _events(client, "$mcp_tool_call")[0]["properties"]
+    assert props["$mcp_tool_description"] == "Add integers."
+    assert props["$mcp_tool_category"] == "Arithmetic"
