@@ -1684,99 +1684,86 @@ def _compare_dates(operator, override_date, parsed_date) -> bool:
     return override_date > parsed_date
 
 
-# The forms without a UTC offset that the flags service reads in the project's
-# timezone: a date, and a date and time to the minute or the second, with an optional
-# fraction. It reads any other form without an offset in UTC.
-_ZONED_DATE_PATTERN = re.compile(
-    r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
-    r"(?:[ T](?:[01][0-9]|2[0-3]):[0-9]{2}(?::[0-9]{2}(?:\.[0-9]+)?)?)?"
-)
-
-
 def _match_date_property_in_timezone(
     operator, value, override_value, timezone: datetime.tzinfo
 ) -> bool:
-    """Compare dates as the flags service does when the project's timezone is known.
+    """Compare dates as instants in the project's timezone, when it is known.
 
-    On both sides, a relative date counts back on the wall clock of the project's
-    timezone, and a date or a date and time without an offset is a wall clock there.
-    A wall clock that a spring-forward transition skips matches nothing. One that a
-    fall-back transition repeats is its earlier instant.
+    On both sides, a date or a date and time without an offset is a wall clock in
+    that timezone, and a relative date counts back on its wall clock. A wall clock
+    that a fall-back transition repeats is its earlier instant. One that a
+    spring-forward transition skips has no instant, so the comparison is
+    inconclusive.
     """
     parsed_date = _parse_date_filter_in_timezone(value, timezone)
     override_date = _property_date_in_timezone(override_value, timezone)
-    if parsed_date is None or override_date is None:
-        return False
     return _compare_dates(operator, override_date, parsed_date)
 
 
 def _parse_date_filter_in_timezone(
     value, timezone: datetime.tzinfo
-) -> Optional[datetime.datetime]:
+) -> datetime.datetime:
     text = str(value)
     try:
         now = datetime.datetime.now(datetime.timezone.utc).astimezone(timezone)
         wall_clock = _count_back(text, now.replace(tzinfo=None))
-        if wall_clock is not None:
-            return _in_timezone(wall_clock, timezone)
-        return _read_date_in_timezone(text, timezone)
+        instant = _instant_in_timezone(
+            parse_datetime(text) if wall_clock is None else wall_clock, timezone
+        )
     except Exception as e:
         raise InconclusiveMatchError(
             "The date set on the flag is not a valid format",
             reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
         ) from e
+    if instant is None:
+        raise InconclusiveMatchError(
+            "The date set on the flag is a time that the project's timezone skips",
+            reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+        )
+    return instant
 
 
-def _property_date_in_timezone(
-    value, timezone: datetime.tzinfo
-) -> Optional[datetime.datetime]:
+def _property_date_in_timezone(value, timezone: datetime.tzinfo) -> datetime.datetime:
     """The instant a date property holds, when the project's timezone is known.
 
     A remote evaluation sends a ``date`` or ``datetime`` as its ISO 8601 text, so one
     without a timezone is read as that text is: as a wall clock in the project's
     timezone, a ``date`` at midnight.
     """
+    if not isinstance(value, (str, datetime.date)):
+        raise InconclusiveMatchError(
+            "The date provided must be a string or date object",
+            reason=UnresolvedFlagReason.MISSING_CONTEXT,
+        )
     try:
-        if isinstance(value, datetime.datetime):
-            if value.tzinfo is not None:
-                return value
-            return _in_timezone(value, timezone)
-        if isinstance(value, datetime.date):
-            midnight = datetime.datetime.combine(value, datetime.time())
-            return _in_timezone(midnight, timezone)
         if isinstance(value, str):
-            return _read_date_in_timezone(value, timezone)
+            value = parse_datetime(value)
+        elif not isinstance(value, datetime.datetime):
+            value = datetime.datetime.combine(value, datetime.time())
+        instant = _instant_in_timezone(value, timezone)
     except Exception:
         raise InconclusiveMatchError(
             "The date provided is not a valid format",
             reason=UnresolvedFlagReason.MISSING_CONTEXT,
         )
-    raise InconclusiveMatchError(
-        "The date provided must be a string or date object",
-        reason=UnresolvedFlagReason.MISSING_CONTEXT,
-    )
+    if instant is None:
+        raise InconclusiveMatchError(
+            "The date provided is a time that the project's timezone skips",
+            reason=UnresolvedFlagReason.MISSING_CONTEXT,
+        )
+    return instant
 
 
-def _read_date_in_timezone(
-    text: str, timezone: datetime.tzinfo
+def _instant_in_timezone(
+    value: datetime.datetime, timezone: datetime.tzinfo
 ) -> Optional[datetime.datetime]:
-    """Read a date as ``parse_datetime`` does, and a form without an offset that the
-    flags service reads in the project's timezone as a wall clock there."""
-    parsed = parse_datetime(text)
-    if parsed.tzinfo is not None:
-        return parsed
-    if _ZONED_DATE_PATTERN.fullmatch(text) is None:
-        return parsed.replace(tzinfo=datetime.timezone.utc)
-    return _in_timezone(parsed, timezone)
-
-
-def _in_timezone(
-    wall_clock: datetime.datetime, timezone: datetime.tzinfo
-) -> Optional[datetime.datetime]:
-    """The instant of a wall clock in a timezone, in UTC, or None when the wall clock
-    does not exist there. A wall clock that occurs twice is its earlier instant."""
-    earlier = wall_clock.replace(tzinfo=timezone, fold=0)
-    later = wall_clock.replace(tzinfo=timezone, fold=1)
+    """A datetime with a timezone as it is, and one without as a wall clock in
+    ``timezone``. A wall clock that occurs twice there is its earlier instant, and
+    one that does not occur there, in a spring-forward gap, gives None."""
+    if value.tzinfo is not None:
+        return value
+    earlier = value.replace(tzinfo=timezone, fold=0)
+    later = value.replace(tzinfo=timezone, fold=1)
     earlier_offset, later_offset = earlier.utcoffset(), later.utcoffset()
     if (
         earlier_offset is not None

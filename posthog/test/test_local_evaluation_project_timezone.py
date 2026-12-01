@@ -2,9 +2,10 @@
 
 The flags service reads a date without a UTC offset and a relative date in the
 project's timezone, on both sides of a comparison. When the flag definitions give a
-timezone that resolves here, local evaluation reads them the same way. Without one, it
-reads them in UTC, as before; the unchanged date tests in ``test_feature_flags.py``
-cover that case. Every flag, identity and property here is invented.
+timezone that resolves here, local evaluation reads them the same way, and a wall clock
+that the timezone skips makes the comparison inconclusive. Without a timezone, it reads
+them in UTC, as before; the unchanged date tests in ``test_feature_flags.py`` cover
+that case. Every flag, identity and property here is invented.
 """
 
 import datetime
@@ -30,8 +31,12 @@ def _date_filter(operator: str, value: Any) -> Dict[str, Any]:
     return {"key": "joined_at", "operator": operator, "value": value, "type": "person"}
 
 
+MISSING_CONTEXT = UnresolvedFlagReason.MISSING_CONTEXT
+UNSUPPORTED = UnresolvedFlagReason.UNSUPPORTED_DEFINITION
+
 # Each row: the filter's operator and value, the person's value, and whether they
-# match in Europe/Oslo and with an unknown timezone, which reads them in UTC.
+# match in Europe/Oslo and with an unknown timezone, which reads them in UTC. A reason
+# means inconclusive with that reason.
 ROWS = {
     # In Oslo, 2024-03-31 starts at 23:00 UTC the day before.
     "date_filter": (
@@ -125,34 +130,34 @@ ROWS = {
         False,
         True,
     ),
-    # 02:30 on 2024-03-31 never happens in Oslo, so it matches nothing.
-    "skipped_wall_clock_before": (
+    # 02:30 on 2024-03-31 never happens in Oslo, so it has no instant there.
+    "skipped_wall_clock": (
         "is_date_before",
         "2024-03-31 02:30:00",
         "2024-03-31T00:00:00Z",
-        False,
-        True,
-    ),
-    "skipped_wall_clock_after": (
-        "is_date_after",
-        "2024-03-31 02:30:00",
-        "2024-03-31T03:00:00Z",
-        False,
+        UNSUPPORTED,
         True,
     ),
     "property_in_skipped_wall_clock": (
         "is_date_before",
         "2024-04-01",
         "2024-03-31 02:30:00",
-        False,
+        MISSING_CONTEXT,
         True,
     ),
-    # The flags service reads other forms without an offset in UTC, so they stay so.
+    "property_datetime_in_skipped_wall_clock": (
+        "is_date_before",
+        "2024-04-01",
+        datetime.datetime(2024, 3, 31, 2, 30),
+        MISSING_CONTEXT,
+        True,
+    ),
+    # Another form without an offset that Python reads is a wall clock there too.
     "other_form": (
         "is_date_before",
         "2024-03-31_10:00",
         "2024-03-31T09:30:00Z",
-        True,
+        False,
         True,
     ),
     # One day back from 14:00 in Oslo is 14:00 there the day before, before the clocks
@@ -160,22 +165,75 @@ ROWS = {
     "relative_days": ("is_date_after", "-1d", "2024-03-30T12:30:00Z", False, True),
     # Hours count back on the wall clock too: 01:00 in Oslo, which is 00:00 UTC.
     "relative_hours": ("is_date_before", "-13h", "2024-03-30T23:30:00Z", True, False),
+    # Twelve hours back is 02:00 in Oslo, which the clocks skipped that night.
+    "relative_hours_into_skipped_wall_clock": (
+        "is_date_before",
+        "-12h",
+        "2024-03-30T23:30:00Z",
+        UNSUPPORTED,
+        True,
+    ),
     "relative_months": ("is_date_after", "-1m", "2024-02-29T12:30:00Z", False, True),
 }
+
+
+def _match(prop: Dict[str, Any], value: Any, timezone: Any) -> Any:
+    """Whether the filter matches, or the reason it is inconclusive."""
+    try:
+        return match_property(prop, {"joined_at": value}, timezone=timezone)
+    except InconclusiveMatchError as error:
+        return error.reason
 
 
 @freeze_time(NOW)
 @pytest.mark.parametrize(
     "operator, value, joined_at, in_oslo, in_utc", list(ROWS.values()), ids=list(ROWS)
 )
-def test_a_date_is_read_as_the_flags_service_reads_it(
+def test_a_date_is_read_in_the_project_timezone_when_it_is_known(
     operator, value, joined_at, in_oslo, in_utc
 ):
     prop = _date_filter(operator, value)
-    properties = {"joined_at": joined_at}
 
-    assert match_property(prop, properties, timezone=OSLO) is in_oslo
-    assert match_property(prop, properties) is in_utc
+    assert _match(prop, joined_at, OSLO) is in_oslo
+    assert _match(prop, joined_at, None) is in_utc
+
+
+LOS_ANGELES = ZoneInfo("America/Los_Angeles")
+
+
+@pytest.mark.parametrize(
+    "now, operator, value, joined_at, expected",
+    [
+        # Midnight on 2024-06-01 in Los Angeles is 07:00 UTC.
+        (
+            "2024-06-15T00:00:00Z",
+            "is_date_after",
+            "2024-06-01",
+            "2024-06-01T03:00:00Z",
+            False,
+        ),
+        # One hour back from 02:30 PST on 2024-11-03 is 01:30, which happens twice
+        # that night: first at 08:30 UTC, then at 09:30. The first counts.
+        ("2024-11-03T10:30:00Z", "is_date_after", "1h", "2024-11-03T08:45:00Z", True),
+        ("2024-11-03T10:30:00Z", "is_date_before", "1h", "2024-11-03T09:00:00Z", False),
+        # One hour back from 03:30 PDT on 2024-03-10 is 02:30, which never happens.
+        (
+            "2024-03-10T10:30:00Z",
+            "is_date_after",
+            "1h",
+            "2024-03-10T09:30:00Z",
+            UNSUPPORTED,
+        ),
+    ],
+    ids=["naive_date", "overlap_after", "overlap_before", "gap"],
+)
+def test_the_date_scenarios_of_the_local_evaluation_spec(
+    now, operator, value, joined_at, expected
+):
+    with freeze_time(now):
+        result = _match(_date_filter(operator, value), joined_at, LOS_ANGELES)
+
+    assert result is expected
 
 
 @pytest.mark.parametrize(
