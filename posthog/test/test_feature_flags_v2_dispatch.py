@@ -1209,6 +1209,157 @@ def test_a_payload_lookup_for_a_match_value_reports_no_attribution(client):
     assert _attribution(called.properties) == {}
 
 
+# --- Payload reads with a match value ----------------------------------------------
+#
+# A caller passes the value it already has so that the payload read evaluates nothing.
+# A config version 2 definition has no payloads to look the value up in: only a number
+# or object value has a payload, the value itself, which the legacy getters render as
+# True. So only True on such a flag is evaluated.
+
+PLAN = (_person("plan", "exact", "pro"),)
+STRING_NEEDS_PLAN = _definition(
+    "shelf-colour",
+    _filters(_targeted("green", properties=PLAN), return_type="string", default="grey"),
+)
+NUMBER_NEEDS_PLAN = _definition(
+    "page-size",
+    _filters(_targeted(24, properties=PLAN), return_type="number", default=None),
+)
+
+NO_PAYLOAD_MATCHES = {
+    "string_value": (STRING_NEEDS_PLAN, "green"),
+    "string_false": (STRING_NEEDS_PLAN, False),
+    "experiment_variant": (SPLIT, "by-date"),
+    "boolean_true": (NEEDS_PLAN, True),
+    "inactive": (
+        _definition("shelf-colour", STRING_NEEDS_PLAN["filters"], active=False),
+        "green",
+    ),
+    "number_false": (NUMBER, False),
+    "number_string": (NUMBER, "wide"),
+    "undecided_number_false": (NUMBER_NEEDS_PLAN, False),
+    "object_false": (OBJECT, False),
+    "object_string": (OBJECT, "wide"),
+}
+
+LOCAL_ONLY = [pytest.param(False, id="default"), pytest.param(True, id="local_only")]
+
+
+def _payload(client: Client, key: str, match_value: Any, **kwargs: Any) -> Any:
+    return _legacy(
+        client, "get_feature_flag_payload", key, match_value=match_value, **kwargs
+    )
+
+
+def _spy_evaluation() -> Any:
+    return mock.patch(
+        "posthog.client._evaluate_definition", wraps=v2._evaluate_definition
+    )
+
+
+def test_a_version_1_flag_gives_the_payload_of_a_match_value(client):
+    _load(
+        client,
+        _v1_definition(
+            "legacy-colour", variant="green", payloads={"green": '{"hex": "#0f0"}'}
+        ),
+    )
+
+    with _no_remote_request():
+        assert _payload(client, "legacy-colour", "green") == {"hex": "#0f0"}
+
+
+@pytest.mark.parametrize("only_local", LOCAL_ONLY)
+@pytest.mark.parametrize("case", list(NO_PAYLOAD_MATCHES), ids=str)
+def test_a_match_value_without_a_payload_is_not_evaluated(client, case, only_local):
+    definition, match_value = NO_PAYLOAD_MATCHES[case]
+    _load(client, definition)
+
+    with _no_remote_request(), _spy_evaluation() as evaluate:
+        payload = _payload(
+            client, definition["key"], match_value, only_evaluate_locally=only_local
+        )
+
+    assert payload is None
+    assert evaluate.call_count == 0
+
+
+def test_a_match_value_read_caches_nothing():
+    client = Client(
+        FAKE_TEST_API_KEY,
+        send=False,
+        secret_key="secret-key",
+        flag_fallback_cache_url="memory://local/?ttl=300&size=100",
+    )
+    try:
+        _load(client, NUMBER, SPLIT)
+        with _no_remote_request():
+            _payload(client, "page-size", False)
+            _payload(client, "shelf-order", "by-date")
+
+        assert client.flag_cache.get_stale_cached_flag(DISTINCT_ID, "page-size") is None
+        assert (
+            client.flag_cache.get_stale_cached_flag(DISTINCT_ID, "shelf-order") is None
+        )
+    finally:
+        client.shutdown()
+
+
+@pytest.mark.parametrize(
+    "definition, properties, expected",
+    [
+        pytest.param(NUMBER, {}, 24, id="number"),
+        pytest.param(OBJECT, {}, {"palette": "sepia", "sizes": [12, 14]}, id="object"),
+        pytest.param(NUMBER_NEEDS_PLAN, {"plan": "free"}, None, id="null_value"),
+        pytest.param(
+            _definition("page-size", NUMBER["filters"], active=False),
+            {},
+            None,
+            id="inactive",
+        ),
+    ],
+)
+def test_true_reads_a_number_or_object_flags_evaluated_value(
+    client, definition, properties, expected
+):
+    _load(client, definition)
+
+    with _no_remote_request(), _spy_evaluation() as evaluate:
+        payload = _payload(
+            client, definition["key"], True, person_properties=properties
+        )
+
+    assert payload == expected
+    assert evaluate.call_count == 1
+
+
+def test_true_on_an_undecided_number_flag_falls_back(client):
+    _load(client, NUMBER_NEEDS_PLAN)
+
+    with _no_remote_request():
+        assert _payload(client, "page-size", True, only_evaluate_locally=True) is None
+    response = _response(_record("targeting_match", 50, key="page-size"))
+    with _serving(response) as remote:
+        assert _payload(client, "page-size", True) == 50
+
+    assert remote.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "definition", [UNKNOWN_VERSION, UNKNOWN_RULE_FIELD], ids=["version", "document"]
+)
+def test_an_unknown_version_or_unreadable_document_falls_back(client, definition):
+    key = definition["key"]
+    _load(client, definition)
+
+    with _no_remote_request():
+        assert _payload(client, key, "green", only_evaluate_locally=True) is None
+    with _serving(_response(_record("targeting_match", "green", key=key))) as remote:
+        _payload(client, key, "green")
+
+    assert remote.call_count == 1
+
+
 # --- The definition cache -------------------------------------------------------------
 
 

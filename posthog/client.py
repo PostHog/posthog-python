@@ -131,6 +131,7 @@ from posthog.feature_flags import (
 )
 from ._feature_flags_v2 import (
     _evaluate_definition,
+    _match_value_has_no_payload as _v2_match_value_has_no_payload,
     _parse_definitions,
     _ParsedDefinition,
     _unresolved_reason as _v2_unresolved_reason,
@@ -5000,11 +5001,16 @@ class Client(object):
             local_person_properties,
             group_properties,
             device_id,
+            match_value=override_match_value,
         )
         local_definition_version = snapshot["flag_definition_version"]
         flag_was_locally_evaluated = flag_value is not None
 
-        if isinstance(flag_value, FeatureFlag):
+        if isinstance(flag_value, FeatureFlagResult):
+            # A config version 2 flag read for a match value that has no payload.
+            # Nothing was evaluated, so nothing is cached.
+            flag_result = flag_value
+        elif isinstance(flag_value, FeatureFlag):
             # A config version 2 flag: read its record as a remote one is read.
             flag_details = flag_value
             flag_result = FeatureFlagResult.from_flag_details(
@@ -5320,16 +5326,36 @@ class Client(object):
         person_properties: dict[str, str],
         group_properties: dict[str, dict[str, Any]],
         device_id: Optional[str] = None,
-    ) -> tuple[Optional[Union[FlagValue, FeatureFlag]], _LocalEvaluationSnapshot]:
+        *,
+        match_value: Optional[FlagValue] = None,
+    ) -> tuple[
+        Optional[Union[FlagValue, FeatureFlag, FeatureFlagResult]],
+        _LocalEvaluationSnapshot,
+    ]:
         """Return the local value, or the record of a config version 2 flag, and the
-        definitions it came from, for consistent payload lookup."""
+        definitions it came from, for consistent payload lookup.
+
+        A payload read passes ``match_value``. When it has no payload in a config version
+        2 flag, return its result with no payload, without evaluating the flag.
+        """
         if self.feature_flags is None and self.personal_api_key:
             self.load_feature_flags()
-        response = None
+        response: Optional[Union[FlagValue, FeatureFlag, FeatureFlagResult]] = None
 
         snapshot = self._local_evaluation_snapshot()
         if snapshot["flags"]:
             flag = snapshot["flags_by_key"].get(key)
+            if (
+                flag
+                and match_value is not None
+                and not _is_config_version_1(flag)
+                and _v2_match_value_has_no_payload(
+                    flag, snapshot["parsed_v2_definitions"], match_value
+                )
+            ):
+                return FeatureFlagResult.from_value_and_payload(
+                    key, match_value, None
+                ), snapshot
             if flag:
                 try:
                     response = self._compute_flag_locally(

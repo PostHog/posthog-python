@@ -1539,6 +1539,28 @@ def _unresolved_reason(
     return None
 
 
+def _match_value_has_no_payload(
+    definition: Mapping[str, Any],
+    parsed: Mapping[Any, _ParsedDefinition],
+    match_value: Any,
+) -> bool:
+    """Whether a match value has no payload in the flag, without evaluating it.
+
+    A config version 2 definition has no payloads to look a match value up in. Only a
+    number or object value has a payload, the value itself, which the legacy getters
+    render as True. So for a definition that is inactive or supported, only True on a
+    flag that returns a number or an object needs the flag evaluated.
+    """
+    if _unresolved_reason(definition, parsed) is not None:
+        return False
+    filters = definition.get("filters")
+    returns_payloads = isinstance(filters, Mapping) and filters.get("return_type") in (
+        "number",
+        "object",
+    )
+    return not (match_value is True and returns_payloads)
+
+
 def _evaluate_definition(
     definition: Mapping[str, Any],
     parsed: Mapping[Any, _ParsedDefinition],
