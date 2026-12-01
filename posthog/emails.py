@@ -79,8 +79,9 @@ Errors: a send that is not queued raises :class:`EmailError`. Branch on
 - ``missing_app_host``: the client's ``host`` is not PostHog Cloud. Set ``app_host``.
 - ``authentication_failed`` (401) or ``permission_denied`` (403): the key is
   wrong, or it lacks ``transactional_email:write``.
-- ``not_found`` (404): the template ID is wrong, or transactional email is not
-  enabled for the project.
+- ``not_found`` (404): the template ID is wrong, transactional email is not
+  enabled for the project, or the client talks to a self-hosted PostHog
+  older than 2026-11-18.
 - ``client_disabled``: the client is disabled, so it sends nothing.
 - ``client_closed``: the client is shut down.
 
@@ -114,8 +115,8 @@ A template send doesn't take either: the client raises ``TypeError``.
 Status: ``emails.get(message_id)`` reads what happened to a sent email, for
 30 days after the send, as an :class:`EmailStatus`. A key with only
 ``transactional_email:read`` can read statuses but not send. ``get`` raises
-``not_found`` (404) for an unknown ID, an email older than 30 days, or for a
-few seconds after the send.
+``not_found`` (404) for an unknown ID, an email older than 30 days, for a
+few seconds after the send, or from a self-hosted PostHog older than 2026-11-18.
 
 Cleanup: ``shutdown()`` on the client closes its email connections. Close a
 standalone :class:`Emails` with ``close()`` or a ``with`` block.
@@ -213,11 +214,14 @@ class EmailError(Exception):
     request body.
 
     Codes a setup usually hits are ``missing_secret_key``,
-    ``missing_app_host``, ``authentication_failed`` (401),
-    ``permission_denied`` (403), ``not_found`` (404), ``client_disabled`` and
-    ``client_closed``. A ``network_error`` or a 503 doesn't mean the email
-    failed, because PostHog can still have queued it: retry with the same
-    idempotency key.
+    ``missing_app_host``, ``authentication_failed`` or ``not_authenticated``
+    (401), ``permission_denied`` (403), ``not_found`` (404, also from a
+    self-hosted PostHog older than 2026-11-18), ``client_disabled`` and
+    ``client_closed``. A ``network_error`` or a 503
+    doesn't mean the email failed, because PostHog can still have queued it,
+    unless ``field`` names an attachment. Retry with the same
+    ``idempotency_key`` you passed to ``send``. The key the client makes for
+    itself isn't returned, so pass your own when you retry outside the client.
 
     Attributes:
         name: A coarse category of the failure.
@@ -258,6 +262,14 @@ class EmailError(Exception):
 
 @dataclass(frozen=True)
 class EmailWarning:
+    """A warning PostHog returned about a send that it queued. The client also logs it.
+
+    Attributes:
+        code: PostHog's stable warning code.
+        message: What PostHog warns about.
+        fix: What to change, when PostHog said.
+    """
+
     code: str
     message: str
     fix: Optional[str] = None
@@ -1379,7 +1391,8 @@ class Emails(_EmailsBase):
     app host, so ``us.i.posthog.com`` sends to ``us.posthog.com``. Any other
     host is used as given, so for a self-hosted PostHog pass its app URL, never
     a proxy that must not see the secret key. From SDK 8.0.2, a self-hosted
-    PostHog must be from 2026-11-18 or later. Older versions answer with a 404.
+    PostHog must be from 2026-11-18 or later. Older PostHog versions answer
+    every email call with a 404, which raises ``not_found``.
 
     Retries: a send retries up to ``max_retries`` times after a network error,
     a 409 ``idempotency_key_in_flight``, a 429 other than ``quota_limited`` or
@@ -1433,7 +1446,8 @@ class Emails(_EmailsBase):
         template made in PostHog with ``template_id``. The code form, from SDK
         7.84.0, names the email with ``template_key`` and passes ``subject``
         and ``html``, ``text`` or both: see :class:`CodeEmailArgs` for each of
-        its fields in full.
+        its fields in full. Use SDK 8.0.2 or later, because earlier versions
+        call ``/api/projects/@current/...`` paths, which PostHog is removing.
 
         Args:
             to: Required. One recipient email address.
@@ -1584,7 +1598,8 @@ class Emails(_EmailsBase):
         Raises:
             EmailError: PostHog did not answer with a status. ``code`` is
                 ``not_found`` for an unknown ID, an email older than 30 days,
-                or for a few seconds after the send. The client doesn't retry
+                for a few seconds after the send, or from a self-hosted
+                PostHog older than 2026-11-18. The client doesn't retry
                 ``not_found``, so right after a send, try again a few times
                 with a short wait before you treat the email as missing.
             ValueError: ``message_id`` is not a message ID.

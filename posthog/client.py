@@ -1299,8 +1299,10 @@ class Client(object):
                 authenticate local feature flag evaluation, remote config
                 payloads, and decrypted flag payloads. ``emails`` needs a
                 Project Secret API Key with the ``transactional_email:write``
-                scope. Keep it on your server. For example,
-                ``posthog.Client(project_api_key, secret_key="phx_...")``.
+                scope to send, and ``transactional_email:read`` or
+                ``transactional_email:write`` for ``emails.get``. Keep it on
+                your server. For example,
+                ``posthog.Client(project_api_key, secret_key="phs_...")``.
             personal_api_key: Deprecated alias for ``secret_key``. Still honored
                 for backwards compatibility; prefer ``secret_key``, which also
                 accepts a Project Secret API Key.
@@ -1326,10 +1328,17 @@ class Client(object):
             app_host: Your PostHog app host, such as ``https://posthog.example.com``.
                 ``emails`` sends there. Needed only when ``host`` is not PostHog
                 Cloud, for example a reverse proxy, which must not receive the
-                secret key, or a self-hosted PostHog. Local flag evaluation and
-                ``get_remote_config_payload`` still send ``secret_key`` to
-                ``host``, so don't use them with this client when ``host`` must
-                not see the key.
+                secret key, or a self-hosted PostHog. ``emails`` is the only
+                part of this client that uses ``app_host``. Feature flag methods,
+                such as ``get_feature_flag``, ``feature_enabled`` and
+                ``evaluate_flags``, load flag definitions from ``host`` with
+                ``secret_key``, even with ``enable_local_evaluation=False``, and
+                ``get_remote_config_payload`` sends it to ``host`` too. With
+                ``enable_local_evaluation=True``, a process forked after this
+                client is created, such as a gunicorn or Celery worker, polls
+                ``host`` with it. When ``host`` must not see the key, send email
+                from a standalone ``posthog.emails.Emails(secret_key, host=app_host)``
+                and leave ``secret_key`` off this client.
             email_request_timeout_seconds: Timeout in seconds for each email send
                 request. Defaults to 15.
             email_request_max_retries: Number of retries for an email send after a
@@ -1861,6 +1870,8 @@ class Client(object):
         scope. Template sends need SDK 7.81.0 or later, and sends from code
         7.84.0 or later. Sends from code take ``headers`` and ``tags`` from
         8.8.0. ``Emails.send`` lists each field and the version it needs.
+        Use 8.0.2 or later, because earlier versions call
+        ``/api/projects/@current/...`` paths, which PostHog is removing.
 
         Sends go to ``app_host``, or to the PostHog Cloud app host of ``host``.
         For any other ``host``, such as a reverse proxy or a self-hosted
