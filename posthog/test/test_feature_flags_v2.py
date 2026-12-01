@@ -1,10 +1,11 @@
 """The evaluator for config version 2 flags, replayed against the evaluation corpora.
 
-The corpora, the local outcome mapping and the hash vectors in
+The corpora, the local outcome mapping, the hash vectors and the config fixtures in
 ``fixtures/feature_flag_rules_v2`` are copied unchanged from a
 ``PostHog/posthog-sdk-test-harness`` contract; ``SOURCE.json`` records which. Each
 corpus case gives a configuration, a person and the exact expected result, and
-``local_outcomes.json`` says what a local evaluator does with it.
+``local_outcomes.json`` says what a local evaluator does with it. ``manifest.json``
+says whether the config schema accepts each config fixture.
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ import pytest
 from referencing import Registry, Resource
 
 from posthog import _feature_flags_v2 as v2
-from posthog.test.test_flags_v4_response import _load
+from posthog.test.test_flags_v4_response import FIXTURES, _load
 from posthog.types import UnresolvedFlagReason
 
 BOOLEAN_CORPUS = "v2_boolean_evaluation.json"
@@ -388,6 +389,86 @@ def test_a_seed_equal_to_the_flag_key_hashes_the_version_1_input(parity):
     assert hash01 == v2._hash01(seeded["prefix"], seeded["identifier"], seeded["salt"])
     assert hash01 == parity["hash01"]
     assert (seeded["input"] == parity["v1_input"]) is parity["identical_bytes"]
+
+
+# --- Config fixtures -----------------------------------------------------------------
+
+# The manifest says whether the config schema accepts each config fixture. The vendored
+# name of a fixture is the one ``SOURCE.json`` records for its contract path.
+MANIFEST = _load("manifest.json")
+VENDORED = {
+    entry["source_path"]: name for name, entry in _load("SOURCE.json")["files"].items()
+}
+CONFIG_FIXTURES = [
+    {**artifact, "document": _load(VENDORED[artifact["path"]])}
+    for artifact in MANIFEST["artifacts"]
+    if artifact["kind"] == "fixture"
+]
+
+
+def _is_group_flag(document: Mapping[str, Any]) -> bool:
+    """Whether a document aggregates by a group type. Index 0 is a group type too."""
+    return "aggregation_group_type_index" in document
+
+
+INVALID_CONFIGS = [
+    fixture for fixture in CONFIG_FIXTURES if fixture["expected"] == "invalid"
+]
+PERSON_CONFIGS = [
+    fixture
+    for fixture in CONFIG_FIXTURES
+    if fixture["expected"] == "valid" and not _is_group_flag(fixture["document"])
+]
+GROUP_CONFIGS = [
+    fixture
+    for fixture in CONFIG_FIXTURES
+    if fixture["expected"] == "valid" and _is_group_flag(fixture["document"])
+]
+
+
+def _fixture_id(fixture: Mapping[str, Any]) -> str:
+    return fixture["fixture_id"]
+
+
+def _falls_back_to_the_flags_service(outcome: v2._Outcome) -> bool:
+    local = _local_outcome(_as_expectation(outcome))
+    return local["unresolved_reason"] == "unsupported_definition"
+
+
+@pytest.mark.parametrize("fixture", INVALID_CONFIGS, ids=_fixture_id)
+def test_a_config_the_schema_rejects_is_unsupported(fixture):
+    config = v2._parse_config(fixture["document"])
+
+    assert isinstance(config, v2._Unsupported), config
+    assert _falls_back_to_the_flags_service(config)
+
+
+@pytest.mark.parametrize("fixture", PERSON_CONFIGS, ids=_fixture_id)
+def test_a_person_config_the_schema_accepts_is_parsed(fixture):
+    assert isinstance(v2._parse_config(fixture["document"]), v2._Config)
+
+
+@pytest.mark.parametrize("fixture", GROUP_CONFIGS, ids=_fixture_id)
+def test_a_group_config_the_schema_accepts_is_unsupported_locally(fixture):
+    # The evaluator reads person flags only. The flags service evaluates a group flag.
+    config = v2._parse_config(fixture["document"])
+
+    assert config == v2._Unsupported("unsupported", "aggregation_group_type_index")
+    assert _falls_back_to_the_flags_service(config)
+
+
+def test_the_config_replay_covers_every_config_fixture():
+    source = _load("SOURCE.json")
+    assert MANIFEST["contract"]["version"] == source["contract_version"]
+    # Every vendored config file is a manifest fixture, and every fixture is replayed.
+    vendored = {
+        path.relative_to(FIXTURES).as_posix()
+        for path in (FIXTURES / "config").rglob("*")
+        if path.is_file()
+    }
+    assert vendored == {VENDORED[fixture["path"]] for fixture in CONFIG_FIXTURES}
+    assert {fixture["expected"] for fixture in CONFIG_FIXTURES} == {"valid", "invalid"}
+    assert (len(INVALID_CONFIGS), len(PERSON_CONFIGS), len(GROUP_CONFIGS)) == (45, 8, 2)
 
 
 # --- What the corpora do not cover ---------------------------------------------------
