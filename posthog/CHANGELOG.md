@@ -1,5 +1,17 @@
 # posthog
 
+## 8.7.0 — 2026-12-01
+
+### Minor changes
+
+- [5af082f1](https://github.com/posthog/posthog-python/commit/5af082f11029a9d7514d4f1ae5b7ecdce0c1ac97) Add a module-level `compression` setting, so the global client can set analytics request-body compression like an explicit `Posthog` client's `capture_compression`. It takes precedence over `POSTHOG_CAPTURE_COMPRESSION`. It is not named `capture_compression` because that would shadow the `posthog.capture_compression` module. — Thanks @marandaneto!
+
+## 8.6.1 — 2026-12-01
+
+### Patch changes
+
+- [b17930d5](https://github.com/posthog/posthog-python/commit/b17930d5965e6cdea21a5df1303c13a944c4c7e1) Local evaluation now chooses the evaluator of each flag definition by its configuration version. Definitions in the current format are evaluated as before, and the definitions request is unchanged. With a `flag_definition_cache_provider`, a client that loads definitions from the cache that differ from the ones it fetched, such as those another release wrote, drops its ETag, so its next request gets the whole definitions instead of `304`. — Thanks @andehen!
+
 ## 8.6.0 — 2026-11-30
 
 ### Minor changes
