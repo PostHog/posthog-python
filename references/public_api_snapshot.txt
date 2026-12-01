@@ -1032,6 +1032,7 @@ attribute posthog.flag_definition_cache.FlagDefinitionCacheData.flags: Required[
 attribute posthog.flag_definition_cache.FlagDefinitionCacheData.group_type_mapping: Required[Dict[str, str]]
 attribute posthog.flag_definition_cache.FlagDefinitionCacheData.minimal_flag_called_events: NotRequired[bool]
 attribute posthog.flag_definition_cache.FlagDefinitionCacheData.property_matching_version: NotRequired[int]
+attribute posthog.flag_definition_cache.FlagDefinitionCacheData.timezone: NotRequired[str]
 attribute posthog.flag_definition_cache_provider = None
 attribute posthog.host = None
 attribute posthog.in_app_modules = None

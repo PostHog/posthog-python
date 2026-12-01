@@ -12,8 +12,9 @@ import threading
 import time
 import warnings
 import weakref
+import zoneinfo
 from contextvars import ContextVar
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from typing import (
     Any,
     Callable,
@@ -215,6 +216,8 @@ class _LocalEvaluationSnapshot(FlagDefinitionCacheData):
     flag_definition_version: int
     # The config version 2 definitions of ``flags``, parsed when they loaded.
     parsed_v2_definitions: Dict[str, _ParsedDefinition]
+    # The project's timezone, or None when it is unknown.
+    project_timezone: Optional[tzinfo]
 
 
 # The field of the external definition cache that holds the definitions whose config
@@ -239,6 +242,44 @@ def _with_cached_v2_flags(data: FlagDefinitionCacheData) -> FlagDefinitionCacheD
     if not isinstance(v2_flags, list) or not v2_flags:
         return data
     return cast(FlagDefinitionCacheData, {**data, "flags": [*data["flags"], *v2_flags]})
+
+
+class _ProjectTimezone(NamedTuple):
+    """The project's timezone that loaded definitions carry."""
+
+    # The IANA name the definitions give, kept for the definition cache.
+    name: Optional[str]
+    # The timezone that name resolves to here, or None when it is unknown.
+    zone: Optional[tzinfo]
+
+
+_UNKNOWN_TIMEZONE = _ProjectTimezone(None, None)
+
+
+def _timezone_name(data: Mapping[str, Any]) -> Optional[str]:
+    """The name in the ``timezone`` field of definitions, or None when it has none.
+
+    A missing or empty name, or one that is not a string, is no name.
+    """
+    name = data.get("timezone")
+    return name if isinstance(name, str) and name else None
+
+
+def _read_project_timezone(data: Mapping[str, Any]) -> _ProjectTimezone:
+    """The project's timezone that definitions carry in their ``timezone`` field.
+
+    Without a name the timezone is unknown. So it is with a name that this host cannot
+    resolve, for example without the ``tzdata`` package on Windows; such a name is
+    kept for the definition cache, where another host may resolve it.
+    """
+    name = _timezone_name(data)
+    if name is None:
+        return _UNKNOWN_TIMEZONE
+    try:
+        zone: Optional[tzinfo] = zoneinfo.ZoneInfo(name)
+    except Exception:
+        zone = None
+    return _ProjectTimezone(name, zone)
 
 
 def _supports_lane_synchronization(queue) -> bool:
@@ -1521,6 +1562,7 @@ class Client(object):
         self.group_type_mapping: Optional[dict[str, str]] = None
         self.cohorts: Optional[dict[str, Any]] = None
         self._property_matching_version = 1
+        self._project_timezone = _UNKNOWN_TIMEZONE
         self.poll_interval = poll_interval
         self.feature_flags_request_timeout_seconds = (
             feature_flags_request_timeout_seconds
@@ -4274,6 +4316,9 @@ class Client(object):
         if v2_flags:
             # Left out without such flags, so the data stays as before for them.
             data[_V2_FLAGS_CACHE_FIELD] = v2_flags
+        if self._project_timezone.name is not None:
+            # Left out when the definitions had none, as the field is then unknown.
+            data["timezone"] = self._project_timezone.name
         return cast(FlagDefinitionCacheData, data)
 
     @staticmethod
@@ -4285,13 +4330,19 @@ class Client(object):
             # them from the cache gives the same hash.
             v1_flags, v2_flags = _split_by_config_version(flags)
             flags = [*v1_flags, *v2_flags]
+        inputs: Dict[str, Any] = {
+            "flags": flags,
+            "cohorts": data["cohorts"],
+            "group_type_mapping": data["group_type_mapping"],
+            "property_matching_version": data.get("property_matching_version", 1),
+        }
+        timezone_name = _timezone_name(data)
+        if timezone_name is not None:
+            # Left out without one, so definitions without a timezone keep the hash
+            # that older releases give them.
+            inputs["timezone"] = timezone_name
         serialized = json.dumps(
-            {
-                "flags": flags,
-                "cohorts": data["cohorts"],
-                "group_type_mapping": data["group_type_mapping"],
-                "property_matching_version": data.get("property_matching_version", 1),
-            },
+            inputs,
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=True,
@@ -4304,16 +4355,20 @@ class Client(object):
         *,
         _fingerprint: Optional[str] = None,
         _parsed_v2_definitions: Optional[Dict[str, _ParsedDefinition]] = None,
+        _project_timezone: Optional[_ProjectTimezone] = None,
         _from_cache: bool = False,
     ) -> Optional[str]:
         """Publish definitions and return the old cache identity for unlocked cleanup.
 
-        The fingerprint and the parsed config version 2 documents are prepared before
-        taking the publication lock; a caller that already holds it passes both."""
+        The fingerprint, the parsed config version 2 documents and the project's
+        timezone are prepared before taking the publication lock; a caller that
+        already holds it passes all three."""
         fingerprint = _fingerprint or self._hash_flag_definitions(data)
         flags = data["flags"] or []
         if _parsed_v2_definitions is None:
             _parsed_v2_definitions = _parse_definitions(flags)
+        if _project_timezone is None:
+            _project_timezone = _read_project_timezone(data)
         with self._flag_definition_publication_lock:
             if _from_cache and fingerprint != self._flag_definition_fingerprint:
                 # The ETag validates the definitions this client fetched. A 304 for it
@@ -4325,6 +4380,7 @@ class Client(object):
             self.group_type_mapping = data["group_type_mapping"]
             self.cohorts = data["cohorts"]
             self._property_matching_version = data.get("property_matching_version", 1)
+            self._project_timezone = _project_timezone
             # Absent server-controlled metadata resets to its legacy default.
             self._minimal_flag_called_events = (
                 data.get("minimal_flag_called_events") is True
@@ -4457,6 +4513,7 @@ class Client(object):
                 "minimal_flag_called_events": self._minimal_flag_called_events,
                 "flag_definition_version": self.flag_definition_version,
                 "parsed_v2_definitions": self._parsed_v2_definitions,
+                "project_timezone": self._project_timezone.zone,
             }
 
     def _load_feature_flags(self):
@@ -4536,9 +4593,11 @@ class Client(object):
             # publication.
             fingerprint: Optional[str] = None
             parsed_v2_definitions: Optional[Dict[str, _ParsedDefinition]] = None
+            project_timezone: Optional[_ProjectTimezone] = None
             if response.data is not None and not response.not_modified:
                 fingerprint = self._hash_flag_definitions(response.data)
                 parsed_v2_definitions = _parse_definitions(response.data["flags"] or [])
+                project_timezone = _read_project_timezone(response.data)
 
             with self._flag_definition_publication_lock:
                 if fetch_generation <= self._flag_definition_published_generation:
@@ -4577,6 +4636,7 @@ class Client(object):
                     response.data,
                     _fingerprint=fingerprint,
                     _parsed_v2_definitions=parsed_v2_definitions,
+                    _project_timezone=project_timezone,
                 )
 
                 if self._flag_definition_cache_provider:
@@ -4626,6 +4686,7 @@ class Client(object):
                     self.group_type_mapping = {}
                     self.cohorts = {}
                     self._property_matching_version = 1
+                    self._project_timezone = _UNKNOWN_TIMEZONE
                     old_fingerprint = self._flag_definition_fingerprint
                     self._flag_definition_fingerprint = ""
                     self._flags_etag = None
@@ -4650,6 +4711,7 @@ class Client(object):
                     self.group_type_mapping = {}
                     self.cohorts = {}
                     self._property_matching_version = 1
+                    self._project_timezone = _UNKNOWN_TIMEZONE
                     old_fingerprint = self._flag_definition_fingerprint
                     self._flag_definition_fingerprint = ""
                     self._flags_etag = None
@@ -4705,6 +4767,7 @@ class Client(object):
             with self._flag_definition_publication_lock:
                 self.feature_flags = []
                 self._property_matching_version = 1
+                self._project_timezone = _UNKNOWN_TIMEZONE
             return
 
         if not self.personal_api_key:
@@ -4714,6 +4777,7 @@ class Client(object):
             with self._flag_definition_publication_lock:
                 self.feature_flags = []
                 self._property_matching_version = 1
+                self._project_timezone = _UNKNOWN_TIMEZONE
             return
 
         self._load_feature_flags()
@@ -4765,6 +4829,7 @@ class Client(object):
                 distinct_id=distinct_id,
                 properties=person_properties,
                 property_matching_version=property_matching_version,
+                timezone=snapshot["project_timezone"],
             )
 
         # Create evaluation cache for flag dependencies
