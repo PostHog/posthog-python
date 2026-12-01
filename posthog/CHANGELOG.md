@@ -1,5 +1,27 @@
 # posthog
 
+## 8.6.0 — 2026-11-30
+
+### Minor changes
+
+- [002c21fb](https://github.com/posthog/posthog-python/commit/002c21fb85ff710d151ead479c126d59c3e74dd3) MCP analytics now also groups tool calls into sessions by Claude's `com.anthropic/session`, Cursor's `gen_ai.conversation.id`, and the `openai/session` that OpenAI's hosted connector (`User-Agent` `openai-mcp/`) sends outside ChatGPT. These clients keep the `conversation_id` fallback for calls that carry no id.
+  
+  A call from one of these clients that carries its id moves to a new `$session_id` (`$mcp_session_source: "client_metadata"`), has no `$mcp_conversation_id`, and no longer gets a `conversation_id` text block, so a conversation in flight at upgrade starts a new session. The `openai-mcp/` row comes before Codex and VS Code, so a request with an `openai-mcp/` `User-Agent` reads only `openai/session`, even when its client name is `codex-mcp-client` or `Visual Studio Code`. — Thanks @lucasheriques!
+
+## 8.5.0 — 2026-11-30
+
+### Minor changes
+
+- [493462be](https://github.com/posthog/posthog-python/commit/493462be93192dda70a290940805d5a28db81476) MCP analytics now groups tool calls into sessions by the client's own conversation id in `_meta`: ChatGPT's `openai/session`, Codex's `sessionId`, and VS Code's `vscode.conversationId`, each read only from the client its `User-Agent` or client name identifies. The client's id wins over a conversation handle and a transport session. ChatGPT gets no `conversation_id` argument and no handle, so its tool schemas and results stay unchanged. Events from `instrument()` now carry `$mcp_session_source` (`client_metadata`, `conversation`, `transport` or `generated`), so session fragmentation can be measured. `PostHogMCP.prepare_tool_list` and `prepare_tool_call` take the request's `headers` (and `client_info`), and `capture_tool_call` takes `request_meta`.
+  
+  A custom event from `McpAnalytics.capture()` inside a tool call now carries that call's session, source and identity, and is sent when the call ends, like the call's own event: a server that stops while a call is still running loses both, and `flush()` does not send them early. A ChatGPT call with no usable `openai/session` on a stateless HTTP server without the session middleware now gets a session of its own, even with conversation anchoring off, where before it shared the process session with every other caller; the middleware warning names the fix. — Thanks @lucasheriques!
+
+## 8.4.3 — 2026-11-30
+
+### Patch changes
+
+- [017cef23](https://github.com/posthog/posthog-python/commit/017cef23e8bdcaefdfe9b4b38a75512691be1a51) Stop shipping the SDK test suite in the `posthog` and `posthoganalytics` wheels, build releases with `uv build` instead of the deprecated `setup.py` commands, and use `inspect.iscoroutinefunction` in the Django middleware fallback for environments without `asgiref`. — Thanks @marandaneto!
+
 ## 8.4.2 — 2026-11-30
 
 ### Patch changes
