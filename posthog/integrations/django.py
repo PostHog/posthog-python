@@ -1,4 +1,5 @@
 from typing import TYPE_CHECKING, Any, Optional, cast
+from urllib.parse import urlsplit, urlunsplit
 
 from .. import contexts
 from ..client import Client
@@ -34,6 +35,15 @@ except ImportError:
         return func
 
 
+def _url_without_query(url):
+    # type: (str) -> str
+    """Return ``url`` without its query string and fragment."""
+    if not url:
+        return url
+    parts = urlsplit(url)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+
+
 if TYPE_CHECKING:
     from django.http import HttpRequest, HttpResponse  # noqa: F401
     from typing import Callable, Dict, Any, Union, Awaitable  # noqa: F401
@@ -55,7 +65,7 @@ class PosthogContextMiddleware:
     - Session ID, (extracted from `X-POSTHOG-SESSION-ID`)
     - Distinct ID, (extracted from `X-POSTHOG-DISTINCT-ID`, falling back to the authenticated request user ID)
     - Authenticated user email as `email`
-    - Request URL as `$current_url`
+    - Request URL without its query string as `$current_url`
     - Request method as `$request_method`
     - Request path as `$request_path`
     - Forwarded IP address as `$ip`
@@ -234,8 +244,9 @@ class PosthogContextMiddleware:
         if user_email:
             tags["email"] = user_email
 
-        # Extract current URL
-        absolute_url = request.build_absolute_uri()
+        # Extract current URL without the query string, as the Flask and ASGI
+        # integrations do. The path remains available as `$request_path`.
+        absolute_url = _url_without_query(request.build_absolute_uri())
         if absolute_url:
             tags["$current_url"] = absolute_url
 
