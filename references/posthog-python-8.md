@@ -195,7 +195,7 @@ Name | Description
 `historical_migration` | Mark events as historical migration imports. Pass past `timestamp` values on those `capture()` calls. Default: `False`.
 `feature_flags_request_timeout_seconds` | `float`. Timeout in seconds for feature flag and remote config requests. Default: `3`.
 `feature_flags_request_max_retries` | Number of retries for feature flag requests after network, transport, or timeout failures. Defaults to 1. Set to 0 to disable retries. Default: `1`.
-`app_host` | `Optional[str]`. Your PostHog app host, such as `https://posthog.example.com`. `emails` sends there. Needed only when `host` is not PostHog Cloud, for example a reverse proxy, which must not receive the secret key, or a self-hosted PostHog. Local flag evaluation and `get_remote_config_payload` still send `secret_key` to `host`, so don't use them with this client when `host` must not see the key. Default: `None`.
+`app_host` | `Optional[str]`. Your PostHog app host, such as `https://posthog.example.com`. `emails` sends there. Needed only when `host` is not PostHog Cloud, for example a reverse proxy, which must not receive the secret key, or a self-hosted PostHog. `emails` is the only part of this client that uses `app_host`. Feature flag methods, such as `get_feature_flag`, `feature_enabled` and `evaluate_flags`, load flag definitions from `host` with `secret_key`, even with `enable_local_evaluation=False`, and `get_remote_config_payload` sends it to `host` too. With `enable_local_evaluation=True`, a process forked after this client is created, such as a gunicorn or Celery worker, polls `host` with it. When `host` must not see the key, send email from a standalone `posthog.emails.Emails(secret_key, host=app_host)` and leave `secret_key` off this client. Default: `None`.
 `email_request_timeout_seconds` | `float`. Timeout in seconds for each email send request. Defaults to 15. Default: `15`.
 `email_request_max_retries` | `int`. Number of retries for an email send after a network error, a rate limit, or an unavailable service. Defaults to 2. Set to 0 when a job runner already retries the send. See `posthog.emails.Emails` for which errors retry and the backoff. Default: `2`.
 `migrated_from` | `Optional[str]`. The email provider you moved from, such as `"resend"`. `emails` sends it with every request. Default: `None`.
@@ -514,7 +514,7 @@ emails: Emails
 
 Send transactional email from PostHog email templates or from content in your code, and read the status of each email sent with `get`.
 
-Needs `secret_key`, a project secret API key with the `transactional_email:write` scope. Template sends need SDK 7.81.0 or later, and sends from code 7.84.0 or later. `Emails.send` lists each field and the version it needs.
+Needs `secret_key`, a project secret API key with the `transactional_email:write` scope. Template sends need SDK 7.81.0 or later, and sends from code 7.84.0 or later. `Emails.send` lists each field and the version it needs. Use 8.0.2 or later, because earlier versions call `/api/projects/@current/...` paths, which PostHog is removing.
 
 Sends go to `app_host`, or to the PostHog Cloud app host of `host`. For any other `host`, such as a reverse proxy or a self-hosted PostHog, set `app_host`, or each call raises `EmailError` with `code` `missing_app_host`.
 
@@ -3966,7 +3966,7 @@ send(**kwargs: Any) -> SendEmailResult
 
 Queue one email, from a template in PostHog or from content in your code.
 
-Pass exactly one form. The template form, from SDK 7.81.0, names a template made in PostHog with `template_id`. The code form, from SDK 7.84.0, names the email with `template_key` and passes `subject` and `html`, `text` or both: see `CodeEmailArgs` for each of its fields in full.
+Pass exactly one form. The template form, from SDK 7.81.0, names a template made in PostHog with `template_id`. The code form, from SDK 7.84.0, names the email with `template_key` and passes `subject` and `html`, `text` or both: see `CodeEmailArgs` for each of its fields in full. Use SDK 8.0.2 or later, because earlier versions call `/api/projects/@current/...` paths, which PostHog is removing.
 
 **Parameters:**
 
@@ -4147,7 +4147,7 @@ PostHog did not queue the email, or the client could not tell whether it did.
 
 Branch on `code`, PostHog's stable error code, or on `name`, a coarse category of the failure. The message never contains the secret key or the request body.
 
-Codes a setup usually hits are `missing_secret_key`, `missing_app_host`, `authentication_failed` (401), `permission_denied` (403), `not_found` (404), `client_disabled` and `client_closed`. A `network_error` or a 503 doesn't mean the email failed, because PostHog can still have queued it: retry with the same idempotency key.
+Codes a setup usually hits are `missing_secret_key`, `missing_app_host`, `authentication_failed` or `not_authenticated` (401), `permission_denied` (403), `not_found` (404), `client_disabled` and `client_closed`. A `network_error` or a 503 doesn't mean the email failed, because PostHog can still have queued it, unless `field` names an attachment. Retry with the same `idempotency_key` you passed to `send`. The key the client makes for itself isn't returned, so pass your own when you retry outside the client.
 
 **Attributes:**
 
@@ -4249,6 +4249,40 @@ replayed: bool = False
 
 ```python
 warnings: tuple[EmailWarning, ...] = ()
+```
+
+### `EmailWarning`
+
+```python
+EmailWarning(code: str, message: str, fix: Optional[str] = None) -> None
+```
+
+A warning PostHog returned about a send that it queued. The client also logs it.
+
+**Attributes:**
+
+Name | Type | Description
+---- | ---- | -----------
+`code` | `str` | PostHog's stable warning code.
+`message` | `str` | What PostHog warns about.
+`fix` | `Optional[str]` | What to change, when PostHog said.
+
+#### `posthog.emails.EmailWarning.code`
+
+```python
+code: str
+```
+
+#### `posthog.emails.EmailWarning.fix`
+
+```python
+fix: Optional[str] = None
+```
+
+#### `posthog.emails.EmailWarning.message`
+
+```python
+message: str
 ```
 
 ### `EmailStatus`

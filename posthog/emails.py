@@ -207,11 +207,13 @@ class EmailError(Exception):
     request body.
 
     Codes a setup usually hits are ``missing_secret_key``,
-    ``missing_app_host``, ``authentication_failed`` (401),
-    ``permission_denied`` (403), ``not_found`` (404), ``client_disabled`` and
-    ``client_closed``. A ``network_error`` or a 503 doesn't mean the email
-    failed, because PostHog can still have queued it: retry with the same
-    idempotency key.
+    ``missing_app_host``, ``authentication_failed`` or ``not_authenticated``
+    (401), ``permission_denied`` (403), ``not_found`` (404),
+    ``client_disabled`` and ``client_closed``. A ``network_error`` or a 503
+    doesn't mean the email failed, because PostHog can still have queued it,
+    unless ``field`` names an attachment. Retry with the same
+    ``idempotency_key`` you passed to ``send``. The key the client makes for
+    itself isn't returned, so pass your own when you retry outside the client.
 
     Attributes:
         name: A coarse category of the failure.
@@ -252,6 +254,14 @@ class EmailError(Exception):
 
 @dataclass(frozen=True)
 class EmailWarning:
+    """A warning PostHog returned about a send that it queued. The client also logs it.
+
+    Attributes:
+        code: PostHog's stable warning code.
+        message: What PostHog warns about.
+        fix: What to change, when PostHog said.
+    """
+
     code: str
     message: str
     fix: Optional[str] = None
@@ -1397,7 +1407,8 @@ class Emails(_EmailsBase):
         template made in PostHog with ``template_id``. The code form, from SDK
         7.84.0, names the email with ``template_key`` and passes ``subject``
         and ``html``, ``text`` or both: see :class:`CodeEmailArgs` for each of
-        its fields in full.
+        its fields in full. Use SDK 8.0.2 or later, because earlier versions
+        call ``/api/projects/@current/...`` paths, which PostHog is removing.
 
         Args:
             to: Required. One recipient email address.
