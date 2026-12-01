@@ -2155,6 +2155,30 @@ class TestClient(unittest.TestCase):
             self.assertEqual(msg["uuid"], "00000000-0000-4000-8000-000000000001")
             self.assertEqual(msg["distinct_id"], "distinct_id")
 
+    @parameterized.expand([("set", "$set"), ("set_once", "$set_once")])
+    def test_set_in_context_leaves_caller_properties_unchanged(self, method, key):
+        properties = {"trait": "value"}
+        with patch_capture_send("client") as mock_post:
+            client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
+            with new_context(fresh=True):
+                tag("context_tag", "tag_value")
+                set_context_session("context-session")
+                getattr(client, method)(
+                    distinct_id="distinct_id", properties=properties
+                )
+            msg = sent_batch(mock_post)[0]
+
+        self.assertEqual(properties, {"trait": "value"})
+        self.assertEqual(
+            msg[key],
+            {
+                "context_tag": "tag_value",
+                "trait": "value",
+                "$context_tags": ["context_tag"],
+                "$session_id": "context-session",
+            },
+        )
+
     def test_basic_group_identify(self):
         with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
