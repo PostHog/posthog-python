@@ -390,6 +390,7 @@ class AsyncClient:
         - **Requirements.** Needs ``posthog[async]`` and a ``secret_key`` project secret API key with the ``transactional_email:write`` scope.
         - **Routing.** Sends go to ``app_host``, or to the PostHog Cloud app host of ``host``. For any other ``host``, set ``app_host``, or each call raises ``EmailError`` with ``code`` ``missing_app_host``.
         - **Retries and timeouts.** Configured by ``email_request_timeout_seconds`` and ``email_request_max_retries``. ``Emails`` lists the errors a send retries and the backoff.
+        - **Fields.** Takes the same fields as ``Emails.send``, including ``headers`` and ``tags`` on sends from code from SDK 8.8.0.
         - **Lifecycle.** A disabled or shut-down client sends nothing. See ``posthog.emails`` for full setup.
 
         Examples:
