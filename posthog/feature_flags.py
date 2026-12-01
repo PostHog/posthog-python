@@ -1065,9 +1065,12 @@ def _get_condition_context(
             flag, _evaluation_context.distinct_id, _evaluation_context.device_id
         )
 
-    if groups is None and condition_aggregation == flag_aggregation:
-        # A direct caller that passes no groups passes the flag-level group's
-        # properties and bucketing value instead.
+    if condition_aggregation == flag_aggregation and (
+        groups is None
+        or (groups and str(condition_aggregation) not in group_type_mapping)
+    ):
+        # A direct caller that passes no groups, or groups without the group type
+        # mapping, passes the flag-level group's properties and bucketing value.
         return properties, bucketing_value
 
     group_name = group_type_mapping.get(str(condition_aggregation))

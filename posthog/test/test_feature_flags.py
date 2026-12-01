@@ -670,6 +670,16 @@ class TestDirectGroupFlagMatchWithoutGroups(unittest.TestCase):
             True,
         )
 
+    def test_group_condition_matches_with_groups_and_no_mapping(self):
+        self.assertIs(
+            self.match(
+                [_plan_is_pro_condition()],
+                groups={"company": "acme"},
+                group_properties={"company": {"plan": "pro"}},
+            ),
+            True,
+        )
+
     def test_explicit_empty_groups_skip_group_conditions(self):
         self.assertIs(
             self.match(
