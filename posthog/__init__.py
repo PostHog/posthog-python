@@ -501,6 +501,13 @@ Attributes:
         ``None`` keeps the client default.
     capture_ai_timeout: Seconds allowed for one AI upload request. ``None`` keeps
         the client default.
+    compression: Request-body compression for analytics uploads, passed to the
+        client as ``capture_compression``. Accepts the same values: a
+        ``CaptureCompression`` member or its string value. ``None`` falls back
+        to the ``POSTHOG_CAPTURE_COMPRESSION`` env var, then no compression. AI
+        uploads are not affected. It is not called ``capture_compression``
+        because that name would shadow the ``posthog.capture_compression``
+        module.
 """
 # Deprecated legacy alias for project_api_key. Kept for backwards compatibility.
 api_key = None  # type: Optional[str]
@@ -544,6 +551,10 @@ max_retries = None  # type: Optional[int]
 timeout = None  # type: Optional[float]
 capture_ai_max_queue_size = None  # type: Optional[int]
 capture_ai_timeout = None  # type: Optional[float]
+# The client's `capture_compression` option. Named differently because
+# `posthog.capture_compression = ...` would shadow the `posthog.capture_compression`
+# module and break `import posthog.capture_compression`.
+compression = None  # type: Optional[Union[CaptureCompression, str]]
 # Deprecated aliases for `enable_full_ai_capture`.
 _use_ai_lane = False  # type: bool
 _enable_multimodal_capture = False  # type: bool
@@ -1568,6 +1579,7 @@ def setup() -> Client:
                 for name, value in capture_settings.items()
                 if value is not None
             },
+            capture_compression=compression,
             host=host,
             debug=debug,
             on_error=on_error,
