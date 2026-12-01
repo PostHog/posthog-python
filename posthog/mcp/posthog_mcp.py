@@ -523,7 +523,9 @@ class PostHogMCP(Client):
 
         ``headers`` is the listing request's HTTP headers. Pass them so a
         handle-free client recognized by its ``User-Agent`` (such as ChatGPT)
-        gets its tools without ``conversation_id`` and ``_mcp_instructions``."""
+        gets its tools without ``conversation_id``. Its listing still declares
+        the optional ``_mcp_instructions`` output property, which its results
+        never fill."""
         prepared = []
         context_description = get_context_description(context)
         for tool in tools:
