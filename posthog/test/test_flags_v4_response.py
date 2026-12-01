@@ -31,6 +31,17 @@ from posthog.types import (
     to_flags_and_payloads,
 )
 
+# This module covers the legacy single-flag getters; warning emission itself is
+# asserted in test_evaluate_flags.py.
+pytestmark = [
+    pytest.mark.filterwarnings(
+        r"ignore:`(feature_enabled|get_feature_flag|get_feature_flag_payload)` is deprecated:DeprecationWarning"
+    ),
+    pytest.mark.filterwarnings(
+        r"ignore:send_feature_flag_events is deprecated in get_feature_flag_payload:DeprecationWarning"
+    ),
+]
+
 FIXTURES = Path(__file__).with_name("fixtures") / "feature_flag_rules_v2"
 DISTINCT_ID = "user-1"
 
@@ -83,9 +94,9 @@ def _evaluate(client: Client, response: Dict[str, Any]) -> FeatureFlagEvaluation
 
 def test_vendored_fixtures_match_the_recorded_release_digests():
     source = _load("SOURCE.json")
-    assert source["release"] == "1.30.0"
-    assert source["revision"] == "6414114501396d96aadf2412fdd8054a03076782"
-    assert source["contract_version"] == "10.0.0"
+    assert source["release"] == "1.39.0"
+    assert source["revision"] == "732ce7c12b394225d5770a66ad3947c9ff6bab87"
+    assert source["contract_version"] == "12.0.0"
     for name, entry in source["files"].items():
         digest = hashlib.sha256((FIXTURES / name).read_bytes()).hexdigest()
         assert digest == entry["sha256"], name

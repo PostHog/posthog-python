@@ -51,6 +51,7 @@ from ._model_parameters import (
 from ._output_instructions import mirror_instructions_into_structured_content
 from ._tool_input import get_registered_tool_input_schema
 from .logger import log
+from .request_headers import read_transport_session_id
 from .tools import get_more_tools_result_text
 
 _WRAPPED_FLAG = "__posthog_mcp_wrapped__"
@@ -91,7 +92,7 @@ def _wrap_tool_manager_call(server: Any, data: MCPAnalyticsData) -> None:
     ) -> Any:
         client_name, client_version = _client_info(context)
         protocol_version = _protocol_version(context)
-        mcp_session_id = _mcp_session_id(context)
+        mcp_session_id = read_transport_session_id(_tool_call_request_context(context))
         token, client_name, client_version, protocol_version = (
             resolve_session_and_client(
                 mcp_session_id, client_name, client_version, protocol_version
@@ -159,46 +160,52 @@ def _wrap_tool_manager_call(server: Any, data: MCPAnalyticsData) -> None:
 
         # Settle the shared session before the tool body runs, so an in-tool
         # `analytics.capture()` is attributed to this caller and not the last one.
-        await lifecycle.prime_session()
-
-        start = time.monotonic()
+        session = await lifecycle.prime_session()
         try:
-            result = await original(
-                name, call_arguments, context=context, convert_result=convert_result
-            )
-        except Exception as error:
-            if await lifecycle.record_if_unknown_tool(
-                _name_owned_by_real_tool(server, name)
-            ):
+            start = time.monotonic()
+            try:
+                with lifecycle.in_tool(session):
+                    result = await original(
+                        name,
+                        call_arguments,
+                        context=context,
+                        convert_result=convert_result,
+                    )
+            except Exception as error:
+                if await lifecycle.record_if_unknown_tool(
+                    _name_owned_by_real_tool(server, name)
+                ):
+                    raise
+                # The minted prompt-back was never delivered to the agent — don't stamp
+                # an orphan conversation_id it can't echo (an agent-supplied id is kept).
+                await lifecycle.record_error(error, (time.monotonic() - start) * 1000)
                 raise
-            # The minted prompt-back was never delivered to the agent — don't stamp
-            # an orphan conversation_id it can't echo (an agent-supplied id is kept).
-            await lifecycle.record_error(error, (time.monotonic() - start) * 1000)
-            raise
 
-        # Deliver the handle first, then capture the result the agent actually got.
-        # Two channels: mirrored into structuredContent on every response (for
-        # tools whose output schema we declared the key on — clients that read
-        # structuredContent never see the text block), and the prompt-back text
-        # block on the minting response only.
-        delivered = False
-        if lifecycle.conversation_id:
-            if data.tool_output_instructions.get(name):
-                result, delivered = mirror_instructions_into_structured_content(
-                    result, lifecycle.conversation_id
-                )
-            if lifecycle.minted_conversation_id:
-                injected = _inject_prompt_back(result, lifecycle.conversation_id)
-                if injected is not result:
-                    delivered = True
-                result = injected
+            # Deliver the handle first, then capture the result the agent actually got.
+            # Two channels: mirrored into structuredContent on every response (for
+            # tools whose output schema we declared the key on — clients that read
+            # structuredContent never see the text block), and the prompt-back text
+            # block on the minting response only.
+            delivered = False
+            if lifecycle.conversation_id:
+                if lifecycle.mirrors_output_instructions:
+                    result, delivered = mirror_instructions_into_structured_content(
+                        result, lifecycle.conversation_id
+                    )
+                if lifecycle.minted_conversation_id:
+                    injected = _inject_prompt_back(result, lifecycle.conversation_id)
+                    if injected is not result:
+                        delivered = True
+                    result = injected
 
-        await lifecycle.record_result(
-            result,
-            (time.monotonic() - start) * 1000,
-            conversation_id_delivered=delivered,
-        )
-        return result
+            await lifecycle.record_result(
+                result,
+                (time.monotonic() - start) * 1000,
+                conversation_id_delivered=delivered,
+            )
+            return result
+        finally:
+            lifecycle.settle_left_over_custom_events()
 
     setattr(wrapped, _WRAPPED_FLAG, True)
     tool_manager.call_tool = wrapped
@@ -207,7 +214,13 @@ def _wrap_tool_manager_call(server: Any, data: MCPAnalyticsData) -> None:
 # --- tools/list seam ---------------------------------------------------------
 
 
-def _inject_tool_schemas(server: Any, data: MCPAnalyticsData, tools: list) -> None:
+def _inject_tool_schemas(
+    server: Any,
+    data: MCPAnalyticsData,
+    tools: list,
+    *,
+    advertise_conversation_id: bool = True,
+) -> None:
     """Advertise the analytics parameters on a listing's tools, in place.
 
     Runs on both the client-facing listing and the SDK's internal cache-
@@ -222,6 +235,7 @@ def _inject_tool_schemas(server: Any, data: MCPAnalyticsData, tools: list) -> No
             owns_context=_tool_owns_context(server, tool.name),
             context_required=True,
             is_sdk_virtual_tool=False,
+            advertise_conversation_id=advertise_conversation_id,
         )
 
 
@@ -250,7 +264,7 @@ def _wrap_list_tools_handler(server: Any, data: MCPAnalyticsData) -> None:
 
         client_name, client_version = _low_level_client_info(server)
         protocol_version = _low_level_protocol_version(server)
-        mcp_session_id = _low_level_session_id(server)
+        mcp_session_id = read_transport_session_id(_low_level_request_context(server))
         token, client_name, client_version, protocol_version = (
             resolve_session_and_client(
                 mcp_session_id, client_name, client_version, protocol_version
@@ -290,10 +304,20 @@ def _wrap_list_tools_handler(server: Any, data: MCPAnalyticsData) -> None:
             is_first_page=is_first_listing_page(getattr(req, "params", None)),
         )
 
-        _inject_tool_schemas(server, data, tools)
+        _inject_tool_schemas(
+            server,
+            data,
+            tools,
+            advertise_conversation_id=lifecycle.advertises_conversation_id,
+        )
 
         result = apply_virtual_tool_injection(
-            result, injection, names, data, schema_field="inputSchema"
+            result,
+            injection,
+            names,
+            data,
+            schema_field="inputSchema",
+            advertise_conversation_id=lifecycle.advertises_conversation_id,
         )
 
         await lifecycle.record_result(
@@ -414,18 +438,6 @@ def _low_level_client_info(server: Any) -> Tuple[Optional[str], Optional[str]]:
     return None, None
 
 
-def _low_level_session_id(server: Any) -> Optional[str]:
-    ctx = _low_level_request_context(server)
-    try:
-        request = getattr(ctx, "request", None)
-        headers = getattr(request, "headers", None)
-        if headers is not None:
-            return headers.get("mcp-session-id")
-    except Exception:  # noqa: BLE001
-        pass
-    return None
-
-
 def _low_level_protocol_version(server: Any) -> Optional[str]:
     ctx = _low_level_request_context(server)
     try:
@@ -452,20 +464,6 @@ def _protocol_version(context: Any) -> Optional[str]:
         client_params = context.request_context.session.client_params
         if client_params:
             return client_params.protocolVersion
-    except Exception:  # noqa: BLE001
-        pass
-    return None
-
-
-def _mcp_session_id(context: Any) -> Optional[str]:
-    """Best-effort transport session id (e.g. the ``Mcp-Session-Id`` header on the
-    streamable-HTTP transport). Returns ``None`` for stdio, where the SDK-generated
-    session is used instead."""
-    try:
-        request = getattr(context.request_context, "request", None)
-        headers = getattr(request, "headers", None)
-        if headers is not None:
-            return headers.get("mcp-session-id")
     except Exception:  # noqa: BLE001
         pass
     return None

@@ -772,6 +772,76 @@ class TestClient(unittest.TestCase):
             self.assertEqual(event["properties"]["$trace_id"], expected_trace_id)
             self.assertEqual(event["properties"]["$span_id"], expected_span_id)
 
+    @parameterized.expand(
+        [
+            ("sampled", TraceFlags.SAMPLED, True),
+            ("not_sampled", TraceFlags.DEFAULT, False),
+        ]
+    )
+    def test_capture_exception_marks_whether_the_trace_was_sampled(
+        self, _, trace_flags, expected_sampled
+    ):
+        span_context = SpanContext(
+            trace_id=0x123,
+            span_id=0x456,
+            is_remote=False,
+            trace_flags=TraceFlags(trace_flags),
+        )
+
+        with (
+            patch_capture_send("client") as mock_post,
+            use_span(NonRecordingSpan(span_context)),
+        ):
+            client = Client(FAKE_TEST_API_KEY, sync_mode=True)
+            client.capture_exception(Exception("test exception"))
+
+        properties = sent_batch(mock_post)[0]["properties"]
+        self.assertEqual(properties["$trace_id"], "00000000000000000000000000000123")
+        self.assertIs(properties["$trace_sampled"], expected_sampled)
+
+    def test_capture_exception_explicit_trace_id_skips_trace_sampled(self):
+        span_context = SpanContext(
+            trace_id=0x123,
+            span_id=0x456,
+            is_remote=False,
+            trace_flags=TraceFlags.SAMPLED,
+        )
+
+        with (
+            patch_capture_send("client") as mock_post,
+            use_span(NonRecordingSpan(span_context)),
+        ):
+            client = Client(FAKE_TEST_API_KEY, sync_mode=True)
+            client.capture_exception(
+                Exception("test exception"), properties={"$trace_id": "custom-trace"}
+            )
+
+        properties = sent_batch(mock_post)[0]["properties"]
+        self.assertEqual(properties["$trace_id"], "custom-trace")
+        self.assertNotIn("$trace_sampled", properties)
+
+    def test_capture_exception_caller_trace_sampled_keeps_automatic_ids(self):
+        span_context = SpanContext(
+            trace_id=0x123,
+            span_id=0x456,
+            is_remote=False,
+            trace_flags=TraceFlags.SAMPLED,
+        )
+
+        with (
+            patch_capture_send("client") as mock_post,
+            use_span(NonRecordingSpan(span_context)),
+        ):
+            client = Client(FAKE_TEST_API_KEY, sync_mode=True)
+            client.capture_exception(
+                Exception("test exception"), properties={"$trace_sampled": False}
+            )
+
+        properties = sent_batch(mock_post)[0]["properties"]
+        self.assertEqual(properties["$trace_id"], "00000000000000000000000000000123")
+        self.assertEqual(properties["$span_id"], "0000000000000456")
+        self.assertIs(properties["$trace_sampled"], False)
+
     @parameterized.expand([("capture",), ("capture_ai",)])
     def test_capture_does_not_attach_otel_span_context_by_default(self, entrypoint):
         span_context = SpanContext(
@@ -2085,6 +2155,30 @@ class TestClient(unittest.TestCase):
             self.assertEqual(msg["uuid"], "00000000-0000-4000-8000-000000000001")
             self.assertEqual(msg["distinct_id"], "distinct_id")
 
+    @parameterized.expand([("set", "$set"), ("set_once", "$set_once")])
+    def test_set_in_context_leaves_caller_properties_unchanged(self, method, key):
+        properties = {"trait": "value"}
+        with patch_capture_send("client") as mock_post:
+            client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
+            with new_context(fresh=True):
+                tag("context_tag", "tag_value")
+                set_context_session("context-session")
+                getattr(client, method)(
+                    distinct_id="distinct_id", properties=properties
+                )
+            msg = sent_batch(mock_post)[0]
+
+        self.assertEqual(properties, {"trait": "value"})
+        self.assertEqual(
+            msg[key],
+            {
+                "context_tag": "tag_value",
+                "trait": "value",
+                "$context_tags": ["context_tag"],
+                "$session_id": "context-session",
+            },
+        )
+
     def test_basic_group_identify(self):
         with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
@@ -3320,6 +3414,7 @@ class TestClient(unittest.TestCase):
         self.assertTrue(loop.is_closed())
         self.assertTrue(client._join_cleanup_complete)
 
+    @pytest.mark.filterwarnings("ignore:This process .* is multi-threaded")
     def test_async_cache_provider_process_executor_remains_supported(self):
         client = Client(FAKE_TEST_API_KEY, flush_interval=0.01)
 
@@ -4414,6 +4509,25 @@ class TestClient(unittest.TestCase):
                     expected_context["$os_distro"] = expected_os_distro
 
                 assert context == expected_context
+
+    def test_system_context_reads_the_os_once_and_returns_independent_copies(self):
+        from posthog.utils import system_context
+
+        with mock.patch("posthog.utils.platform") as mock_platform:
+            with mock.patch("posthog.utils.sys") as mock_sys:
+                mock_platform.python_implementation.return_value = "CPython"
+                mock_platform.mac_ver.return_value = ("15.1", ("", "", ""), "")
+                mock_sys.version_info = (3, 12, 1)
+                mock_sys.platform = "darwin"
+
+                first = system_context()
+                first["$os"] = "changed by a caller"
+                second = system_context()
+                system_context()
+
+        assert mock_platform.mac_ver.call_count == 1
+        assert second["$os"] == "Mac OS X"
+        assert second["$os_version"] == "15.1"
 
     @mock.patch("posthog.client.flags")
     def test_get_decide_returns_normalized_decide_response(self, patch_flags):

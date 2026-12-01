@@ -1,5 +1,83 @@
 # posthog
 
+## 8.7.2 — 2026-12-01
+
+### Patch changes
+
+- [bba57a8c](https://github.com/posthog/posthog-python/commit/bba57a8c44a3341b917641b881ed365fbf2d4f4c) MCP analytics sessions now follow the transport rules of the sdk-specs "Session identity" requirement:
+  
+  - Every sessionless HTTP request gets a `$session_id` of its own. That covers a stateless server without the session middleware, and a request that sends no `Mcp-Session-Id` after another client's request did. Before, these requests shared the process session with every other caller, and an unwired stateless route reported each pod's first request as an `$mcp_initialize`. That fallback is gone, so such a server reports one session per request until the middleware is added. The runtime warning names the fix, and no longer fires for 2026-07-28 requests, which no middleware can group.
+  - A call's events all use the session resolved when the call arrived, so a stdio call longer than 30 minutes no longer changes session midway.
+  - A one-client connection's session rotates once 30 or more minutes pass between the end of one tool call and the arrival of the next. A `tools/list` or resource request no longer keeps the session alive.
+  - The deprecated SSE transport groups a connection's requests by its `session_id` query parameter, read only on a connection that completed a handshake. — Thanks @lucasheriques!
+
+## 8.7.1 — 2026-12-01
+
+### Patch changes
+
+- [1ddfe8b1](https://github.com/posthog/posthog-python/commit/1ddfe8b1521abae07f46250dcb7dac77547494bb) `set()` and `set_once()` no longer add `$context_tags` to the properties dict you pass them when called inside a context. — Thanks @eli-r-ph!
+- [e29419a2](https://github.com/posthog/posthog-python/commit/e29419a2ff42b587d680ec15596ef6a62ddf16a1) The Claude Agent SDK integration now treats a whitespace-only distinct ID as missing, so its events use the trace ID and stay personless instead of each getting a random ID. — Thanks @eli-r-ph!
+- [41c49fa7](https://github.com/posthog/posthog-python/commit/41c49fa7d5cee25d4394b1b533a4e6225ff42e15) The client now reads the OS name and version once per process instead of on every captured event, which saves CPU per event (about 25 µs on macOS). — Thanks @eli-r-ph!
+
+## 8.7.0 — 2026-12-01
+
+### Minor changes
+
+- [5af082f1](https://github.com/posthog/posthog-python/commit/5af082f11029a9d7514d4f1ae5b7ecdce0c1ac97) Add a module-level `compression` setting, so the global client can set analytics request-body compression like an explicit `Posthog` client's `capture_compression`. It takes precedence over `POSTHOG_CAPTURE_COMPRESSION`. It is not named `capture_compression` because that would shadow the `posthog.capture_compression` module. — Thanks @marandaneto!
+
+## 8.6.1 — 2026-12-01
+
+### Patch changes
+
+- [b17930d5](https://github.com/posthog/posthog-python/commit/b17930d5965e6cdea21a5df1303c13a944c4c7e1) Local evaluation now chooses the evaluator of each flag definition by its configuration version. Definitions in the current format are evaluated as before, and the definitions request is unchanged. With a `flag_definition_cache_provider`, a client that loads definitions from the cache that differ from the ones it fetched, such as those another release wrote, drops its ETag, so its next request gets the whole definitions instead of `304`. — Thanks @andehen!
+
+## 8.6.0 — 2026-11-30
+
+### Minor changes
+
+- [002c21fb](https://github.com/posthog/posthog-python/commit/002c21fb85ff710d151ead479c126d59c3e74dd3) MCP analytics now also groups tool calls into sessions by Claude's `com.anthropic/session`, Cursor's `gen_ai.conversation.id`, and the `openai/session` that OpenAI's hosted connector (`User-Agent` `openai-mcp/`) sends outside ChatGPT. These clients keep the `conversation_id` fallback for calls that carry no id.
+  
+  A call from one of these clients that carries its id moves to a new `$session_id` (`$mcp_session_source: "client_metadata"`), has no `$mcp_conversation_id`, and no longer gets a `conversation_id` text block, so a conversation in flight at upgrade starts a new session. The `openai-mcp/` row comes before Codex and VS Code, so a request with an `openai-mcp/` `User-Agent` reads only `openai/session`, even when its client name is `codex-mcp-client` or `Visual Studio Code`. — Thanks @lucasheriques!
+
+## 8.5.0 — 2026-11-30
+
+### Minor changes
+
+- [493462be](https://github.com/posthog/posthog-python/commit/493462be93192dda70a290940805d5a28db81476) MCP analytics now groups tool calls into sessions by the client's own conversation id in `_meta`: ChatGPT's `openai/session`, Codex's `sessionId`, and VS Code's `vscode.conversationId`, each read only from the client its `User-Agent` or client name identifies. The client's id wins over a conversation handle and a transport session. ChatGPT gets no `conversation_id` argument and no handle, so its tool schemas and results stay unchanged. Events from `instrument()` now carry `$mcp_session_source` (`client_metadata`, `conversation`, `transport` or `generated`), so session fragmentation can be measured. `PostHogMCP.prepare_tool_list` and `prepare_tool_call` take the request's `headers` (and `client_info`), and `capture_tool_call` takes `request_meta`.
+  
+  A custom event from `McpAnalytics.capture()` inside a tool call now carries that call's session, source and identity, and is sent when the call ends, like the call's own event: a server that stops while a call is still running loses both, and `flush()` does not send them early. A ChatGPT call with no usable `openai/session` on a stateless HTTP server without the session middleware now gets a session of its own, even with conversation anchoring off, where before it shared the process session with every other caller; the middleware warning names the fix. — Thanks @lucasheriques!
+
+## 8.4.3 — 2026-11-30
+
+### Patch changes
+
+- [017cef23](https://github.com/posthog/posthog-python/commit/017cef23e8bdcaefdfe9b4b38a75512691be1a51) Stop shipping the SDK test suite in the `posthog` and `posthoganalytics` wheels, build releases with `uv build` instead of the deprecated `setup.py` commands, and use `inspect.iscoroutinefunction` in the Django middleware fallback for environments without `asgiref`. — Thanks @marandaneto!
+
+## 8.4.2 — 2026-11-30
+
+### Patch changes
+
+- [13a4549e](https://github.com/posthog/posthog-python/commit/13a4549e46cf7939172a413028d0b74a5d4381ef) The prompt fetch error messages now say that a project secret API key (`phs_`) with the `llm_prompt:read` scope works as well as a personal API key. The server has accepted both since November 2026. — Thanks @jurajmajerik!
+
+## 8.4.1 — 2026-11-30
+
+### Patch changes
+
+- [8cfff02d](https://github.com/posthog/posthog-python/commit/8cfff02dc38b190075a8485887a4665542d93a0b) `capture_exception` (and `capture` with `capture_trace_context`) now adds `$trace_sampled` next to the active OpenTelemetry span's `$trace_id` and `$span_id`. An unsampled trace still has a valid trace ID, so the SDK attaches it, but the trace itself is never exported. `$trace_sampled` tells readers such as error tracking's trace tab whether a stored trace can exist before they look it up. Like the trace and span IDs, it is only added when the event, context tags and super properties set neither `$trace_id` nor `$span_id`. — Thanks @DanielVisca!
+- [ad033e13](https://github.com/posthog/posthog-python/commit/ad033e1311638a1cd95175b111ddb3740326c05d) MCP analytics: bound capture work and close feedback leaks. `$mcp_intent` and the `send_feedback` fields are redacted only as far as truncation can keep, so a megabyte-long intent no longer stalls capture for seconds, and the start of long text is kept as before. Captured tool arguments are limited to 100 entries and depth 10 before they are sanitized, credential-named arguments are captured as `[redacted]` without being read, and deeply nested arguments no longer raise. Object `$mcp_feedback_<name>` extras redact identifiers and known credential formats in keys, identifiers in numbers, are limited to 100 entries and depth 10, and capture non-JSON values as text. — Thanks @lucasheriques!
+
+## 8.4.0 — 2026-11-27
+
+### Minor changes
+
+- [32c0ab34](https://github.com/posthog/posthog-python/commit/32c0ab3494209a22b94503526bfaa58e622da90b) Support selecting a run-level scorer version when creating an offline evaluation experiment. Manage experiment formulas and their suite defaults through the sync and async scorer clients. — Thanks @Radu-Raicea!
+
+## 8.3.0 — 2026-11-26
+
+### Minor changes
+
+- [e104bb8a](https://github.com/posthog/posthog-python/commit/e104bb8abcce613811921fe52a816d9ef3471a03) `McpAnalytics.flush()`, on the handle `instrument()` returns, now flushes the posthog client after it waits for in-flight MCP captures, so the captured events are sent. It never raises: a failed client flush is logged. On a per-request runtime, `await analytics.flush()` alone is enough; you no longer need a separate `posthog.flush()`. — Thanks @lucasheriques!
+
 ## 8.2.8 — 2026-11-26
 
 ### Patch changes

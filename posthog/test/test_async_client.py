@@ -543,6 +543,34 @@ async def test_identify_methods_enqueue_events(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("method_name", "key"), [("set", "$set"), ("set_once", "$set_once")]
+)
+async def test_set_in_context_leaves_caller_properties_unchanged(method_name, key):
+    batches = []
+
+    async def send_batch(api_key, host, batch, **kwargs):
+        batches.append(batch)
+
+    properties = {"trait": "value"}
+    with patch_async_capture_send(side_effect=send_batch):
+        async with AsyncPosthog("test-key", flush_interval=30) as client:
+            with new_context(fresh=True):
+                tag("context_tag", "tag_value")
+                getattr(client, method_name)(
+                    distinct_id="user-1", properties=properties
+                )
+            await client.flush(timeout_seconds=1)
+
+    assert properties == {"trait": "value"}
+    assert batches[0][0][key] == {
+        "context_tag": "tag_value",
+        "trait": "value",
+        "$context_tags": ["context_tag"],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("method_name", "method_kwargs", "expected_distinct_id", "expected_session"),
     [
         (

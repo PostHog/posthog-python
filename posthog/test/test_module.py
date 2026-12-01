@@ -1,4 +1,5 @@
 import datetime
+import os
 import unittest
 from typing import get_type_hints
 from unittest import mock
@@ -6,7 +7,8 @@ from unittest import mock
 from parameterized import parameterized
 
 import posthog
-from posthog import Posthog
+from posthog import CaptureCompression, Posthog
+from posthog.capture_compression import CAPTURE_COMPRESSION_ENV_VAR
 from posthog.test.capture_helpers import patch_capture_send, sent_batch
 
 
@@ -74,6 +76,7 @@ CAPTURE_SETTINGS = (
     "timeout",
     "capture_ai_max_queue_size",
     "capture_ai_timeout",
+    "compression",
 )
 
 
@@ -210,6 +213,42 @@ class TestModuleLevelSetup(unittest.TestCase):
         self.addCleanup(explicit.shutdown)
 
         self.assertEqual(lane_settings(posthog.setup()), lane_settings(explicit))
+
+    @parameterized.expand(
+        [
+            ("enum", CaptureCompression.GZIP, None, CaptureCompression.GZIP),
+            ("string", "deflate", None, CaptureCompression.DEFLATE),
+            ("over_env", "gzip", "deflate", CaptureCompression.GZIP),
+            ("env_fallback", None, "gzip", CaptureCompression.GZIP),
+            ("default", None, None, CaptureCompression.NONE),
+        ]
+    )
+    def test_setup_resolves_capture_compression_from_the_module_compression_setting(
+        self, _name, module_value, env_value, expected
+    ):
+        posthog.api_key = "phc_test"
+        posthog.compression = module_value
+        env = {} if env_value is None else {CAPTURE_COMPRESSION_ENV_VAR: env_value}
+
+        with mock.patch.dict(os.environ, env, clear=False):
+            if env_value is None:
+                os.environ.pop(CAPTURE_COMPRESSION_ENV_VAR, None)
+            client = posthog.setup()
+
+        self.assertEqual(client.capture_compression, expected)
+        self.assertEqual(client.capture_ai_compression, CaptureCompression.NONE)
+
+    def test_compression_setting_keeps_the_capture_compression_module_importable(
+        self,
+    ):
+        posthog.compression = CaptureCompression.GZIP
+
+        import posthog.capture_compression as capture_compression_module
+
+        self.assertEqual(
+            capture_compression_module.CAPTURE_COMPRESSION_ENV_VAR,
+            CAPTURE_COMPRESSION_ENV_VAR,
+        )
 
     def test_setup_propagates_and_updates_privacy_mode(self):
         posthog.api_key = "phc_test"

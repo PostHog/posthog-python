@@ -115,6 +115,7 @@ from posthog.exception_utils import (
 )
 from posthog.feature_flag_evaluations import (
     FeatureFlagEvaluations,
+    _LocalDetailsFlagRecord,
     _LocalFlagRecord,
     _EvaluatedFlagRecord,
     _RemoteFlagRecord,
@@ -126,10 +127,19 @@ from posthog.feature_flags import (
     _compute_flag_locally,
     _FlagEvaluationContext,
     _get_definition_unresolved_reason,
+    _is_config_version_1,
     _mark_known_absent_properties,
     _validate_known_absent_keys,
+    _without_known_absent_markers,
     match_feature_flag_properties as match_feature_flag_properties,
     resolve_bucketing_value as resolve_bucketing_value,
+)
+from ._feature_flags_v2 import (
+    _evaluate_definition,
+    _match_value_has_no_payload as _v2_match_value_has_no_payload,
+    _parse_definitions,
+    _ParsedDefinition,
+    _unresolved_reason as _v2_unresolved_reason,
 )
 from posthog.flag_definition_cache import (
     FlagDefinitionCacheData,
@@ -208,6 +218,32 @@ _atexit_deadline_lock = threading.Lock()
 class _LocalEvaluationSnapshot(FlagDefinitionCacheData):
     flags_by_key: Dict[str, Any]
     flag_definition_version: int
+    # The config version 2 definitions of ``flags``, parsed when they loaded.
+    parsed_v2_definitions: Dict[str, _ParsedDefinition]
+
+
+# The field of the external definition cache that holds the definitions whose config
+# version is not 1. ``flags`` keeps the version 1 definitions only, so a release that
+# reads only ``flags`` never evaluates a definition it cannot read.
+_V2_FLAGS_CACHE_FIELD = "flags_v2"
+
+
+def _split_by_config_version(flags: List[Any]) -> Tuple[List[Any], List[Any]]:
+    """The version 1 definitions and the others, each in their loaded order, as the
+    definition cache stores them."""
+    version_1: List[Any] = []
+    others: List[Any] = []
+    for flag in flags:
+        (version_1 if _is_config_version_1(flag) else others).append(flag)
+    return version_1, others
+
+
+def _with_cached_v2_flags(data: FlagDefinitionCacheData) -> FlagDefinitionCacheData:
+    """Cached definitions with the config version 2 definitions back in ``flags``."""
+    v2_flags = cast(Mapping[str, Any], data).get(_V2_FLAGS_CACHE_FIELD)
+    if not isinstance(v2_flags, list) or not v2_flags:
+        return data
+    return cast(FlagDefinitionCacheData, {**data, "flags": [*data["flags"], *v2_flags]})
 
 
 def _supports_lane_synchronization(queue) -> bool:
@@ -339,7 +375,7 @@ def _group_identify_distinct_id(passed, group_type, group_key) -> str:
 
 
 def add_context_tags(properties):
-    properties = properties or {}
+    properties = dict(properties or {})
     current_context = _get_current_context()
     if current_context:
         context_tags = current_context.collect_tags()
@@ -1267,8 +1303,7 @@ class Client(object):
             secret_key: A Personal API Key or Project Secret API Key, used to
                 authenticate local feature flag evaluation, remote config
                 payloads, and decrypted flag payloads. For example,
-                `posthog.Client(project_api_key, secret_key="phx_...")`.
-
+                ``posthog.Client(project_api_key, secret_key="phx_...")``.
             personal_api_key: Deprecated alias for ``secret_key``. Still honored
                 for backwards compatibility; prefer ``secret_key``, which also
                 accepts a Project Secret API Key.
@@ -1276,12 +1311,16 @@ class Client(object):
             disable_geoip: Whether to disable server-side GeoIP enrichment.
                 Defaults to True. Events get ``$geoip_disable`` only when the
                 event, context tags and ``super_properties`` leave it unset.
+                Set ``disable_geoip=False`` (or ``$geoip_disable: False`` on the
+                event) and pass ``$ip`` in event properties to geolocate from a
+                client IP.
             is_server: Whether events are emitted from a server-side runtime.
                 Defaults to True; set to False when using the SDK as a client/CLI
                 so the device OS is attributed to the person normally. Events
                 get ``$is_server`` only when the event, context tags and
                 ``super_properties`` leave it unset.
             historical_migration: Mark events as historical migration imports.
+                Pass past ``timestamp`` values on those ``capture()`` calls.
             feature_flags_request_timeout_seconds: Timeout in seconds for feature
                 flag and remote config requests.
             feature_flags_request_max_retries: Number of retries for feature flag
@@ -1329,13 +1368,19 @@ class Client(object):
                 context options, ``super_properties``, ``super_options`` and
                 the values the SDK adds, such as ``$is_server``,
                 ``$geoip_disable`` and ``$os``, fill in before it runs, so it
-                can change or remove them.
+                can change or remove them. If ``before_send`` raises or returns a
+                non-dict, the SDK logs the error and drops the event. A hook
+                returning a new dict must copy ``event["options"]`` to preserve
+                capture options.
             flag_fallback_cache_url: Optional feature flag fallback cache URL,
                 such as ``memory://local/?ttl=300&size=10000`` or a Redis URL.
             enable_local_evaluation: Whether to poll feature flag definitions for
-                local evaluation when a personal API key is configured.
+                local evaluation when ``secret_key`` is configured with a
+                [personal API key](https://app.posthog.com/settings/user-api-keys) or
+                [project secret API key](https://app.posthog.com/settings/environment-secret-api-keys).
             flag_definition_cache_provider: Optional external cache provider for
-                sharing feature flag definitions across workers.
+                sharing feature flag definitions across workers, such as in Redis,
+                rather than polling in each worker.
             capture_exception_code_variables: Capture local variable values on
                 exception stack frames.
             capture_trace_context: When OpenTelemetry is installed and a valid span is
@@ -1477,6 +1522,7 @@ class Client(object):
             None  # private variable to store flags
         )
         self.feature_flags_by_key: Optional[dict[str, Any]] = None
+        self._parsed_v2_definitions: Dict[str, _ParsedDefinition] = {}
         self.group_type_mapping: Optional[dict[str, str]] = None
         self.cohorts: Optional[dict[str, Any]] = None
         self._property_matching_version = 1
@@ -1930,6 +1976,10 @@ class Client(object):
         """
         Create a new context for managing shared state. Learn more about [contexts](/docs/libraries/python#posthognew_context).
 
+        Contexts store identity, session ID, options, and tags in ``contextvars``
+        across calls and ``await``, then clear on exit. ``identify_context()``,
+        ``tag()``, and ``set_context_*()`` silently do nothing outside a context.
+
         Args:
             fresh: Whether to create a fresh context that doesn't inherit from parent.
             capture_exceptions: Whether to automatically capture exceptions in this context. If omitted, defaults to this client's exception autocapture setting.
@@ -1952,6 +2002,9 @@ class Client(object):
         """
         Decorator that creates a new context for the wrapped function using this client.
 
+        Works on both sync and ``async def`` functions. Put ``scoped`` closest to
+        the function when stacking decorators.
+
         Args:
             fresh: Whether to create a fresh context that doesn't inherit from parent.
             capture_exceptions: Whether to automatically capture exceptions in this context. If omitted, defaults to this client's exception autocapture setting.
@@ -1967,6 +2020,15 @@ class Client(object):
     def tag(self, name: str, value: Any) -> None:
         """
         Add a tag to the current context.
+
+        Every event and exception captured in this context includes this key-value
+        pair in its ``properties``. Calling ``set()`` or ``set_once()`` in the
+        context also saves active tags as person properties.
+
+        If the same key appears in multiple places, explicit ``properties`` on the
+        call win over context tags, and context tags win over ``super_properties``.
+
+        Calls outside ``new_context()`` or ``@scoped()`` do nothing.
 
         Args:
             name: The tag key.
@@ -2026,6 +2088,14 @@ class Client(object):
         """
         Identify the current context with a distinct ID.
 
+        In Python SDK ``6.0.0`` and later, user identification uses the
+        [contexts](/docs/libraries/python#posthognew_context) pattern rather than a
+        separate ``identify()`` method.
+
+        Call this method inside ``new_context()``, and every event, exception, flag
+        evaluation, and span in that context is automatically tagged with this
+        ``distinct_id``. Calls outside a context do nothing.
+
         Args:
             distinct_id: The distinct ID to associate with the current context and its children.
 
@@ -2037,6 +2107,9 @@ class Client(object):
     def set_context_session(self, session_id: str) -> None:
         """
         Set the session ID for the current context.
+
+        Session IDs must be valid UUIDv7 strings, such as ``X-POSTHOG-SESSION-ID``
+        from PostHog JS.
 
         Args:
             session_id: The session ID to associate with the current context and its children.
@@ -2070,12 +2143,20 @@ class Client(object):
         """
         Set the local evaluation feature flags.
         """
-        self._feature_flags = flags or []
+        flags = flags or []
+        self._set_feature_flags(flags, _parse_definitions(flags))
+
+    def _set_feature_flags(
+        self, flags: List[Any], parsed_v2_definitions: Dict[str, _ParsedDefinition]
+    ) -> None:
+        """Install definitions with the config version 2 documents parsed from them."""
+        self._feature_flags = flags
         self.feature_flags_by_key = {
             flag["key"]: flag
             for flag in self._feature_flags
             if flag.get("key") is not None
         }
+        self._parsed_v2_definitions = parsed_v2_definitions
         assert self.feature_flags_by_key is not None, (
             "feature_flags_by_key should be initialized when feature_flags is set"
         )
@@ -2376,6 +2457,13 @@ class Client(object):
         """
         Captures an event manually. [Learn about capture best practices](https://posthog.com/docs/product-analytics/capture-events)
 
+        Set special properties and identity behavior with their dedicated methods or options:
+
+        - **User identity.** Pass ``distinct_id`` on this call, or call ``identify_context()`` inside ``new_context()`` to tag every event in the block.
+        - **Person properties.** Call ``set()`` or ``set_once()``, or pass ``$set`` and ``$set_once`` inside ``properties``.
+        - **Groups.** Pass ``groups={"company": "company_id"}`` to link the event to a group, and call ``group_identify()`` to set properties on that group.
+        - **Personless events.** Omit ``distinct_id`` outside an identified context, or pass ``options={"process_person_profile": False}`` when supplying a ``distinct_id``.
+
         Args:
             event: The event name to capture.
             distinct_id: The distinct ID of the user.
@@ -2411,6 +2499,7 @@ class Client(object):
             ```python
             # Anonymous event
             posthog.capture('some-anon-event')
+            posthog.capture('background-job', distinct_id='user_123', options={'process_person_profile': False})
             ```
             ```python
             # Context usage
@@ -2428,7 +2517,8 @@ class Client(object):
                 distinct_id="distinct_id_of_the_user",
                 properties={
                     "login_type": "email",
-                    "is_free_trial": "true"
+                    "is_free_trial": "true",
+                    "$set": {"name": "Max Hedgehog"}
                 }
             )
             ```
@@ -2450,6 +2540,9 @@ class Client(object):
 
         Beta: the signature is stable; operational limits (per-event size
         cap, batching, endpoint) may change without notice.
+
+        Use the ``posthog.ai`` wrappers for OpenAI, Anthropic, Gemini, LangChain,
+        and OpenTelemetry rather than building ``$ai_*`` payloads by hand.
 
         Takes the same arguments and returns the same value as `capture()`:
         the event UUID, or None when the event was not admitted (disabled
@@ -2693,6 +2786,10 @@ class Client(object):
         """
         Set properties on a person profile.
 
+        Uses ``identify_context()`` when ``distinct_id`` is omitted, and folds
+        active context tags into ``$set``. Without a distinct ID (explicit or
+        from ``identify_context()``), the call sends nothing and returns ``None``.
+
         Args:
             distinct_id: The distinct ID of the user.
             properties: A dictionary of properties to set.
@@ -2702,6 +2799,8 @@ class Client(object):
                 valid UUID string or uuid.UUID instance; invalid values are
                 ignored and replaced with a newly generated UUID.
             disable_geoip: Whether to disable GeoIP for this event.
+            options: Capture options for this event, sent as given.
+                ``process_person_profile`` defaults to ``True``.
 
         Examples:
             ```python
@@ -2712,7 +2811,7 @@ class Client(object):
         Category:
             Identification
 
-        Note: This method will not raise exceptions. Errors are logged.
+        Note: Errors are logged rather than raised unless ``debug=True``.
         """
         distinct_id = kwargs.get("distinct_id", None)
         properties = kwargs.get("properties", None)
@@ -2747,6 +2846,9 @@ class Client(object):
         """
         Set properties on a person profile only if they haven't been set before.
 
+        Follows the same context ``distinct_id`` and tag rules as ``set()``, without
+        overwriting existing person properties.
+
         Args:
             distinct_id: The distinct ID of the user.
             properties: A dictionary of properties to set once.
@@ -2756,6 +2858,8 @@ class Client(object):
                 valid UUID string or uuid.UUID instance; invalid values are
                 ignored and replaced with a newly generated UUID.
             disable_geoip: Whether to disable GeoIP for this event.
+            options: Capture options for this event, sent as given.
+                ``process_person_profile`` defaults to ``True``.
 
         Examples:
             ```python
@@ -2765,7 +2869,7 @@ class Client(object):
         Category:
             Identification
 
-        Note: This method will not raise exceptions. Errors are logged.
+        Note: Errors are logged rather than raised unless ``debug=True``.
         """
         distinct_id = kwargs.get("distinct_id", None)
         properties = kwargs.get("properties", None)
@@ -2809,6 +2913,10 @@ class Client(object):
         """
         Identify a group and set its properties.
 
+        Requires the Group Analytics add-on. Pass ``name`` in ``properties`` to set
+        the group's display name in PostHog, and pass ``groups={group_type: group_key}``
+        on ``capture()`` to link events to the group.
+
         Args:
             group_type: The type of group (e.g., 'company', 'team'). Required -
                 the call is dropped with a warning if it is missing or empty.
@@ -2838,7 +2946,7 @@ class Client(object):
         Category:
             Identification
 
-        Note: This method will not raise exceptions. Errors are logged.
+        Note: Errors are logged rather than raised unless ``debug=True``.
         """
         if not stringify_id(group_type):
             self.log.warning(
@@ -2891,6 +2999,8 @@ class Client(object):
         """
         Create an alias between two distinct IDs.
 
+        Never alias users to a shared placeholder ID such as ``"anonymous"``.
+
         Args:
             previous_id: The previous distinct ID. Required - the call is dropped
                 with a warning if it is missing or empty.
@@ -2914,7 +3024,7 @@ class Client(object):
         Category:
             Identification
 
-        Note: This method will not raise exceptions. Errors are logged.
+        Note: Errors are logged rather than raised unless ``debug=True``.
         """
         previous_id = stringify_id(previous_id)
         if not previous_id:
@@ -2962,14 +3072,22 @@ class Client(object):
         **kwargs: Unpack[OptionalCaptureArgs],
     ) -> Optional[str]:
         """
-        Capture an exception for error tracking.
+        Capture an exception for error tracking. Never raises, even when ``debug=True``.
+
+        Duplicate calls on the same exception instance send only one event.
+
+        Contexts only autocapture uncaught exceptions escaping ``new_context()``, so
+        call ``capture_exception()`` manually when catching and handling an error
+        gracefully. Passing ``None`` reads ``sys.exc_info()``.
+
+        Returns the event UUID, or ``None`` if skipped or dropped.
 
         When OpenTelemetry is installed and a valid span is active, its trace and
         span IDs are added as ``$trace_id`` and ``$span_id`` event properties,
         unless the event, a context tag or ``super_properties`` sets either one.
 
         Args:
-            exception: The exception to capture.
+            exception: The exception to capture, or ``None`` to read ``sys.exc_info()``.
             level: The ``$exception_level``, such as ``"warning"`` or ``"fatal"``.
                 Defaults to ``"error"``. An unknown value counts as unset.
             distinct_id: The distinct ID of the user.
@@ -4235,12 +4353,33 @@ class Client(object):
                     self._flag_definition_cache_provider_async_runner.close()
                     self._flag_definition_cache_provider_async_runner = None
 
+    def _flag_definitions_for_cache(self) -> FlagDefinitionCacheData:
+        """The loaded definitions as the external definition cache stores them."""
+        v1_flags, v2_flags = _split_by_config_version(self.feature_flags or [])
+        data: Dict[str, Any] = {
+            "flags": v1_flags,
+            "group_type_mapping": self.group_type_mapping or {},
+            "cohorts": self.cohorts or {},
+            "minimal_flag_called_events": self._minimal_flag_called_events,
+            "property_matching_version": self._property_matching_version,
+        }
+        if v2_flags:
+            # Left out without such flags, so the data stays as before for them.
+            data[_V2_FLAGS_CACHE_FIELD] = v2_flags
+        return cast(FlagDefinitionCacheData, data)
+
     @staticmethod
     def _hash_flag_definitions(data: FlagDefinitionCacheData) -> str:
         # Hash only evaluation inputs, not transport metadata such as the ETag.
+        flags = data["flags"]
+        if isinstance(flags, list):
+            # In the order the definition cache stores them, so a client that loads
+            # them from the cache gives the same hash.
+            v1_flags, v2_flags = _split_by_config_version(flags)
+            flags = [*v1_flags, *v2_flags]
         serialized = json.dumps(
             {
-                "flags": data["flags"],
+                "flags": flags,
                 "cohorts": data["cohorts"],
                 "group_type_mapping": data["group_type_mapping"],
                 "property_matching_version": data.get("property_matching_version", 1),
@@ -4256,12 +4395,25 @@ class Client(object):
         data: FlagDefinitionCacheData,
         *,
         _fingerprint: Optional[str] = None,
+        _parsed_v2_definitions: Optional[Dict[str, _ParsedDefinition]] = None,
+        _from_cache: bool = False,
     ) -> Optional[str]:
-        """Publish definitions and return the old cache identity for unlocked cleanup."""
+        """Publish definitions and return the old cache identity for unlocked cleanup.
+
+        The fingerprint and the parsed config version 2 documents are prepared before
+        taking the publication lock; a caller that already holds it passes both."""
         fingerprint = _fingerprint or self._hash_flag_definitions(data)
+        flags = data["flags"] or []
+        if _parsed_v2_definitions is None:
+            _parsed_v2_definitions = _parse_definitions(flags)
         with self._flag_definition_publication_lock:
+            if _from_cache and fingerprint != self._flag_definition_fingerprint:
+                # The ETag validates the definitions this client fetched. A 304 for it
+                # would keep other definitions read from the cache, such as those
+                # another release wrote, until the feed changes.
+                self._flags_etag = None
             old_fingerprint = self._flag_definition_fingerprint
-            self.feature_flags = data["flags"]
+            self._set_feature_flags(flags, _parsed_v2_definitions)
             self.group_type_mapping = data["group_type_mapping"]
             self.cohorts = data["cohorts"]
             self._property_matching_version = data.get("property_matching_version", 1)
@@ -4328,12 +4480,17 @@ class Client(object):
                 if flag.get("evaluation_runtime") == "client":
                     continue
                 key = flag["key"]
-                reason = _get_definition_unresolved_reason(
-                    flag,
-                    snapshot["flags_by_key"],
-                    snapshot["cohorts"],
-                    snapshot["group_type_mapping"],
-                )
+                if not _is_config_version_1(flag):
+                    reason = _v2_unresolved_reason(
+                        flag, snapshot["parsed_v2_definitions"]
+                    )
+                else:
+                    reason = _get_definition_unresolved_reason(
+                        flag,
+                        snapshot["flags_by_key"],
+                        snapshot["cohorts"],
+                        snapshot["group_type_mapping"],
+                    )
             except Exception:
                 # Evaluation reports a definition this malformed when the flag is used.
                 continue
@@ -4391,6 +4548,7 @@ class Client(object):
                 "property_matching_version": self._property_matching_version,
                 "minimal_flag_called_events": self._minimal_flag_called_events,
                 "flag_definition_version": self.flag_definition_version,
+                "parsed_v2_definitions": self._parsed_v2_definitions,
             }
 
     def _load_feature_flags(self):
@@ -4417,7 +4575,9 @@ class Client(object):
                     self.log.debug(
                         "[FEATURE FLAGS] Using cached flag definitions from external cache"
                     )
-                    old_fingerprint = self._update_flag_state(cached_data)
+                    old_fingerprint = self._update_flag_state(
+                        _with_cached_v2_flags(cached_data), _from_cache=True
+                    )
                     self._warn_unresolvable_flags()
                     if isinstance(self.flag_cache, RedisFlagCache):
                         self.flag_cache._invalidate_snapshot(old_fingerprint)
@@ -4464,12 +4624,13 @@ class Client(object):
                 etag=request_etag,
             )
 
-            # Canonical serialization can be expensive; do it before publication.
-            fingerprint = (
-                self._hash_flag_definitions(response.data)
-                if response.data is not None and not response.not_modified
-                else None
-            )
+            # Canonical serialization and parsing can be expensive; do them before
+            # publication.
+            fingerprint: Optional[str] = None
+            parsed_v2_definitions: Optional[Dict[str, _ParsedDefinition]] = None
+            if response.data is not None and not response.not_modified:
+                fingerprint = self._hash_flag_definitions(response.data)
+                parsed_v2_definitions = _parse_definitions(response.data["flags"] or [])
 
             with self._flag_definition_publication_lock:
                 if fetch_generation <= self._flag_definition_published_generation:
@@ -4505,17 +4666,13 @@ class Client(object):
                     return
 
                 old_fingerprint = self._update_flag_state(
-                    response.data, _fingerprint=fingerprint
+                    response.data,
+                    _fingerprint=fingerprint,
+                    _parsed_v2_definitions=parsed_v2_definitions,
                 )
 
                 if self._flag_definition_cache_provider:
-                    cache_data_to_store = {
-                        "flags": self.feature_flags or [],
-                        "group_type_mapping": self.group_type_mapping or {},
-                        "cohorts": self.cohorts or {},
-                        "minimal_flag_called_events": self._minimal_flag_called_events,
-                        "property_matching_version": self._property_matching_version,
-                    }
+                    cache_data_to_store = self._flag_definitions_for_cache()
 
                 # Publish the ETag only after its matching flag state is installed.
                 self._flags_etag = response.etag
@@ -4624,6 +4781,10 @@ class Client(object):
         """
         Load feature flags for local evaluation.
 
+        Requires ``secret_key``. Fetches definitions synchronously on the calling
+        thread, and starts background polling every ``poll_interval`` seconds when
+        ``enable_local_evaluation=True``.
+
         Examples:
             ```python
             posthog.load_feature_flags()
@@ -4670,12 +4831,28 @@ class Client(object):
         warn_on_unknown_groups=True,
         device_id=None,
         _definition_snapshot: Optional[_LocalEvaluationSnapshot] = None,
-    ) -> FlagValue:
+    ) -> Union[FlagValue, FeatureFlag]:
+        """Evaluate a loaded definition by the evaluator of its config version.
+
+        Returns the value of a config version 1 flag, or the record of a config
+        version 2 flag, which is the record a ``/flags?v=4`` response gives. Raises
+        ``InconclusiveMatchError`` or ``RequiresServerEvaluation`` when local
+        evaluation cannot give the flag a value.
+        """
         snapshot = (
             _definition_snapshot
             if _definition_snapshot is not None
             else self._local_evaluation_snapshot()
         )
+        if not _is_config_version_1(feature_flag):
+            return _evaluate_definition(
+                feature_flag,
+                snapshot["parsed_v2_definitions"],
+                distinct_id=distinct_id,
+                properties=_without_known_absent_markers(person_properties or {}),
+                property_matching_version=snapshot.get("property_matching_version", 1),
+            )
+
         return _compute_flag_locally(
             feature_flag,
             _FlagEvaluationContext(
@@ -4866,6 +5043,7 @@ class Client(object):
             person_properties,
             group_properties,
             device_id,
+            match_value=override_match_value,
             person_keys_known_absent=person_keys_known_absent,
             group_keys_known_absent=group_keys_known_absent,
         )
@@ -4875,7 +5053,30 @@ class Client(object):
             person_keys_known_absent, group_keys_known_absent
         )
 
-        if flag_value is not None:
+        if isinstance(flag_value, FeatureFlagResult):
+            # A config version 2 flag read for a match value that has no payload.
+            # Nothing was evaluated, so nothing is cached.
+            flag_result = flag_value
+        elif isinstance(flag_value, FeatureFlag):
+            # A config version 2 flag: read its record as a remote one is read.
+            flag_details = flag_value
+            flag_result = FeatureFlagResult.from_flag_details(
+                flag_details, override_match_value
+            )
+            if self.flag_cache:
+                # Cache the evaluation, not a payload lookup override.
+                cached_details_result = FeatureFlagResult.from_flag_details(
+                    flag_details
+                )
+                if cached_details_result:
+                    self.flag_cache.set_cached_flag(
+                        distinct_id,
+                        key,
+                        cached_details_result,
+                        local_definition_version,
+                    )
+            value_from_details = override_match_value is None
+        elif flag_value is not None:
             lookup_match_value = (
                 override_match_value if override_match_value is not None else flag_value
             )
@@ -5022,8 +5223,9 @@ class Client(object):
             # Source the gate the same way as has_experiment above; see
             # _capture_feature_flag_called_if_needed for why.
             minimal_flag_called_events = self._minimal_flag_called_events
-            # Remotely-evaluated flags carry id and version in the response metadata;
-            # locally-evaluated flags read them from the definition that produced the value.
+            # Remotely-evaluated flags and the local record of a config version 2 flag
+            # carry id and version in the record metadata; locally-evaluated version 1
+            # flags read them from the definition that produced the value.
             local_flag_id: Optional[int] = None
             local_flag_version: Optional[int] = None
             if flag_was_locally_evaluated:
@@ -5032,8 +5234,9 @@ class Client(object):
                     has_experiment = _parse_has_experiment(
                         local_def.get("has_experiment")
                     )
-                    local_flag_id = local_def.get("id")
-                    local_flag_version = local_def.get("version")
+                    if flag_details is None:
+                        local_flag_id = local_def.get("id")
+                        local_flag_version = local_def.get("version")
             elif isinstance(flag_details, FeatureFlag):
                 has_experiment = _metadata_has_experiment(flag_details.metadata)
                 minimal_flag_called_events = remote_minimal_flag_called_events
@@ -5078,8 +5281,8 @@ class Client(object):
         Get a FeatureFlagResult object which contains the flag result and payload for a key by evaluating locally or remotely
         depending on whether local evaluation is enabled and the flag can be locally evaluated.
         This also captures the `$feature_flag_called` event unless `send_feature_flag_events` is `False`.
-        When the flag was evaluated remotely and its config version 2 record is a complete experiment
-        split (an experiment rule with a rule ID and a variant key), it also captures the
+        When the flag's config version 2 record is a complete experiment split (an
+        experiment rule with a rule ID and a variant key), it also captures the
         `$experiment_exposure` event, once per distinct ID, groups, flag, rule and variant.
 
         Examples:
@@ -5208,17 +5411,37 @@ class Client(object):
         group_properties: dict[str, dict[str, Any]],
         device_id: Optional[str] = None,
         *,
+        match_value: Optional[FlagValue] = None,
         person_keys_known_absent: Optional[list[str]] = None,
         group_keys_known_absent: Optional[dict[str, list[str]]] = None,
-    ) -> tuple[Optional[FlagValue], _LocalEvaluationSnapshot]:
-        """Return the local value and its definitions for consistent payload lookup."""
+    ) -> tuple[
+        Optional[Union[FlagValue, FeatureFlag, FeatureFlagResult]],
+        _LocalEvaluationSnapshot,
+    ]:
+        """Return the local value, or the record of a config version 2 flag, and the
+        definitions it came from, for consistent payload lookup.
+
+        A payload read passes ``match_value``. When it has no payload in a config version
+        2 flag, return its result with no payload, without evaluating the flag.
+        """
         if self.feature_flags is None and self.personal_api_key:
             self.load_feature_flags()
-        response = None
+        response: Optional[Union[FlagValue, FeatureFlag, FeatureFlagResult]] = None
 
         snapshot = self._local_evaluation_snapshot()
         if snapshot["flags"]:
             flag = snapshot["flags_by_key"].get(key)
+            if (
+                flag
+                and match_value is not None
+                and not _is_config_version_1(flag)
+                and _v2_match_value_has_no_payload(
+                    flag, snapshot["parsed_v2_definitions"], match_value
+                )
+            ):
+                return FeatureFlagResult.from_value_and_payload(
+                    key, match_value, None
+                ), snapshot
             if flag:
                 person_properties, group_properties = (
                     self._properties_for_local_evaluation(
@@ -5467,8 +5690,9 @@ class Client(object):
 
         Shared by the single-flag evaluation path and the reads of a
         ``FeatureFlagEvaluations`` snapshot, so every read reports and dedupes
-        identically. ``details`` is the parsed ``/flags`` record of the read, or
-        ``None`` for a locally evaluated flag. ``value_from_details`` includes a
+        identically. ``details`` is the record of the read: the parsed ``/flags``
+        record, the local record of a config version 2 flag, or ``None`` for a
+        locally evaluated version 1 flag. ``value_from_details`` includes a
         failed record supplying config-version and reason-code diagnostics despite
         having no value. Only a successful experiment split sends an exposure.
         """
@@ -5498,7 +5722,7 @@ class Client(object):
 
         Returns:
             The payload associated with the feature flag, or ``None`` if the
-            client is disabled, no personal API key is configured, or the request
+            client is disabled, no ``secret_key`` is configured, or the request
             fails. Encrypted payloads are decrypted by PostHog before being
             returned.
 
@@ -5760,12 +5984,23 @@ class Client(object):
         snapshot's ``$feature_flag_called`` events are tagged ``locally_evaluated=True``
         and reason ``"Evaluated locally"``.
 
+        Scope which evaluated flags attach to ``capture()`` with these helpers:
+
+        - ``capture(..., flags=flags)`` attaches every evaluated flag in the snapshot.
+        - ``capture(..., flags=flags.only_accessed())`` attaches only flags read via ``is_enabled()`` or ``get_flag()`` before that call.
+        - ``capture(..., flags=flags.only(["flag-key"]))`` attaches only the listed flag keys.
+
+        Calling ``get_flag_payload()`` doesn't mark a flag accessed or emit
+        ``$feature_flag_called``.
+
         Args:
             distinct_id: The user's distinct ID. If ``None``, falls back to the
                 context distinct_id. If still unresolvable, returns an empty snapshot.
             groups: Mapping of group type to group key.
-            person_properties: Person properties to use for evaluation.
-            group_properties: Group properties keyed by group type.
+            person_properties: Person properties for conditions not yet ingested or
+                overridden locally.
+            group_properties: Group properties keyed by group type rather than group key,
+                such as ``{"company": {"plan": "enterprise"}}``.
             only_evaluate_locally: If True, never fall back to remote evaluation —
                 flags that can't be evaluated locally are omitted from the snapshot and
                 listed with a reason in its ``unresolved_flags``.
@@ -5854,6 +6089,7 @@ class Client(object):
         quota_limited = False
         locally_evaluated_keys: set[str] = set()
         unresolved: Dict[str, UnresolvedFlagReason] = {}
+        local_records: Dict[str, FeatureFlag] = {}
         # Try local evaluation first when the poller has loaded definitions.
         local_result, fallback_to_server, definition_snapshot = (
             self._get_all_flags_and_payloads_locally(
@@ -5866,6 +6102,7 @@ class Client(object):
                 unresolved=unresolved,
                 person_keys_known_absent=person_keys_known_absent,
                 group_keys_known_absent=group_keys_known_absent,
+                records=local_records,
             )
         )
 
@@ -5883,6 +6120,10 @@ class Client(object):
             fallback_to_server = True
 
         for key, value in local_flags.items():
+            locally_evaluated_keys.add(key)
+            if key in local_records:
+                records[key] = _LocalDetailsFlagRecord(local_records[key])
+                continue
             flag_def = feature_flags_by_key.get(key) or {}
             records[key] = _LocalFlagRecord(
                 key=key,
@@ -5895,7 +6136,6 @@ class Client(object):
                 locally_evaluated=True,
                 has_experiment=_parse_has_experiment(flag_def.get("has_experiment")),
             )
-            locally_evaluated_keys.add(key)
 
         # Fall back to remote evaluation for any flags the poller couldn't resolve locally.
         # Use the flags decision path directly so the resulting records carry id/version/reason
@@ -5983,7 +6223,11 @@ class Client(object):
         unresolved: Optional[Dict[str, UnresolvedFlagReason]] = None,
         person_keys_known_absent: Optional[list[str]] = None,
         group_keys_known_absent: Optional[dict[str, list[str]]] = None,
+        records: Optional[Dict[str, FeatureFlag]] = None,
     ) -> tuple[FlagsAndPayloads, bool, _LocalEvaluationSnapshot]:
+        """Evaluate the loaded flags. ``unresolved`` receives the reason of each flag
+        left without a value, and ``records`` the record of each config version 2 flag.
+        """
         if self.feature_flags is None and self.personal_api_key:
             self.load_feature_flags()
 
@@ -6011,7 +6255,7 @@ class Client(object):
 
             for flag in flags_to_process:
                 try:
-                    flags[flag["key"]] = self._compute_flag_locally(
+                    value = self._compute_flag_locally(
                         flag,
                         distinct_id,
                         groups=groups,
@@ -6021,11 +6265,24 @@ class Client(object):
                         device_id=device_id,
                         _definition_snapshot=snapshot,
                     )
-                    matched_payload = self._compute_payload_locally(
-                        flag["key"],
-                        flags[flag["key"]],
-                        _definition_snapshot=snapshot,
-                    )
+                    if isinstance(value, FeatureFlag):
+                        # A config version 2 record renders as a remote one does.
+                        if records is not None:
+                            records[flag["key"]] = value
+                        flags[flag["key"]] = value.get_value()
+                        matched_payload = (
+                            value.metadata.payload if value.enabled else None
+                        )
+                    else:
+                        if records is not None:
+                            # A later definition with the same key replaces the record.
+                            records.pop(flag["key"], None)
+                        flags[flag["key"]] = value
+                        matched_payload = self._compute_payload_locally(
+                            flag["key"],
+                            value,
+                            _definition_snapshot=snapshot,
+                        )
                     if matched_payload is not None:
                         payloads[flag["key"]] = matched_payload
                 except (InconclusiveMatchError, RequiresServerEvaluation) as e:

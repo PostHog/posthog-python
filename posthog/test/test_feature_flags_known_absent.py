@@ -1388,3 +1388,76 @@ async def test_async_evaluate_flags_rejects_over_limit_lists():
             )
     async_flags.assert_not_called()
     await client.shutdown()
+
+
+class TestKnownAbsentConfigVersion2(unittest.TestCase):
+    """The config version 2 evaluator does not read listings, so a listed key is
+    omitted from what it reads and a filter on it falls back to the flags service."""
+
+    def setUp(self):
+        self.client = Client(FAKE_TEST_API_KEY, secret_key="test")
+        self.client.capture = mock.Mock()
+        flags_patch = mock.patch("posthog.client.flags")
+        self.flags = flags_patch.start()
+        self.addCleanup(flags_patch.stop)
+        self.flags.return_value = {"featureFlags": {"plan-gate": REMOTE_VALUE}}
+        self.client._update_flag_state(
+            {
+                "flags": [
+                    {
+                        "id": 41,
+                        "key": "plan-gate",
+                        "active": True,
+                        "version": 6,
+                        "filters": {
+                            "version": 2,
+                            "return_type": "boolean",
+                            "default_value": False,
+                            "rules": [
+                                {
+                                    "id": "5c2e9a14-7b3d-4f61-a8e0-2d4c6b8f1e3a",
+                                    "rule_type": "targeted_release",
+                                    "targeting": {
+                                        "properties": [
+                                            {
+                                                "key": "plan",
+                                                "type": "person",
+                                                "operator": "is_set",
+                                                "negation": False,
+                                            }
+                                        ]
+                                    },
+                                    "value": True,
+                                }
+                            ],
+                        },
+                    }
+                ],
+                "group_type_mapping": {},
+                "cohorts": {},
+                "property_matching_version": 2,
+            }
+        )
+
+    def test_listed_key_falls_back_instead_of_reading_the_supplied_value(self):
+        value = self.client.get_feature_flag(
+            "plan-gate",
+            "user-1",
+            person_properties={"plan": "pro"},
+            person_property_keys_known_absent=["plan"],
+        )
+        self.assertEqual(value, REMOTE_VALUE)
+        self.assertEqual(
+            self.flags.call_args.kwargs["person_property_keys_known_absent"],
+            ["plan"],
+        )
+
+    def test_unrelated_listed_key_still_evaluates_locally(self):
+        value = self.client.get_feature_flag(
+            "plan-gate",
+            "user-1",
+            person_properties={"plan": "pro"},
+            person_property_keys_known_absent=["region"],
+        )
+        self.assertIs(value, True)
+        self.flags.assert_not_called()

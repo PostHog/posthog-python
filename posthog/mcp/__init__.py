@@ -59,6 +59,8 @@ from .request_headers import get_request_headers
 from .session import (
     derive_session_id_from_conversation,
     derive_session_id_from_mcp_session,
+    current_session,
+    unsettled_custom_events,
     new_session_id,
 )
 from .session_token import (
@@ -171,27 +173,43 @@ class McpAnalytics:
         data = get_server_tracking_data(self._key)
         if data is None:
             return
-        coro = capture_event(
-            data,
-            {
-                "session_id": data.session_id,
-                "event_type": MCPAnalyticsEventType.CUSTOM,
-                "event_name": event,
-                "timestamp": datetime.now(timezone.utc),
-                "properties": properties,
-                "event_options": event_options,
-            },
-        )
+        # Look up the unsettled call before reading its session: settlement only
+        # ever moves forward, so a call that settles in between is read as settled.
+        pending = unsettled_custom_events(data)
+        session_id, session_source = current_session(data)
+        event_input = {
+            "session_id": session_id,
+            "session_source": session_source,
+            "event_type": MCPAnalyticsEventType.CUSTOM,
+            "event_name": event,
+            "timestamp": datetime.now(timezone.utc),
+            "properties": properties,
+            "event_options": event_options,
+        }
+        if pending is not None:
+            settled = pending.defer(event_input)
+            if settled is None:
+                return
+            event_input = {
+                **event_input,
+                "session_id": settled.session_id,
+                "session_source": settled.source,
+            }
+        coro = capture_event(data, event_input)
         if coro is not None:
             await coro
 
     async def flush(self) -> None:
-        """Await this server's in-flight auto-captures on the current event loop.
-        Call this before ``posthog.shutdown()`` on exit so trailing tool-call events
-        aren't dropped. (Then call ``posthog.flush()``/``shutdown()`` to send them.)"""
+        """Await this server's in-flight auto-captures on the current event loop,
+        then flush the posthog client, which sends every event queued on it. On a
+        per-request runtime (serverless, edge), await this before the request ends.
+        Never raises: a failed client flush is logged."""
         data = get_server_tracking_data(self._key)
-        if data is not None:
-            await drain_pending(data)
+        if data is None:
+            return
+        await drain_pending(data)
+        if data.sink is not None:
+            await data.sink.flush()
 
 
 class _NoopAnalytics(McpAnalytics):
