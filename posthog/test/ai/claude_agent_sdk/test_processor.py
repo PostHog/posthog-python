@@ -877,30 +877,39 @@ class TestMediaRedactionEndToEnd:
 
 class TestPersonlessMode:
     @pytest.mark.asyncio
-    async def test_no_distinct_id_sets_personless_option(self, mock_client):
+    @pytest.mark.parametrize(
+        "distinct_id",
+        [None, "", "   ", lambda result: "   "],
+        ids=["none", "empty", "whitespace", "callable_whitespace"],
+    )
+    @pytest.mark.parametrize("per_query", [False, True], ids=["processor", "query"])
+    async def test_missing_distinct_id_sends_personless_trace_id(
+        self, mock_client, distinct_id, per_query
+    ):
         proc = PostHogClaudeAgentProcessor(
             client=mock_client,
-            distinct_id=None,
+            distinct_id=None if per_query else distinct_id,
         )
-        messages = [
-            _make_message_start(),
-            _make_message_stop(),
-            _make_assistant_message(),
-            _make_result_message(),
-        ]
 
         with patch(
             "posthog.ai.claude_agent_sdk.processor.original_query",
-            side_effect=lambda **kw: _fake_query(messages),
+            side_effect=lambda **kw: _fake_query(_streamed_messages()),
         ):
             async for _ in proc.query(
                 prompt="Hi",
                 options=ClaudeAgentOptions(),
                 posthog_trace_id="trace-fallback",
+                posthog_distinct_id=distinct_id if per_query else None,
             ):
                 pass
 
-        for call in mock_client.capture_ai.call_args_list:
+        calls = mock_client.capture_ai.call_args_list
+        assert [call.kwargs["event"] for call in calls] == [
+            "$ai_generation",
+            "$ai_span",
+            "$ai_trace",
+        ]
+        for call in calls:
             assert call.kwargs["options"] == {"process_person_profile": False}
             assert call.kwargs["distinct_id"] == "trace-fallback"
 
