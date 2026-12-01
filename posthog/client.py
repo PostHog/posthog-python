@@ -1299,8 +1299,10 @@ class Client(object):
                 authenticate local feature flag evaluation, remote config
                 payloads, and decrypted flag payloads. ``emails`` needs a
                 Project Secret API Key with the ``transactional_email:write``
-                scope. Keep it on your server. For example,
-                ``posthog.Client(project_api_key, secret_key="phx_...")``.
+                scope to send, and ``transactional_email:read`` or
+                ``transactional_email:write`` for ``emails.get``. Keep it on
+                your server. For example,
+                ``posthog.Client(project_api_key, secret_key="phs_...")``.
             personal_api_key: Deprecated alias for ``secret_key``. Still honored
                 for backwards compatibility; prefer ``secret_key``, which also
                 accepts a Project Secret API Key.

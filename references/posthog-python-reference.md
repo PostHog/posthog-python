@@ -187,7 +187,7 @@ Name | Description
 `timeout` | `float`. HTTP request timeout in seconds for event uploads. Default: `15`.
 `thread` | Number of background consumer threads. Default: `1`.
 `poll_interval` | Seconds between local feature flag definition refreshes. Default: `30`.
-`secret_key` | A Personal API Key or Project Secret API Key, used to authenticate local feature flag evaluation, remote config payloads, and decrypted flag payloads. `emails` needs a Project Secret API Key with the `transactional_email:write` scope. Keep it on your server. For example, `posthog.Client(project_api_key, secret_key="phx_...")`. Default: `None`.
+`secret_key` | A Personal API Key or Project Secret API Key, used to authenticate local feature flag evaluation, remote config payloads, and decrypted flag payloads. `emails` needs a Project Secret API Key with the `transactional_email:write` scope to send, and `transactional_email:read` or `transactional_email:write` for `emails.get`. Keep it on your server. For example, `posthog.Client(project_api_key, secret_key="phs_...")`. Default: `None`.
 `personal_api_key` | Deprecated alias for `secret_key`. Still honored for backwards compatibility; prefer `secret_key`, which also accepts a Project Secret API Key. Default: `None`.
 `disabled` | If True, disable captures and API requests. Useful in tests. Default: `False`.
 `disable_geoip` | Whether to disable server-side GeoIP enrichment. Defaults to True. Events get `$geoip_disable` only when the event, context tags and `super_properties` leave it unset. Set `disable_geoip=False` (or `$geoip_disable: False` on the event) and pass `$ip` in event properties to geolocate from a client IP. Default: `True`.
@@ -3857,7 +3857,7 @@ Bases: `_EmailsBase`
 
 Sends transactional email from PostHog email templates or from content in your code.
 
-`host` is your PostHog app host. PostHog Cloud ingestion hosts map to the app host, so `us.i.posthog.com` sends to `us.posthog.com`. Any other host is used as given, so for a self-hosted PostHog pass its app URL, never a proxy that must not see the secret key. From SDK 8.0.2, a self-hosted PostHog must be from 2026-11-18 or later. Older versions answer with a 404.
+`host` is your PostHog app host. PostHog Cloud ingestion hosts map to the app host, so `us.i.posthog.com` sends to `us.posthog.com`. Any other host is used as given, so for a self-hosted PostHog pass its app URL, never a proxy that must not see the secret key. From SDK 8.0.2, a self-hosted PostHog must be from 2026-11-18 or later. Older PostHog versions answer every email call with a 404, which raises `not_found`.
 
 Retries: a send retries up to `max_retries` times after a network error, a 409 `idempotency_key_in_flight`, a 429 other than `quota_limited` or `upload_quota_exceeded`, or a 503. It waits about 1 second, then 2, doubling to at most 30, or the server's `Retry-After` when that is longer. A `Retry-After` over 30 seconds raises at once. Every attempt sends the same idempotency key, so a retry never sends the email twice. An attachment upload also retries a 429, 500, 502, 503 or 504 from the file storage, and `get` retries like a send. Set `max_retries=0` when a job runner already retries the send.
 
@@ -3922,7 +3922,7 @@ Type | Description
 
 Type | Description
 ---- | -----------
-`EmailError` | PostHog did not answer with a status. `code` is `not_found` for an unknown ID, an email older than 30 days, or for a few seconds after the send. The client doesn't retry `not_found`, so right after a send, try again a few times with a short wait before you treat the email as missing.
+`EmailError` | PostHog did not answer with a status. `code` is `not_found` for an unknown ID, an email older than 30 days, for a few seconds after the send, or from a self-hosted PostHog older than 2026-11-18. The client doesn't retry `not_found`, so right after a send, try again a few times with a short wait before you treat the email as missing.
 `ValueError` | `message_id` is not a message ID.
 
 **Examples:**
@@ -4147,7 +4147,7 @@ PostHog did not queue the email, or the client could not tell whether it did.
 
 Branch on `code`, PostHog's stable error code, or on `name`, a coarse category of the failure. The message never contains the secret key or the request body.
 
-Codes a setup usually hits are `missing_secret_key`, `missing_app_host`, `authentication_failed` or `not_authenticated` (401), `permission_denied` (403), `not_found` (404), `client_disabled` and `client_closed`. A `network_error` or a 503 doesn't mean the email failed, because PostHog can still have queued it, unless `field` names an attachment. Retry with the same `idempotency_key` you passed to `send`. The key the client makes for itself isn't returned, so pass your own when you retry outside the client.
+Codes a setup usually hits are `missing_secret_key`, `missing_app_host`, `authentication_failed` or `not_authenticated` (401), `permission_denied` (403), `not_found` (404, also from a self-hosted PostHog older than 2026-11-18), `client_disabled` and `client_closed`. A `network_error` or a 503 doesn't mean the email failed, because PostHog can still have queued it, unless `field` names an attachment. Retry with the same `idempotency_key` you passed to `send`. The key the client makes for itself isn't returned, so pass your own when you retry outside the client.
 
 **Attributes:**
 
