@@ -9,6 +9,7 @@ from collections import defaultdict, deque
 from dataclasses import asdict, is_dataclass
 from datetime import date, datetime, timezone, timedelta
 from decimal import Decimal
+from functools import lru_cache
 from typing import Any, Optional, Union
 from uuid import UUID
 import sys
@@ -905,9 +906,16 @@ def get_os_info():
     return info
 
 
-def system_context() -> dict[str, Any]:
+# The OS lookups cost tens of microseconds per call (a plist read on macOS) and
+# their results cannot change while the process runs, so compute them once.
+@lru_cache(maxsize=1)
+def _system_context() -> dict[str, Any]:
     return {
         "$python_runtime": platform.python_implementation(),
         "$python_version": "%s.%s.%s" % (sys.version_info[:3]),
         **get_os_info(),
     }
+
+
+def system_context() -> dict[str, Any]:
+    return dict(_system_context())

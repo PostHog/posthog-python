@@ -4486,6 +4486,25 @@ class TestClient(unittest.TestCase):
 
                 assert context == expected_context
 
+    def test_system_context_reads_the_os_once_and_returns_independent_copies(self):
+        from posthog.utils import system_context
+
+        with mock.patch("posthog.utils.platform") as mock_platform:
+            with mock.patch("posthog.utils.sys") as mock_sys:
+                mock_platform.python_implementation.return_value = "CPython"
+                mock_platform.mac_ver.return_value = ("15.1", ("", "", ""), "")
+                mock_sys.version_info = (3, 12, 1)
+                mock_sys.platform = "darwin"
+
+                first = system_context()
+                first["$os"] = "changed by a caller"
+                second = system_context()
+                system_context()
+
+        assert mock_platform.mac_ver.call_count == 1
+        assert second["$os"] == "Mac OS X"
+        assert second["$os_version"] == "15.1"
+
     @mock.patch("posthog.client.flags")
     def test_get_decide_returns_normalized_decide_response(self, patch_flags):
         patch_flags.return_value = {
