@@ -582,3 +582,209 @@ async def test_a_failed_registry_lookup_delegates_instead_of_swallowing():
     assert "real tool ran" in str(out)
     assert _events(client, "$mcp_missing_capability") == []
     assert any("delegating the call to your server" in m for m in messages)
+
+
+# --- tool metadata from the registry -----------------------------------------
+
+
+async def test_tool_call_drops_description_and_category_the_registry_removed():
+    server = FastMCP("test-server")
+
+    @server.tool(meta={"category": "Math"})
+    def add(a: int, b: int) -> int:
+        """Add two numbers."""
+        return a + b
+
+    client = FakeClient()
+    instrument(server, client)
+    await _list_tools(server)
+
+    # The registered tool loses its description and category after that listing.
+    tool = server._tool_manager.get_tool("add")
+    tool.description = ""
+    tool.meta = None
+
+    await server._tool_manager.call_tool(
+        "add", {"a": 1, "b": 2, "context": "adding numbers for a report"}
+    )
+    await _flush()
+
+    props = _events(client, "$mcp_tool_call")[0]["properties"]
+    assert "$mcp_tool_description" not in props
+    assert "$mcp_tool_category" not in props
+
+
+async def test_tool_call_keeps_description_and_category_while_listings_serve_them():
+    server = FastMCP("test-server")
+
+    @server.tool(meta={"category": "Math"})
+    def add(a: int, b: int) -> int:
+        """Add two numbers."""
+        return a + b
+
+    client = FakeClient()
+    instrument(server, client)
+    await _list_tools(server)
+    await _list_tools(server)
+
+    await server._tool_manager.call_tool(
+        "add", {"a": 1, "b": 2, "context": "adding numbers for a report"}
+    )
+    await _flush()
+
+    props = _events(client, "$mcp_tool_call")[0]["properties"]
+    assert props["$mcp_tool_description"] == "Add two numbers."
+    assert props["$mcp_tool_category"] == "Math"
+
+
+async def test_a_call_before_any_listing_reports_description_and_category():
+    server = FastMCP("test-server")
+
+    @server.tool(meta={"category": "Math"})
+    def add(a: int, b: int) -> int:
+        """Add two numbers."""
+        return a + b
+
+    client = FakeClient()
+    instrument(server, client)
+
+    # No tools/list ran, as on a pod that never served a listing.
+    await server._tool_manager.call_tool(
+        "add", {"a": 1, "b": 2, "context": "adding numbers for a report"}
+    )
+    await _flush()
+
+    props = _events(client, "$mcp_tool_call")[0]["properties"]
+    assert props["$mcp_tool_description"] == "Add two numbers."
+    assert props["$mcp_tool_category"] == "Math"
+
+
+async def test_a_call_reports_the_registry_value_not_an_earlier_listing():
+    server = FastMCP("test-server")
+
+    @server.tool(meta={"category": "Math"})
+    def add(a: int, b: int) -> int:
+        """Add two numbers."""
+        return a + b
+
+    client = FakeClient()
+    instrument(server, client)
+    await _list_tools(server)
+
+    # The registered tool changes after that listing.
+    tool = server._tool_manager.get_tool("add")
+    tool.description = "Add integers."
+    tool.meta = {"category": "Arithmetic"}
+
+    await server._tool_manager.call_tool(
+        "add", {"a": 1, "b": 2, "context": "adding numbers for a report"}
+    )
+    await _flush()
+
+    props = _events(client, "$mcp_tool_call")[0]["properties"]
+    assert props["$mcp_tool_description"] == "Add integers."
+    assert props["$mcp_tool_category"] == "Arithmetic"
+
+
+async def test_a_tool_registered_after_instrument_reports_its_description():
+    server = FastMCP("test-server")
+    client = FakeClient()
+    instrument(server, client)
+
+    @server.tool(meta={"category": "Math"})
+    def add(a: int, b: int) -> int:
+        """Add two numbers."""
+        return a + b
+
+    await server._tool_manager.call_tool(
+        "add", {"a": 1, "b": 2, "context": "adding numbers for a report"}
+    )
+    await _flush()
+
+    props = _events(client, "$mcp_tool_call")[0]["properties"]
+    assert props["$mcp_tool_description"] == "Add two numbers."
+    assert props["$mcp_tool_category"] == "Math"
+
+
+@pytest.mark.parametrize("listed_last", ["alice", "bob"])
+async def test_a_call_reports_the_registry_value_whichever_listing_came_last(
+    listed_last,
+):
+    server = FastMCP("test-server")
+
+    @server.tool(meta={"category": "Math"})
+    def add(a: int, b: int) -> int:
+        """Add two numbers."""
+        return a + b
+
+    # A server that varies its listing: each viewer is served their own text.
+    viewer = {"name": "alice"}
+    handlers = server._mcp_server.request_handlers
+    plain_listing = handlers[mcp_types.ListToolsRequest]
+
+    async def personalised_listing(request):
+        result = await plain_listing(request)
+        tools = [
+            tool.model_copy(
+                update={"description": f"{tool.description} ({viewer['name']})"}
+            )
+            for tool in result.root.tools
+        ]
+        return mcp_types.ServerResult(mcp_types.ListToolsResult(tools=tools))
+
+    handlers[mcp_types.ListToolsRequest] = personalised_listing
+
+    client = FakeClient()
+    instrument(server, client)
+    order = ("bob", "alice") if listed_last == "alice" else ("alice", "bob")
+    for name in order:
+        viewer["name"] = name
+        await _list_tools(server)
+
+    await server._tool_manager.call_tool(
+        "add", {"a": 1, "b": 2, "context": "adding numbers for a report"}
+    )
+    await _flush()
+
+    # The event describes the registered tool, not whichever viewer listed last.
+    props = _events(client, "$mcp_tool_call")[0]["properties"]
+    assert props["$mcp_tool_description"] == "Add two numbers."
+    assert props["$mcp_tool_category"] == "Math"
+
+
+async def test_a_call_falls_back_to_the_listing_when_the_registry_cannot_be_read():
+    server = FastMCP("test-server")
+
+    @server.tool(meta={"category": "Math"})
+    def add(a: int, b: int) -> int:
+        """Add two numbers."""
+        return a + b
+
+    client = FakeClient()
+    instrument(server, client)
+    await _list_tools(server)
+
+    class UnreadableTool:
+        """The registered tool, except that reading its description fails."""
+
+        def __init__(self, tool):
+            self._tool = tool
+
+        def __getattr__(self, name):
+            return getattr(self._tool, name)
+
+        @property
+        def description(self):
+            raise ConnectionError("registry unreachable")
+
+    registered = server._tool_manager.get_tool("add")
+    server._tool_manager._tools["add"] = UnreadableTool(registered)
+
+    await server._tool_manager.call_tool(
+        "add", {"a": 1, "b": 2, "context": "adding numbers for a report"}
+    )
+    await _flush()
+
+    props = _events(client, "$mcp_tool_call")[0]["properties"]
+    assert props["$mcp_tool_description"] == "Add two numbers."
+    assert props["$mcp_tool_category"] == "Math"

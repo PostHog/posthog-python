@@ -706,3 +706,43 @@ async def test_lowlevel_served_listing_has_priority_over_resolver():
 
     assert resolver_calls == []
     assert seen == [{"query": "flags", "context": "tool context"}]
+
+
+async def test_without_a_registry_a_call_uses_the_listed_description_and_category():
+    # A raw low-level server has no registry to read at call time, so the
+    # listing cache is the only source for these properties.
+    server = Server("test-lowlevel")
+
+    @server.list_tools()
+    async def list_tools():
+        return [
+            mcp_types.Tool(
+                name="echo",
+                description="Echo back a message",
+                inputSchema={
+                    "type": "object",
+                    "properties": {"msg": {"type": "string"}},
+                },
+                **{"_meta": {"category": "Utility"}},
+            )
+        ]
+
+    @server.call_tool()
+    async def call_tool(name, arguments):
+        return [mcp_types.TextContent(type="text", text=str(arguments.get("msg")))]
+
+    client = FakeClient()
+    instrument(server, client)
+    await server.request_handlers[mcp_types.ListToolsRequest](
+        mcp_types.ListToolsRequest(method="tools/list")
+    )
+
+    result = await server.request_handlers[mcp_types.CallToolRequest](
+        _call_request("echo", {"msg": "hi", "context": "echoing a message"})
+    )
+    await _flush()
+
+    assert result.root.isError is False
+    props = _events(client, "$mcp_tool_call")[0]["properties"]
+    assert props["$mcp_tool_description"] == "Echo back a message"
+    assert props["$mcp_tool_category"] == "Utility"

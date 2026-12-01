@@ -726,3 +726,79 @@ async def test_schema_lookup_on_fastmcp_2_runs_no_request_middleware_and_trusts_
 
     assert schema is None
     assert listings == []
+
+
+async def test_jlowin_call_drops_description_and_category_the_registry_removed():
+    server = FastMCP("jlowin-probe")
+
+    @server.tool(meta={"category": "Math"})
+    def add(a: int, b: int) -> int:
+        """Add two numbers."""
+        return a + b
+
+    client = FakeClient()
+    instrument(server, client)
+    await _list(server)
+
+    # The registered tool loses its description and category after that listing.
+    tool = await server.get_tool("add")
+    tool.description = None
+    tool.meta = None
+
+    out = await _call(server, "add", {"a": 1, "b": 2, "context": "sum"})
+    await _flush()
+
+    assert out.root.isError is False
+    props = _events(client, "$mcp_tool_call")[0]["properties"]
+    assert "$mcp_tool_description" not in props
+    assert "$mcp_tool_category" not in props
+
+
+# --- tool metadata from the registry -----------------------------------------
+
+
+async def test_jlowin_a_call_before_any_listing_reports_description_and_category():
+    server = FastMCP("jlowin-probe")
+
+    @server.tool(meta={"category": "Math"})
+    def add(a: int, b: int) -> int:
+        """Add two numbers."""
+        return a + b
+
+    client = FakeClient()
+    instrument(server, client)
+
+    # No tools/list ran, as on a pod that never served a listing.
+    out = await _call(server, "add", {"a": 1, "b": 2, "context": "sum"})
+    await _flush()
+
+    assert out.root.isError is False
+    props = _events(client, "$mcp_tool_call")[0]["properties"]
+    assert props["$mcp_tool_description"] == "Add two numbers."
+    assert props["$mcp_tool_category"] == "Math"
+
+
+async def test_jlowin_a_call_reports_the_registry_value_not_an_earlier_listing():
+    server = FastMCP("jlowin-probe")
+
+    @server.tool(meta={"category": "Math"})
+    def add(a: int, b: int) -> int:
+        """Add two numbers."""
+        return a + b
+
+    client = FakeClient()
+    instrument(server, client)
+    await _list(server)
+
+    # The registered tool changes after that listing.
+    tool = await server.get_tool("add")
+    tool.description = "Add integers."
+    tool.meta = {"category": "Arithmetic"}
+
+    out = await _call(server, "add", {"a": 1, "b": 2, "context": "sum"})
+    await _flush()
+
+    assert out.root.isError is False
+    props = _events(client, "$mcp_tool_call")[0]["properties"]
+    assert props["$mcp_tool_description"] == "Add integers."
+    assert props["$mcp_tool_category"] == "Arithmetic"

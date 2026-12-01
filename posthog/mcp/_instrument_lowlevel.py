@@ -31,6 +31,7 @@ from ._context_parameters import is_context_enabled, schema_has_param
 from ._conversation_id import build_prompt_back
 from ._event_types import MCPAnalyticsEventType
 from ._instrumentation import (
+    RegisteredToolMetadata,
     advertised_tool_names,
     apply_virtual_tool_injection,
     collect_listed_tools,
@@ -41,6 +42,7 @@ from ._instrumentation import (
     mutate_tool_schema,
     prepare_request,
     raw_listing_owns_tool_name,
+    read_registered_tool_metadata,
     record_resource_request,
     request_to_dict,
     resource_listing_response,
@@ -198,10 +200,14 @@ def _wrap_call_tool(
         name = req.params.name
         arguments = dict(req.params.arguments or {})
         parameter_ownership = None
+        tool_metadata = None
         if strip_injected:
-            strip, model_ours, input_schema = await _standalone_ownership(
-                data, high_level, name, req.params.meta
-            )
+            (
+                strip,
+                model_ours,
+                input_schema,
+                tool_metadata,
+            ) = await _standalone_ownership(data, high_level, name, req.params.meta)
         else:
             parameter_ownership, input_schema = await resolve_lowlevel_tool_ownership(
                 data, name
@@ -235,6 +241,7 @@ def _wrap_call_tool(
             extra={"session_id": mcp_session_id, "ctx": _request_context(server)},
             input_schema=input_schema,
             analytics_owned_parameters=parameter_ownership,
+            tool_metadata=tool_metadata,
         )
 
         if lifecycle.is_missing_capability and (
@@ -634,11 +641,15 @@ _INJECTED_KEYS = ("context", "conversation_id", "llm_model")
 
 async def _standalone_ownership(
     data: MCPAnalyticsData, high_level: Any, name: str, meta: Any
-) -> Tuple[set, Optional[bool], Optional[Dict[str, Any]]]:
+) -> Tuple[
+    set, Optional[bool], Optional[Dict[str, Any]], Optional[RegisteredToolMetadata]
+]:
     """Ownership of the injected arguments on jlowin's standalone FastMCP: the
     keys to strip before it validates the call, and whether ``llm_model`` is
     ours (``None`` when nothing can say). The third item is the trusted schema
     for input-name analytics, or ``None`` when middleware can change dispatch.
+    The fourth is the registered tool's description and category, ``None`` when
+    the registry cannot be trusted or read: the caller keeps what a listing cached.
 
     Only keys injected under the current options are candidates. ``context``
     and ``conversation_id`` are stripped unless the registered schema (or,
@@ -650,20 +661,21 @@ async def _standalone_ownership(
     stays and is still read (posthog-js ADR-0011).
     """
     try:
-        declared, model_injectable, input_schema = await _registry_view(
+        declared, model_injectable, input_schema, tool_metadata = await _registry_view(
             high_level, name, meta
         )
         model_ours = data.tool_model_parameter_injected.get(name, model_injectable)
         if _dispatch_can_differ(high_level):
             model_ours = False
             input_schema = await _listed_input_schema(high_level, name, meta)
+            tool_metadata = None
     except Exception:  # noqa: BLE001 - ownership inference must never prevent dispatch
-        declared, model_ours, input_schema = None, None, None
+        declared, model_ours, input_schema, tool_metadata = None, None, None, None
     candidates = _injected_keys(data)
     strip = {k for k in candidates - {"llm_model"} if k not in (declared or set())}
     if "llm_model" in candidates and model_ours:
         strip.add("llm_model")
-    return strip, model_ours, input_schema
+    return strip, model_ours, input_schema, tool_metadata
 
 
 def _tool_schema_view(
@@ -706,7 +718,12 @@ def _injected_keys(data: MCPAnalyticsData) -> set:
 
 async def _registry_view(
     high_level: Any, name: str, meta: Any
-) -> Tuple[Optional[set], Optional[bool], Optional[Dict[str, Any]]]:
+) -> Tuple[
+    Optional[set],
+    Optional[bool],
+    Optional[Dict[str, Any]],
+    Optional[RegisteredToolMetadata],
+]:
     """What the registered tool says about the injected keys: which of
     ``_INJECTED_KEYS`` it declares itself, and whether a listing would have
     injected ``llm_model`` into its schema (the same test the listing applies,
@@ -715,15 +732,16 @@ async def _registry_view(
     directly, never through middleware, so a cold instance answers without a
     listing and rate limiters are not charged. ``(None, None)`` when the
     registry has no such tool or cannot be read. The third item is the tool's
-    input schema when the registry supplies one."""
+    input schema when the registry supplies one, the fourth its description and
+    category."""
     try:
         tool = await _registered_tool(high_level, name, meta)
     except Exception as error:  # noqa: BLE001 - introspection is best-effort
         if not isinstance(error, _tool_lookup_not_found_errors()):
             warn_ownership_lookup_failed(name, error)
-            return set(_INJECTED_KEYS), None, None
-        return None, None, None
-    return _tool_schema_view(high_level, tool)
+            return set(_INJECTED_KEYS), None, None, None
+        return None, None, None, None
+    return (*_tool_schema_view(high_level, tool), read_registered_tool_metadata(tool))
 
 
 async def _registered_tool(high_level: Any, name: str, meta: Any) -> Any:

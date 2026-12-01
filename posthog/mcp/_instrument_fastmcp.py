@@ -33,6 +33,7 @@ from ._instrumentation import (
     apply_virtual_tool_injection,
     collect_listed_tools,
     extract_tools,
+    get_registered_tool_metadata,
     is_first_listing_page,
     mutate_tool_schema,
     request_to_dict,
@@ -136,6 +137,7 @@ def _wrap_tool_manager_call(server: Any, data: MCPAnalyticsData) -> None:
         lifecycle = replace(
             lifecycle,
             input_schema=get_registered_tool_input_schema(server, name),
+            tool_metadata=get_registered_tool_metadata(server, name),
         )
 
         # Strip each injected key independently. A tool can declare its own
