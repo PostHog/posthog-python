@@ -133,6 +133,10 @@ class RequiresServerEvaluation(Exception):
             self.reason = reason
 
 
+class _DeferredRegex(InconclusiveMatchError):
+    """An unchecked regex may select a different value in an ordered condition."""
+
+
 # When several causes apply to one flag, the spec reports the first reason in this
 # order, so every SDK picks the same reason whatever order it inspects filters in.
 _UNRESOLVED_REASON_PRECEDENCE = (
@@ -495,11 +499,10 @@ def _evaluate_dependency(
             bucketing_value=dep_bucketing_value,
         )
         evaluation_cache[dep_flag_key] = dep_result
-    except RequiresServerEvaluation as e:
-        # The dependent flag needs the server too, so its later conditions must
-        # not resolve it locally. Nothing is cached, so another filter on this
-        # dependency also raises this error.
-        raise RequiresServerEvaluation(
+    except (RequiresServerEvaluation, _DeferredRegex) as e:
+        # Preserve how the dependency deferred. Caching None would turn the next
+        # lookup into an ordinary inconclusive match and lose that information.
+        raise type(e)(
             f"Cannot evaluate flag dependency '{dep_flag_key}': {e}",
             reason=UnresolvedFlagReason.UNRESOLVED_DEPENDENCY,
         ) from e
@@ -641,10 +644,11 @@ def _match_flag_conditions(
     early_exit_enabled = flag_filters.get("early_exit")
     inconclusive_reason: Optional[UnresolvedFlagReason] = None
     valid_variant_keys = _get_valid_variant_keys(flag_filters)
+    deferred_values: set[FlagValue] = set()
 
     for condition in flag_conditions:
         try:
-            match_result, value = _match_flag_condition(
+            match_result, value, deferred_reason = _match_flag_condition(
                 flag,
                 distinct_id,
                 condition,
@@ -676,20 +680,30 @@ def _match_flag_conditions(
             # Track that we had an inconclusive match, but try other conditions
             inconclusive_reason = _pick_unresolved_reason(inconclusive_reason, e.reason)
             continue
+        if deferred_reason is not None:
+            # If the server matches the regex, this condition can win before any
+            # later match. A rollout miss can win only via early_exit.
+            inconclusive_reason = _pick_unresolved_reason(
+                inconclusive_reason, deferred_reason
+            )
+            if match_result == ConditionMatch.MATCH:
+                deferred_values.add(value)
+            elif early_exit_enabled:
+                deferred_values.add(False)
+            continue
         if match_result == ConditionMatch.MATCH:
+            if deferred_values and deferred_values != {value}:
+                break
             return value
         elif early_exit_enabled and match_result == ConditionMatch.OUT_OF_ROLLOUT_BOUND:
             # The condition's property filters (if any) matched and only the rollout check
             # failed, so re-evaluating later groups can't change the outcome. If an earlier
             # condition was inconclusive, stop here but preserve that result for fallback.
-            return _unmatched_flag_result(inconclusive_reason)
+            break
 
-    return _unmatched_flag_result(inconclusive_reason)
-
-
-def _unmatched_flag_result(inconclusive_reason) -> bool:
     if inconclusive_reason is not None:
-        raise InconclusiveMatchError(
+        error = _DeferredRegex if deferred_values else InconclusiveMatchError
+        raise error(
             "Can't determine if feature flag is enabled or not with given properties",
             reason=inconclusive_reason,
         )
@@ -773,28 +787,34 @@ def _match_flag_condition(
         group_properties,
     )
     if context is None:
-        return ConditionMatch.NO_MATCH, None
+        return ConditionMatch.NO_MATCH, None, None
     effective_properties, effective_bucketing = context
-    match_result = is_condition_match(
-        flag,
-        distinct_id,
-        condition,
-        effective_properties,
-        cohort_properties,
-        flags_by_key,
-        evaluation_cache,
-        bucketing_value=effective_bucketing,
-        device_id=device_id,
-        property_matching_version=property_matching_version,
-    )
+    deferred_reason = None
+    try:
+        match_result = is_condition_match(
+            flag,
+            distinct_id,
+            condition,
+            effective_properties,
+            cohort_properties,
+            flags_by_key,
+            evaluation_cache,
+            bucketing_value=effective_bucketing,
+            device_id=device_id,
+            property_matching_version=property_matching_version,
+        )
+    except _DeferredRegex as e:
+        deferred_reason = e.reason
+        # Compute the outcome this group would have if its filters matched.
+        match_result = _match_rollout(flag, condition, effective_bucketing)
     if match_result == ConditionMatch.MATCH:
         variant_override = condition.get("variant")
         if variant_override and variant_override in valid_variant_keys:
             variant = variant_override
         else:
             variant = get_matching_variant(flag, effective_bucketing)
-        return match_result, variant or True
-    return match_result, None
+        return match_result, variant or True, deferred_reason
+    return match_result, None, deferred_reason
 
 
 def _enrich_server_evaluation_reason(
@@ -903,7 +923,6 @@ def is_condition_match(
     device_id=None,
     property_matching_version: int = 1,
 ) -> ConditionMatch:
-    rollout_percentage = condition.get("rollout_percentage")
     if len(condition.get("properties") or []) > 0:
         if not _match_condition_properties(
             feature_flag,
@@ -918,11 +937,13 @@ def is_condition_match(
         ):
             return ConditionMatch.NO_MATCH
 
-        if rollout_percentage is None:
-            return ConditionMatch.MATCH
+    return _match_rollout(feature_flag, condition, bucketing_value)
 
+
+def _match_rollout(feature_flag, condition, bucketing_value) -> ConditionMatch:
     # Property filters (if any) matched; only the rollout check remains. A failure here means
     # the user was targeted but excluded by rollout — the server-side engine's OutOfRolloutBound.
+    rollout_percentage = condition.get("rollout_percentage")
     if rollout_percentage is not None and _hash(
         feature_flag["key"], bucketing_value
     ) > (rollout_percentage / 100):
@@ -946,7 +967,7 @@ def _match_condition_properties(
     # not stop the loop: a later filter can still rule the condition out or carry a
     # higher-precedence reason.
     inconclusive_reason: Optional[UnresolvedFlagReason] = None
-    server_evaluation_error: Optional[RequiresServerEvaluation] = None
+    condition_error: Optional[RequiresServerEvaluation | _DeferredRegex] = None
     for prop in condition.get("properties"):
         try:
             matches = _match_condition_filter(
@@ -965,10 +986,12 @@ def _match_condition_properties(
             # inconclusive filter, later conditions must still be able to resolve
             # the flag locally.
             if inconclusive_reason is None:
-                server_evaluation_error = e
+                condition_error = e
             inconclusive_reason = _pick_unresolved_reason(inconclusive_reason, e.reason)
             continue
         except InconclusiveMatchError as e:
+            if isinstance(e, _DeferredRegex) and condition_error is None:
+                condition_error = e
             inconclusive_reason = _pick_unresolved_reason(inconclusive_reason, e.reason)
             continue
         except Exception:
@@ -980,16 +1003,14 @@ def _match_condition_properties(
         if not matches:
             return False
 
-    _raise_condition_errors(feature_flag, server_evaluation_error, inconclusive_reason)
+    _raise_condition_errors(feature_flag, condition_error, inconclusive_reason)
     return True
 
 
-def _raise_condition_errors(feature_flag, server_evaluation_error, inconclusive_reason):
-    # Re-raise the original error type: match_feature_flag_properties stops at it
-    # and falls back to the server instead of trying later conditions.
-    if server_evaluation_error is not None:
-        server_evaluation_error.reason = inconclusive_reason
-        raise server_evaluation_error
+def _raise_condition_errors(feature_flag, condition_error, inconclusive_reason):
+    if condition_error is not None:
+        condition_error.reason = inconclusive_reason
+        raise condition_error
     if inconclusive_reason is not None:
         raise InconclusiveMatchError(
             f"Can't determine if a condition of flag {feature_flag.get('key')} matches",
@@ -1147,10 +1168,12 @@ class _RegexMetadata(NamedTuple):
 # 10,000. Any mix then stays under half of the limit.
 _REGEX_UNICODE_CLASS_COST = 100
 _REGEX_EXPANSION_BUDGET = 10_000
+# The service's fancy-regex parser rejects the 64th nested group.
+_REGEX_MAX_GROUP_DEPTH = 63
 
 
 def _defer_regex() -> NoReturn:
-    raise InconclusiveMatchError(
+    raise _DeferredRegex(
         "Regex requires server evaluation",
         reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
     )
@@ -1195,6 +1218,8 @@ class _RegexTranslator:
         self.uses_end_anchor |= character == "$"
         self.uses_quantifier_or_alternation |= character in "*+?{|"
         if character == "(":
+            if len(self.open_groups) >= _REGEX_MAX_GROUP_DEPTH:
+                _defer_regex()
             self.open_groups.append(set())
         elif character == ")":
             self.closed_group = self.open_groups.pop() if self.open_groups else set()
@@ -1400,18 +1425,26 @@ class _RegexTranslator:
             _defer_regex()
 
 
+class _RegexStatus(Enum):
+    INVALID = "invalid"
+    DEFERRED = "deferred"
+
+
 @_lru_cache(maxsize=256)
-def _compile_regex(pattern: str) -> Optional[_RegexMetadata]:
-    """Cache only pattern metadata; exceptions are not retained by lru_cache."""
+def _classify_regex(pattern: str) -> _RegexMetadata | _RegexStatus:
+    """Cache deterministic pattern classifications, including translator limits."""
     # Successful re compilation alone does not establish Rust/fancy-regex compatibility.
     translator = _RegexTranslator(pattern)
-    translated = translator.translate()
+    try:
+        translated = translator.translate()
+    except _DeferredRegex:
+        return _RegexStatus.DEFERRED
     try:
         regex = re.compile(translated)
     except re.error:
-        return None
+        return _RegexStatus.INVALID
     except Exception as error:
-        raise InconclusiveMatchError(
+        raise _DeferredRegex(
             "Regex compilation requires server evaluation",
             reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
         ) from error
@@ -1423,6 +1456,15 @@ def _compile_regex(pattern: str) -> Optional[_RegexMetadata]:
         translator.uses_end_anchor,
         translator.uses_quantifier_or_alternation,
     )
+
+
+def _compile_regex(pattern: str) -> Optional[_RegexMetadata]:
+    result = _classify_regex(pattern)
+    if result is _RegexStatus.DEFERRED:
+        _defer_regex()
+    if result is _RegexStatus.INVALID:
+        return None
+    return result
 
 
 def _match_regex(pattern: str, value: str) -> Optional[bool]:
@@ -1438,7 +1480,7 @@ def _match_regex(pattern: str, value: str) -> Optional[bool]:
     try:
         return regex.search(value) is not None
     except Exception as error:
-        raise InconclusiveMatchError(
+        raise _DeferredRegex(
             "Regex execution requires server evaluation",
             reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
         ) from error
@@ -1844,6 +1886,7 @@ def match_property_group(
 
     decisive_result = None
     inconclusive_reason: Optional[UnresolvedFlagReason] = None
+    error = InconclusiveMatchError
 
     for prop in properties:
         try:
@@ -1866,12 +1909,14 @@ def match_property_group(
             raise
         except InconclusiveMatchError as e:
             log.debug(f"Failed to compute property {prop} locally: {e}")
+            if isinstance(e, _DeferredRegex):
+                error = _DeferredRegex
             inconclusive_reason = _pick_unresolved_reason(inconclusive_reason, e.reason)
 
     if decisive_result is not None:
         return decisive_result
     if inconclusive_reason is not None:
-        raise InconclusiveMatchError(
+        raise error(
             "Can't match cohort without a given cohort property value",
             reason=inconclusive_reason,
         )

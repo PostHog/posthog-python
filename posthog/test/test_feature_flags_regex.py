@@ -264,12 +264,14 @@ def test_match_property_regex_invalid_precedes_final_newline_policy(pattern, ope
     )
 
 
-@pytest.mark.parametrize("operator", ["regex", "not_regex"])
-def test_match_property_regex_compile_resource_failure_is_inconclusive(operator):
+@pytest.mark.parametrize("group", ["(", "(?:"])
+def test_regex_service_group_nesting_limit(group):
+    def nested(depth):
+        return property_filter(group * depth + "a" + ")" * depth, "regex")
+
+    assert match_property(nested(63), {"value": "a"})
     with pytest.raises(InconclusiveMatchError):
-        match_property(
-            property_filter("(" * 1000 + "a" + ")" * 1000, operator), {"value": "a"}
-        )
+        match_property(nested(64), {"value": "a"})
 
 
 @pytest.mark.parametrize("operator", ["regex", "not_regex"])
@@ -358,11 +360,11 @@ def test_match_property_regex_same_pattern_different_values(pattern, cases, oper
 
 @pytest.fixture
 def regex_pattern_cache():
-    from posthog.feature_flags import _compile_regex
+    from posthog.feature_flags import _classify_regex
 
-    _compile_regex.cache_clear()
-    yield _compile_regex
-    _compile_regex.cache_clear()
+    _classify_regex.cache_clear()
+    yield _classify_regex
+    _classify_regex.cache_clear()
 
 
 def test_regex_pattern_cache_reuses_metadata_not_match_results(regex_pattern_cache):
@@ -402,22 +404,25 @@ def test_regex_pattern_cache_is_bounded_and_evicts_least_recently_used(
 
 
 def test_regex_pattern_cache_reuses_invalid_classification(regex_pattern_cache):
-    assert regex_pattern_cache("[") is None
+    assert match_property(property_filter("[", "regex"), {"value": "x"}) is False
     for operator in ("regex", "not_regex"):
         assert match_property(property_filter("[", operator), {"value": "x\n"}) is False
     info = regex_pattern_cache.cache_info()
     assert (info.misses, info.hits, info.currsize) == (1, 2, 1)
 
 
-def test_regex_pattern_cache_does_not_retain_exceptions(regex_pattern_cache):
+@pytest.mark.parametrize("pattern", [r"\p{L}", "a{10001}"])
+def test_regex_pattern_cache_reuses_deferrals_with_fresh_errors(
+    regex_pattern_cache, pattern
+):
     errors = []
-    for _ in range(2):
+    for operator in ("regex", "not_regex"):
         with pytest.raises(InconclusiveMatchError) as raised:
-            regex_pattern_cache(r"\p{L}")
+            match_property(property_filter(pattern, operator), {"value": "a"})
         errors.append(raised.value)
     assert errors[0] is not errors[1]
     info = regex_pattern_cache.cache_info()
-    assert (info.misses, info.hits, info.currsize) == (2, 0, 0)
+    assert (info.misses, info.hits, info.currsize) == (1, 1, 1)
 
 
 def test_regex_empty_pattern_bypasses_pattern_cache(regex_pattern_cache):
@@ -435,6 +440,123 @@ def client():
     instance = Client(FAKE_TEST_API_KEY, send=False)
     yield instance
     instance.shutdown()
+
+
+def read_regex_flag(client, api, properties, local_only):
+    kwargs = {"person_properties": properties, "only_evaluate_locally": local_only}
+    if api == "evaluate_flags":
+        return client.evaluate_flags("user-1", **kwargs).get_flag("regex-flag")
+    return client.get_feature_flag(
+        "regex-flag", "user-1", send_feature_flag_events=False, **kwargs
+    )
+
+
+@pytest.mark.parametrize("api", ["evaluate_flags", "get_feature_flag"])
+@pytest.mark.parametrize(
+    "first_variant,second_variant,rollout,early_exit,server_value,needs_server",
+    [
+        ("a", "b", 100, False, "a", True),
+        (None, None, 0, True, False, True),
+        ("a", "a", 100, False, "a", False),
+        ("a", "b", 0, False, "b", False),
+        (None, None, 100, True, True, False),
+    ],
+)
+def test_ordered_conditions_after_deferred_regex(
+    client,
+    api,
+    first_variant,
+    second_variant,
+    rollout,
+    early_exit,
+    server_value,
+    needs_server,
+):
+    filters = {
+        "early_exit": early_exit,
+        "groups": [
+            {
+                "properties": [property_filter("^é$", "regex")],
+                "variant": first_variant,
+                "rollout_percentage": rollout,
+            },
+            {"properties": [], "variant": second_variant},
+        ],
+    }
+    if first_variant:
+        filters["multivariate"] = {
+            "variants": [{"key": key, "rollout_percentage": 50} for key in ("a", "b")]
+        }
+    client.feature_flags = [
+        {"id": 1, "key": "regex-flag", "active": True, "filters": filters}
+    ]
+    with mock.patch("posthog.client.flags") as remote:
+        remote.return_value = {
+            "flags": {
+                "regex-flag": {
+                    "enabled": bool(server_value),
+                    "variant": server_value if isinstance(server_value, str) else None,
+                }
+            }
+        }
+        for local_only in (True, False):
+            value = read_regex_flag(client, api, {"value": "é"}, local_only)
+            assert value == (None if local_only and needs_server else server_value)
+            assert remote.call_count == int(needs_server and not local_only)
+
+
+def test_regex_deferral_through_cohort_and_flag_dependency(client):
+    client.cohorts = {
+        "1": {
+            "type": "AND",
+            "values": [
+                property_filter(r"^\w+$", "regex"),
+                {"key": "plan", "value": "pro"},
+            ],
+        }
+    }
+    client.feature_flags = [
+        {
+            "id": 1,
+            "key": "base",
+            "active": True,
+            "filters": {"groups": [{"properties": [{"type": "cohort", "value": 1}]}]},
+        },
+        {
+            "id": 2,
+            "key": "regex-flag",
+            "active": True,
+            "filters": {
+                "early_exit": True,
+                "groups": [
+                    {
+                        "properties": [
+                            {
+                                "type": "flag",
+                                "key": "base",
+                                "operator": "flag_evaluates_to",
+                                "value": True,
+                                "dependency_chain": ["base"],
+                            }
+                        ],
+                        "rollout_percentage": 0,
+                    },
+                    {"properties": []},
+                ],
+            },
+        },
+    ]
+    for plan, expected in [("pro", None), ("free", True)]:
+        result = client.evaluate_flags(
+            "user-1",
+            person_properties={"value": "é", "plan": plan},
+            flag_keys=["regex-flag"],
+            only_evaluate_locally=True,
+        )
+        assert result.get_flag("regex-flag") is expected
+        assert dict(result.unresolved_flags) == (
+            {"regex-flag": "unresolved_dependency"} if expected is None else {}
+        )
 
 
 @pytest.mark.parametrize("api", ["evaluate_flags", "get_feature_flag"])
@@ -476,18 +598,7 @@ def test_regex_public_fallback_boundaries(client, api, operator):
             ]
             for local_only in (False, True):
                 remote.reset_mock()
-                kwargs = {
-                    "person_properties": properties,
-                    "only_evaluate_locally": local_only,
-                }
-                if api == "evaluate_flags":
-                    result = client.evaluate_flags("user-1", **kwargs).get_flag(
-                        "regex-flag"
-                    )
-                else:
-                    result = client.get_feature_flag(
-                        "regex-flag", "user-1", send_feature_flag_events=False, **kwargs
-                    )
+                result = read_regex_flag(client, api, properties, local_only)
                 expected = (
                     (None if local_only else True)
                     if local_result is None
