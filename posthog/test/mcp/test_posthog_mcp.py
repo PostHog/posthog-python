@@ -386,6 +386,28 @@ async def test_input_responses_keep_only_protocol_actions(action):
     }
 
 
+async def test_known_secrets_in_round_names_are_redacted():
+    client, captured = make_client()
+    secret = "sk-proj-" + "Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z" * 2
+    names = ["sampling/createMessage", "Get_Organization_Memberships_2026"]
+    client.capture_input_required(
+        "deploy",
+        input_requests={
+            secret: {"method": f"custom/{secret}"},
+            **{name: {"method": name} for name in names},
+        },
+        input_responses={secret: {"action": "accept"}},
+    )
+    await _flush()
+
+    assert secret not in json.dumps(captured, default=str)
+    [round_event] = _events(captured, "$mcp_input_required")
+    props = round_event["properties"]
+    assert set(names) < set(props["$mcp_input_requests"])
+    assert set(names) < set(props["$mcp_input_request_methods"])
+    assert props["$mcp_input_responses"] == {"[redacted]": {"action": "accept"}}
+
+
 async def test_a_question_named_like_a_secret_keeps_its_choice():
     client, captured = make_client()
     request = {"method": "elicitation/create", "params": {"mode": "form"}}

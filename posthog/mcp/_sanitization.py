@@ -910,6 +910,14 @@ def _sanitize_request_message(request: Any) -> Any:
     }
 
 
+def _sanitize_round_name(value: Any) -> Any:
+    # A request's key or method is a name, so it skips the entropy detector. The
+    # whole string is read: a cut could drop the `@` that ends a URL credential.
+    if not isinstance(value, str):
+        return value
+    return _sanitize_urls(_redact_credentials(value, _is_known_secret))
+
+
 def _sanitize_round(entries: Any) -> Any:
     # A top-level key names a question, so one called `password` does not make
     # its entry a secret: each entry is sanitized on its own. The entries are
@@ -919,7 +927,7 @@ def _sanitize_round(entries: Any) -> Any:
         return sanitize_captured_value(entries)
     result: Dict[str, Any] = {}
     for key, entry in entries.items():
-        name = truncate_text(_sanitize_resource_name(str(key)), _MAX_ROUND_KEY_LENGTH)
+        name = truncate_text(_sanitize_round_name(str(key)), _MAX_ROUND_KEY_LENGTH)
         result.setdefault(name, sanitize_captured_value(entry))
     return result
 
@@ -961,8 +969,7 @@ def sanitize_event(event: Dict[str, Any]) -> Dict[str, Any]:
     # keeps camelCase methods readable where the entropy detector would not.
     if isinstance(result.get("input_request_methods"), list):
         result["input_request_methods"] = [
-            _sanitize_resource_name(method)
-            for method in result["input_request_methods"]
+            _sanitize_round_name(method) for method in result["input_request_methods"]
         ]
 
     # The intent comes straight from an agent-narrated `context` string, so it
