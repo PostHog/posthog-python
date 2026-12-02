@@ -262,8 +262,8 @@ async def test_custom_dispatcher_records_the_round_and_the_answer():
     assert "$mcp_resource_name" not in props
     [tool_call] = _events(captured, "$mcp_tool_call")
     assert tool_call["properties"]["$mcp_input_responses"] == {
-        "a_roots": {"roots": []},
-        "z_confirm": {"action": "accept", "content": {"confirm": True}},
+        "a_roots": {},
+        "z_confirm": {"action": "accept"},
     }
     assert "opaque-server-state" not in json.dumps(captured, default=str)
 
@@ -279,6 +279,41 @@ def test_prepare_tool_result_reads_a_snake_case_round():
     prepared = client.prepare_tool_result(round_result, call)
 
     assert prepared.input_requests == {"confirm": {"method": "elicitation/create"}}
+
+
+async def test_round_masks_the_message_and_drops_the_answers():
+    client, captured = make_client()
+    client.capture_input_required(
+        "send_invoice",
+        input_requests={
+            "confirm": {
+                "method": "elicitation/create",
+                "params": {
+                    "mode": "form",
+                    "message": "Send the invoice to jane.doe@example.com?",
+                },
+            }
+        },
+    )
+    client.capture_tool_call(
+        "send_invoice",
+        input_responses={
+            "confirm": {
+                "action": "accept",
+                "content": {"note": "Jane Doe, 12 Baker Street"},
+            }
+        },
+    )
+    await _flush()
+
+    [round_event] = _events(captured, "$mcp_input_required")
+    params = round_event["properties"]["$mcp_input_requests"]["confirm"]["params"]
+    assert params["message"] == "Send the invoice to [redacted]?"
+    [tool_call] = _events(captured, "$mcp_tool_call")
+    assert tool_call["properties"]["$mcp_input_responses"] == {
+        "confirm": {"action": "accept"}
+    }
+    assert "Baker Street" not in json.dumps(captured, default=str)
 
 
 async def test_input_requests_and_responses_are_redacted():

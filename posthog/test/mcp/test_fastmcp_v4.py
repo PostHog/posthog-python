@@ -406,7 +406,7 @@ async def test_input_required_round_on_a_modern_connection():
     ] == ("Delete project 42?")
     [call] = events_named(sink, "$mcp_tool_call")
     assert call["properties"]["$mcp_input_responses"] == {
-        "confirm": {"action": "accept", "content": {}}
+        "confirm": {"action": "accept"}
     }
 
 

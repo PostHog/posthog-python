@@ -59,17 +59,26 @@ def normalize_input_requests(requests: Any) -> Dict[str, Any]:
 
 
 def input_responses(responses: Any) -> Optional[Dict[str, Any]]:
-    """A retry's ``inputResponses`` in their wire shape, ordered by key and
-    without ``_meta``, or ``None`` when the request carried none. Never raises."""
+    """What the user chose for each of a retry's ``inputResponses``, ordered by
+    key, or ``None`` when the request carried none. Never raises.
+
+    Only an elicitation's ``action`` is kept. The answers themselves, such as a
+    form's ``content``, the client's roots or a sampled message, are what the
+    user typed or the client holds, and no redaction pass can make that safe."""
     try:
         if not isinstance(responses, dict) or not responses:
             return None
         return {
-            key: _strip_keys(_to_wire(response), _META_KEYS)
+            key: _choice_of(_to_wire(response))
             for key, response in _bounded_entries(responses)
         }
     except Exception:  # noqa: BLE001 - analytics must not break the tool path
         return None
+
+
+def _choice_of(response: Any) -> Dict[str, Any]:
+    action = response.get("action") if isinstance(response, dict) else None
+    return {"action": action} if isinstance(action, str) else {}
 
 
 def methods_of(requests: Dict[str, Any]) -> List[str]:

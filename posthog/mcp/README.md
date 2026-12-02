@@ -418,15 +418,20 @@ stay the same whether or not a tool asks first.
 | Event | Sent for | Properties added |
 | --- | --- | --- |
 | `$mcp_input_required` | Each round the client receives | `$mcp_input_request_methods`, the `method` of each request, such as `["elicitation/create"]`; `$mcp_input_requests`, the `inputRequests` as sent, such as the form's `message` and `requestedSchema` |
-| `$mcp_tool_call` | The retry that completes the call | `$mcp_input_responses`, the `inputResponses` as sent, such as `{"confirm": {"action": "accept", "content": {"confirm": true}}}` |
+| `$mcp_tool_call` | The retry that completes the call | `$mcp_input_responses`, what the user chose for each request, such as `{"confirm": {"action": "accept"}}` |
 
 A retry that asks again is another `$mcp_input_required`, carrying both the new
-requests and the answers to the previous round. Requests and answers are keyed
-by the server's request keys, without `_meta`. `requestState` is never
-captured. Like `$mcp_parameters`, both properties go through the same
-redaction as every captured value: tokens, credentials in URLs, and fields with
-sensitive names such as `password` are removed. Drop them in `before_send` to
-keep form content out of PostHog.
+requests and the choices for the previous round. Both properties are keyed by
+the server's request keys, without `_meta`, and `requestState` is never
+captured.
+
+The requests go through the same redaction as `$mcp_parameters`: tokens,
+credentials in URLs, and fields with sensitive names such as `password` are
+removed. A request's `message` also has emails, phone numbers, card numbers and
+IP addresses removed, because servers often write the user's details into the
+question. The answers themselves are never captured: `$mcp_input_responses`
+keeps only an elicitation's `action` (`accept`, `decline` or `cancel`), so a
+form's `content`, the client's roots and sampled messages stay out of PostHog.
 
 A client on an earlier revision cannot receive the round, so the framework
 answers with an error. The SDK records that as a failed `$mcp_tool_call` with

@@ -226,7 +226,8 @@ class PostHogMCP(Client):
         """Capture a tool invocation. Emits ``$mcp_tool_call`` (+ ``$exception`` on error).
 
         On a retry that answers an ``input_required`` round, pass the request's
-        ``inputResponses`` as ``input_responses``, as the client sent them.
+        ``inputResponses`` as ``input_responses``, as the client sent them. Only
+        each answer's ``action`` is captured, never its content.
 
         ``event_options`` sets capture options, such as
         ``process_person_profile``, on the event. Without ``distinct_id`` the

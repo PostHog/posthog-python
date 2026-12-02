@@ -758,6 +758,19 @@ def _sanitize_value_with(value: Any, sanitize_string_fn: Any) -> Any:
     return result
 
 
+def _sanitize_request_message(request: Any) -> Any:
+    # A server often writes the user's own details into the question it asks,
+    # such as the address an invoice goes to, so the message gets the
+    # personal-data pass as well.
+    params = request.get("params") if isinstance(request, dict) else None
+    if not isinstance(params, dict) or not isinstance(params.get("message"), str):
+        return request
+    return {
+        **request,
+        "params": {**params, "message": sanitize_free_text(params["message"])},
+    }
+
+
 def sanitize_event(event: Dict[str, Any]) -> Dict[str, Any]:
     """Sanitize an event's response, parameters, user_intent and error. Returns
     a new shallow copy; does not mutate the input."""
@@ -779,11 +792,14 @@ def sanitize_event(event: Dict[str, Any]) -> Dict[str, Any]:
         )
         result["resource_name"] = sanitize_name(result["resource_name"])
 
-    # The asks and the answers carry text, URLs and form fields a person typed,
-    # so they get the same pass as the arguments.
     for field in ("input_requests", "input_responses"):
         if result.get(field) is not None:
             result[field] = sanitize_captured_value(result[field])
+    if isinstance(result.get("input_requests"), dict):
+        result["input_requests"] = {
+            key: _sanitize_request_message(request)
+            for key, request in result["input_requests"].items()
+        }
 
     # Standard requests carry fixed methods such as `elicitation/create`, but a
     # raw server or a manual capture can put anything there. The name pass

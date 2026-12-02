@@ -470,8 +470,8 @@ async def test_modern_input_required_round_is_not_a_tool_call():
     assert "$mcp_input_responses" not in props
     [call] = _events(client, "$mcp_tool_call")
     assert call["properties"]["$mcp_input_responses"] == {
-        "a_roots": {"roots": []},
-        "z_confirm": {"action": "accept", "content": {}},
+        "a_roots": {},
+        "z_confirm": {"action": "accept"},
     }
     sent = json.dumps(client.events, default=str)
     assert asked.json()["result"]["requestState"] not in sent
@@ -534,11 +534,11 @@ async def test_a_retry_that_asks_again_carries_the_first_answer():
     ]
     assert "$mcp_input_responses" not in rounds[0]["properties"]
     assert rounds[1]["properties"]["$mcp_input_responses"] == {
-        "confirm": {"action": "accept", "content": {}}
+        "confirm": {"action": "accept"}
     }
     [call] = _events(client, "$mcp_tool_call")
     assert call["properties"]["$mcp_input_responses"] == {
-        "type_name": {"action": "accept", "content": {}}
+        "type_name": {"action": "accept"}
     }
 
 
