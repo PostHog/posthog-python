@@ -665,7 +665,7 @@ class TestMinimalEventIngestionInputs(_CapturedEventsMixin, unittest.TestCase):
         "$timezone": "Europe/London",
         "$cookieless_extra": "tenant-42",
     }
-    REQUEST_ONLY_PROPERTIES = {
+    STRIPPED_PROPERTIES = {
         "$current_url": "https://api.example.com/api/checkout",
         "$browser": "Chrome",
         "$browser_version": "120",
@@ -694,13 +694,13 @@ class TestMinimalEventIngestionInputs(_CapturedEventsMixin, unittest.TestCase):
     def _assert_keeps_inputs_and_strips_request_properties(self, properties):
         for key, value in self.INGESTION_INPUTS.items():
             self.assertEqual(properties.get(key), value, key)
-        for key in self.REQUEST_ONLY_PROPERTIES:
+        for key in self.STRIPPED_PROPERTIES:
             self.assertNotIn(key, properties)
 
     @mock.patch("posthog.client.flags")
     def test_keeps_ingestion_inputs_outside_cookieless_mode(self, patch_flags):
         captured = self._minimal_flag_call_with_tags(
-            patch_flags, {**self.INGESTION_INPUTS, **self.REQUEST_ONLY_PROPERTIES}
+            patch_flags, {**self.INGESTION_INPUTS, **self.STRIPPED_PROPERTIES}
         )
 
         properties = self._flag_called_properties(captured)
@@ -724,7 +724,7 @@ class TestMinimalEventIngestionInputs(_CapturedEventsMixin, unittest.TestCase):
         extra_tags = cookieless_source.pop("extra_tags", {})
         captured = self._minimal_flag_call_with_tags(
             patch_flags,
-            {**extra_tags, **self.INGESTION_INPUTS, **self.REQUEST_ONLY_PROPERTIES},
+            {**extra_tags, **self.INGESTION_INPUTS, **self.STRIPPED_PROPERTIES},
             **cookieless_source,
         )
 

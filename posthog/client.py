@@ -436,10 +436,8 @@ def no_throw(default_return=None):
 # Strict allowlist for minimal ``$feature_flag_called`` events, per the cross-SDK
 # contract: everything else — customer-passed properties, super properties, context
 # tags, and the richer parts of system context — is stripped from the
-# fully-enriched properties dict. Two groups below are exceptions. The ingestion
-# inputs survive from any source, because ingestion reads them. The static
-# platform/runtime identity keys survive because they're cheap and useful for
-# debugging flag behavior by platform.
+# fully-enriched properties dict. A listed key survives whichever source set it.
+# Each group's comment says why its keys are kept.
 _MINIMAL_FLAG_CALLED_EVENT_PROPERTIES: frozenset[str] = frozenset(
     {
         # Identity
