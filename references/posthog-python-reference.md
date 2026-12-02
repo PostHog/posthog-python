@@ -529,7 +529,7 @@ client.emails.send(
     subject="Reset your password",
     html=rendered_html,
     distinct_id="user_123",
-    idempotency_key="password-reset:user_123",
+    idempotency_key=f"password-reset-{reset_request_id}",
 )
 ```
 
