@@ -228,10 +228,10 @@ _MINIMAL_FLAG_CALLED_EVENT_PROPERTIES: frozenset[str] = frozenset(
         "$is_server",
         # Ingestion inputs. Ingestion reads $geoip_disable to decide whether to add
         # GeoIP properties. It fills $ip from the capture request only when the event
-        # has none, and that request comes from the app's server, not the visitor.
-        # It hashes the cookieless keys into the distinct id and session id, and it
-        # drops a cookieless event that lacks $raw_user_agent, $ip or $host. These
-        # keys are kept whether or not the event is in cookieless mode.
+        # has none. That request comes from the app's server, not the visitor. It
+        # hashes the cookieless keys into the distinct id and session id. It drops a
+        # cookieless event that lacks $raw_user_agent, $ip or $host. The allowlist
+        # keeps these keys whether or not the event is in cookieless mode.
         "$geoip_disable",
         "$ip",
         "$cookieless_mode",

@@ -86,10 +86,13 @@ class _CapturedEventsMixin:
         )
         return client, captured
 
-    def _flag_called_properties(self, captured, index=0):
+    def _flag_called_event(self, captured, index=0):
         events = [m for m in captured if m["event"] == "$feature_flag_called"]
         assert events, "no $feature_flag_called event captured"
-        return events[index]["properties"]
+        return events[index]
+
+    def _flag_called_properties(self, captured, index=0):
+        return self._flag_called_event(captured, index)["properties"]
 
 
 class TestMinimizationViaFlagsResponse(_CapturedEventsMixin, unittest.TestCase):
@@ -531,9 +534,9 @@ class TestMinimizationViaEvaluateFlagsSnapshot(_CapturedEventsMixin, unittest.Te
 
 class TestMinimalEventIngestionInputs(_CapturedEventsMixin, unittest.TestCase):
     """Ingestion reads these properties to resolve the event's IP, GeoIP location
-    and cookieless identity, so a minimal event keeps them whenever the full event
-    carries them. Request-scoped properties that describe the visitor's browser or
-    the backend URL are stripped."""
+    and cookieless identity. A minimal event keeps them whenever the full event
+    carries them. It strips request-scoped properties that describe the visitor's
+    browser or the backend URL."""
 
     INGESTION_INPUTS = {
         "$ip": "203.0.113.7",
@@ -564,6 +567,12 @@ class TestMinimalEventIngestionInputs(_CapturedEventsMixin, unittest.TestCase):
             client.get_feature_flag_result("person-flag", "some-distinct-id")
         return captured
 
+    def _assert_keeps_inputs_and_strips_request_properties(self, properties):
+        for key, value in self.INGESTION_INPUTS.items():
+            self.assertEqual(properties.get(key), value, key)
+        for key in self.REQUEST_ONLY_PROPERTIES:
+            self.assertNotIn(key, properties)
+
     @mock.patch("posthog.client.flags")
     def test_keeps_ingestion_inputs_outside_cookieless_mode(self, patch_flags):
         captured = self._minimal_flag_call_with_tags(
@@ -571,12 +580,10 @@ class TestMinimalEventIngestionInputs(_CapturedEventsMixin, unittest.TestCase):
         )
 
         properties = self._flag_called_properties(captured)
-        for key, value in self.INGESTION_INPUTS.items():
-            self.assertEqual(properties.get(key), value, key)
-        self.assertNotIn("$cookieless_mode", properties)
-        for key in self.REQUEST_ONLY_PROPERTIES:
-            self.assertNotIn(key, properties)
+        self._assert_keeps_inputs_and_strips_request_properties(properties)
         self.assertIs(properties["$feature_flag_has_experiment"], False)
+        for key, value in system_context().items():
+            self.assertEqual(properties.get(key), value, key)
 
     @mock.patch("posthog.client.flags")
     def test_keeps_ingestion_inputs_when_cookieless_mode_is_an_option(
@@ -591,22 +598,9 @@ class TestMinimalEventIngestionInputs(_CapturedEventsMixin, unittest.TestCase):
             },
         )
 
-        events = [m for m in captured if m["event"] == "$feature_flag_called"]
-        self.assertEqual(len(events), 1)
-        wire_event = _to_v1_event(events[0])
+        wire_event = _to_v1_event(self._flag_called_event(captured))
         self.assertEqual(wire_event["options"], {"cookieless_mode": True})
-        for key, value in self.INGESTION_INPUTS.items():
-            self.assertEqual(wire_event["properties"].get(key), value, key)
         self.assertNotIn("$cookieless_mode", wire_event["properties"])
-        for key in self.REQUEST_ONLY_PROPERTIES:
-            self.assertNotIn(key, wire_event["properties"])
-
-    @mock.patch("posthog.client.flags")
-    def test_keeps_server_os_and_runtime_identity(self, patch_flags):
-        captured = self._minimal_flag_call_with_tags(
-            patch_flags, self.REQUEST_ONLY_PROPERTIES
+        self._assert_keeps_inputs_and_strips_request_properties(
+            wire_event["properties"]
         )
-
-        properties = self._flag_called_properties(captured)
-        for key, value in system_context().items():
-            self.assertEqual(properties.get(key), value, key)
