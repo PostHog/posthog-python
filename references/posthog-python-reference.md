@@ -525,10 +525,839 @@ Each request times out after `email_request_timeout_seconds`, 15 by default. A s
 ```python
 client.emails.send(
     to="user@example.com",
+    template_key="password-reset",
+    subject="Reset your password",
+    html=rendered_html,
+    distinct_id="user_123",
+    idempotency_key="password-reset:user_123",
+)
+```
+
+### `Emails`
+
+```python
+Emails(secret_key: Optional[str], *, host: Optional[str] = None, timeout: float = 15, max_retries: int = 2, disabled: bool = False, session: Optional[requests.Session] = None, migrated_from: Optional[str] = None) -> None
+```
+
+Bases: `_EmailsBase`
+
+Sends transactional email from PostHog email templates or from content in your code.
+
+`host` is your PostHog app host. PostHog Cloud ingestion hosts map to the app host, so `us.i.posthog.com` sends to `us.posthog.com`. Any other host is used as given, so for a self-hosted PostHog pass its app URL, never a proxy that must not see the secret key. From SDK 8.0.2, a self-hosted PostHog must be from 2026-11-18 or later. Older PostHog versions answer every email call with a 404, which raises `not_found`.
+
+Retries: a send retries up to `max_retries` times after a network error, a 409 `idempotency_key_in_flight`, a 429 other than `quota_limited` or `upload_quota_exceeded`, or a 503. It waits about 1 second, then 2, doubling to at most 30, or the server's `Retry-After` when that is longer. A `Retry-After` over 30 seconds raises at once. Every attempt sends the same idempotency key, so a retry never sends the email twice. An attachment upload also retries a 429, 500, 502, 503 or 504 from the file storage, and `get` retries like a send. Set `max_retries=0` when a job runner already retries the send.
+
+`timeout` is in seconds, per request. Pass `session` to send through your own `requests.Session`, for example a test double. `migrated_from`, such as `"resend"`, tells PostHog which provider your sends came from.
+
+**Functions:**
+
+Name | Description
+---- | -----------
+`close` | Close the HTTP connections this client opened. A `session` you passed in stays open.
+`get` | Read what happened to an email that `send` queued.
+`send` | Queue one email, from a template in PostHog or from content in your code.
+
+**Attributes:**
+
+Name | Type | Description
+---- | ---- | -----------
+`disabled` |  | 
+`host` |  | 
+`max_retries` |  | 
+`migrated_from` |  | 
+`secret_key` |  | 
+`timeout` |  | 
+
+#### `posthog.emails.Emails.close`
+
+```python
+close() -> None
+```
+
+Close the HTTP connections this client opened. A `session` you passed in stays open.
+
+#### `posthog.emails.Emails.disabled`
+
+```python
+disabled = disabled
+```
+
+#### `posthog.emails.Emails.get`
+
+```python
+get(message_id: Union[str, UUID]) -> EmailStatus
+```
+
+Read what happened to an email that `send` queued.
+
+Needs a `secret_key` with the `transactional_email:read` or `transactional_email:write` scope.
+
+**Parameters:**
+
+Name | Description
+---- | -----------
+`message_id` | `Union[str, UUID]`. The `id` of the `SendEmailResult` that `send` returned. Required.
+
+**Returns:**
+
+Type | Description
+---- | -----------
+`EmailStatus` | The email's latest status, for 30 days after the send.
+
+**Raises:**
+
+Type | Description
+---- | -----------
+`EmailError` | PostHog did not answer with a status. `code` is `not_found` for an unknown ID, an email older than 30 days, for a few seconds after the send, or from a self-hosted PostHog older than 2026-11-18. The client doesn't retry `not_found`, so right after a send, try again a few times with a short wait before you treat the email as missing.
+`ValueError` | `message_id` is not a message ID.
+
+**Examples:**
+
+```python
+result = emails.send(to="user@example.com", template_id="...")
+status = emails.get(result.id)
+if status.status == "bounced":
+    print(status.reason)
+```
+
+#### `posthog.emails.Emails.host`
+
+```python
+host = determine_app_host(host)
+```
+
+#### `posthog.emails.Emails.max_retries`
+
+```python
+max_retries = max_retries
+```
+
+#### `posthog.emails.Emails.migrated_from`
+
+```python
+migrated_from = migrated_from
+```
+
+#### `posthog.emails.Emails.secret_key`
+
+```python
+secret_key = secret_key.strip() if isinstance(secret_key, str) else None
+```
+
+#### `posthog.emails.Emails.send`
+
+```python
+send(**kwargs: Any) -> SendEmailResult
+```
+
+Queue one email, from a template in PostHog or from content in your code.
+
+Pass exactly one form. The template form, from SDK 7.81.0, names a template made in PostHog with `template_id`. The code form, from SDK 7.84.0, names the email with `template_key` and passes `subject` and `html`, `text` or both: see `CodeEmailArgs` for each of its fields in full. Use SDK 8.0.2 or later, because earlier versions call `/api/projects/@current/...` paths, which PostHog is removing.
+
+**Parameters:**
+
+Name | Description
+---- | -----------
+`to` | Required. One recipient email address.
+`template_id` | Required in the template form. The UUID of a template made transactional in PostHog.
+`template_data` | Template form. Values for the template's `{{ variables.* }}` placeholders. Values are encoded the way capture encodes properties.
+`template_key` | Required in the code form. Names the email, so its metrics, logs and status group under it.
+`subject` | Required in the code form. The subject line.
+`html` | Code form. The HTML body. Give `html`, `text` or both.
+`text` | Code form. The plain-text body. Without it, PostHog derives it from `html`.
+`from_` | Code form. A verified sender. The underscore avoids the `from` keyword.
+`reply_to` | Code form. One address or a list of addresses.
+`cc` | Code form, from SDK 7.91.0. One address or a list, at most 10.
+`bcc` | Code form, from SDK 7.91.0. One address or a list, at most 10.
+`attachments` | Code form, from SDK 7.91.0. A list of `EmailAttachment` dicts, at most 10 files.
+`sensitive` | Code form, from SDK 7.89.0. Marks an email that carries login links, reset tokens or codes.
+`tracking` | Code form, from SDK 7.89.0. `True`, `False` or an `EmailTracking` dict.
+`capture_engagement` | Code form. Deprecated, use `tracking={"engagement": False}`.
+`headers` | Code form, from SDK 8.10.0. Email headers for the email itself, as a mapping of names to string values: at most 8, `In-Reply-To`, `References`, `List-Unsubscribe`, `List-Unsubscribe-Post`, `List-Id` or any `X-` header except `X-PostHog-` and `X-SES-`. `CodeEmailArgs` gives the limits on values.
+`tags` | Code form, from SDK 8.10.0. Names and values that PostHog adds to the email's events as `$email_tags`, at most 10. `CodeEmailArgs` gives the limits.
+`distinct_id` | The recipient's distinct ID in your product. The email's events go to this person. Without it, they go to a person whose distinct ID is the email address.
+`idempotency_key` | 1 to 255 visible ASCII characters. A send with a key that PostHog has already accepted queues nothing and returns the first send's result. Without it, the client makes a key that covers its own retries. Pass a key derived from what the email is for, such as `welcome:user_123`, to cover retries outside this call, too. PostHog keeps a key for 7 days, so finish your own retries within 7 days of the first send.
+`max_retries` | Overrides the client's maximum number of retries for this send. `0` turns retries off.
+
+**Returns:**
+
+Type | Description
+---- | -----------
+`SendEmailResult` | The queued email. A result means PostHog queued the email, not that it was delivered.
+
+**Raises:**
+
+Type | Description
+---- | -----------
+`EmailError` | PostHog did not queue the email, or the client could not tell whether it did, after the retries that `Emails` describes. Branch on `code`. With attachments, `code` is `too_many_attachments`, `message_too_large` or `invalid_attachment` before any request, `attachment_upload_failed` when the storage refused an upload, and `network_error` with `field` naming the attachment when the storage didn't answer. With `headers` or `tags`, `code` is `invalid_header` or `invalid_tag` when PostHog refuses one, `sandbox_fields_unsupported` from the PostHog test sender, and `field_not_accepted` from a PostHog version that doesn't take them yet.
+`(TypeError, ValueError)` | An argument has the wrong type or format, the call passes both `template_id` and `template_key` or neither, or it passes a field its form doesn't take. Nothing is sent.
+
+**Examples:**
+
+```python
+emails.send(
+    to="user@example.com",
+    template_id="0190f6d2-7c1e-7b3a-9f5e-1c2d3e4f5a6b",
+    template_data={"name": "Ada"},
+    distinct_id="user_123",
+    idempotency_key="welcome:user_123",
+)
+emails.send(
+    to="user@example.com",
+    template_key="password-reset",
+    subject="Reset your password",
+    html=rendered_html,
+    distinct_id="user_123",
+)
+# Email headers and event tags (not from the PostHog test sender)
+emails.send(
+    to="user@example.com",
+    template_key="order-shipped",
+    subject="Your order shipped",
+    html=rendered_html,
+    headers={"X-Entity-Ref-ID": "order-1234"},
+    tags={"plan": "pro"},
+)
+```
+
+#### `posthog.emails.Emails.timeout`
+
+```python
+timeout = timeout
+```
+
+### `AsyncEmails`
+
+```python
+AsyncEmails(secret_key: Optional[str], *, host: Optional[str] = None, timeout: float = 15, max_retries: int = 2, disabled: bool = False, http_client: Any = None, migrated_from: Optional[str] = None) -> None
+```
+
+Bases: `_EmailsBase`
+
+The async counterpart of `Emails`. Needs `posthog[async]`.
+
+Pass `http_client` to send through your own `httpx.AsyncClient`, for example one with an `httpx.MockTransport` in tests.
+
+**Functions:**
+
+Name | Description
+---- | -----------
+`aclose` | Close the HTTP connections this client opened. An `http_client` you passed in stays open.
+`get` | Read what happened to an email that `send` queued.
+`send` | Queue one email, from a template in PostHog or from content in your code.
+
+**Attributes:**
+
+Name | Type | Description
+---- | ---- | -----------
+`disabled` |  | 
+`host` |  | 
+`max_retries` |  | 
+`migrated_from` |  | 
+`secret_key` |  | 
+`timeout` |  | 
+
+#### `posthog.emails.AsyncEmails.aclose`
+
+```python
+async aclose() -> None
+```
+
+Close the HTTP connections this client opened. An `http_client` you passed in stays open.
+
+#### `posthog.emails.AsyncEmails.disabled`
+
+```python
+disabled = disabled
+```
+
+#### `posthog.emails.AsyncEmails.get`
+
+```python
+async get(message_id: Union[str, UUID]) -> EmailStatus
+```
+
+Read what happened to an email that `send` queued.
+
+Takes the same argument and raises the same errors as `Emails.get`.
+
+#### `posthog.emails.AsyncEmails.host`
+
+```python
+host = determine_app_host(host)
+```
+
+#### `posthog.emails.AsyncEmails.max_retries`
+
+```python
+max_retries = max_retries
+```
+
+#### `posthog.emails.AsyncEmails.migrated_from`
+
+```python
+migrated_from = migrated_from
+```
+
+#### `posthog.emails.AsyncEmails.secret_key`
+
+```python
+secret_key = secret_key.strip() if isinstance(secret_key, str) else None
+```
+
+#### `posthog.emails.AsyncEmails.send`
+
+```python
+async send(**kwargs: Any) -> SendEmailResult
+```
+
+Queue one email, from a template in PostHog or from content in your code.
+
+Takes the same arguments and raises the same errors as `Emails.send`.
+
+**Examples:**
+
+```python
+await emails.send(
+    to="user@example.com",
     template_id="0190f6d2-7c1e-7b3a-9f5e-1c2d3e4f5a6b",
     template_data={"name": "Ada"},
     distinct_id="user_123",
 )
+```
+
+#### `posthog.emails.AsyncEmails.timeout`
+
+```python
+timeout = timeout
+```
+
+### `EmailError`
+
+```python
+EmailError(*, name: str, code: str, message: str, status_code: Optional[int] = None, why: Optional[str] = None, fix: Optional[str] = None, docs_url: Optional[str] = None, field: Optional[str] = None, retry_after: Optional[float] = None) -> None
+```
+
+Bases: `Exception`
+
+PostHog did not queue the email, or the client could not tell whether it did.
+
+Branch on `code`, PostHog's stable error code, or on `name`, a coarse category of the failure. The message never contains the secret key or the request body.
+
+Codes a setup usually hits are `missing_secret_key`, `missing_app_host`, `authentication_failed` or `not_authenticated` (401), `permission_denied` (403), `not_found` (404, also from a self-hosted PostHog older than 2026-11-18), `client_disabled` and `client_closed`. A `network_error` or a 503 doesn't mean the email failed, because PostHog can still have queued it, unless `field` names an attachment. Retry with the same `idempotency_key` you passed to `send`. The key the client makes for itself isn't returned, so pass your own when you retry outside the client.
+
+**Attributes:**
+
+Name | Type | Description
+---- | ---- | -----------
+`name` |  | A coarse category of the failure.
+`code` |  | PostHog's stable error code.
+`message` |  | What went wrong. It never contains the secret key or the request body.
+`status_code` |  | The HTTP status of the response, or `None` when none arrived.
+`why` |  | PostHog's explanation of the failure, when it gave one.
+`fix` |  | What to change to fix it, when PostHog said.
+`docs_url` |  | A docs page about the error, when PostHog gave one.
+`field` |  | The request field the error is about, when there is one.
+`retry_after` |  | Seconds to wait before retrying, when PostHog said.
+
+#### `posthog.emails.EmailError.code`
+
+```python
+code = code
+```
+
+#### `posthog.emails.EmailError.docs_url`
+
+```python
+docs_url = docs_url
+```
+
+#### `posthog.emails.EmailError.field`
+
+```python
+field = field
+```
+
+#### `posthog.emails.EmailError.fix`
+
+```python
+fix = fix
+```
+
+#### `posthog.emails.EmailError.message`
+
+```python
+message = message
+```
+
+#### `posthog.emails.EmailError.name`
+
+```python
+name = name
+```
+
+#### `posthog.emails.EmailError.retry_after`
+
+```python
+retry_after = retry_after
+```
+
+#### `posthog.emails.EmailError.status_code`
+
+```python
+status_code = status_code
+```
+
+#### `posthog.emails.EmailError.why`
+
+```python
+why = why
+```
+
+### `SendEmailResult`
+
+```python
+SendEmailResult(id: str, replayed: bool = False, warnings: tuple[EmailWarning, ...] = ()) -> None
+```
+
+The queued email. `id` is its message ID.
+
+**Attributes:**
+
+Name | Type | Description
+---- | ---- | -----------
+`id` | `str` | The email's message ID.
+`replayed` | `bool` | `True` when the response says PostHog replayed an earlier send for the same `idempotency_key` instead of sending again.
+`warnings` | `tuple[EmailWarning, ...]` | Warnings PostHog returned about the request.
+
+#### `posthog.emails.SendEmailResult.id`
+
+```python
+id: str
+```
+
+#### `posthog.emails.SendEmailResult.replayed`
+
+```python
+replayed: bool = False
+```
+
+#### `posthog.emails.SendEmailResult.warnings`
+
+```python
+warnings: tuple[EmailWarning, ...] = ()
+```
+
+### `EmailWarning`
+
+```python
+EmailWarning(code: str, message: str, fix: Optional[str] = None) -> None
+```
+
+A warning PostHog returned about a send that it queued. The client also logs it.
+
+**Attributes:**
+
+Name | Type | Description
+---- | ---- | -----------
+`code` | `str` | PostHog's stable warning code.
+`message` | `str` | What PostHog warns about.
+`fix` | `Optional[str]` | What to change, when PostHog said.
+
+#### `posthog.emails.EmailWarning.code`
+
+```python
+code: str
+```
+
+#### `posthog.emails.EmailWarning.fix`
+
+```python
+fix: Optional[str] = None
+```
+
+#### `posthog.emails.EmailWarning.message`
+
+```python
+message: str
+```
+
+### `EmailStatus`
+
+```python
+EmailStatus(id: str, status: str, created_at: datetime, status_at: datetime, reason: Optional[str] = None) -> None
+```
+
+What happened to an email that `send()` queued.
+
+`status` is one of:
+
+- `queued`: the email waits to go out.
+- `sent`: PostHog handed the email to the email provider.
+- `failed`: the email was not sent, and `reason` says why.
+- `delivered`: the recipient's mail server accepted the email.
+- `bounced` and `complained`: the recipient's mail provider reported them after delivery.
+
+Later SDK versions can see values this list does not have yet. `reason` says why a failed email was not sent, such as `provider_error` or `recipient_suppressed`, or gives the bounce type of a bounced email: `hard`, `soft` or `unknown`. It is `None` otherwise.
+
+**Attributes:**
+
+Name | Type | Description
+---- | ---- | -----------
+`id` | `str` | The email's message ID.
+`status` | `str` | Where the email is now, one of the values above.
+`created_at` | `datetime` | When PostHog queued the email.
+`status_at` | `datetime` | When the email reached its current status.
+`reason` | `Optional[str]` | Why a failed email was not sent, or a bounced email's bounce type.
+
+#### `posthog.emails.EmailStatus.created_at`
+
+```python
+created_at: datetime
+```
+
+#### `posthog.emails.EmailStatus.id`
+
+```python
+id: str
+```
+
+#### `posthog.emails.EmailStatus.reason`
+
+```python
+reason: Optional[str] = None
+```
+
+#### `posthog.emails.EmailStatus.status`
+
+```python
+status: str
+```
+
+#### `posthog.emails.EmailStatus.status_at`
+
+```python
+status_at: datetime
+```
+
+### `TemplateEmailArgs`
+
+Bases: `_RecipientArgs`
+
+A send of an email template made in PostHog, named by its ID.
+
+**Parameters:**
+
+Name | Description
+---- | -----------
+`to` | One recipient email address.
+`template_id` | The UUID of a template made transactional in PostHog.
+`template_data` | Values for the template's `{{ variables.* }}` placeholders.
+`distinct_id` | The recipient's distinct ID in your product.
+`idempotency_key` | 1 to 255 visible ASCII characters.
+`max_retries` | Overrides the client's maximum number of retries for this send. `0` turns retries off.
+
+**Attributes:**
+
+Name | Type | Description
+---- | ---- | -----------
+`distinct_id` | `NotRequired[Optional[str]]` | 
+`idempotency_key` | `NotRequired[Optional[str]]` | 
+`max_retries` | `NotRequired[Optional[int]]` | 
+`template_data` | `NotRequired[Optional[Mapping[str, Any]]]` | 
+`template_id` | `Union[str, UUID]` | 
+`to` | `str` | 
+
+#### `posthog.emails.TemplateEmailArgs.distinct_id`
+
+```python
+distinct_id: NotRequired[Optional[str]]
+```
+
+#### `posthog.emails.TemplateEmailArgs.idempotency_key`
+
+```python
+idempotency_key: NotRequired[Optional[str]]
+```
+
+#### `posthog.emails.TemplateEmailArgs.max_retries`
+
+```python
+max_retries: NotRequired[Optional[int]]
+```
+
+#### `posthog.emails.TemplateEmailArgs.template_data`
+
+```python
+template_data: NotRequired[Optional[Mapping[str, Any]]]
+```
+
+#### `posthog.emails.TemplateEmailArgs.template_id`
+
+```python
+template_id: Union[str, UUID]
+```
+
+#### `posthog.emails.TemplateEmailArgs.to`
+
+```python
+to: str
+```
+
+### `CodeEmailArgs`
+
+Bases: `_RecipientArgs`
+
+A send of email content that your code rendered for one recipient, named by a key.
+
+The content goes out as is. To send a React email, render it to HTML in your app first.
+
+An optional field passed as `None` counts as left out.
+
+A PostHog version that doesn't take a field yet, such as `cc`, refuses the send with an error that names the field in `EmailError.field`. It never drops the field and sends the rest.
+
+**Parameters:**
+
+Name | Description
+---- | -----------
+`to` | One recipient email address.
+`template_key` | Names the email, so its metrics, logs and status group under it. Letters, digits, `-` and `_`, at most 400.
+`subject` | The subject line.
+`html` | The HTML body. Give `html`, `text` or both.
+`text` | The plain-text body. Without it, PostHog derives it from `html`. HTML with no text in it, such as a single image, goes out without a plain-text part.
+`from_` | A verified sender, such as `"Acme <hello@example.com>"`.
+`reply_to` | One address or a list of addresses. An empty list sends no reply-to.
+`cc` | One address or a list of addresses that get a visible copy, at most 10.
+`bcc` | One address or a list of addresses that get a hidden copy, at most 10.
+`attachments` | Files sent with the email: at most 10 files and 40 MB per message after Base64 encoding, about 29 MB of files. The client checks both before any request. It uploads each file that PostHog doesn't hold yet, then sends the email. A file the client can't send raises `EmailError` with `code` `invalid_attachment`.
+`capture_engagement` | Deprecated, use `tracking={"engagement": False}`. It keeps working, but PostHog refuses a send that sets both `capture_engagement` and `tracking`. Captures the email's engagement events as events of the recipient. Defaults to `True`. A project whose admin turned engagement capture off captures nothing, whatever the send asks. A template made in PostHog follows the project's setting, so the template form doesn't take it.
+`sensitive` | Marks the email as sensitive, such as one that carries login links, reset tokens or codes. A sensitive email keeps its links as they are unless `tracking` turns clicks on, leaves its subject off engagement events, and keeps its content out of PostHog's logs. Without it, a send whose `template_key` matches a template saved in PostHog follows that template's setting, and any other send is sensitive. The template form doesn't take it.
+`tracking` | What PostHog tracks for this email. Without it, PostHog counts opens with its open pixel, captures engagement events, and counts clicks only when the email isn't sensitive. `True` turns on opens, clicks and engagement events. `False` turns off all tracking, including kinds PostHog adds later: PostHog can't count the email's opens or clicks, and captures no engagement events. An `EmailTracking` dict turns each kind on or off, and a key you leave out keeps its default. Turn clicks on for a sensitive email only when its links are safe to send through PostHog's click tracking. The template form doesn't take it.
+`headers` | From SDK 8.10.0. Email headers that PostHog puts on the email itself, not on the HTTP request, as a mapping of header names to string values. PostHog takes at most 8: `In-Reply-To`, `References`, `List-Unsubscribe`, `List-Unsubscribe-Post`, `List-Id`, and any `X-` header except `X-PostHog-` and `X-SES-` ones. A name is letters, digits and `-`, at most 77, and appears once regardless of case. A value is 1 to 870 ASCII characters with no control characters, such as line breaks or tabs. Only an `X-` header takes non-ASCII text, at most 200 UTF-8 bytes. A header that PostHog sets itself, such as `List-Unsubscribe` on a marketing email, keeps PostHog's value. PostHog refuses any other header with `invalid_header`. The client checks only that it is a mapping, and leaves an empty one out.
+`tags` | From SDK 8.10.0. Names and values that PostHog adds to the email's events as `$email_tags`, such as `{"plan": "pro"}`, for a breakdown on `properties.$email_tags.plan`. PostHog takes at most 10. A name is 1 to 64 letters, digits, `_` and `-`, and starts with a letter or digit. A value is 1 to 256 of the same characters. PostHog refuses any other tag with `invalid_tag`. The client checks only that it is a mapping, and leaves an empty one out.
+`distinct_id` | The recipient's distinct ID in your product.
+`idempotency_key` | 1 to 255 visible ASCII characters. Template sends and code sends share one set of keys: a key already used for another email, or for a `template_id` send, raises `idempotency_key_reused`. A retry with the same key returns the first send's result, also when its workflow was paused since.
+`max_retries` | Overrides the client's maximum number of retries for this send. `0` turns retries off.
+
+**Attributes:**
+
+Name | Type | Description
+---- | ---- | -----------
+`attachments` | `NotRequired[Optional[Sequence[EmailAttachment]]]` | 
+`bcc` | `NotRequired[Optional[Union[str, Sequence[str]]]]` | 
+`capture_engagement` | `NotRequired[Optional[bool]]` | 
+`cc` | `NotRequired[Optional[Union[str, Sequence[str]]]]` | 
+`distinct_id` | `NotRequired[Optional[str]]` | 
+`from_` | `NotRequired[Optional[str]]` | 
+`headers` | `NotRequired[Optional[Mapping[str, str]]]` | 
+`html` | `NotRequired[Optional[str]]` | 
+`idempotency_key` | `NotRequired[Optional[str]]` | 
+`max_retries` | `NotRequired[Optional[int]]` | 
+`reply_to` | `NotRequired[Optional[Union[str, Sequence[str]]]]` | 
+`sensitive` | `NotRequired[Optional[bool]]` | 
+`subject` | `str` | 
+`tags` | `NotRequired[Optional[Mapping[str, str]]]` | 
+`template_key` | `str` | 
+`text` | `NotRequired[Optional[str]]` | 
+`to` | `str` | 
+`tracking` | `NotRequired[Optional[Union[bool, EmailTracking]]]` | 
+
+#### `posthog.emails.CodeEmailArgs.attachments`
+
+```python
+attachments: NotRequired[Optional[Sequence[EmailAttachment]]]
+```
+
+#### `posthog.emails.CodeEmailArgs.bcc`
+
+```python
+bcc: NotRequired[Optional[Union[str, Sequence[str]]]]
+```
+
+#### `posthog.emails.CodeEmailArgs.capture_engagement`
+
+```python
+capture_engagement: NotRequired[Optional[bool]]
+```
+
+#### `posthog.emails.CodeEmailArgs.cc`
+
+```python
+cc: NotRequired[Optional[Union[str, Sequence[str]]]]
+```
+
+#### `posthog.emails.CodeEmailArgs.distinct_id`
+
+```python
+distinct_id: NotRequired[Optional[str]]
+```
+
+#### `posthog.emails.CodeEmailArgs.from_`
+
+```python
+from_: NotRequired[Optional[str]]
+```
+
+#### `posthog.emails.CodeEmailArgs.headers`
+
+```python
+headers: NotRequired[Optional[Mapping[str, str]]]
+```
+
+#### `posthog.emails.CodeEmailArgs.html`
+
+```python
+html: NotRequired[Optional[str]]
+```
+
+#### `posthog.emails.CodeEmailArgs.idempotency_key`
+
+```python
+idempotency_key: NotRequired[Optional[str]]
+```
+
+#### `posthog.emails.CodeEmailArgs.max_retries`
+
+```python
+max_retries: NotRequired[Optional[int]]
+```
+
+#### `posthog.emails.CodeEmailArgs.reply_to`
+
+```python
+reply_to: NotRequired[Optional[Union[str, Sequence[str]]]]
+```
+
+#### `posthog.emails.CodeEmailArgs.sensitive`
+
+```python
+sensitive: NotRequired[Optional[bool]]
+```
+
+#### `posthog.emails.CodeEmailArgs.subject`
+
+```python
+subject: str
+```
+
+#### `posthog.emails.CodeEmailArgs.tags`
+
+```python
+tags: NotRequired[Optional[Mapping[str, str]]]
+```
+
+#### `posthog.emails.CodeEmailArgs.template_key`
+
+```python
+template_key: str
+```
+
+#### `posthog.emails.CodeEmailArgs.text`
+
+```python
+text: NotRequired[Optional[str]]
+```
+
+#### `posthog.emails.CodeEmailArgs.to`
+
+```python
+to: str
+```
+
+#### `posthog.emails.CodeEmailArgs.tracking`
+
+```python
+tracking: NotRequired[Optional[Union[bool, EmailTracking]]]
+```
+
+### `EmailTracking`
+
+Bases: `TypedDict`
+
+Which kinds of tracking a send with `template_key` turns on.
+
+A key you leave out keeps its default.
+
+**Parameters:**
+
+Name | Description
+---- | -----------
+`opens` | Counts opens with PostHog's open pixel. Defaults to `True`.
+`clicks` | Counts clicks by sending the email's links through PostHog's click tracking. Defaults to `False` for a sensitive email and `True` for any other. Needs `opens`: PostHog refuses a send with `opens=False` and `clicks=True`.
+`engagement` | Captures the email's engagement events (sent, delivered, opened, clicked, bounced) as events of the recipient. Defaults to `True`. A project whose admin turned engagement capture off captures nothing, whatever the send asks.
+
+**Attributes:**
+
+Name | Type | Description
+---- | ---- | -----------
+`clicks` | `bool` | 
+`engagement` | `bool` | 
+`opens` | `bool` | 
+
+#### `posthog.emails.EmailTracking.clicks`
+
+```python
+clicks: bool
+```
+
+#### `posthog.emails.EmailTracking.engagement`
+
+```python
+engagement: bool
+```
+
+#### `posthog.emails.EmailTracking.opens`
+
+```python
+opens: bool
+```
+
+### `EmailAttachment`
+
+Bases: `TypedDict`
+
+A file sent with the email.
+
+**Parameters:**
+
+Name | Description
+---- | -----------
+`filename` | The file name the recipient sees, such as `invite.ics`.
+`content` | The file as `bytes`, `bytearray` or `memoryview`, or Base64 encoded as a string on one line with its padding, as `base64.b64encode` gives. PostHog can't fetch a file from a path or URL.
+`content_type` | The MIME type. Without it, the type follows the file name.
+`content_id` | Shows the file inline: reference it in `html` as `<img src="cid:logo">` with `content_id` `logo`.
+
+**Attributes:**
+
+Name | Type | Description
+---- | ---- | -----------
+`content` | `Union[bytes, bytearray, memoryview, str]` | 
+`content_id` | `NotRequired[str]` | 
+`content_type` | `NotRequired[str]` | 
+`filename` | `str` | 
+
+#### `posthog.emails.EmailAttachment.content`
+
+```python
+content: Union[bytes, bytearray, memoryview, str]
+```
+
+#### `posthog.emails.EmailAttachment.content_id`
+
+```python
+content_id: NotRequired[str]
+```
+
+#### `posthog.emails.EmailAttachment.content_type`
+
+```python
+content_type: NotRequired[str]
+```
+
+#### `posthog.emails.EmailAttachment.filename`
+
+```python
+filename: str
 ```
 
 ## Flush
@@ -3886,513 +4715,6 @@ span = posthog.start_span("http.request")
 span.update_name(f"{request.method} {route.pattern}")
 ```
 
-### `Emails`
-
-```python
-Emails(secret_key: Optional[str], *, host: Optional[str] = None, timeout: float = 15, max_retries: int = 2, disabled: bool = False, session: Optional[requests.Session] = None, migrated_from: Optional[str] = None) -> None
-```
-
-Bases: `_EmailsBase`
-
-Sends transactional email from PostHog email templates or from content in your code.
-
-`host` is your PostHog app host. PostHog Cloud ingestion hosts map to the app host, so `us.i.posthog.com` sends to `us.posthog.com`. Any other host is used as given, so for a self-hosted PostHog pass its app URL, never a proxy that must not see the secret key. From SDK 8.0.2, a self-hosted PostHog must be from 2026-11-18 or later. Older PostHog versions answer every email call with a 404, which raises `not_found`.
-
-Retries: a send retries up to `max_retries` times after a network error, a 409 `idempotency_key_in_flight`, a 429 other than `quota_limited` or `upload_quota_exceeded`, or a 503. It waits about 1 second, then 2, doubling to at most 30, or the server's `Retry-After` when that is longer. A `Retry-After` over 30 seconds raises at once. Every attempt sends the same idempotency key, so a retry never sends the email twice. An attachment upload also retries a 429, 500, 502, 503 or 504 from the file storage, and `get` retries like a send. Set `max_retries=0` when a job runner already retries the send.
-
-`timeout` is in seconds, per request. Pass `session` to send through your own `requests.Session`, for example a test double. `migrated_from`, such as `"resend"`, tells PostHog which provider your sends came from.
-
-**Functions:**
-
-Name | Description
----- | -----------
-`close` | Close the HTTP connections this client opened. A `session` you passed in stays open.
-`get` | Read what happened to an email that `send` queued.
-`send` | Queue one email, from a template in PostHog or from content in your code.
-
-**Attributes:**
-
-Name | Type | Description
----- | ---- | -----------
-`disabled` |  | 
-`host` |  | 
-`max_retries` |  | 
-`migrated_from` |  | 
-`secret_key` |  | 
-`timeout` |  | 
-
-#### `posthog.emails.Emails.close`
-
-```python
-close() -> None
-```
-
-Close the HTTP connections this client opened. A `session` you passed in stays open.
-
-#### `posthog.emails.Emails.disabled`
-
-```python
-disabled = disabled
-```
-
-#### `posthog.emails.Emails.get`
-
-```python
-get(message_id: Union[str, UUID]) -> EmailStatus
-```
-
-Read what happened to an email that `send` queued.
-
-Needs a `secret_key` with the `transactional_email:read` or `transactional_email:write` scope.
-
-**Parameters:**
-
-Name | Description
----- | -----------
-`message_id` | `Union[str, UUID]`. The `id` of the `SendEmailResult` that `send` returned. Required.
-
-**Returns:**
-
-Type | Description
----- | -----------
-`EmailStatus` | The email's latest status, for 30 days after the send.
-
-**Raises:**
-
-Type | Description
----- | -----------
-`EmailError` | PostHog did not answer with a status. `code` is `not_found` for an unknown ID, an email older than 30 days, for a few seconds after the send, or from a self-hosted PostHog older than 2026-11-18. The client doesn't retry `not_found`, so right after a send, try again a few times with a short wait before you treat the email as missing.
-`ValueError` | `message_id` is not a message ID.
-
-**Examples:**
-
-```python
-result = emails.send(to="user@example.com", template_id="...")
-status = emails.get(result.id)
-if status.status == "bounced":
-    print(status.reason)
-```
-
-#### `posthog.emails.Emails.host`
-
-```python
-host = determine_app_host(host)
-```
-
-#### `posthog.emails.Emails.max_retries`
-
-```python
-max_retries = max_retries
-```
-
-#### `posthog.emails.Emails.migrated_from`
-
-```python
-migrated_from = migrated_from
-```
-
-#### `posthog.emails.Emails.secret_key`
-
-```python
-secret_key = secret_key.strip() if isinstance(secret_key, str) else None
-```
-
-#### `posthog.emails.Emails.send`
-
-```python
-send(**kwargs: Any) -> SendEmailResult
-```
-
-Queue one email, from a template in PostHog or from content in your code.
-
-Pass exactly one form. The template form, from SDK 7.81.0, names a template made in PostHog with `template_id`. The code form, from SDK 7.84.0, names the email with `template_key` and passes `subject` and `html`, `text` or both: see `CodeEmailArgs` for each of its fields in full. Use SDK 8.0.2 or later, because earlier versions call `/api/projects/@current/...` paths, which PostHog is removing.
-
-**Parameters:**
-
-Name | Description
----- | -----------
-`to` | Required. One recipient email address.
-`template_id` | Required in the template form. The UUID of a template made transactional in PostHog.
-`template_data` | Template form. Values for the template's `{{ variables.* }}` placeholders. Values are encoded the way capture encodes properties.
-`template_key` | Required in the code form. Names the email, so its metrics, logs and status group under it.
-`subject` | Required in the code form. The subject line.
-`html` | Code form. The HTML body. Give `html`, `text` or both.
-`text` | Code form. The plain-text body. Without it, PostHog derives it from `html`.
-`from_` | Code form. A verified sender. The underscore avoids the `from` keyword.
-`reply_to` | Code form. One address or a list of addresses.
-`cc` | Code form, from SDK 7.91.0. One address or a list, at most 10.
-`bcc` | Code form, from SDK 7.91.0. One address or a list, at most 10.
-`attachments` | Code form, from SDK 7.91.0. A list of `EmailAttachment` dicts, at most 10 files.
-`sensitive` | Code form, from SDK 7.89.0. Marks an email that carries login links, reset tokens or codes.
-`tracking` | Code form, from SDK 7.89.0. `True`, `False` or an `EmailTracking` dict.
-`capture_engagement` | Code form. Deprecated, use `tracking={"engagement": False}`.
-`headers` | Code form, from SDK 8.10.0. Email headers for the email itself, as a mapping of names to string values: at most 8, `In-Reply-To`, `References`, `List-Unsubscribe`, `List-Unsubscribe-Post`, `List-Id` or any `X-` header except `X-PostHog-` and `X-SES-`. `CodeEmailArgs` gives the limits on values.
-`tags` | Code form, from SDK 8.10.0. Names and values that PostHog adds to the email's events as `$email_tags`, at most 10. `CodeEmailArgs` gives the limits.
-`distinct_id` | The recipient's distinct ID in your product. The email's events go to this person. Without it, they go to a person whose distinct ID is the email address.
-`idempotency_key` | 1 to 255 visible ASCII characters. A send with a key that PostHog has already accepted queues nothing and returns the first send's result. Without it, the client makes a key that covers its own retries. Pass a key derived from what the email is for, such as `welcome:user_123`, to cover retries outside this call, too. PostHog keeps a key for 7 days, so finish your own retries within 7 days of the first send.
-`max_retries` | Overrides the client's maximum number of retries for this send. `0` turns retries off.
-
-**Returns:**
-
-Type | Description
----- | -----------
-`SendEmailResult` | The queued email. A result means PostHog queued the email, not that it was delivered.
-
-**Raises:**
-
-Type | Description
----- | -----------
-`EmailError` | PostHog did not queue the email, or the client could not tell whether it did, after the retries that `Emails` describes. Branch on `code`. With attachments, `code` is `too_many_attachments`, `message_too_large` or `invalid_attachment` before any request, `attachment_upload_failed` when the storage refused an upload, and `network_error` with `field` naming the attachment when the storage didn't answer. With `headers` or `tags`, `code` is `invalid_header` or `invalid_tag` when PostHog refuses one, `sandbox_fields_unsupported` from the PostHog test sender, and `field_not_accepted` from a PostHog version that doesn't take them yet.
-`(TypeError, ValueError)` | An argument has the wrong type or format, the call passes both `template_id` and `template_key` or neither, or it passes a field its form doesn't take. Nothing is sent.
-
-**Examples:**
-
-```python
-emails.send(
-    to="user@example.com",
-    template_id="0190f6d2-7c1e-7b3a-9f5e-1c2d3e4f5a6b",
-    template_data={"name": "Ada"},
-    distinct_id="user_123",
-    idempotency_key="welcome:user_123",
-)
-emails.send(
-    to="user@example.com",
-    template_key="password-reset",
-    subject="Reset your password",
-    html=rendered_html,
-    distinct_id="user_123",
-)
-# Email headers and event tags (not from the PostHog test sender)
-emails.send(
-    to="user@example.com",
-    template_key="order-shipped",
-    subject="Your order shipped",
-    html=rendered_html,
-    headers={"X-Entity-Ref-ID": "order-1234"},
-    tags={"plan": "pro"},
-)
-```
-
-#### `posthog.emails.Emails.timeout`
-
-```python
-timeout = timeout
-```
-
-### `AsyncEmails`
-
-```python
-AsyncEmails(secret_key: Optional[str], *, host: Optional[str] = None, timeout: float = 15, max_retries: int = 2, disabled: bool = False, http_client: Any = None, migrated_from: Optional[str] = None) -> None
-```
-
-Bases: `_EmailsBase`
-
-The async counterpart of `Emails`. Needs `posthog[async]`.
-
-Pass `http_client` to send through your own `httpx.AsyncClient`, for example one with an `httpx.MockTransport` in tests.
-
-**Functions:**
-
-Name | Description
----- | -----------
-`aclose` | Close the HTTP connections this client opened. An `http_client` you passed in stays open.
-`get` | Read what happened to an email that `send` queued.
-`send` | Queue one email, from a template in PostHog or from content in your code.
-
-**Attributes:**
-
-Name | Type | Description
----- | ---- | -----------
-`disabled` |  | 
-`host` |  | 
-`max_retries` |  | 
-`migrated_from` |  | 
-`secret_key` |  | 
-`timeout` |  | 
-
-#### `posthog.emails.AsyncEmails.aclose`
-
-```python
-async aclose() -> None
-```
-
-Close the HTTP connections this client opened. An `http_client` you passed in stays open.
-
-#### `posthog.emails.AsyncEmails.disabled`
-
-```python
-disabled = disabled
-```
-
-#### `posthog.emails.AsyncEmails.get`
-
-```python
-async get(message_id: Union[str, UUID]) -> EmailStatus
-```
-
-Read what happened to an email that `send` queued.
-
-Takes the same argument and raises the same errors as `Emails.get`.
-
-#### `posthog.emails.AsyncEmails.host`
-
-```python
-host = determine_app_host(host)
-```
-
-#### `posthog.emails.AsyncEmails.max_retries`
-
-```python
-max_retries = max_retries
-```
-
-#### `posthog.emails.AsyncEmails.migrated_from`
-
-```python
-migrated_from = migrated_from
-```
-
-#### `posthog.emails.AsyncEmails.secret_key`
-
-```python
-secret_key = secret_key.strip() if isinstance(secret_key, str) else None
-```
-
-#### `posthog.emails.AsyncEmails.send`
-
-```python
-async send(**kwargs: Any) -> SendEmailResult
-```
-
-Queue one email, from a template in PostHog or from content in your code.
-
-Takes the same arguments and raises the same errors as `Emails.send`.
-
-**Examples:**
-
-```python
-await emails.send(
-    to="user@example.com",
-    template_id="0190f6d2-7c1e-7b3a-9f5e-1c2d3e4f5a6b",
-    template_data={"name": "Ada"},
-    distinct_id="user_123",
-)
-```
-
-#### `posthog.emails.AsyncEmails.timeout`
-
-```python
-timeout = timeout
-```
-
-### `EmailError`
-
-```python
-EmailError(*, name: str, code: str, message: str, status_code: Optional[int] = None, why: Optional[str] = None, fix: Optional[str] = None, docs_url: Optional[str] = None, field: Optional[str] = None, retry_after: Optional[float] = None) -> None
-```
-
-Bases: `Exception`
-
-PostHog did not queue the email, or the client could not tell whether it did.
-
-Branch on `code`, PostHog's stable error code, or on `name`, a coarse category of the failure. The message never contains the secret key or the request body.
-
-Codes a setup usually hits are `missing_secret_key`, `missing_app_host`, `authentication_failed` or `not_authenticated` (401), `permission_denied` (403), `not_found` (404, also from a self-hosted PostHog older than 2026-11-18), `client_disabled` and `client_closed`. A `network_error` or a 503 doesn't mean the email failed, because PostHog can still have queued it, unless `field` names an attachment. Retry with the same `idempotency_key` you passed to `send`. The key the client makes for itself isn't returned, so pass your own when you retry outside the client.
-
-**Attributes:**
-
-Name | Type | Description
----- | ---- | -----------
-`name` |  | A coarse category of the failure.
-`code` |  | PostHog's stable error code.
-`message` |  | What went wrong. It never contains the secret key or the request body.
-`status_code` |  | The HTTP status of the response, or `None` when none arrived.
-`why` |  | PostHog's explanation of the failure, when it gave one.
-`fix` |  | What to change to fix it, when PostHog said.
-`docs_url` |  | A docs page about the error, when PostHog gave one.
-`field` |  | The request field the error is about, when there is one.
-`retry_after` |  | Seconds to wait before retrying, when PostHog said.
-
-#### `posthog.emails.EmailError.code`
-
-```python
-code = code
-```
-
-#### `posthog.emails.EmailError.docs_url`
-
-```python
-docs_url = docs_url
-```
-
-#### `posthog.emails.EmailError.field`
-
-```python
-field = field
-```
-
-#### `posthog.emails.EmailError.fix`
-
-```python
-fix = fix
-```
-
-#### `posthog.emails.EmailError.message`
-
-```python
-message = message
-```
-
-#### `posthog.emails.EmailError.name`
-
-```python
-name = name
-```
-
-#### `posthog.emails.EmailError.retry_after`
-
-```python
-retry_after = retry_after
-```
-
-#### `posthog.emails.EmailError.status_code`
-
-```python
-status_code = status_code
-```
-
-#### `posthog.emails.EmailError.why`
-
-```python
-why = why
-```
-
-### `SendEmailResult`
-
-```python
-SendEmailResult(id: str, replayed: bool = False, warnings: tuple[EmailWarning, ...] = ()) -> None
-```
-
-The queued email. `id` is its message ID.
-
-**Attributes:**
-
-Name | Type | Description
----- | ---- | -----------
-`id` | `str` | The email's message ID.
-`replayed` | `bool` | `True` when the response says PostHog replayed an earlier send for the same `idempotency_key` instead of sending again.
-`warnings` | `tuple[EmailWarning, ...]` | Warnings PostHog returned about the request.
-
-#### `posthog.emails.SendEmailResult.id`
-
-```python
-id: str
-```
-
-#### `posthog.emails.SendEmailResult.replayed`
-
-```python
-replayed: bool = False
-```
-
-#### `posthog.emails.SendEmailResult.warnings`
-
-```python
-warnings: tuple[EmailWarning, ...] = ()
-```
-
-### `EmailWarning`
-
-```python
-EmailWarning(code: str, message: str, fix: Optional[str] = None) -> None
-```
-
-A warning PostHog returned about a send that it queued. The client also logs it.
-
-**Attributes:**
-
-Name | Type | Description
----- | ---- | -----------
-`code` | `str` | PostHog's stable warning code.
-`message` | `str` | What PostHog warns about.
-`fix` | `Optional[str]` | What to change, when PostHog said.
-
-#### `posthog.emails.EmailWarning.code`
-
-```python
-code: str
-```
-
-#### `posthog.emails.EmailWarning.fix`
-
-```python
-fix: Optional[str] = None
-```
-
-#### `posthog.emails.EmailWarning.message`
-
-```python
-message: str
-```
-
-### `EmailStatus`
-
-```python
-EmailStatus(id: str, status: str, created_at: datetime, status_at: datetime, reason: Optional[str] = None) -> None
-```
-
-What happened to an email that `send()` queued.
-
-`status` is one of:
-
-- `queued`: the email waits to go out.
-- `sent`: PostHog handed the email to the email provider.
-- `failed`: the email was not sent, and `reason` says why.
-- `delivered`: the recipient's mail server accepted the email.
-- `bounced` and `complained`: the recipient's mail provider reported them after delivery.
-
-Later SDK versions can see values this list does not have yet. `reason` says why a failed email was not sent, such as `provider_error` or `recipient_suppressed`, or gives the bounce type of a bounced email: `hard`, `soft` or `unknown`. It is `None` otherwise.
-
-**Attributes:**
-
-Name | Type | Description
----- | ---- | -----------
-`id` | `str` | The email's message ID.
-`status` | `str` | Where the email is now, one of the values above.
-`created_at` | `datetime` | When PostHog queued the email.
-`status_at` | `datetime` | When the email reached its current status.
-`reason` | `Optional[str]` | Why a failed email was not sent, or a bounced email's bounce type.
-
-#### `posthog.emails.EmailStatus.created_at`
-
-```python
-created_at: datetime
-```
-
-#### `posthog.emails.EmailStatus.id`
-
-```python
-id: str
-```
-
-#### `posthog.emails.EmailStatus.reason`
-
-```python
-reason: Optional[str] = None
-```
-
-#### `posthog.emails.EmailStatus.status`
-
-```python
-status: str
-```
-
-#### `posthog.emails.EmailStatus.status_at`
-
-```python
-status_at: datetime
-```
-
 ### `OptionalSetArgs`
 
 Bases: `TypedDict`
@@ -4455,324 +4777,4 @@ timestamp: NotRequired[Optional[Union[datetime, str]]]
 
 ```python
 uuid: NotRequired[Optional[Union[str, UUID]]]
-```
-
-### `TemplateEmailArgs`
-
-Bases: `_RecipientArgs`
-
-A send of an email template made in PostHog, named by its ID.
-
-**Parameters:**
-
-Name | Description
----- | -----------
-`to` | One recipient email address.
-`template_id` | The UUID of a template made transactional in PostHog.
-`template_data` | Values for the template's `{{ variables.* }}` placeholders.
-`distinct_id` | The recipient's distinct ID in your product.
-`idempotency_key` | 1 to 255 visible ASCII characters.
-`max_retries` | Overrides the client's maximum number of retries for this send. `0` turns retries off.
-
-**Attributes:**
-
-Name | Type | Description
----- | ---- | -----------
-`distinct_id` | `NotRequired[Optional[str]]` | 
-`idempotency_key` | `NotRequired[Optional[str]]` | 
-`max_retries` | `NotRequired[Optional[int]]` | 
-`template_data` | `NotRequired[Optional[Mapping[str, Any]]]` | 
-`template_id` | `Union[str, UUID]` | 
-`to` | `str` | 
-
-#### `posthog.emails.TemplateEmailArgs.distinct_id`
-
-```python
-distinct_id: NotRequired[Optional[str]]
-```
-
-#### `posthog.emails.TemplateEmailArgs.idempotency_key`
-
-```python
-idempotency_key: NotRequired[Optional[str]]
-```
-
-#### `posthog.emails.TemplateEmailArgs.max_retries`
-
-```python
-max_retries: NotRequired[Optional[int]]
-```
-
-#### `posthog.emails.TemplateEmailArgs.template_data`
-
-```python
-template_data: NotRequired[Optional[Mapping[str, Any]]]
-```
-
-#### `posthog.emails.TemplateEmailArgs.template_id`
-
-```python
-template_id: Union[str, UUID]
-```
-
-#### `posthog.emails.TemplateEmailArgs.to`
-
-```python
-to: str
-```
-
-### `CodeEmailArgs`
-
-Bases: `_RecipientArgs`
-
-A send of email content that your code rendered for one recipient, named by a key.
-
-The content goes out as is. To send a React email, render it to HTML in your app first.
-
-An optional field passed as `None` counts as left out.
-
-A PostHog version that doesn't take a field yet, such as `cc`, refuses the send with an error that names the field in `EmailError.field`. It never drops the field and sends the rest.
-
-**Parameters:**
-
-Name | Description
----- | -----------
-`to` | One recipient email address.
-`template_key` | Names the email, so its metrics, logs and status group under it. Letters, digits, `-` and `_`, at most 400.
-`subject` | The subject line.
-`html` | The HTML body. Give `html`, `text` or both.
-`text` | The plain-text body. Without it, PostHog derives it from `html`. HTML with no text in it, such as a single image, goes out without a plain-text part.
-`from_` | A verified sender, such as `"Acme <hello@example.com>"`.
-`reply_to` | One address or a list of addresses. An empty list sends no reply-to.
-`cc` | One address or a list of addresses that get a visible copy, at most 10.
-`bcc` | One address or a list of addresses that get a hidden copy, at most 10.
-`attachments` | Files sent with the email: at most 10 files and 40 MB per message after Base64 encoding, about 29 MB of files. The client checks both before any request. It uploads each file that PostHog doesn't hold yet, then sends the email. A file the client can't send raises `EmailError` with `code` `invalid_attachment`.
-`capture_engagement` | Deprecated, use `tracking={"engagement": False}`. It keeps working, but PostHog refuses a send that sets both `capture_engagement` and `tracking`. Captures the email's engagement events as events of the recipient. Defaults to `True`. A project whose admin turned engagement capture off captures nothing, whatever the send asks. A template made in PostHog follows the project's setting, so the template form doesn't take it.
-`sensitive` | Marks the email as sensitive, such as one that carries login links, reset tokens or codes. A sensitive email keeps its links as they are unless `tracking` turns clicks on, leaves its subject off engagement events, and keeps its content out of PostHog's logs. Without it, a send whose `template_key` matches a template saved in PostHog follows that template's setting, and any other send is sensitive. The template form doesn't take it.
-`tracking` | What PostHog tracks for this email. Without it, PostHog counts opens with its open pixel, captures engagement events, and counts clicks only when the email isn't sensitive. `True` turns on opens, clicks and engagement events. `False` turns off all tracking, including kinds PostHog adds later: PostHog can't count the email's opens or clicks, and captures no engagement events. An `EmailTracking` dict turns each kind on or off, and a key you leave out keeps its default. Turn clicks on for a sensitive email only when its links are safe to send through PostHog's click tracking. The template form doesn't take it.
-`headers` | From SDK 8.10.0. Email headers that PostHog puts on the email itself, not on the HTTP request, as a mapping of header names to string values. PostHog takes at most 8: `In-Reply-To`, `References`, `List-Unsubscribe`, `List-Unsubscribe-Post`, `List-Id`, and any `X-` header except `X-PostHog-` and `X-SES-` ones. A name is letters, digits and `-`, at most 77, and appears once regardless of case. A value is 1 to 870 ASCII characters with no control characters, such as line breaks or tabs. Only an `X-` header takes non-ASCII text, at most 200 UTF-8 bytes. A header that PostHog sets itself, such as `List-Unsubscribe` on a marketing email, keeps PostHog's value. PostHog refuses any other header with `invalid_header`. The client checks only that it is a mapping, and leaves an empty one out.
-`tags` | From SDK 8.10.0. Names and values that PostHog adds to the email's events as `$email_tags`, such as `{"plan": "pro"}`, for a breakdown on `properties.$email_tags.plan`. PostHog takes at most 10. A name is 1 to 64 letters, digits, `_` and `-`, and starts with a letter or digit. A value is 1 to 256 of the same characters. PostHog refuses any other tag with `invalid_tag`. The client checks only that it is a mapping, and leaves an empty one out.
-`distinct_id` | The recipient's distinct ID in your product.
-`idempotency_key` | 1 to 255 visible ASCII characters. Template sends and code sends share one set of keys: a key already used for another email, or for a `template_id` send, raises `idempotency_key_reused`. A retry with the same key returns the first send's result, also when its workflow was paused since.
-`max_retries` | Overrides the client's maximum number of retries for this send. `0` turns retries off.
-
-**Attributes:**
-
-Name | Type | Description
----- | ---- | -----------
-`attachments` | `NotRequired[Optional[Sequence[EmailAttachment]]]` | 
-`bcc` | `NotRequired[Optional[Union[str, Sequence[str]]]]` | 
-`capture_engagement` | `NotRequired[Optional[bool]]` | 
-`cc` | `NotRequired[Optional[Union[str, Sequence[str]]]]` | 
-`distinct_id` | `NotRequired[Optional[str]]` | 
-`from_` | `NotRequired[Optional[str]]` | 
-`headers` | `NotRequired[Optional[Mapping[str, str]]]` | 
-`html` | `NotRequired[Optional[str]]` | 
-`idempotency_key` | `NotRequired[Optional[str]]` | 
-`max_retries` | `NotRequired[Optional[int]]` | 
-`reply_to` | `NotRequired[Optional[Union[str, Sequence[str]]]]` | 
-`sensitive` | `NotRequired[Optional[bool]]` | 
-`subject` | `str` | 
-`tags` | `NotRequired[Optional[Mapping[str, str]]]` | 
-`template_key` | `str` | 
-`text` | `NotRequired[Optional[str]]` | 
-`to` | `str` | 
-`tracking` | `NotRequired[Optional[Union[bool, EmailTracking]]]` | 
-
-#### `posthog.emails.CodeEmailArgs.attachments`
-
-```python
-attachments: NotRequired[Optional[Sequence[EmailAttachment]]]
-```
-
-#### `posthog.emails.CodeEmailArgs.bcc`
-
-```python
-bcc: NotRequired[Optional[Union[str, Sequence[str]]]]
-```
-
-#### `posthog.emails.CodeEmailArgs.capture_engagement`
-
-```python
-capture_engagement: NotRequired[Optional[bool]]
-```
-
-#### `posthog.emails.CodeEmailArgs.cc`
-
-```python
-cc: NotRequired[Optional[Union[str, Sequence[str]]]]
-```
-
-#### `posthog.emails.CodeEmailArgs.distinct_id`
-
-```python
-distinct_id: NotRequired[Optional[str]]
-```
-
-#### `posthog.emails.CodeEmailArgs.from_`
-
-```python
-from_: NotRequired[Optional[str]]
-```
-
-#### `posthog.emails.CodeEmailArgs.headers`
-
-```python
-headers: NotRequired[Optional[Mapping[str, str]]]
-```
-
-#### `posthog.emails.CodeEmailArgs.html`
-
-```python
-html: NotRequired[Optional[str]]
-```
-
-#### `posthog.emails.CodeEmailArgs.idempotency_key`
-
-```python
-idempotency_key: NotRequired[Optional[str]]
-```
-
-#### `posthog.emails.CodeEmailArgs.max_retries`
-
-```python
-max_retries: NotRequired[Optional[int]]
-```
-
-#### `posthog.emails.CodeEmailArgs.reply_to`
-
-```python
-reply_to: NotRequired[Optional[Union[str, Sequence[str]]]]
-```
-
-#### `posthog.emails.CodeEmailArgs.sensitive`
-
-```python
-sensitive: NotRequired[Optional[bool]]
-```
-
-#### `posthog.emails.CodeEmailArgs.subject`
-
-```python
-subject: str
-```
-
-#### `posthog.emails.CodeEmailArgs.tags`
-
-```python
-tags: NotRequired[Optional[Mapping[str, str]]]
-```
-
-#### `posthog.emails.CodeEmailArgs.template_key`
-
-```python
-template_key: str
-```
-
-#### `posthog.emails.CodeEmailArgs.text`
-
-```python
-text: NotRequired[Optional[str]]
-```
-
-#### `posthog.emails.CodeEmailArgs.to`
-
-```python
-to: str
-```
-
-#### `posthog.emails.CodeEmailArgs.tracking`
-
-```python
-tracking: NotRequired[Optional[Union[bool, EmailTracking]]]
-```
-
-### `EmailTracking`
-
-Bases: `TypedDict`
-
-Which kinds of tracking a send with `template_key` turns on.
-
-A key you leave out keeps its default.
-
-**Parameters:**
-
-Name | Description
----- | -----------
-`opens` | Counts opens with PostHog's open pixel. Defaults to `True`.
-`clicks` | Counts clicks by sending the email's links through PostHog's click tracking. Defaults to `False` for a sensitive email and `True` for any other. Needs `opens`: PostHog refuses a send with `opens=False` and `clicks=True`.
-`engagement` | Captures the email's engagement events (sent, delivered, opened, clicked, bounced) as events of the recipient. Defaults to `True`. A project whose admin turned engagement capture off captures nothing, whatever the send asks.
-
-**Attributes:**
-
-Name | Type | Description
----- | ---- | -----------
-`clicks` | `bool` | 
-`engagement` | `bool` | 
-`opens` | `bool` | 
-
-#### `posthog.emails.EmailTracking.clicks`
-
-```python
-clicks: bool
-```
-
-#### `posthog.emails.EmailTracking.engagement`
-
-```python
-engagement: bool
-```
-
-#### `posthog.emails.EmailTracking.opens`
-
-```python
-opens: bool
-```
-
-### `EmailAttachment`
-
-Bases: `TypedDict`
-
-A file sent with the email.
-
-**Parameters:**
-
-Name | Description
----- | -----------
-`filename` | The file name the recipient sees, such as `invite.ics`.
-`content` | The file as `bytes`, `bytearray` or `memoryview`, or Base64 encoded as a string on one line with its padding, as `base64.b64encode` gives. PostHog can't fetch a file from a path or URL.
-`content_type` | The MIME type. Without it, the type follows the file name.
-`content_id` | Shows the file inline: reference it in `html` as `<img src="cid:logo">` with `content_id` `logo`.
-
-**Attributes:**
-
-Name | Type | Description
----- | ---- | -----------
-`content` | `Union[bytes, bytearray, memoryview, str]` | 
-`content_id` | `NotRequired[str]` | 
-`content_type` | `NotRequired[str]` | 
-`filename` | `str` | 
-
-#### `posthog.emails.EmailAttachment.content`
-
-```python
-content: Union[bytes, bytearray, memoryview, str]
-```
-
-#### `posthog.emails.EmailAttachment.content_id`
-
-```python
-content_id: NotRequired[str]
-```
-
-#### `posthog.emails.EmailAttachment.content_type`
-
-```python
-content_type: NotRequired[str]
-```
-
-#### `posthog.emails.EmailAttachment.filename`
-
-```python
-filename: str
 ```
