@@ -812,7 +812,10 @@ def _compute_flag_locally(
             if (_holdout_exclusion_percentage(flag) or 0.0) > 0.0:
                 raise InconclusiveMatchError(
                     f"Group flag {flag['key']} has a holdout and no group key was passed",
-                    reason=UnresolvedFlagReason.MISSING_CONTEXT,
+                    reason=_get_definition_unresolved_reason(
+                        flag, flags_by_key, cohort_properties, group_type_mapping
+                    )
+                    or UnresolvedFlagReason.MISSING_CONTEXT,
                 )
             # Conditions aggregated by this group are skipped; the flag's person
             # conditions still run.
@@ -2265,6 +2268,8 @@ def _get_definition_unresolved_reason(
     flag_filters = flag.get("filters") or {}
     aggregation = flag_filters.get("aggregation_group_type_index")
     if aggregation is not None and not group_type_mapping.get(str(aggregation)):
+        return UnresolvedFlagReason.UNSUPPORTED_DEFINITION
+    if aggregation is not None and flag_filters.get("feature_enrollment") is True:
         return UnresolvedFlagReason.UNSUPPORTED_DEFINITION
     if _has_unsupported_condition(flag_filters, flags_by_key, cohort_properties):
         return UnresolvedFlagReason.UNSUPPORTED_DEFINITION

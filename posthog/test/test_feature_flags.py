@@ -762,6 +762,76 @@ class TestGroupFlagHoldoutWithoutGroupKey(unittest.TestCase):
         )
         patch_flags.assert_not_called()
 
+    @parameterized.expand(
+        [
+            (
+                "unsupported_operator",
+                {
+                    "key": "plan",
+                    "type": "group",
+                    "group_type_index": 0,
+                    "operator": "some_future_operator",
+                    "value": "pro",
+                },
+                {},
+                UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+            ),
+            (
+                "missing_cohort",
+                {"key": "id", "type": "cohort", "value": 999},
+                {},
+                UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+            ),
+            (
+                "feature_enrollment",
+                None,
+                {"feature_enrollment": True},
+                UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+            ),
+            (
+                "call_dependent_dependency",
+                {
+                    "key": "dep",
+                    "type": "flag",
+                    "value": True,
+                    "operator": "flag_evaluates_to",
+                    "dependency_chain": ["dep"],
+                },
+                {},
+                UnresolvedFlagReason.MISSING_CONTEXT,
+            ),
+        ]
+    )
+    @mock.patch("posthog.client.flags")
+    def test_holdout_without_group_key_keeps_definition_reason(
+        self, _name, prop, filters, expected, patch_flags
+    ):
+        self.client.feature_flags = [
+            _company_flag(
+                "held-out",
+                [
+                    {
+                        "properties": [prop] if prop else [],
+                        "rollout_percentage": 100,
+                    }
+                ],
+                holdout={"id": 727, "exclusion_percentage": 50},
+                **filters,
+            ),
+            {
+                "id": 2,
+                "key": "dep",
+                "active": True,
+                "ensure_experience_continuity": True,
+                "filters": {"groups": [{"properties": [], "rollout_percentage": 100}]},
+            },
+        ]
+        flags = self.client.evaluate_flags(
+            "user-1", flag_keys=["held-out"], only_evaluate_locally=True
+        )
+        self.assertEqual(dict(flags.unresolved_flags), {"held-out": expected})
+        patch_flags.assert_not_called()
+
     @parameterized.expand(TestGroupConditionsWithoutGroupKey.MISSING_GROUP_KEYS)
     @mock.patch("posthog.client.flags")
     def test_zero_percent_holdout_without_group_key_is_false(
