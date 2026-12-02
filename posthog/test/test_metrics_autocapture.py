@@ -103,7 +103,10 @@ def started():
 
 
 @pytest.fixture(autouse=True)
-def _reset_autocapture():
+def _reset_autocapture(monkeypatch):
+    # macOS system proxy discovery is unsafe after fork. Both test servers use
+    # loopback, so keep requests from reaching that lookup in a child process.
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
     # A failed test must not leave autocapture running for the tests after it.
     yield
     active = metrics_autocapture._active
