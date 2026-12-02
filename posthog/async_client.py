@@ -11,7 +11,7 @@ import warnings
 import weakref
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, Mapping, Optional, Union
+from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Union
 from uuid import UUID
 
 from typing_extensions import Unpack
@@ -32,6 +32,7 @@ from ._async_request import (
     async_flags as _async_flags,
     async_remote_config as _async_remote_config,
 )
+from ._ai_content_removal import fit_ai_event_async, serialized_properties_size_async
 from .args import (
     ID_TYPES,
     ExceptionArg,
@@ -92,8 +93,9 @@ from .exception_utils import (
     mark_exception_as_captured,
     try_attach_code_variables_to_frames,
 )
-from .consumer import AI_MAX_MSG_SIZE, MAX_MSG_SIZE
+from .consumer import AI_MAX_PROPERTIES_SIZE, MAX_MSG_SIZE
 from .emails import AsyncEmails, _client_emails, _validate_options
+from .feature_flags import _validate_known_absent_keys
 from .feature_flag_evaluations import (
     FeatureFlagEvaluations,
     _EvaluatedFlagRecord,
@@ -175,7 +177,7 @@ class AsyncClient:
         capture_ai_compression: Optional[Union[CaptureCompression, str]] = None,
         capture_ai_max_queue_size: int = 1000,
         capture_ai_timeout: float = 30,
-        capture_ai_max_event_bytes: int = AI_MAX_MSG_SIZE,
+        capture_ai_max_event_bytes: int = AI_MAX_PROPERTIES_SIZE,
         privacy_mode: bool = False,
         enable_full_ai_capture: bool = False,
         capture_trace_context: bool = False,
@@ -188,6 +190,30 @@ class AsyncClient:
         email_request_max_retries: int = 2,
         migrated_from: Optional[str] = None,
     ) -> None:
+        """Create an async PostHog client. Import it as ``AsyncPosthog`` from ``posthog``.
+
+        Keep one client for your app's lifetime on one event loop. Open it with
+        ``async with AsyncPosthog(...)``, or call ``await shutdown()`` on teardown.
+
+        #### Know what to await
+
+        Queue methods write to memory and return right away. Network reads and lifecycle calls are coroutines.
+
+        | Call | Methods | Reach for it when |
+        | --- | --- | --- |
+        | Don't ``await`` | ``capture``, ``capture_ai``, ``set``, ``set_once``, ``group_identify``, ``alias``, ``capture_exception`` | Queueing events on the request path without waiting on HTTP |
+        | ``await`` | ``capture_immediate``, ``capture_ai_immediate`` | A handler must confirm the upload attempt finished before returning |
+        | ``await`` | ``evaluate_flags``, ``get_remote_config_payload``, ``emails.send``, ``emails.get``, ``flush``, ``shutdown``, ``join`` | Evaluating flags, sending emails, or draining queues on the event loop |
+
+        #### The differences from ``Client``
+
+        Shared constructor options behave the same as on ``Client(...)``, with these differences:
+
+        - **Remote flags only.** ``secret_key`` authenticates ``get_remote_config_payload()`` and ``emails``. ``AsyncPosthog`` doesn't poll flag definitions locally, so ``enable_local_evaluation``, ``poll_interval``, ``flag_definition_cache_provider``, and ``flag_fallback_cache_url`` aren't accepted.
+        - **Async callbacks.** ``before_send`` and ``on_error`` accept regular functions or ``async def`` coroutines.
+        - **Shared contexts.** ``AsyncPosthog`` has no context methods. Open a context with ``posthog.new_context()``, ``posthog.scoped()``, or ``PosthogASGIMiddleware``, then call ``posthog.identify_context()`` and ``posthog.tag()`` inside it.
+        - **Client-only options and methods.** ``sync_mode``, ``start_span()``, ``metrics``, ``traces``, ``enable_exception_autocapture``, ``enable_exception_autocapture_rate_limiting``, and the ``exception_autocapture_*`` rate-limit options live on sync ``Posthog`` only and raise ``TypeError`` if passed here.
+        """
         if flush_at <= 0:
             raise ValueError("flush_at must be greater than zero")
         if flush_interval <= 0:
@@ -202,7 +228,7 @@ class AsyncClient:
             "capture_ai_max_event_bytes",
             capture_ai_max_event_bytes,
             integer=True,
-            maximum=AI_MAX_MSG_SIZE,
+            maximum=AI_MAX_PROPERTIES_SIZE,
         )
 
         self.api_key = (project_api_key or "").strip()
@@ -360,14 +386,13 @@ class AsyncClient:
     @property
     def emails(self) -> AsyncEmails:
         """
-        Send transactional email from PostHog email templates or from content
-        in your code, and read the status of each email sent with ``get``.
+        Send transactional email from PostHog templates or inline code, and read
+        delivery status with ``get``.
 
-        Needs ``secret_key``, a project secret API key with the ``transactional_email:write``
-        scope, and ``posthog[async]``. Sends go to ``app_host``, or to the PostHog
-        Cloud app host of ``host``. ``email_request_timeout_seconds`` and
-        ``email_request_max_retries`` configure each send. A disabled or shut-down
-        client sends nothing. See ``posthog.emails`` for setup.
+        - **Requirements.** Needs ``posthog[async]`` and a ``secret_key`` project secret API key with the ``transactional_email:write`` scope.
+        - **Routing.** Sends go to ``app_host``, or to the PostHog Cloud app host of ``host``. For any other ``host``, set ``app_host``, or each call raises ``EmailError`` with ``code`` ``missing_app_host``.
+        - **Retries and timeouts.** Configured by ``email_request_timeout_seconds`` and ``email_request_max_retries``. ``Emails`` lists the errors a send retries and the backoff.
+        - **Lifecycle.** A disabled or shut-down client sends nothing. See ``posthog.emails`` for full setup.
 
         Examples:
             ```python
@@ -700,7 +725,11 @@ class AsyncClient:
     def capture(
         self, event: str, **kwargs: Unpack[OptionalCaptureArgs]
     ) -> Optional[str]:
-        """Queue an event without blocking for network delivery."""
+        """Queue an event without blocking for network delivery.
+
+        Don't ``await`` this method. Call ``await capture_immediate()`` to wait for
+        delivery, or see ``Client.capture`` for parameter rules.
+        """
         return self._capture(event, self._analytics_lane, kwargs)
 
     def capture_ai(
@@ -710,7 +739,13 @@ class AsyncClient:
 
         Takes the same arguments and returns the same value as ``capture()``.
         The event uses a separate queue with a larger per-event size cap. The
-        payload is sent as given, with no redaction or truncation.
+        payload is sent as given, with one exception: an event over
+        ``capture_ai_max_event_bytes`` is sent without ``$ai_input``,
+        ``$ai_output``, ``$ai_output_choices``, ``$ai_input_state``,
+        ``$ai_output_state`` and ``$ai_tools``, and with
+        ``$ai_content_removal_reason="event_too_large"`` and
+        ``$ai_event_bytes_before_removal`` added. It is dropped with an error
+        log if it is still too large.
         """
         self._log_non_ai_event(event)
         return self._capture(event, self._ai_lane, kwargs)
@@ -794,18 +829,30 @@ class AsyncClient:
             error_batch = [processed]
             if not self.send:
                 return sent_uuid
+            ai_event = lane.endpoint == _CAPTURE_AI_V1_PATH
             try:
-                event_size = await _serialized_event_size(processed)
+                capped_size = await (
+                    serialized_properties_size_async(processed)
+                    if ai_event
+                    else _serialized_event_size(processed)
+                )
             except Exception:
                 self.log.error(
                     "unable to serialize immediate event for sizing, dropping"
                 )
                 return None
-            if event_size > lane.max_msg_size:
+            if ai_event and capped_size > lane.max_msg_size:
+                fitted = await fit_ai_event_async(
+                    processed, capped_size, lane.max_msg_size, self.log
+                )
+                if fitted is not None:
+                    processed, capped_size = fitted
+                    error_batch = [processed]
+            if capped_size > lane.max_msg_size:
                 self.log.error(
                     "Event %s (%d bytes) exceeds the %dKiB limit for %s, dropping.",
                     processed.get("event"),
-                    event_size,
+                    capped_size,
                     lane.max_msg_size // 1024,
                     lane.endpoint,
                 )
@@ -846,6 +893,13 @@ class AsyncClient:
         }
 
     def set(self, **kwargs: Unpack[OptionalSetArgs]) -> Optional[str]:
+        """Queue a ``$set`` event to overwrite person properties.
+
+        Don't ``await`` this method, which uses ``identify_context()`` when
+        ``distinct_id`` is omitted and folds active tags into ``$set``. Without a
+        distinct ID (explicit or from ``identify_context()``), it sends nothing
+        and returns ``None``.
+        """
         try:
             msg = self._build_person_properties_event("$set", "$set", kwargs)
             if msg is None:
@@ -860,6 +914,11 @@ class AsyncClient:
             return None
 
     def set_once(self, **kwargs: Unpack[OptionalSetArgs]) -> Optional[str]:
+        """Queue a ``$set_once`` event to set person properties only when unset.
+
+        Don't ``await`` this method. It follows the same context and tag rules as
+        ``set()`` without overwriting existing values.
+        """
         try:
             msg = self._build_person_properties_event("$set_once", "$set_once", kwargs)
             if msg is None:
@@ -884,6 +943,12 @@ class AsyncClient:
         distinct_id: Optional[ID_TYPES] = None,
         options: Optional[Dict[str, Any]] = None,
     ) -> Optional[str]:
+        """Queue a ``$groupidentify`` event to update group properties.
+
+        Don't ``await`` this method, which requires the Group Analytics add-on. Pass
+        ``name`` in ``properties`` for the UI display name, and pass ``groups`` on
+        ``capture()`` to link events.
+        """
         try:
             if not _stringify_id(group_type):
                 self.log.warning(
@@ -934,6 +999,11 @@ class AsyncClient:
         disable_geoip: Optional[bool] = None,
         options: Optional[Dict[str, Any]] = None,
     ) -> Optional[str]:
+        """Queue a ``$create_alias`` event linking ``previous_id`` to ``distinct_id``.
+
+        Don't ``await`` this method. Neither ID falls back to ``identify_context()``,
+        and you shouldn't alias users to a shared placeholder like ``"anonymous"``.
+        """
         try:
             resolved_previous_id = _stringify_id(previous_id)
             if not resolved_previous_id:
@@ -1117,6 +1187,8 @@ class AsyncClient:
         disable_geoip: Optional[bool] = None,
         flag_keys: Optional[list[str]] = None,
         device_id: Optional[str] = None,
+        person_property_keys_known_absent: Optional[list[str]] = None,
+        group_property_keys_known_absent: Optional[dict[str, list[str]]] = None,
     ):
         if disable_geoip is None:
             disable_geoip = self.disable_geoip
@@ -1130,6 +1202,14 @@ class AsyncClient:
         }
         if flag_keys:
             request_data["flag_keys_to_evaluate"] = flag_keys
+        if person_property_keys_known_absent:
+            request_data["person_property_keys_known_absent"] = (
+                person_property_keys_known_absent
+            )
+        if group_property_keys_known_absent:
+            request_data["group_property_keys_known_absent"] = (
+                group_property_keys_known_absent
+            )
         response = await _async_flags(
             self.api_key,
             self.host,
@@ -1155,6 +1235,8 @@ class AsyncClient:
         disable_geoip: Optional[bool] = None,
         flag_keys: Optional[list[str]] = None,
         device_id: Optional[str] = None,
+        person_property_keys_known_absent: Optional[Iterable[str]] = None,
+        group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None,
     ) -> FeatureFlagEvaluations:
         """Evaluate flags remotely without blocking the event loop.
 
@@ -1162,8 +1244,17 @@ class AsyncClient:
         ``capture(flags=...)`` to attach the exact values used for branching.
         This client does not evaluate flags locally, so the snapshot's
         ``unresolved_flags`` is always empty.
+
+        ``person_property_keys_known_absent`` and ``group_property_keys_known_absent``
+        (keyed by group type) list property keys the caller knows are absent. They
+        are sent to ``/flags``, which treats each listed key as absent even when a
+        value is supplied for it. Each list holds at most 1000 keys, counting
+        duplicates; a longer list raises ``ValueError`` and no request is sent.
         """
         host = self._get_feature_flag_evaluations_host()
+        person_keys_known_absent, group_keys_known_absent = _validate_known_absent_keys(
+            person_property_keys_known_absent, group_property_keys_known_absent
+        )
         if distinct_id is None:
             distinct_id = _get_context_distinct_id()
         if device_id is None:
@@ -1207,6 +1298,8 @@ class AsyncClient:
                 disable_geoip=disable_geoip,
                 flag_keys=flag_keys,
                 device_id=device_id,
+                person_property_keys_known_absent=person_keys_known_absent,
+                group_property_keys_known_absent=group_keys_known_absent,
             )
             request_id = response.get("requestId")
             raw_evaluated_at = response.get("evaluatedAt")
@@ -1383,6 +1476,11 @@ class AsyncClient:
             await asyncio.gather(queue_join, workers_finished, return_exceptions=True)
 
     async def flush(self, timeout_seconds: Optional[float] = 10) -> None:
+        """Drain queued analytics and AI events while keeping the client open.
+
+        Await this before a short-lived handler returns rather than calling
+        ``shutdown()`` per request.
+        """
         if asyncio.current_task() in self._all_worker_tasks() or _is_processing_event():
             self._defer_lifecycle_call(self.flush(timeout_seconds))
             return
@@ -1419,6 +1517,11 @@ class AsyncClient:
             await http_client.aclose()
 
     async def shutdown(self) -> None:
+        """Flush queued events, stop async workers, and close HTTP transports.
+
+        Await this once at app teardown, or use ``async with AsyncPosthog(...)``.
+        Don't reuse the client afterward.
+        """
         current = asyncio.current_task()
         if (
             current in self._all_worker_tasks()
@@ -1492,6 +1595,7 @@ class AsyncClient:
                 raise errors[0]
 
     async def join(self) -> None:
+        """Alias for ``await shutdown()``."""
         await self.shutdown()
 
 

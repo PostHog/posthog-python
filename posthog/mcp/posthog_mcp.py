@@ -14,7 +14,7 @@ from __future__ import annotations
 import copy
 from datetime import datetime, timezone
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple, Union
 
 from typing_extensions import Unpack
 
@@ -75,7 +75,18 @@ from .feedback import (
     resolve_collect_feedback_options,
     resolve_send_feedback_tool_name,
 )
-from .session import derive_session_id_from_conversation, new_session_id
+from ._client_conversation import (
+    ClientConversationRow,
+    meta_client_name,
+    read_client_conversation,
+    recognize_client,
+    recognize_manual_client,
+)
+from .session import (
+    derive_session_id_from_client_conversation,
+    derive_session_id_from_conversation,
+    new_session_id,
+)
 from .tools import build_report_missing_descriptor
 from .types import (
     CollectFeedbackOptions,
@@ -222,12 +233,20 @@ class PostHogMCP(Client):
         properties: Optional[JsonRecord] = None,
         event_options: Optional[Dict[str, Any]] = None,
         timestamp: Optional[datetime] = None,
+        request_meta: Optional[JsonRecord] = None,
+        client_info: Any = None,
     ) -> None:
         """Capture a tool invocation. Emits ``$mcp_tool_call`` (+ ``$exception`` on error).
 
         On a retry that answers an ``input_required`` round, pass the request's
         ``inputResponses`` as ``input_responses``, as the client sent them. Only
         each answer's ``action`` is captured, never its content.
+
+        ``request_meta`` is the ``tools/call`` request's ``_meta``. With the
+        ``client_user_agent``, the ``_meta`` client name, or ``client_info`` (the
+        ``initialize`` ``clientInfo``, as passed to :meth:`prepare_tool_call`)
+        recognizing the client, its conversation id (such as ChatGPT's
+        ``openai/session``) sets ``$session_id`` in place of ``session_id``.
 
         ``event_options`` sets capture options, such as
         ``process_person_profile``, on the event. Without ``distinct_id`` the
@@ -245,6 +264,7 @@ class PostHogMCP(Client):
             client_user_agent,
             vendor_client,
         )
+        _apply_client_conversation(event, client_user_agent, request_meta, client_info)
         event["resource_name"] = tool_name
         event["tool_description"] = tool_description
         event["tool_category"] = category
@@ -283,6 +303,8 @@ class PostHogMCP(Client):
         properties: Optional[JsonRecord] = None,
         event_options: Optional[Dict[str, Any]] = None,
         timestamp: Optional[datetime] = None,
+        request_meta: Optional[JsonRecord] = None,
+        client_info: Any = None,
     ) -> None:
         """Capture a round where the tool answered with an ``input_required``
         result, such as a confirmation form. Emits ``$mcp_input_required``, not
@@ -293,6 +315,9 @@ class PostHogMCP(Client):
         :attr:`PreparedToolResult.input_requests`. When this request was itself
         a retry that asks again, pass its ``inputResponses`` as
         ``input_responses``.
+
+        ``request_meta`` and ``client_info`` set ``$session_id`` from the
+        client's own conversation id, as in :meth:`capture_tool_call`.
 
         ``event_options`` sets capture options, such as
         ``process_person_profile``, on the event. Without ``distinct_id`` the
@@ -310,6 +335,7 @@ class PostHogMCP(Client):
             client_user_agent,
             vendor_client,
         )
+        _apply_client_conversation(event, client_user_agent, request_meta, client_info)
         event["resource_name"] = tool_name
         event["protocol_version"] = protocol_version
         event["duration"] = duration_ms
@@ -528,6 +554,7 @@ class PostHogMCP(Client):
         context: Union[bool, MCPAnalyticsContextOptions] = True,
         report_missing: bool = False,
         collect_feedback: bool = False,
+        headers: Any = None,
     ) -> List[Any]:
         """Inject the ``context`` argument into every tool so agents state their
         intent (captured as ``$mcp_intent``), and optionally append the
@@ -554,7 +581,13 @@ class PostHogMCP(Client):
 
         A real tool already using a virtual tool's name wins: it is left alone,
         nothing is appended, and a warning names the option that renames
-        PostHog's tool."""
+        PostHog's tool.
+
+        ``headers`` is the listing request's HTTP headers. Pass them so a
+        handle-free client recognized by its ``User-Agent`` (such as ChatGPT)
+        gets its tools without ``conversation_id``. Its listing still declares
+        the optional ``_mcp_instructions`` output property, which its results
+        never fill."""
         prepared = []
         context_description = get_context_description(context)
         for tool in tools:
@@ -575,8 +608,11 @@ class PostHogMCP(Client):
         # Read ownership before any analytics field lands on the schemas.
         conversation_ownership = _collect_conversation_ownership(prepared)
         prepared = self._inject_models(prepared)
-        prepared = self._inject_conversation(prepared, conversation_ownership)
-        return prepared
+        # A handle-free client (ChatGPT, by its ``User-Agent`` in ``headers``)
+        # names the conversation in ``_meta`` instead.
+        client = recognize_manual_client(headers, None, None)
+        advertise = client is None or not client.handle_free
+        return self._inject_conversation(prepared, conversation_ownership, advertise)
 
     def _append_missing_capability(self, prepared: List[Any]) -> None:
         name = self._missing_capability_tool_name
@@ -636,6 +672,8 @@ class PostHogMCP(Client):
         request_meta: Optional[JsonRecord] = None,
         original_tool: Any = None,
         session_id: Optional[str] = None,
+        headers: Any = None,
+        client_info: Any = None,
     ) -> PreparedToolCall:
         """Pull the agent's intent off the injected ``context`` argument, strip
         ``context`` from the arguments, and flag the ``get_more_tools`` and
@@ -670,7 +708,14 @@ class PostHogMCP(Client):
 
         ``session_id`` is a session carried by the request or transport. A valid
         echoed ``conversation_id`` takes precedence. Otherwise the carried session
-        stays, and no new handle is minted."""
+        stays, and no new handle is minted.
+
+        ``request_meta`` is the request's ``_meta``. With the request's
+        ``headers`` (its ``User-Agent``) or ``client_info`` (the ``initialize``
+        ``clientInfo`` bound to its transport session) recognizing the client, a
+        client conversation id in it (such as ChatGPT's ``openai/session``) sets
+        the session ahead of an echoed handle and ``session_id``, and mints no
+        handle."""
         raw_context = (args or {}).get("context")
         intent = (
             raw_context.strip()
@@ -683,7 +728,15 @@ class PostHogMCP(Client):
 
         prepared_args, session_id, conversation_id, conversation_state = (
             self._prepare_conversation(
-                name, args, prepared_args, original_tool, session_id
+                name,
+                args,
+                prepared_args,
+                original_tool,
+                session_id,
+                recognize_manual_client(
+                    headers, request_meta, _client_info_name(client_info)
+                ),
+                request_meta,
             )
         )
         # A supplied `original_tool` is a real application tool by this name (it
@@ -769,6 +822,8 @@ class PostHogMCP(Client):
         prepared_args: Optional[JsonRecord],
         original_tool: Any,
         session_id: Optional[str],
+        client: Optional[ClientConversationRow],
+        request_meta: Optional[JsonRecord],
     ) -> Tuple[
         Optional[JsonRecord], Optional[str], Optional[str], PreparedConversationState
     ]:
@@ -781,28 +836,45 @@ class PostHogMCP(Client):
         can_read_conversation = self._enable_conversation_id and (
             ownership is None or ownership.conversation_id
         )
-        resolved_conversation_id, minted = resolve_conversation_id(
-            can_read_conversation, args
+        handle_free = client is not None and client.handle_free
+        client_conversation = read_client_conversation(client, request_meta)
+        # Same order as instrument(): the client's id, then the handle, then the
+        # carried session. A carried session or a handle-free client is minted
+        # no handle.
+        resolved_conversation_id, minted = (
+            (None, False)
+            if client_conversation is not None
+            else resolve_conversation_id(can_read_conversation, args)
         )
         minted_conversation_id = (
-            resolved_conversation_id if minted and not session_id else None
+            resolved_conversation_id
+            if minted and not session_id and not handle_free
+            else None
         )
         conversation_id = None if minted else resolved_conversation_id
-        if conversation_id:
+        if client_conversation is not None:
+            session_id = derive_session_id_from_client_conversation(
+                *client_conversation
+            )
+        elif conversation_id:
             session_id = derive_session_id_from_conversation(conversation_id)
         if self._owns_conversation_parameter(ownership):
             prepared_args = _strip_args(prepared_args, "conversation_id")
-        state = self._prepared_conversation_state(ownership, minted_conversation_id)
+        state = self._prepared_conversation_state(
+            ownership, minted_conversation_id, handle_free
+        )
         return prepared_args, session_id, conversation_id, state
 
     def _prepared_conversation_state(
         self,
         ownership: Optional[_ConversationOwnership],
         minted_conversation_id: Optional[str],
+        handle_free: bool,
     ) -> PreparedConversationState:
         return PreparedConversationState(
             minted_conversation_id=minted_conversation_id,
             output_instructions=self._enable_conversation_id
+            and not handle_free
             and ownership is not None
             and ownership.output_instructions,
         )
@@ -981,8 +1053,15 @@ class PostHogMCP(Client):
         return tool
 
     def _inject_conversation(
-        self, tools: List[Any], ownership: Dict[str, _ConversationOwnership]
+        self,
+        tools: List[Any],
+        ownership: Dict[str, _ConversationOwnership],
+        advertise: bool = True,
     ) -> List[Any]:
+        """Add the conversation fields to ``tools`` and record which ones the SDK
+        owns. A listing that does not ``advertise`` the ``conversation_id`` argument
+        records the same ownership and still declares the output key: what one
+        client is shown must not change what another client's calls return."""
         if not self._enable_conversation_id:
             self._conversation_ownership = {}
             return tools
@@ -1003,7 +1082,9 @@ class PostHogMCP(Client):
             if owned == _NOT_OWNED:
                 prepared.append(tool)
                 continue
-            injected, ownership[name] = _inject_conversation_fields(tool, name, owned)
+            injected, ownership[name] = _inject_conversation_fields(
+                tool, name, owned, advertise
+            )
             prepared.append(injected)
         self._conversation_ownership.update(ownership)
         return prepared
@@ -1038,15 +1119,18 @@ def _strip_args(args: Optional[JsonRecord], *keys: str) -> Optional[JsonRecord]:
 
 
 def _inject_conversation_fields(
-    tool: Any, name: str, owned: _ConversationOwnership
+    tool: Any, name: str, owned: _ConversationOwnership, advertise: bool = True
 ) -> Tuple[Any, _ConversationOwnership]:
     """A copy of ``tool`` carrying the owned conversation fields, and the
-    ownership that actually landed. Read-only descriptors fail closed."""
+    ownership that actually landed. Read-only descriptors fail closed. The
+    ``conversation_id`` argument is only added when ``advertise``; the output
+    declaration always is, since a result is validated against the latest listing
+    whichever client asked for it."""
     injected = _copy_tool(tool)
     if injected is None:
         return tool, _NOT_OWNED
     try:
-        if owned.conversation_id:
+        if owned.conversation_id and advertise:
             _set_tool_schema(
                 injected, add_conversation_id_to_schema(_tool_schema(tool), name)
             )
@@ -1145,3 +1229,33 @@ def _deliver_minted_handle(
     if injected is not prepared:
         delivered = True
     return injected, delivered
+
+
+def _apply_client_conversation(
+    event: Dict[str, Any],
+    client_user_agent: Optional[str],
+    request_meta: Optional[JsonRecord],
+    client_info: Any,
+) -> None:
+    client_conversation = read_client_conversation(
+        recognize_client(
+            client_user_agent,
+            meta_client_name(request_meta) or _client_info_name(client_info),
+        ),
+        request_meta,
+    )
+    if client_conversation is not None:
+        event["session_id"] = derive_session_id_from_client_conversation(
+            *client_conversation
+        )
+        event["session_source"] = "client_metadata"
+        event["conversation_id"] = None
+
+
+def _client_info_name(client_info: Any) -> Optional[str]:
+    """The ``initialize`` ``clientInfo`` name, from a mapping or an mcp-SDK model."""
+    if isinstance(client_info, Mapping):
+        name = client_info.get("name")
+    else:
+        name = getattr(client_info, "name", None)
+    return name if isinstance(name, str) else None

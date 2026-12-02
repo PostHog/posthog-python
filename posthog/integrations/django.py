@@ -13,14 +13,38 @@ try:
     from asgiref.sync import iscoroutinefunction, markcoroutinefunction
 except ImportError:
     # Fallback for older Django versions without asgiref
-    import asyncio
+    import asyncio.coroutines
+    import inspect
 
-    iscoroutinefunction = asyncio.iscoroutinefunction
+    # Same check as the deprecated asyncio.iscoroutinefunction, which also
+    # accepts callables marked with `_is_coroutine` by older asgiref versions.
+    _legacy_coroutine_marker = getattr(asyncio.coroutines, "_is_coroutine", object())
+
+    def _iscoroutinefunction(func):
+        return (
+            inspect.iscoroutinefunction(func)
+            or getattr(func, "_is_coroutine", None) is _legacy_coroutine_marker
+        )
+
+    iscoroutinefunction = _iscoroutinefunction
 
     # No-op fallback for markcoroutinefunction
     # Older Django versions without asgiref typically don't support async middleware anyway
     def markcoroutinefunction(func):
         return func
+
+
+def _url_without_query(url):
+    # type: (str) -> str
+    """Return ``url`` without its query string and fragment.
+
+    Django percent-encodes "?" and "#" in the path, so the first "?" starts the
+    query. Avoid ``urlsplit``: it re-validates bracketed hosts and raises for
+    some that Django accepts, such as ``[1:2]``.
+    """
+    if not url:
+        return url
+    return url.split("?", 1)[0].split("#", 1)[0]
 
 
 if TYPE_CHECKING:
@@ -31,11 +55,20 @@ if TYPE_CHECKING:
 class PosthogContextMiddleware:
     """Middleware to automatically track Django requests.
 
+    Place this after ``AuthenticationMiddleware`` in Django's ``MIDDLEWARE`` list so
+    ``request.user`` identity and email are available. In Django REST Framework apps,
+    pair it with ``posthog.integrations.drf.exception_handler`` to capture handled API errors.
+
+    The middleware reads ``request.user`` before your view runs. After calling
+    ``django.contrib.auth.login()`` in a login or signup view, call
+    ``identify_context(str(user.pk))`` or hook ``user_logged_in`` so events in that
+    request attach to the user.
+
     This middleware wraps all calls with a posthog context. It attempts to extract the following from the request:
     - Session ID, (extracted from `X-POSTHOG-SESSION-ID`)
     - Distinct ID, (extracted from `X-POSTHOG-DISTINCT-ID`, falling back to the authenticated request user ID)
     - Authenticated user email as `email`
-    - Request URL as `$current_url`
+    - Request URL without its query string as `$current_url`
     - Request method as `$request_method`
     - Request path as `$request_path`
     - Forwarded IP address as `$ip`
@@ -214,8 +247,14 @@ class PosthogContextMiddleware:
         if user_email:
             tags["email"] = user_email
 
-        # Extract current URL
-        absolute_url = request.build_absolute_uri()
+        # Extract current URL without the query string, as the Flask and ASGI
+        # integrations do. The path remains available as `$request_path`.
+        # Django can raise ValueError for hosts it accepted (e.g. `[1:2]` with a
+        # dot-segment path); leave the URL out rather than fail the request.
+        try:
+            absolute_url = _url_without_query(request.build_absolute_uri())
+        except ValueError:
+            absolute_url = None
         if absolute_url:
             tags["$current_url"] = absolute_url
 

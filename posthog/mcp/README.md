@@ -42,6 +42,22 @@ The client's other events, request headers and feature flag requests keep report
 
 A valid echoed conversation handle takes precedence over transport sessions. A request that already carries a transport session or a PostHog session token does not mint a new handle or append a prompt-back block. Requests carrying neither use the conversation fallback.
 
+Some MCP clients name the conversation in each tool call's `params._meta`: ChatGPT's and OpenAI's
+hosted connector's `openai/session`, Codex's `sessionId`, VS Code's `vscode.conversationId`, Claude's
+`com.anthropic/session`, and Cursor's `gen_ai.conversation.id`. The SDK reads each key
+only from a request whose `User-Agent` or client name identifies that client, and derives
+`$session_id` from it ahead of any conversation handle or transport session. ChatGPT sends its id on
+every call, so its `tools/list` has no `conversation_id` argument and its results get no handle, even
+with `enable_conversation_id` on. Each event records which source grouped it in
+`$mcp_session_source`: `client_metadata`, `conversation`, `transport`, or `generated`. Custom events
+from `McpAnalytics.capture()` inside a tool call carry that call's session, source and identity,
+and are sent when the call ends, like the call's own event, so a server that stops while a call is
+still running loses both. A task or thread that copies the call's context (`asyncio.create_task`,
+`asyncio.to_thread`) keeps that session for as long as it runs; a bare `threading.Thread` or
+executor job does not copy it, so its events count as outside the tool. Calls outside a tool carry
+the instance's own session and source. The rules are the sdk-specs "Session
+identity" requirement, and posthog-js `docs/adr/0014` records the reasoning.
+
 
 Intent, model capture, conversation correlation, MCP exception capture, and `$mcp_initialize`
 are on by default. Missing-capability reporting and feedback collection remain off.
@@ -83,8 +99,10 @@ The MCP SDK answers `initialize` itself, so the SDK observes it from outside:
 - **MCP SDK 1.x.x over HTTP**: through `PostHogMcpStatelessSessionMiddleware`, which
   `instrument()` adds to the apps it autowires. If you mount the middleware
   yourself, pass the server: `app.add_middleware(PostHogMcpStatelessSessionMiddleware, server=mcp)`.
-  Without it, each pod reports the session's first request as its initialize.
-  The deprecated SSE transport also uses the session's first request.
+  On a stateless server without it, each request is a session of its own and reports
+  no initialize. A stateful server still groups by `Mcp-Session-Id` and uses the
+  session's first request.
+  The deprecated SSE transport uses the session's first request.
   The middleware reads only requests that carry no `Mcp-Session-Id`, so an
   `initialize` that reuses an existing session id reports none.
 - **MCP SDK 1.x.x over stdio**: from the session's first request. A stdio server
@@ -282,9 +300,12 @@ Model and conversation injection copy tool objects instead of changing their ori
 Always advertise the returned list and pass the original application tool to
 `prepare_tool_call()`. Repeatedly preparing the original list preserves ownership.
 
-Pass an existing transport or request session as `session_id`. A valid echoed
-`conversation_id` takes precedence. Otherwise the existing session stays, and no new handle is
-minted. `prepare_tool_result()` appends a new handle to the result's `content` and mirrors it
+Pass `request_meta` whenever the request supplies `_meta`, and `headers` (plus `client_info` from a
+handshake bound to the request, if you hold one) so the SDK can recognize the client; this enables
+recognized client metadata and client conversation ids without changing the arguments sent to the
+tool. Pass the same `headers` to `prepare_tool_list()`. Pass an existing transport or request
+session as `session_id`. A client conversation id or a valid echoed `conversation_id` takes
+precedence. Otherwise the existing session stays, and no new handle is minted. `prepare_tool_result()` appends a new handle to the result's `content` and mirrors it
 into `structuredContent` when the tool declares an output schema. If the result has no channel
 that can carry a new handle, `conversation_id` is `None` and the derived `session_id` is kept.
 Set `enable_conversation_id=False` on `PostHogMCP` to keep the previous custom-dispatcher
@@ -542,8 +563,8 @@ server.run(transport="streamable-http")   # already wired
 
 Autowiring only affects an app built **after** `instrument()` runs. If you build or
 mount the ASGI app before `instrument()`, or in a different module (the common
-FastAPI case), the running app gets **no** middleware and every session falls back to
-a fragmented per-process id. Add the middleware to your app explicitly:
+FastAPI case), the running app gets **no** middleware and every request gets a
+`$session_id` of its own. Add the middleware to your app explicitly:
 
 ```python
 from posthog.mcp import PostHogMcpStatelessSessionMiddleware, get_mcp_session
@@ -573,14 +594,17 @@ Prefer it if you're on a recent client.
 The `get_more_tools` and `send_feedback` virtual tools also use the conversation
 handle when this option is enabled.
 
+A recognized client's own conversation id in `params._meta` (such as ChatGPT's `openai/session`)
+also groups calls on per-request servers, with or without this option, and wins over the handle.
+
 ### How the SDK tells you it's misconfigured
 
 The failure used to be silent. It now surfaces two ways:
 
 - **At `instrument()`**: if `streamable_http_app()` was already called before
   `instrument()` ran, so the live app has no middleware.
-- **At runtime, once**: the first time a tool call arrives over streamable HTTP and the
-  session still has to come from this process's memory.
+- **At runtime, once**: the first time a request arrives over streamable HTTP with no
+  session, so it gets a session of its own.
 
 Both go to the logger you pass via `MCPAnalyticsOptions(logger=...)` **and** to the
 `posthog.mcp` standard-library logger, so you see them without opting in. Silence them
@@ -590,8 +614,8 @@ like any other logger:
 logging.getLogger("posthog.mcp").setLevel(logging.ERROR)
 ```
 
-Neither fires for stdio, for a correctly-wired server, or for a conversation-anchored
-session. The instrument-time check can't see whether you added the middleware yourself
+Neither fires for stdio, for a correctly-wired server, for a conversation-anchored
+session, or for 2026-07-28 requests (which carry no protocol session). The instrument-time check can't see whether you added the middleware yourself
 (the app is already built by then), so ignore it if you did.
 
 Standalone `fastmcp` 4.x.x uses the MCP SDK 2.x.x handler registry. `instrument()` detects
@@ -606,6 +630,5 @@ The same installation code continues to support standalone FastMCP 2.x.x and 3.x
 
 Two gaps worth knowing: jlowin's `fastmcp` 2.x.x and 3.x.x don't expose the attribute the
 instrument-time check reads, so those servers get the runtime warning only. And the
-deprecated SSE transport is excluded. It keys sessions off a query parameter, and the
-mint sets a response header an SSE client never replays, so the middleware wouldn't
-help it.
+deprecated SSE transport needs no middleware: its connection's `session_id` query
+parameter groups its requests.
