@@ -350,6 +350,9 @@ async def test_input_requests_and_responses_are_redacted():
                 },
             },
             "c": {"method": "x" * 5000},
+            # A credential longer than any cut margin, so only a whole-string
+            # pass can see the `@` that ends it.
+            "d": {"method": "custom://user:" + "p" * 2000 + "@host"},
         },
     )
     client.capture_tool_call(
@@ -361,7 +364,13 @@ async def test_input_requests_and_responses_are_redacted():
     await _flush()
 
     sent = json.dumps(captured, default=str)
-    for secret in ("hunter2", "token=abc", "phc_AbCdEfGhIjKlMnOpQrStUvWx", "s3cret"):
+    for secret in (
+        "hunter2",
+        "token=abc",
+        "phc_AbCdEfGhIjKlMnOpQrStUvWx",
+        "s3cret",
+        "user:ppp",
+    ):
         assert secret not in sent
     [round_event] = _events(captured, "$mcp_input_required")
     methods = round_event["properties"]["$mcp_input_request_methods"]

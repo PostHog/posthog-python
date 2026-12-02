@@ -21,10 +21,6 @@ _MAX_METHODS = 100
 _META_KEYS = ("_meta", "meta")
 # A task augments how the client runs the request; it is not part of the ask.
 _REQUEST_PARAMS_SKIPPED = _META_KEYS + ("task",)
-_MAX_METHOD_LENGTH = 256
-# The sink sanitizes each method and then cuts it to the 256-character limit. The
-# extra characters let a credential that crosses the limit be redacted whole.
-_SANITIZE_MARGIN = 1024
 
 
 def input_request_methods(result: Any) -> Optional[List[str]]:
@@ -92,18 +88,18 @@ def methods_of(requests: Dict[str, Any]) -> List[str]:
 
 
 def bound_input_request_methods(methods: Any) -> List[str]:
-    """``methods`` as a list of at most 100 strings, each cut to leave room for
-    sanitization. A bare string is one method, and anything that is not a list
-    of strings contributes nothing."""
+    """``methods`` as a list of at most 100 strings. A bare string is one method,
+    and anything that is not a list of strings contributes nothing.
+
+    Each method stays whole: the sink redacts it before cutting it to 256
+    characters, because a cut that removes a URL's ``@`` hides the credential
+    in front of it from the redaction pass."""
     if isinstance(methods, str):
         methods = [methods]
     if not isinstance(methods, (list, tuple)):
         return []
     strings = [method for method in methods if isinstance(method, str)]
-    return [
-        method[: _MAX_METHOD_LENGTH + _SANITIZE_MARGIN]
-        for method in strings[:_MAX_METHODS]
-    ]
+    return strings[:_MAX_METHODS]
 
 
 def is_legacy_revision(protocol_version: Optional[str]) -> bool:
