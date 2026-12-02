@@ -31,7 +31,10 @@ from ._truncation import (
     _TRUNCATION_SUFFIX,
     MAX_BREADTH,
     normalize,
+    truncate_text,
 )
+
+_MAX_ROUND_KEY_LENGTH = 256
 
 # SDK-injected arguments stripped from captured $mcp_parameters (they surface as
 # dedicated properties: $mcp_intent and $mcp_conversation_id).
@@ -907,6 +910,18 @@ def _sanitize_request_message(request: Any) -> Any:
     }
 
 
+def _sanitize_round_keys(entries: Any) -> Any:
+    # The entries are sorted by key, so the first of two that become equal is the
+    # one whose key as received sorts first.
+    if not isinstance(entries, dict):
+        return entries
+    result: Dict[str, Any] = {}
+    for key, entry in entries.items():
+        name = truncate_text(_sanitize_resource_name(str(key)), _MAX_ROUND_KEY_LENGTH)
+        result.setdefault(name, entry)
+    return result
+
+
 def sanitize_event(event: Dict[str, Any]) -> Dict[str, Any]:
     """Sanitize an event's response, parameters, user_intent and error. Returns
     a new shallow copy; does not mutate the input."""
@@ -937,7 +952,7 @@ def sanitize_event(event: Dict[str, Any]) -> Dict[str, Any]:
         }
     for field in ("input_requests", "input_responses"):
         if result.get(field) is not None:
-            result[field] = sanitize_captured_value(result[field])
+            result[field] = _sanitize_round_keys(sanitize_captured_value(result[field]))
 
     # Standard requests carry fixed methods such as `elicitation/create`, but a
     # raw server or a manual capture can put anything there. The name pass

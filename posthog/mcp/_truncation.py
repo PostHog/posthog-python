@@ -30,6 +30,7 @@ MAX_EVENT_BYTES = 102_400  # 100KB
 
 _MAX_USER_INTENT_LENGTH = 2048
 _MAX_ERROR_MESSAGE_LENGTH = 2048
+_MAX_INPUT_MESSAGE_LENGTH = 2048
 _MAX_RESOURCE_NAME_LENGTH = 256
 _MAX_METADATA_LENGTH = 256
 _MAX_STACK_FRAMES = 50
@@ -324,6 +325,27 @@ def _truncate_largest_fields(obj: Any, max_bytes: int) -> Any:
     return result
 
 
+def _truncate_input_request(request: Any) -> Any:
+    if not isinstance(request, dict):
+        return request
+    result = {**request}
+    if isinstance(result.get("method"), str):
+        result["method"] = truncate_text(result["method"], _MAX_METADATA_LENGTH)
+    params = result.get("params")
+    if isinstance(params, dict) and isinstance(params.get("message"), str):
+        message = truncate_text(params["message"], _MAX_INPUT_MESSAGE_LENGTH)
+        result["params"] = {**params, "message": message}
+    return result
+
+
+def _normalize_field(field: str, value: Any, depth: int) -> Any:
+    # One level deeper than the rest: a request keeps its method, and an answer
+    # its action, however little room is left.
+    if field in ("input_requests", "input_responses"):
+        depth = max(depth, 2)
+    return normalize(value, depth)
+
+
 def _truncate_to_size(event: Dict[str, Any]) -> Dict[str, Any]:
     if _json_byte_size(event) <= MAX_EVENT_BYTES:
         return event
@@ -332,14 +354,14 @@ def _truncate_to_size(event: Dict[str, Any]) -> Dict[str, Any]:
         reduced = {**event}
         for field in _NORMALIZED_FIELDS:
             if reduced.get(field) is not None:
-                reduced[field] = normalize(reduced[field], depth)
+                reduced[field] = _normalize_field(field, reduced[field], depth)
         if _json_byte_size(reduced) <= MAX_EVENT_BYTES:
             return reduced
 
     minimal = {**event}
     for field in _NORMALIZED_FIELDS:
         if minimal.get(field) is not None:
-            minimal[field] = normalize(minimal[field], 1)
+            minimal[field] = _normalize_field(field, minimal[field], 1)
     return _truncate_largest_fields(minimal, MAX_EVENT_BYTES)
 
 
@@ -356,6 +378,12 @@ def truncate_event(event: Dict[str, Any]) -> Dict[str, Any]:
             _truncate_string(method, _MAX_METADATA_LENGTH)
             for method in result["input_request_methods"]
         ]
+
+    if isinstance(result.get("input_requests"), dict):
+        result["input_requests"] = {
+            key: _truncate_input_request(request)
+            for key, request in result["input_requests"].items()
+        }
 
     if isinstance(result.get("error"), dict):
         result["error"] = _truncate_exception_list(result["error"])

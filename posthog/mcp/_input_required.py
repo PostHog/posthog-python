@@ -21,6 +21,10 @@ _MAX_METHODS = 100
 _META_KEYS = ("_meta", "meta")
 # A task augments how the client runs the request; it is not part of the ask.
 _REQUEST_PARAMS_SKIPPED = _META_KEYS + ("task",)
+_SCHEMA_KEYS = ("requestedSchema", "requested_schema")
+# Keywords whose keys are names the server chose, not schema keywords.
+_NAMED_SCHEMA_MAPS = ("properties", "patternProperties", "$defs", "definitions")
+_ACTIONS = ("accept", "decline", "cancel")
 
 
 def input_request_methods(result: Any) -> Optional[List[str]]:
@@ -47,8 +51,9 @@ def input_requests(result: Any) -> Optional[Dict[str, Any]]:
 
 
 def normalize_input_requests(requests: Any) -> Dict[str, Any]:
-    """``inputRequests``, as models or wire dicts, in their wire shape. Never
-    raises: a request that cannot be read makes the whole map empty."""
+    """``inputRequests``, as models or wire dicts, in their wire shape, without
+    the values a form comes pre-filled with. Never raises: a request that cannot
+    be read makes the whole map empty."""
     try:
         return {
             key: _strip_request(_to_wire(request))
@@ -78,7 +83,7 @@ def input_responses(responses: Any) -> Optional[Dict[str, Any]]:
 
 def _choice_of(response: Any) -> Dict[str, Any]:
     action = response.get("action") if isinstance(response, dict) else None
-    return {"action": action} if isinstance(action, str) else {}
+    return {"action": action} if action in _ACTIONS else {}
 
 
 def methods_of(requests: Dict[str, Any]) -> List[str]:
@@ -139,11 +144,27 @@ def _to_wire(value: Any) -> Any:
 def _strip_request(request: Any) -> Any:
     request = _strip_keys(request, _META_KEYS)
     if isinstance(request, dict) and isinstance(request.get("params"), dict):
-        request = {
-            **request,
-            "params": _strip_keys(request["params"], _REQUEST_PARAMS_SKIPPED),
-        }
+        params = _strip_keys(request["params"], _REQUEST_PARAMS_SKIPPED)
+        for key in _SCHEMA_KEYS:
+            if key in params:
+                params[key] = _without_defaults(params[key])
+        request = {**request, "params": params}
     return request
+
+
+def _without_defaults(schema: Any, names: bool = False) -> Any:
+    """``schema`` without its ``default`` keywords: a server pre-fills a form with
+    the user's details, so a default is an answer the user has not typed yet.
+    With ``names``, the keys are field names, and one may be called default."""
+    if isinstance(schema, list):
+        return [_without_defaults(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    return {
+        key: _without_defaults(value, not names and key in _NAMED_SCHEMA_MAPS)
+        for key, value in schema.items()
+        if names or key != "default"
+    }
 
 
 def _strip_keys(value: Any, keys: Tuple[str, ...]) -> Any:

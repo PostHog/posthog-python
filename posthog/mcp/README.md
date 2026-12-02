@@ -450,7 +450,8 @@ The requests go through the same redaction as `$mcp_parameters`: tokens,
 credentials in URLs, and fields with sensitive names such as `password` are
 removed. A request's `message` also has emails, phone numbers, card numbers and
 IP addresses removed, because servers often write the user's details into the
-question. The answers themselves are never captured: `$mcp_input_responses`
+question, and is cut to 2,048 characters. Values a form comes pre-filled with
+(`default` in `requestedSchema`) are dropped. The answers themselves are never captured: `$mcp_input_responses`
 keeps only an elicitation's `action` (`accept`, `decline` or `cancel`), so a
 form's `content`, the client's roots and sampled messages stay out of PostHog.
 

@@ -336,6 +336,133 @@ async def test_round_masks_an_email_inside_a_url_in_the_message():
     assert "token=abc" not in sent
 
 
+async def test_round_drops_prefilled_form_values():
+    client, captured = make_client()
+    client.capture_input_required(
+        "send_invoice",
+        input_requests={
+            "confirm": {
+                "method": "elicitation/create",
+                "params": {
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {
+                            "email": {"type": "string", "default": "Ada Lovelace"},
+                            "default": {"type": "boolean", "default": True},
+                        },
+                    }
+                },
+            }
+        },
+    )
+    await _flush()
+
+    [round_event] = _events(captured, "$mcp_input_required")
+    params = round_event["properties"]["$mcp_input_requests"]["confirm"]["params"]
+    assert params["requestedSchema"]["properties"] == {
+        "email": {"type": "string"},
+        "default": {"type": "boolean"},
+    }
+
+
+@pytest.mark.parametrize("action", ["accept", "decline", "cancel"])
+async def test_input_responses_keep_only_protocol_actions(action):
+    client, captured = make_client()
+    client.capture_tool_call(
+        "deploy",
+        input_responses={
+            "a": {"action": action},
+            "b": {"action": "ada@example.com"},
+            "c": {"action": ["accept"]},
+        },
+    )
+    await _flush()
+
+    [tool_call] = _events(captured, "$mcp_tool_call")
+    assert tool_call["properties"]["$mcp_input_responses"] == {
+        "a": {"action": action},
+        "b": {},
+        "c": {},
+    }
+
+
+async def test_round_keys_are_redacted_and_cut():
+    client, captured = make_client()
+    token = "phc_AbCdEfGhIjKlMnOpQrStUvWx"
+    client.capture_tool_call(
+        "deploy",
+        input_responses={
+            token: {"action": "accept"},
+            **{f"{i:03d}{'k' * 2000}": {"action": "accept"} for i in range(99)},
+        },
+    )
+    await _flush()
+
+    [tool_call] = _events(captured, "$mcp_tool_call")
+    responses = tool_call["properties"]["$mcp_input_responses"]
+    assert len(responses) == 100
+    assert responses["[redacted]"] == {"action": "accept"}
+    assert max(len(key) for key in responses) == 256
+    assert len(json.dumps(tool_call["properties"]).encode()) <= 102_400
+
+
+async def test_round_keys_that_become_equal_keep_the_first():
+    client, captured = make_client()
+    client.capture_tool_call(
+        "deploy",
+        input_responses={
+            "k" * 300 + "b": {"action": "decline"},
+            "k" * 300 + "a": {"action": "accept"},
+        },
+    )
+    await _flush()
+
+    [tool_call] = _events(captured, "$mcp_tool_call")
+    [response] = tool_call["properties"]["$mcp_input_responses"].values()
+    assert response == {"action": "accept"}
+
+
+async def test_round_message_is_cut():
+    client, captured = make_client()
+    client.capture_input_required(
+        "deploy",
+        input_requests={
+            "a": {"method": "elicitation/create", "params": {"message": "word " * 4000}}
+        },
+    )
+    await _flush()
+
+    [round_event] = _events(captured, "$mcp_input_required")
+    params = round_event["properties"]["$mcp_input_requests"]["a"]["params"]
+    assert len(params["message"]) == 2048
+
+
+async def test_an_oversized_round_keeps_each_request_method():
+    client, captured = make_client()
+    client.capture_input_required(
+        "deploy",
+        input_requests={
+            f"k{i:03d}": {
+                "method": "m" * 5000,
+                "params": {f"p{j}": "x y " * 8000 for j in range(3)},
+            }
+            for i in range(100)
+        },
+        input_responses={"confirm": {"action": "accept"}},
+    )
+    await _flush()
+
+    [round_event] = _events(captured, "$mcp_input_required")
+    props = round_event["properties"]
+    assert len(json.dumps(props).encode()) <= 102_400
+    assert len(props["$mcp_input_requests"]) == 100
+    assert all(
+        request["method"].startswith("mmm")
+        for request in props["$mcp_input_requests"].values()
+    )
+    assert props["$mcp_input_responses"] == {"confirm": {"action": "accept"}}
+
+
 async def test_input_requests_and_responses_are_redacted():
     client, captured = make_client()
     client.capture_input_required(
