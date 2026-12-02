@@ -910,15 +910,17 @@ def _sanitize_request_message(request: Any) -> Any:
     }
 
 
-def _sanitize_round_keys(entries: Any) -> Any:
-    # The entries are sorted by key, so the first of two that become equal is the
-    # one whose key as received sorts first.
+def _sanitize_round(entries: Any) -> Any:
+    # A top-level key names a question, so one called `password` does not make
+    # its entry a secret: each entry is sanitized on its own. The entries are
+    # sorted by key, so the first of two that become equal is the one whose key
+    # as received sorts first.
     if not isinstance(entries, dict):
-        return entries
+        return sanitize_captured_value(entries)
     result: Dict[str, Any] = {}
     for key, entry in entries.items():
         name = truncate_text(_sanitize_resource_name(str(key)), _MAX_ROUND_KEY_LENGTH)
-        result.setdefault(name, entry)
+        result.setdefault(name, sanitize_captured_value(entry))
     return result
 
 
@@ -952,7 +954,7 @@ def sanitize_event(event: Dict[str, Any]) -> Dict[str, Any]:
         }
     for field in ("input_requests", "input_responses"):
         if result.get(field) is not None:
-            result[field] = _sanitize_round_keys(sanitize_captured_value(result[field]))
+            result[field] = _sanitize_round(result[field])
 
     # Standard requests carry fixed methods such as `elicitation/create`, but a
     # raw server or a manual capture can put anything there. The name pass

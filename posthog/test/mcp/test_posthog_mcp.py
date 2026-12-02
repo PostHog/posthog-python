@@ -386,6 +386,33 @@ async def test_input_responses_keep_only_protocol_actions(action):
     }
 
 
+async def test_a_question_named_like_a_secret_keeps_its_choice():
+    client, captured = make_client()
+    request = {"method": "elicitation/create", "params": {"mode": "form"}}
+    client.capture_input_required(
+        "sign_in",
+        input_requests={
+            "password": request,
+            "token": {"method": "custom", "params": {"api_key": "s3cret-value"}},
+        },
+    )
+    client.capture_tool_call(
+        "sign_in",
+        input_responses={
+            "password": {"action": "accept", "content": {"password": "s3cret-value"}}
+        },
+    )
+    await _flush()
+
+    [round_event] = _events(captured, "$mcp_input_required")
+    assert round_event["properties"]["$mcp_input_requests"]["password"] == request
+    [tool_call] = _events(captured, "$mcp_tool_call")
+    assert tool_call["properties"]["$mcp_input_responses"] == {
+        "password": {"action": "accept"}
+    }
+    assert "s3cret-value" not in json.dumps(captured, default=str)
+
+
 async def test_round_keys_are_redacted_and_cut():
     client, captured = make_client()
     token = "phc_AbCdEfGhIjKlMnOpQrStUvWx"
