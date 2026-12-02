@@ -1461,3 +1461,32 @@ class TestKnownAbsentConfigVersion2(unittest.TestCase):
         )
         self.assertIs(value, True)
         self.flags.assert_not_called()
+
+    @parameterized.expand([("memory",), ("redis",)])
+    def test_listed_local_result_is_cached_by_its_listing(self, backend):
+        self.client.flag_cache = (
+            RedisFlagCache(FakeRedis())
+            if backend == "redis"
+            else Client(
+                FAKE_TEST_API_KEY,
+                send=False,
+                flag_fallback_cache_url="memory://local/?ttl=300&size=100",
+            ).flag_cache
+        )
+        self.flags.side_effect = RequestsTimeout("flags unavailable")
+        self.assertIs(
+            self.client.get_feature_flag(
+                "plan-gate",
+                "user-1",
+                person_properties={"plan": "pro"},
+                person_property_keys_known_absent=["region"],
+            ),
+            True,
+        )
+        self.assertIs(
+            self.client.get_feature_flag(
+                "plan-gate", "user-1", person_property_keys_known_absent=["region"]
+            ),
+            True,
+        )
+        self.assertIsNone(self.client.get_feature_flag("plan-gate", "user-1"))

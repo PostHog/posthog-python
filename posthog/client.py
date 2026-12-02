@@ -5069,11 +5069,12 @@ class Client(object):
                     flag_details
                 )
                 if cached_details_result:
-                    self.flag_cache.set_cached_flag(
+                    self.flag_cache._set_cached_flag(
                         distinct_id,
                         key,
                         cached_details_result,
                         local_definition_version,
+                        listing_digest=listing_digest,
                     )
             value_from_details = override_match_value is None
         elif flag_value is not None:
