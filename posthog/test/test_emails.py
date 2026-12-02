@@ -1089,8 +1089,9 @@ def test_a_refused_categorized_send_raises_posthogs_code_without_a_retry(
         "validation_error",
         attr,
     )
-    assert [json.loads(r.body or b"{}")["category"] for r in adapter.requests] == [
-        fields["category"]
+    sent = [json.loads(r.body or b"{}") for r in adapter.requests]
+    assert [{name: body.get(name) for name in fields} for body in sent] == [
+        {name: [value] if name == "cc" else value for name, value in fields.items()}
     ]
 
 
