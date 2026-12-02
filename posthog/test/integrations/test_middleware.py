@@ -25,6 +25,10 @@ if not settings.configured:
     django.setup()
 
 from posthog.integrations.django import PosthogContextMiddleware
+from posthog.test.test_feature_flag_called_minimization import (
+    _CapturedEventsMixin,
+    _flags_response,
+)
 
 
 class MockRequest:
@@ -961,6 +965,51 @@ class TestPosthogContextMiddlewareAsync(unittest.TestCase):
                 self.assertEqual(response, mock_response)
 
         asyncio.run(run_test())
+
+
+class TestPosthogContextMiddlewareMinimalFlagCalled(
+    _CapturedEventsMixin, unittest.TestCase
+):
+    """A minimal `$feature_flag_called` event captured while the middleware handles
+    a request keeps the visitor's IP and user agent and strips the request URL."""
+
+    @patch("posthog.client.flags")
+    def test_minimal_flag_called_keeps_request_ip_and_strips_request_url(
+        self, patch_flags
+    ):
+        patch_flags.return_value = _flags_response(has_experiment=False, gate=True)
+        client, captured = self._make_client()
+
+        def get_response(request):
+            client.get_feature_flag_result("person-flag", "user-123")
+            return Mock()
+
+        middleware = PosthogContextMiddleware(get_response)
+        middleware.client = client
+        request = MockRequest(
+            headers={
+                "X-Forwarded-For": "203.0.113.7",
+                "User-Agent": "TestAgent/1.0",
+            },
+            method="POST",
+            path="/api/checkout",
+            host="api.example.com",
+            is_secure=True,
+        )
+
+        middleware(request)
+
+        properties = self._flag_called_properties(captured)
+        self.assertIs(properties["$feature_flag_has_experiment"], False)
+        self.assertEqual(properties["$ip"], "203.0.113.7")
+        self.assertEqual(properties["$raw_user_agent"], "TestAgent/1.0")
+        for key in (
+            "$current_url",
+            "$user_agent",
+            "$request_method",
+            "$request_path",
+        ):
+            self.assertNotIn(key, properties)
 
 
 class TestPosthogContextMiddlewareHybrid(unittest.TestCase):
