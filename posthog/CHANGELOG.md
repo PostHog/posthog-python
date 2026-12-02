@@ -1,5 +1,11 @@
 # posthog
 
+## 8.10.0 — 2026-12-02
+
+### Minor changes
+
+- [e930a035](https://github.com/posthog/posthog-python/commit/e930a03521f5de2dc60e2817338158795d85229b) feat(emails): `emails.send` from code takes `headers`, email headers that PostHog puts on the email, and `tags`, names and values that PostHog adds to the email's events as `$email_tags`. A template send refuses both before any request. — Thanks @mayteio!
+
 ## 8.9.1 — 2026-12-02
 
 ### Patch changes
