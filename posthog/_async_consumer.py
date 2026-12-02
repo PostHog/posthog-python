@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from ._async_request import async_send_v1_batch
-from ._ai_content_removal import fit_ai_event_async
+from ._ai_content_removal import fit_ai_event_async, serialized_properties_size_async
 from .capture_compression import CaptureCompression
 from .capture_event import _EventDefaults
 from .capture_send import (
@@ -238,31 +238,34 @@ class _AsyncConsumer:
                 self.queue.task_done()
                 continue
 
+            ai_event = self.endpoint == _CAPTURE_AI_V1_PATH
             try:
                 item_size = await _serialized_event_size(item)
+                capped_size = (
+                    await serialized_properties_size_async(item)
+                    if ai_event
+                    else item_size
+                )
             except Exception:
                 self.log.error("unable to serialize queued event for sizing, dropping")
                 self.queue.task_done()
                 continue
 
-            if item_size > self.max_msg_size and self.endpoint == _CAPTURE_AI_V1_PATH:
+            if ai_event and capped_size > self.max_msg_size:
                 fitted = await fit_ai_event_async(
-                    item,
-                    item_size,
-                    self.max_msg_size,
-                    _serialized_event_size,
-                    self.log,
+                    item, capped_size, self.max_msg_size, self.log
                 )
                 if fitted is not None:
-                    item, item_size = fitted
+                    item, capped_size = fitted
+                    item_size = await _serialized_event_size(item)
 
-            if item_size > self.max_msg_size:
+            if capped_size > self.max_msg_size:
                 # Log only name and size: AI events may carry unredacted
                 # multimodal payloads that must not leak into logs.
                 self.log.error(
                     "Event %s (%d bytes) exceeds the %dKiB limit for %s, dropping.",
                     item.get("event"),
-                    item_size,
+                    capped_size,
                     self.max_msg_size // 1024,
                     self.endpoint,
                 )

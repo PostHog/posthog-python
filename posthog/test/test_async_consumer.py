@@ -113,7 +113,7 @@ async def test_oversize_ai_event_is_sent_without_content(caplog):
         "event": "$ai_generation",
         "properties": {"$ai_model": "gpt-x", "$ai_input": "secret prompt " * 500},
     }
-    measured = len(json.dumps(event).encode())
+    measured = len(json.dumps(event["properties"]).encode())
     await queue.put(_queued(event))
 
     with caplog.at_level(logging.WARNING, logger="posthog"):

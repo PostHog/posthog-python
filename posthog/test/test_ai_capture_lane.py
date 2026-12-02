@@ -1,3 +1,4 @@
+import json
 import os
 import threading
 import unittest
@@ -18,7 +19,7 @@ from posthog.ai.utils import (
 from posthog.async_client import AsyncPosthog
 from posthog.capture_compression import CAPTURE_COMPRESSION_ENV_VAR, CaptureCompression
 from posthog.client import Client
-from posthog.consumer import AI_MAX_MSG_SIZE, AI_MAX_PROPERTIES_SIZE, MAX_MSG_SIZE
+from posthog.consumer import AI_MAX_PROPERTIES_SIZE, MAX_MSG_SIZE
 from posthog.capture_send import _CAPTURE_AI_V1_PATH, _CAPTURE_V1_PATH
 from posthog.version import VERSION
 from posthog.test.capture_helpers import patch_capture_send, sent_batch, sent_events
@@ -161,11 +162,12 @@ class TestLaneSizeCaps(unittest.TestCase):
     def _client(self):
         return Client(TEST_API_KEY, send=False, flush_interval=0.05)
 
-    def _sized_event(self, name: str, payload_bytes: int) -> dict:
+    def _sized_event(self, name: str, properties_bytes: int) -> dict:
+        padding = properties_bytes - len(json.dumps({"p": ""}))
         return {
             "event": name,
             "distinct_id": "distinct_id",
-            "properties": {"p": "x" * payload_bytes},
+            "properties": {"p": "x" * padding},
         }
 
     def test_ai_lane_accepts_multi_megabyte_events(self):
@@ -179,7 +181,7 @@ class TestLaneSizeCaps(unittest.TestCase):
     @parameterized.expand(
         [
             ("properties_at_endpoint_ceiling", {}, AI_MAX_PROPERTIES_SIZE, True),
-            ("over_guard", {}, AI_MAX_MSG_SIZE, False),
+            ("properties_over_endpoint_ceiling", {}, AI_MAX_PROPERTIES_SIZE + 1, False),
             (
                 "over_lowered_cap",
                 {"capture_ai_max_event_bytes": 1024 * 1024},
@@ -188,11 +190,11 @@ class TestLaneSizeCaps(unittest.TestCase):
             ),
         ]
     )
-    def test_ai_lane_size_guard(self, _name, config, payload_bytes, accepted):
+    def test_ai_lane_size_guard(self, _name, config, properties_bytes, accepted):
         client = Client(TEST_API_KEY, send=False, flush_interval=0.05, **config)
         client._ai_lane.start()
         consumer = client._ai_lane.consumers[0]
-        client._ai_lane.queue.put(self._sized_event("$ai_generation", payload_bytes))
+        client._ai_lane.queue.put(self._sized_event("$ai_generation", properties_bytes))
         self.assertEqual(
             [e["event"] for e in consumer.next()],
             ["$ai_generation"] if accepted else [],
@@ -292,13 +294,13 @@ class TestLaneSizeCaps(unittest.TestCase):
         self.assertIsNone(result)
         mock_send.assert_not_called()
 
-    def test_sync_mode_ai_event_at_endpoint_ceiling_is_sent(self):
+    def test_sync_mode_ai_event_near_endpoint_ceiling_is_sent(self):
         client = Client(TEST_API_KEY, sync_mode=True)
         with patch_capture_send("client") as mock_send:
             result = client.capture_ai(
                 "$ai_generation",
                 distinct_id="d",
-                properties={"p": "x" * AI_MAX_PROPERTIES_SIZE},
+                properties={"p": "x" * (AI_MAX_PROPERTIES_SIZE - 1024)},
             )
 
         self.assertIsNotNone(result)
@@ -323,7 +325,7 @@ class TestAiLaneWireConfig(unittest.TestCase):
 
     @parameterized.expand(
         [
-            ("defaults", {}, CaptureCompression.NONE, 30, 1000, AI_MAX_MSG_SIZE),
+            ("defaults", {}, CaptureCompression.NONE, 30, 1000, AI_MAX_PROPERTIES_SIZE),
             (
                 "configured",
                 {
@@ -372,7 +374,7 @@ class TestAiLaneWireConfig(unittest.TestCase):
             (
                 "event_bytes_over_ceiling",
                 "capture_ai_max_event_bytes",
-                AI_MAX_MSG_SIZE + 1,
+                AI_MAX_PROPERTIES_SIZE + 1,
             ),
             ("event_bytes_zero", "capture_ai_max_event_bytes", 0),
             ("event_bytes_float", "capture_ai_max_event_bytes", 1024.5),

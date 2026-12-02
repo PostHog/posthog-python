@@ -1,6 +1,9 @@
+import asyncio
+import json
 import logging
-from collections.abc import Awaitable, Callable
 from typing import Any, Optional
+
+from .request import DatetimeSerializer
 
 HEAVY_AI_PROPERTIES: tuple[str, ...] = (
     "$ai_input",
@@ -47,36 +50,47 @@ def log_content_removed(
     )
 
 
+def serialized_properties_size(event: dict[str, Any]) -> int:
+    """PostHog applies its per-event AI cap to the serialized properties alone."""
+    return len(
+        json.dumps(
+            event.get("properties"), cls=DatetimeSerializer, allow_nan=False
+        ).encode()
+    )
+
+
+async def serialized_properties_size_async(event: dict[str, Any]) -> int:
+    return await asyncio.to_thread(serialized_properties_size, event)
+
+
 def fit_ai_event(
     event: dict[str, Any],
-    event_size: int,
+    properties_size: int,
     max_size: int,
-    measure: Callable[[dict[str, Any]], int],
     log: logging.Logger,
 ) -> Optional[tuple[dict[str, Any], int]]:
-    """Returns the event without its content and its new size, or None when that still does not fit."""
-    stripped = remove_ai_content(event, event_size)
+    """Returns the event without its content and its new properties size, or None when that still does not fit."""
+    stripped = remove_ai_content(event, properties_size)
     if stripped is None:
         return None
-    stripped_size = measure(stripped)
+    stripped_size = serialized_properties_size(stripped)
     if stripped_size > max_size:
         return None
-    log_content_removed(log, event, event_size, stripped_size, max_size)
+    log_content_removed(log, event, properties_size, stripped_size, max_size)
     return stripped, stripped_size
 
 
 async def fit_ai_event_async(
     event: dict[str, Any],
-    event_size: int,
+    properties_size: int,
     max_size: int,
-    measure: Callable[[dict[str, Any]], Awaitable[int]],
     log: logging.Logger,
 ) -> Optional[tuple[dict[str, Any], int]]:
-    stripped = remove_ai_content(event, event_size)
+    stripped = remove_ai_content(event, properties_size)
     if stripped is None:
         return None
-    stripped_size = await measure(stripped)
+    stripped_size = await serialized_properties_size_async(stripped)
     if stripped_size > max_size:
         return None
-    log_content_removed(log, event, event_size, stripped_size, max_size)
+    log_content_removed(log, event, properties_size, stripped_size, max_size)
     return stripped, stripped_size

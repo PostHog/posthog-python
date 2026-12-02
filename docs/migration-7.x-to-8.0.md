@@ -166,7 +166,7 @@ An MCP hook that returns a new dict must copy them, or the event is sent without
 | `capture_ai_compression` | No compression |
 | `capture_ai_max_queue_size` | 1000 |
 | `capture_ai_timeout` | 30 seconds |
-| `capture_ai_max_event_bytes` | 8 MiB plus 64 KiB |
+| `capture_ai_max_event_bytes` | 8 MiB |
 
 `POSTHOG_CAPTURE_COMPRESSION` doesn't apply to `capture_ai_compression`. You can only lower `capture_ai_max_event_bytes`.
 
@@ -353,7 +353,7 @@ Capture v1 sends `$session_id` and `$window_id` as top-level event fields, not a
 
 - **Analytics events.** The SDK drops and logs an analytics event over 10 MiB, because no capture request can carry it. 7.x.x dropped events over 900 KiB.
 - **Capture's own limit.** Capture drops an event over its own per-event limit and reports it in `CaptureError.drops` as `event_too_big`.
-- **AI events.** From 8.8.0, an AI event over `capture_ai_max_event_bytes` is sent without its content properties (`$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools`), with `$ai_content_removal_reason` and `$ai_event_bytes_before_removal` added. The SDK drops and logs it only when it is still too large. Earlier 8.x.x releases dropped it.
+- **AI events.** From 8.8.0, an AI event over `capture_ai_max_event_bytes` is sent without its content properties (`$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools`), with `$ai_content_removal_reason` and `$ai_event_bytes_before_removal` added. The SDK drops and logs it only when it is still too large. Earlier 8.x.x releases dropped it. From 8.8.0, the SDK also measures an AI event by the serialized size of its properties, as capture does, so `$ai_event_bytes_before_removal` is that size. Earlier 8.x.x releases measured the whole event against 8 MiB plus 64 KiB.
 - **Batches.** A batch stops before an event that would take it past 5 MiB. A larger event is sent alone.
 - **Queues.** `flush()` and `shutdown()` drain the analytics and AI queues at the same time.
 

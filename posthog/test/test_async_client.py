@@ -13,7 +13,7 @@ import pytest
 
 from posthog import AsyncClient, AsyncPosthog, CaptureCompression
 from posthog.capture_send import _CAPTURE_AI_V1_PATH, _CAPTURE_V1_PATH
-from posthog.consumer import AI_MAX_MSG_SIZE, AI_MAX_PROPERTIES_SIZE, MAX_MSG_SIZE
+from posthog.consumer import AI_MAX_PROPERTIES_SIZE, MAX_MSG_SIZE
 from posthog.contexts import (
     identify_context,
     new_context,
@@ -372,8 +372,8 @@ async def test_capture_immediate_supports_async_before_send():
     ("method_name", "client_kwargs", "payload_size", "sent"),
     [
         ("capture_immediate", {}, MAX_MSG_SIZE, False),
-        ("capture_ai_immediate", {}, AI_MAX_PROPERTIES_SIZE, True),
-        ("capture_ai_immediate", {}, AI_MAX_MSG_SIZE, False),
+        ("capture_ai_immediate", {}, AI_MAX_PROPERTIES_SIZE - 1024, True),
+        ("capture_ai_immediate", {}, AI_MAX_PROPERTIES_SIZE, False),
         ("capture_ai_immediate", {"capture_ai_max_event_bytes": 1024}, 2048, False),
     ],
 )
@@ -870,7 +870,7 @@ def test_capture_before_loop_starts_is_flushed_when_loop_runs():
         ("flush_interval", 0),
         ("capture_ai_max_queue_size", 0),
         ("capture_ai_timeout", 0),
-        ("capture_ai_max_event_bytes", AI_MAX_MSG_SIZE + 1),
+        ("capture_ai_max_event_bytes", AI_MAX_PROPERTIES_SIZE + 1),
     ],
 )
 def test_rejects_invalid_batch_settings(option, value):

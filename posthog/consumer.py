@@ -4,7 +4,7 @@ import logging
 import time
 from threading import Thread
 
-from ._ai_content_removal import fit_ai_event
+from ._ai_content_removal import fit_ai_event, serialized_properties_size
 from posthog._logging import _configure_posthog_logging
 from posthog.capture_compression import CaptureCompression
 from posthog.capture_send import (
@@ -26,14 +26,12 @@ from queue import Empty
 # capture reports an event over its own per-event limit in the response.
 MAX_MSG_SIZE = 10 * 1024 * 1024
 
-# The AI endpoint's per-event ceiling. The endpoint applies it to the
-# serialized properties alone.
+# The AI endpoint's per-event ceiling, which it applies to the serialized
+# properties alone. The AI lane's guard measures the same way, and this is the
+# upper bound for `capture_ai_max_event_bytes`.
 AI_MAX_PROPERTIES_SIZE = 8 * 1024 * 1024
-# The local guard measures the whole event, not only its properties, so it
-# allows this much more to keep events at the endpoint's ceiling.
+# Not used by the SDK; kept so existing imports keep working.
 AI_ENVELOPE_HEADROOM = 64 * 1024
-# The AI lane's per-event guard, and the upper bound for
-# `capture_ai_max_event_bytes`.
 AI_MAX_MSG_SIZE = AI_MAX_PROPERTIES_SIZE + AI_ENVELOPE_HEADROOM
 
 # A batch closes before it appends an event that would take it past this, so
@@ -42,6 +40,10 @@ AI_MAX_MSG_SIZE = AI_MAX_PROPERTIES_SIZE + AI_ENVELOPE_HEADROOM
 BATCH_SIZE_LIMIT = 5 * 1024 * 1024
 
 _configure_posthog_logging()
+
+
+def _serialized_event_size(event: Any) -> int:
+    return len(json.dumps(event, cls=DatetimeSerializer, allow_nan=False).encode())
 
 
 class _DrainSignal:
@@ -248,11 +250,13 @@ class Consumer(Thread):
                     else:
                         item = queue.get(block=True, timeout=remaining)
                     pending_items += 1
+                    ai_event = self.endpoint == _CAPTURE_AI_V1_PATH and isinstance(
+                        item, dict
+                    )
                     try:
-                        item_size = len(
-                            json.dumps(
-                                item, cls=DatetimeSerializer, allow_nan=False
-                            ).encode()
+                        item_size = _serialized_event_size(item)
+                        capped_size = (
+                            serialized_properties_size(item) if ai_event else item_size
                         )
                     except Exception:
                         # Callback-modified events can still contain invalid mapping
@@ -263,31 +267,20 @@ class Consumer(Thread):
                         queue.task_done()
                         pending_items -= 1
                         continue
-                    if (
-                        item_size > self.max_msg_size
-                        and self.endpoint == _CAPTURE_AI_V1_PATH
-                        and isinstance(item, dict)
-                    ):
+                    if ai_event and capped_size > self.max_msg_size:
                         fitted = fit_ai_event(
-                            item,
-                            item_size,
-                            self.max_msg_size,
-                            lambda e: len(
-                                json.dumps(
-                                    e, cls=DatetimeSerializer, allow_nan=False
-                                ).encode()
-                            ),
-                            self.log,
+                            item, capped_size, self.max_msg_size, self.log
                         )
                         if fitted is not None:
-                            item, item_size = fitted
-                    if item_size > self.max_msg_size:
+                            item, capped_size = fitted
+                            item_size = _serialized_event_size(item)
+                    if capped_size > self.max_msg_size:
                         # Log only name and size: AI events may carry unredacted
                         # multimodal payloads that must not leak into logs.
                         self.log.error(
                             "Event %s (%d bytes) exceeds the %dKiB limit for %s, dropping.",
                             item.get("event") if isinstance(item, dict) else type(item),
-                            item_size,
+                            capped_size,
                             self.max_msg_size // 1024,
                             self.endpoint,
                         )

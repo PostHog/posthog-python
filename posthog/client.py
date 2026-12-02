@@ -32,7 +32,7 @@ from uuid import UUID, uuid4
 
 from typing_extensions import Unpack
 
-from ._ai_content_removal import fit_ai_event
+from ._ai_content_removal import fit_ai_event, serialized_properties_size
 from posthog._async_utils import _BackgroundEventLoopRunner
 from posthog._disabled_lane_queue import _DisabledLaneQueue
 from posthog.args import (
@@ -73,7 +73,9 @@ from posthog.capture_send import (
     _capture_loss_message,
     _send_v1_batch,
 )
-from posthog.consumer import AI_MAX_MSG_SIZE, MAX_MSG_SIZE, Consumer, _DrainSignal
+from .consumer import AI_MAX_MSG_SIZE as AI_MAX_MSG_SIZE  # a public name here
+from .consumer import AI_MAX_PROPERTIES_SIZE as _AI_MAX_PROPERTIES_SIZE
+from .consumer import MAX_MSG_SIZE, Consumer, _DrainSignal
 from posthog.contexts import (
     _get_current_context,
     _get_active_span_context,
@@ -1215,7 +1217,7 @@ class Client(object):
         capture_ai_compression: Optional[Union[CaptureCompression, str]] = None,
         capture_ai_max_queue_size: int = 1000,
         capture_ai_timeout: float = 30,
-        capture_ai_max_event_bytes: int = AI_MAX_MSG_SIZE,
+        capture_ai_max_event_bytes: int = _AI_MAX_PROPERTIES_SIZE,
         secret_key=None,
         metrics: Optional[dict] = None,
         enable_full_ai_capture=False,
@@ -1427,11 +1429,11 @@ class Client(object):
             capture_ai_timeout: Seconds allowed for one AI upload request.
                 Defaults to 30, longer than ``timeout`` because AI batches are
                 much larger.
-            capture_ai_max_event_bytes: Largest serialized AI event the SDK
-                sends. A larger event is sent without its content properties
-                when that fits, and otherwise dropped with an error log. Defaults to
-                the AI endpoint's ceiling plus envelope headroom, and may only
-                be lowered.
+            capture_ai_max_event_bytes: Largest serialized size of an AI
+                event's properties the SDK sends, measured like PostHog's
+                per-event AI cap. A larger event is sent without its content
+                properties when that fits, and otherwise dropped with an error
+                log. Defaults to that cap, 8 MiB, and may only be lowered.
 
         Examples:
             ```python
@@ -1564,7 +1566,7 @@ class Client(object):
             "capture_ai_max_event_bytes",
             capture_ai_max_event_bytes,
             integer=True,
-            maximum=AI_MAX_MSG_SIZE,
+            maximum=_AI_MAX_PROPERTIES_SIZE,
         )
         self.super_properties = super_properties
         self.super_options = super_options
@@ -3380,32 +3382,31 @@ class Client(object):
         if self.sync_mode:
             self.log.debug("enqueued with blocking %s.", msg["event"])
 
+            ai_event = lane.endpoint == _CAPTURE_AI_V1_PATH
             try:
-                event_size = len(
-                    json.dumps(msg, cls=_DatetimeSerializer, allow_nan=False).encode()
+                capped_size = (
+                    serialized_properties_size(msg)
+                    if ai_event
+                    else len(
+                        json.dumps(
+                            msg, cls=_DatetimeSerializer, allow_nan=False
+                        ).encode()
+                    )
                 )
             except Exception:
                 self.log.error("Unable to serialize event for sizing, dropping.")
                 return None
-            if event_size > lane.max_msg_size and lane.endpoint == _CAPTURE_AI_V1_PATH:
-                fitted = fit_ai_event(
-                    msg,
-                    event_size,
-                    lane.max_msg_size,
-                    lambda e: len(
-                        json.dumps(e, cls=_DatetimeSerializer, allow_nan=False).encode()
-                    ),
-                    self.log,
-                )
+            if ai_event and capped_size > lane.max_msg_size:
+                fitted = fit_ai_event(msg, capped_size, lane.max_msg_size, self.log)
                 if fitted is not None:
-                    msg, event_size = fitted
-            if event_size > lane.max_msg_size:
+                    msg, capped_size = fitted
+            if capped_size > lane.max_msg_size:
                 # Log only name and size: AI events may carry unredacted
                 # multimodal payloads that must not leak into logs.
                 self.log.error(
                     "Event %s (%d bytes) exceeds the %dKiB limit for %s, dropping.",
                     msg["event"],
-                    event_size,
+                    capped_size,
                     lane.max_msg_size // 1024,
                     lane.endpoint,
                 )

@@ -196,7 +196,7 @@ class TestConsumer(unittest.TestCase):
         event = self._ai_event(
             **{"$ai_model": "gpt-x", "$ai_input": "secret prompt " * 500}
         )
-        measured = len(json.dumps(event).encode())
+        measured = len(json.dumps(event["properties"]).encode())
         q.put(event)
 
         with self.assertLogs("posthog", level="WARNING") as logs:
@@ -224,6 +224,16 @@ class TestConsumer(unittest.TestCase):
         with self.assertLogs("posthog", level="ERROR"):
             self.assertEqual(consumer.next(), [])
         self.assertEqual(q.unfinished_tasks, 0)
+
+    def test_ai_event_is_sized_by_its_properties_alone(self) -> None:
+        q = Queue()
+        consumer = Consumer(
+            q, "", endpoint=_CAPTURE_AI_V1_PATH, max_msg_size=2048, flush_interval=0.05
+        )
+        event = {**self._ai_event(**{"$ai_input": "prompt"}), "distinct_id": "d" * 4096}
+        q.put(event)
+
+        self.assertEqual(consumer.next(), [event])
 
     def test_oversize_ai_event_without_content_is_dropped_unmarked(self) -> None:
         q = Queue()
