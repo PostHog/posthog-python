@@ -1,13 +1,16 @@
 import json
 import logging
 import numbers
+import os
 import re
+import threading
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import asdict, is_dataclass
 from datetime import date, datetime, timezone, timedelta
 from decimal import Decimal
-from typing import Any, Optional
+from functools import lru_cache
+from typing import Any, Optional, Union
 from uuid import UUID
 import sys
 import platform
@@ -20,7 +23,7 @@ log = logging.getLogger("posthog")
 
 def is_naive(dt: datetime) -> bool:
     """Determines if a given datetime.datetime is naive."""
-    return dt.tzinfo is None or dt.tzinfo.utcoffset(dt) is None  # pragma: no mutate
+    return dt.tzinfo is None or dt.tzinfo.utcoffset(dt) is None
 
 
 def total_seconds(delta: timedelta) -> float:
@@ -30,20 +33,71 @@ def total_seconds(delta: timedelta) -> float:
 
 
 def guess_timezone(dt: datetime) -> datetime:
-    """Attempts to convert a naive datetime to an aware datetime."""
+    """Convert a datetime to UTC, guessing the timezone for naive values."""
     if is_naive(dt):
         # attempts to guess the datetime.datetime.now() local timezone
         # case, and then defaults to utc
-        delta = datetime.now() - dt
-        if total_seconds(delta) < 5:  # pragma: no mutate
+        delta = total_seconds(datetime.now() - dt)
+        if 0 <= delta < 5:
             # this was created using datetime.datetime.now(),
             # so use the current system local timezone
-            return dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
+            # Equivalent to converting the naive value directly because this path
+            # only handles values created in the current local timezone.
+            dt = dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
         else:
             # at this point, the best we can do is guess UTC
-            return dt.replace(tzinfo=timezone.utc)
+            dt = dt.replace(tzinfo=timezone.utc)
 
-    return dt
+    return dt.astimezone(timezone.utc)
+
+
+def _uuid7() -> UUID:
+    """Return a time-ordered version 7 UUID (RFC 9562).
+
+    Capture generates v7 server-side when a client omits the uuid, so
+    SDK-generated event uuids sort the same way.
+    """
+    unix_ms = time.time_ns() // 1_000_000
+    # Python 3.10 requires the byte order; from 3.11 "big" is the default.
+    random_bits = int.from_bytes(os.urandom(10), "big")  # pragma: no mutate
+    value = ((unix_ms & ((1 << 48) - 1)) << 80) | random_bits
+    value = (value & ~(0xF << 76)) | (0x7 << 76)
+    value = (value & ~(0x3 << 62)) | (0x2 << 62)
+    return UUID(int=value)
+
+
+def _rfc3339_timestamp(dt: datetime) -> str:
+    """Format an aware datetime as a UTC RFC 3339 string for the capture wire.
+
+    The fraction is always six digits, even when zero, because plain
+    ``isoformat()`` drops it for whole seconds.
+    """
+    return dt.astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
+def _normalize_timestamp(timestamp: Union[datetime, str]) -> str:
+    """Normalize a datetime or parseable ISO datetime string to UTC."""
+    parsed_timestamp: datetime
+    if isinstance(timestamp, str):
+        if re.fullmatch(r"\d{4}-?\d{2}-?\d{2}", timestamp):
+            raise ValueError(
+                f"Invalid timestamp {timestamp!r}. Expected an ISO 8601 datetime string."
+            )
+        try:
+            # Python 3.10 needs the replacements; on 3.11+ fromisoformat accepts Z
+            # and compact UTC offsets such as +0530.
+            normalized_timestamp = timestamp.replace("Z", "+00:00")
+            normalized_timestamp = re.sub(
+                r"([+-]\d{2})(\d{2})$", r"\1:\2", normalized_timestamp
+            )
+            parsed_timestamp = datetime.fromisoformat(normalized_timestamp)
+        except ValueError:
+            raise ValueError(
+                f"Invalid timestamp {timestamp!r}. Expected an ISO 8601 datetime string."
+            ) from None
+    else:
+        parsed_timestamp = timestamp
+    return _rfc3339_timestamp(guess_timezone(parsed_timestamp))
 
 
 def remove_trailing_slash(host: str) -> str:
@@ -59,7 +113,7 @@ def clean(item):
         return str(item)
     if isinstance(item, (str, bool, numbers.Number, datetime, date, type(None))):
         return item
-    if isinstance(item, (set, list, tuple)):
+    if isinstance(item, (set, frozenset, list, tuple, deque)):
         return _clean_list(item)
 
     item = _clean_pydantic_model(item)
@@ -90,16 +144,110 @@ def _clean_list(list_):
     return [clean(item) for item in list_]
 
 
+_warned_reasons: set[str] = set()
+_warned_reasons_lock = threading.Lock()
+
+
+def _warn_once(logger: logging.Logger, reason: str, message: str, *args: Any) -> None:
+    """Log `message` the first time `reason` occurs in this process, then stay silent.
+
+    For drops caused by caller input, which can repeat at event rate.
+    """
+    with _warned_reasons_lock:
+        if reason in _warned_reasons:
+            return
+        _warned_reasons.add(reason)
+    logger.warning(message, *args)
+
+
+def _is_personal_api_key(api_key: str) -> bool:
+    """A personal API key (phx_...) is never a project API key; capture rejects it."""
+    return api_key.startswith("phx_")
+
+
+def _invalid_event_name_reason(event: Any) -> Optional[str]:
+    """Why capture would reject `event` as an event name, or None if it is valid."""
+    if event is None:
+        return "missing"
+    if not isinstance(event, str):
+        return "non-string"
+    if not event:
+        return "empty"
+    return None
+
+
+def _drop_invalid_event_name(logger: logging.Logger, msg: dict) -> bool:
+    """True when `msg` has an event name capture would reject; logs once per reason."""
+    reason = _invalid_event_name_reason(msg.get("event"))
+    if reason is None:
+        return False
+    _warn_once(
+        logger,
+        f"event_name_{reason}",  # pragma: no mutate
+        "Dropping an event with a %s name: event names must be non-empty strings. "
+        "Later events dropped for the same reason are not logged.",
+        reason,
+    )
+    return True
+
+
+def _log_before_send_error(
+    logger: logging.Logger, event_name: Any, error: Exception
+) -> None:
+    """Log a raising before_send hook without its message, which can hold event data."""
+    logger.error(
+        "Error in before_send callback for event %s (%s), dropping the event",
+        event_name,
+        type(error).__name__,
+    )
+    logger.debug("before_send callback traceback", exc_info=error)
+
+
+def _log_before_send_bad_return(
+    logger: logging.Logger, event_name: Any, result: Any
+) -> None:
+    logger.error(
+        "before_send must return a dict or None, not %s, dropping event %s",
+        type(result).__name__,
+        event_name,
+    )
+
+
+def _drop_invalid_distinct_id(logger: logging.Logger, msg: dict) -> bool:
+    """True when `msg` has no string distinct_id; logs once per reason.
+
+    Runs after before_send, which may set any value; the SDK never converts it there.
+    """
+    distinct_id = msg.get("distinct_id")
+    if isinstance(distinct_id, str):
+        return False
+    reason = "missing" if distinct_id is None else "non-string"
+    _warn_once(
+        logger,
+        f"distinct_id_{reason}",  # pragma: no mutate
+        "Dropping an event with a %s distinct_id: distinct IDs must be strings. "
+        "Later events dropped for the same reason are not logged.",
+        reason,
+    )
+    return True
+
+
+# The key types json.dumps can write; it converts the non-string ones to strings.
+_JSON_KEY_TYPES = (str, int, float, bool, type(None))
+
+
 def _clean_dict(dict_):
     data = {}
     for k, v in dict_.items():
+        # Drop only a key json cannot write, so one bad key never costs the event.
+        if not isinstance(k, _JSON_KEY_TYPES):
+            continue
         try:
             data[k] = clean(v)
         except TypeError:
             log.warning(
-                'Dictionary values must be serializeable to JSON "%s" value %s of type %s is unsupported.',
+                'Dictionary value for key "%s" of type %s is not JSON serializable, dropping it.',
                 k,
-                v,
                 type(v),
             )
     return data
@@ -132,7 +280,7 @@ def _coerce_unicode(cmplx: Any) -> Optional[str]:
     item = None
     try:
         if isinstance(cmplx, bytes):
-            item = cmplx.decode("utf-8", "strict")  # pragma: no mutate
+            item = cmplx.decode("utf-8", "strict")
         elif isinstance(cmplx, str):
             item = cmplx
     except Exception as exception:
@@ -180,6 +328,7 @@ CACHE_STALE_TTL = 3600
 CACHE_KEY_PREFIX = "posthog:flags:"
 _FEATURE_FLAG_RESULT_TYPE = "FeatureFlagResult"
 _FEATURE_FLAG_RESULT_SCHEMA_VERSION = 1
+_KNOWN_ABSENT_LISTING = "known_absent"
 
 
 class FlagCacheEntry:
@@ -187,6 +336,11 @@ class FlagCacheEntry:
         self.flag_result = flag_result
         self.flag_definition_version = flag_definition_version
         self.timestamp = timestamp or time.time()
+        self._snapshot_fingerprint: Optional[str] = None
+        self._is_remote = False
+        # Digest of the known-absent listing the result was evaluated with.
+        # None means an unlisted evaluation.
+        self._listing_digest: Optional[str] = None
 
     def is_valid(self, current_time, ttl, current_flag_version):
         time_valid = (current_time - self.timestamp) < ttl
@@ -203,39 +357,85 @@ class FlagCache:
         self.access_times = {}  # distinct_id -> last_access_time
         self.max_size = max_size
         self.default_ttl = default_ttl
+        self._minimum_version = None
+        self._write_lock = threading.Lock()
+
+    def _set_cached_remote_flag(
+        self,
+        distinct_id,
+        flag_key,
+        flag_result,
+        flag_definition_version,
+        listing_digest=None,
+    ):
+        self._set_cached_flag(
+            distinct_id,
+            flag_key,
+            flag_result,
+            flag_definition_version,
+            listing_digest=listing_digest,
+        )
+
+    def _advance_generation(self, version, fingerprint=None):
+        # Client generations only move forward. Standalone cache invalidation
+        # retains its existing exact-version deletion semantics.
+        self._minimum_version = version
+
+    def _is_version_current(self, version):
+        return self._minimum_version is None or version >= self._minimum_version
+
+    @staticmethod
+    def _entry_key(flag_key, listing_digest):
+        # Listed results share one slot per user and flag, so a new listing
+        # replaces the old one. A tuple key never equals a string flag key,
+        # so a listed write never replaces the unlisted fallback.
+        if listing_digest is None:
+            return flag_key
+        return (flag_key, _KNOWN_ABSENT_LISTING)
 
     def get_cached_flag(self, distinct_id, flag_key, current_flag_version):
         current_time = time.time()
 
-        if distinct_id not in self.cache:
+        user_flags = self.cache.get(distinct_id)
+        if user_flags is None:
             return None
 
-        user_flags = self.cache[distinct_id]
-        if flag_key not in user_flags:
+        entry = user_flags.get(flag_key)
+        if entry is None:
             return None
 
-        entry = user_flags[flag_key]
-        if entry.is_valid(current_time, self.default_ttl, current_flag_version):
+        if self._is_version_current(entry.flag_definition_version) and entry.is_valid(
+            current_time, self.default_ttl, current_flag_version
+        ):
             self.access_times[distinct_id] = current_time
             return entry.flag_result
 
         return None
 
     def get_stale_cached_flag(self, distinct_id, flag_key, max_stale_age=None):
+        return self._get_stale_cached_flag(
+            distinct_id, flag_key, max_stale_age=max_stale_age
+        )
+
+    def _get_stale_cached_flag(
+        self, distinct_id, flag_key, max_stale_age=None, listing_digest=None
+    ):
         if max_stale_age is None:
             max_stale_age = CACHE_STALE_TTL
 
         current_time = time.time()
 
-        if distinct_id not in self.cache:
+        user_flags = self.cache.get(distinct_id)
+        if user_flags is None:
             return None
 
-        user_flags = self.cache[distinct_id]
-        if flag_key not in user_flags:
+        entry = user_flags.get(self._entry_key(flag_key, listing_digest))
+        if entry is None or entry._listing_digest != listing_digest:
             return None
 
-        entry = user_flags[flag_key]
-        if entry.is_stale_but_usable(current_time, max_stale_age):
+        if self._is_version_current(
+            entry.flag_definition_version
+        ) and entry.is_stale_but_usable(current_time, max_stale_age):
             return entry.flag_result
 
         return None
@@ -243,20 +443,40 @@ class FlagCache:
     def set_cached_flag(
         self, distinct_id, flag_key, flag_result, flag_definition_version
     ):
-        current_time = time.time()
+        self._set_cached_flag(
+            distinct_id, flag_key, flag_result, flag_definition_version
+        )
 
-        # Evict LRU users if we're at capacity
-        if distinct_id not in self.cache and len(self.cache) >= self.max_size:
-            self._evict_lru()
+    def _set_cached_flag(
+        self,
+        distinct_id,
+        flag_key,
+        flag_result,
+        flag_definition_version,
+        listing_digest=None,
+    ):
+        with self._write_lock:
+            if not self._is_version_current(flag_definition_version):
+                return
+            current_time = time.time()
 
-        # Initialize user cache if needed
-        if distinct_id not in self.cache:
-            self.cache[distinct_id] = {}
+            # Initialize new users, evicting LRU users if we're at capacity.
+            if distinct_id not in self.cache:
+                if len(self.cache) >= self.max_size:
+                    self._evict_lru()
+                self.cache[distinct_id] = {}
 
-        # Store the flag result
-        entry = FlagCacheEntry(flag_result, flag_definition_version)
-        self.cache[distinct_id][flag_key] = entry
-        self.access_times[distinct_id] = current_time
+            # Prune invalidated flags for reused users, not only on LRU eviction.
+            self.cache[distinct_id] = {
+                key: entry
+                for key, entry in self.cache[distinct_id].items()
+                if self._is_version_current(entry.flag_definition_version)
+            }
+
+            entry = FlagCacheEntry(flag_result, flag_definition_version)
+            entry._listing_digest = listing_digest
+            self.cache[distinct_id][self._entry_key(flag_key, listing_digest)] = entry
+            self.access_times[distinct_id] = current_time
 
     def invalidate_version(self, old_version):
         users_to_remove = [
@@ -319,22 +539,69 @@ class RedisFlagCache:
         self.stale_ttl = stale_ttl
         self.key_prefix = key_prefix
         self.version_key = f"{key_prefix}version"
+        self._listed_key_prefix = f"{key_prefix}__{_KNOWN_ABSENT_LISTING}__:"
+        self._snapshot = None
+        self._minimum_version = None
+        self._write_lock = threading.Lock()
 
-    def _get_cache_key(self, distinct_id, flag_key):
-        return f"{self.key_prefix}{distinct_id}:{flag_key}"
+    def _advance_generation(self, version, fingerprint=None):
+        # No Redis I/O or write lock here: publication must never wait for Redis.
+        self._minimum_version = version
+        if fingerprint is not None:
+            self._snapshot = (version, fingerprint)
 
-    def _serialize_entry(self, flag_result, flag_definition_version, timestamp=None):
+    def _is_entry_current(self, entry):
+        snapshot = self._snapshot
+        if snapshot is not None:
+            # A worker starting during an outage has no local snapshot to verify.
+            # Only explicitly remote results may cross that provenance boundary.
+            if snapshot[1].startswith("remote-only:") and entry._is_remote:
+                return True
+            return bool(snapshot[1]) and entry._snapshot_fingerprint == snapshot[1]
+        return self._is_version_current(entry.flag_definition_version)
+
+    def _is_version_current(self, version):
+        return self._minimum_version is None or version >= self._minimum_version
+
+    def _get_cache_key(self, distinct_id, flag_key, listing_digest=None):
+        if listing_digest is None:
+            return f"{self.key_prefix}{distinct_id}:{flag_key}"
+        # One listed slot per user and flag: a new listing replaces the old one.
+        return f"{self._listed_key_prefix}{distinct_id}:{flag_key}"
+
+    def _key_patterns(self):
+        return [f"{self.key_prefix}*"]
+
+    def _serialize_entry(
+        self,
+        flag_result,
+        flag_definition_version,
+        timestamp=None,
+        fingerprint=None,
+        is_remote=False,
+        listing_digest=None,
+    ):
         if timestamp is None:
             timestamp = time.time()
 
         # Use clean to make flag_result JSON-serializable for cross-platform compatibility
         serialized_result = clean(flag_result)
 
+        # A listed key can equal an unlisted one for a crafted distinct_id. SDK
+        # versions that ignore the listing digest read only "flag_result" and treat
+        # a missing one as a cache miss, so they never serve a listed result.
+        result_field = "flag_result" if listing_digest is None else "listed_flag_result"
         entry = {
-            "flag_result": serialized_result,
+            result_field: serialized_result,
             "flag_version": flag_definition_version,
             "timestamp": timestamp,
         }
+        if fingerprint is not None:
+            entry["snapshot_fingerprint"] = fingerprint
+        if is_remote:
+            entry["evaluation_source"] = "remote"
+        if listing_digest is not None:
+            entry["known_absent_listing_digest"] = listing_digest
         if isinstance(flag_result, _FeatureFlagResult):
             # Additive metadata keeps the existing entry shape readable by older SDKs.
             entry["flag_result_type"] = _FEATURE_FLAG_RESULT_TYPE
@@ -344,7 +611,10 @@ class RedisFlagCache:
     def _deserialize_entry(self, data):
         try:
             entry = json.loads(data)
-            flag_result = entry["flag_result"]
+            listing_digest = entry.get("known_absent_listing_digest")
+            flag_result = entry[
+                "flag_result" if listing_digest is None else "listed_flag_result"
+            ]
             if entry.get("flag_result_type") == _FEATURE_FLAG_RESULT_TYPE:
                 if (
                     entry.get("flag_result_schema_version")
@@ -352,11 +622,15 @@ class RedisFlagCache:
                 ):
                     return None
                 flag_result = _FeatureFlagResult(**flag_result)
-            return FlagCacheEntry(
+            result = FlagCacheEntry(
                 flag_result=flag_result,
                 flag_definition_version=entry["flag_version"],
                 timestamp=entry["timestamp"],
             )
+            result._snapshot_fingerprint = entry.get("snapshot_fingerprint")
+            result._is_remote = entry.get("evaluation_source") == "remote"
+            result._listing_digest = listing_digest
+            return result
         except (json.JSONDecodeError, KeyError, TypeError, ValueError):
             # If deserialization fails, treat as cache miss
             return None
@@ -368,10 +642,21 @@ class RedisFlagCache:
 
             if data:
                 entry = self._deserialize_entry(data)
-                if entry and entry.is_valid(
-                    time.time(), self.default_ttl, current_flag_version
+                if (
+                    entry
+                    and entry._listing_digest is None
+                    and self._is_entry_current(entry)
                 ):
-                    return entry.flag_result
+                    if self._snapshot is not None:
+                        valid = current_flag_version == self._snapshot[
+                            0
+                        ] and entry.is_stale_but_usable(time.time(), self.default_ttl)
+                    else:
+                        valid = entry.is_valid(
+                            time.time(), self.default_ttl, current_flag_version
+                        )
+                    if valid:
+                        return entry.flag_result
 
             return None
         except Exception:
@@ -379,16 +664,28 @@ class RedisFlagCache:
             return None
 
     def get_stale_cached_flag(self, distinct_id, flag_key, max_stale_age=None):
+        return self._get_stale_cached_flag(
+            distinct_id, flag_key, max_stale_age=max_stale_age
+        )
+
+    def _get_stale_cached_flag(
+        self, distinct_id, flag_key, max_stale_age=None, listing_digest=None
+    ):
         try:
             if max_stale_age is None:
                 max_stale_age = self.stale_ttl
 
-            cache_key = self._get_cache_key(distinct_id, flag_key)
+            cache_key = self._get_cache_key(distinct_id, flag_key, listing_digest)
             data = self.redis.get(cache_key)
 
             if data:
                 entry = self._deserialize_entry(data)
-                if entry and entry.is_stale_but_usable(time.time(), max_stale_age):
+                if (
+                    entry
+                    and entry._listing_digest == listing_digest
+                    and self._is_entry_current(entry)
+                    and entry.is_stale_but_usable(time.time(), max_stale_age)
+                ):
                     return entry.flag_result
 
             return None
@@ -399,17 +696,63 @@ class RedisFlagCache:
     def set_cached_flag(
         self, distinct_id, flag_key, flag_result, flag_definition_version
     ):
+        self._set_cached_flag(
+            distinct_id, flag_key, flag_result, flag_definition_version
+        )
+
+    def _set_cached_remote_flag(
+        self,
+        distinct_id,
+        flag_key,
+        flag_result,
+        flag_definition_version,
+        listing_digest=None,
+    ):
+        self._set_cached_flag(
+            distinct_id,
+            flag_key,
+            flag_result,
+            flag_definition_version,
+            is_remote=True,
+            listing_digest=listing_digest,
+        )
+
+    def _set_cached_flag(
+        self,
+        distinct_id,
+        flag_key,
+        flag_result,
+        flag_definition_version,
+        is_remote=False,
+        listing_digest=None,
+    ):
         try:
-            cache_key = self._get_cache_key(distinct_id, flag_key)
+            cache_key = self._get_cache_key(distinct_id, flag_key, listing_digest)
+            # Capture provenance before any blocking work. Never stamp an old
+            # evaluation with the fingerprint installed by a concurrent refresh.
+            snapshot = self._snapshot
+            fingerprint = None
+            if snapshot is not None:
+                if flag_definition_version != snapshot[0] or not snapshot[1]:
+                    return
+                fingerprint = snapshot[1]
             serialized_entry = self._serialize_entry(
-                flag_result, flag_definition_version
+                flag_result,
+                flag_definition_version,
+                fingerprint=fingerprint,
+                is_remote=is_remote,
+                listing_digest=listing_digest,
             )
 
-            # Set with TTL for automatic cleanup (use stale_ttl for total lifetime)
-            self.redis.setex(cache_key, self.stale_ttl, serialized_entry)
-
-            # Update the current version
-            self.redis.set(self.version_key, flag_definition_version)
+            # Serialize writes so an old in-flight SETEX cannot overwrite a newer
+            # result. Publication advances the fence without taking this lock.
+            with self._write_lock:
+                if not self._is_version_current(flag_definition_version):
+                    return
+                # Late writes keep their original fingerprint, so workers with
+                # different loaded definitions cannot accept them.
+                self.redis.setex(cache_key, self.stale_ttl, serialized_entry)
+                self.redis.set(self.version_key, flag_definition_version)
 
         except Exception:
             # Redis error - silently fail, don't break flag evaluation
@@ -419,19 +762,49 @@ class RedisFlagCache:
         try:
             # For Redis, scan for keys with old version and delete them. This could
             # be expensive with many keys, but it's necessary for correctness.
-            cursor = 0
-            pattern = f"{self.key_prefix}*"
+            for pattern in self._key_patterns():
+                cursor = 0
+                while True:
+                    cursor, keys = self.redis.scan(cursor, match=pattern, count=100)
+                    self._delete_keys_with_version(keys, old_version)
 
-            while True:
-                cursor, keys = self.redis.scan(cursor, match=pattern, count=100)
-                self._delete_keys_with_version(keys, old_version)
-
-                if cursor == 0:
-                    break  # pragma: no mutate
+                    if cursor == 0:
+                        break
 
         except Exception:
             # Redis error - silently fail
             pass
+
+    def _invalidate_snapshot(self, fingerprint):
+        # Initial hydration must preserve remote outage fallback. Only retire an
+        # actual loaded snapshot, never unbound or legacy entries with no identity.
+        if not fingerprint or fingerprint.startswith("remote-only:"):
+            return
+        try:
+            for pattern in self._key_patterns():
+                for key in self.redis.scan_iter(match=pattern, count=100):
+                    self._delete_snapshot_entry(key, fingerprint)
+        except Exception:
+            # This cannot revoke later stale-worker writes or reach an offline
+            # Redis. Snapshot-aware readers still enforce their local fences.
+            pass
+
+    def _delete_snapshot_entry(self, key, fingerprint):
+        if self._is_version_key(key):
+            return
+        data = self.redis.get(key)
+        entry = self._deserialize_entry(data)
+        if entry and entry._snapshot_fingerprint == fingerprint:
+            # EVAL is supported by redis-py and executes atomically on one key
+            # (also safe for Redis Cluster). Script errors propagate to the
+            # best-effort scan; never fall back to an unsafe GET/DELETE.
+            self.redis.eval(
+                "if redis.call('get', KEYS[1]) == ARGV[1] then "
+                "return redis.call('del', KEYS[1]) end return 0",
+                1,
+                key,
+                data,
+            )
 
     def _delete_keys_with_version(self, keys, old_version):
         for key in keys:
@@ -460,16 +833,15 @@ class RedisFlagCache:
 
     def clear(self):
         try:
-            # Delete all keys matching our pattern
-            cursor = 0
-            pattern = f"{self.key_prefix}*"
-
-            while True:
-                cursor, keys = self.redis.scan(cursor, match=pattern, count=100)
-                if keys:
-                    self.redis.delete(*keys)
-                if cursor == 0:
-                    break  # pragma: no mutate
+            # Delete all keys matching our patterns
+            for pattern in self._key_patterns():
+                cursor = 0
+                while True:
+                    cursor, keys = self.redis.scan(cursor, match=pattern, count=100)
+                    if keys:
+                        self.redis.delete(*keys)
+                    if cursor == 0:
+                        break
         except Exception:
             # Redis error - silently fail
             pass
@@ -616,9 +988,16 @@ def get_os_info():
     return info
 
 
-def system_context() -> dict[str, Any]:
+# The OS lookups cost tens of microseconds per call (a plist read on macOS) and
+# their results cannot change while the process runs, so compute them once.
+@lru_cache(maxsize=1)
+def _system_context() -> dict[str, Any]:
     return {
         "$python_runtime": platform.python_implementation(),
         "$python_version": "%s.%s.%s" % (sys.version_info[:3]),
         **get_os_info(),
     }
+
+
+def system_context() -> dict[str, Any]:
+    return dict(_system_context())

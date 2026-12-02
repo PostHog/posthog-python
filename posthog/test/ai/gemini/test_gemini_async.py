@@ -1,3 +1,4 @@
+import asyncio
 import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -134,9 +135,9 @@ async def test_async_client_basic_generation(
     )
 
     assert response == mock_gemini_response
-    assert mock_client.capture.call_count == 1
+    assert mock_client.capture_ai.call_count == 1
 
-    call_args = mock_client.capture.call_args[1]
+    call_args = mock_client.capture_ai.call_args[1]
     props = call_args["properties"]
 
     assert call_args["distinct_id"] == "test-id"
@@ -148,6 +149,32 @@ async def test_async_client_basic_generation(
     assert props["foo"] == "bar"
     assert "$ai_trace_id" in props
     assert props["$ai_latency"] > 0
+
+
+async def test_async_client_timeout_captures_error(
+    mock_client, mock_google_genai_client
+):
+    async def slow_call(**kwargs):
+        await asyncio.Event().wait()
+
+    mock_google_genai_client.aio.models.generate_content = AsyncMock(
+        side_effect=slow_call
+    )
+    client = AsyncClient(api_key="test-key", posthog_client=mock_client)
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(
+            client.models.generate_content(model="gemini-x", contents="Hello"),
+            timeout=0.01,
+        )
+
+    assert mock_client.capture_ai.call_count == 1
+    event = mock_client.capture_ai.call_args.kwargs
+    assert event["event"] == "$ai_generation"
+    props = event["properties"]
+    assert props["$ai_http_status"] == 0
+    assert props["$ai_is_error"] is True
+    assert props["$ai_error"] == "cancelled"
 
 
 async def test_async_client_streaming_with_generate_content_stream(
@@ -199,8 +226,8 @@ async def test_async_client_streaming_with_generate_content_stream(
     assert chunks[1].text == "world!"
 
     # Check that the streaming event was captured
-    assert mock_client.capture.call_count == 1
-    call_args = mock_client.capture.call_args[1]
+    assert mock_client.capture_ai.call_count == 1
+    call_args = mock_client.capture_ai.call_args[1]
     props = call_args["properties"]
 
     assert call_args["distinct_id"] == "test-id"
@@ -283,8 +310,8 @@ async def test_async_client_streaming_with_tools(mock_client, mock_google_genai_
     assert chunks[1].text == "the weather"
 
     # Check that the streaming event was captured with tools
-    assert mock_client.capture.call_count == 1
-    call_args = mock_client.capture.call_args[1]
+    assert mock_client.capture_ai.call_count == 1
+    call_args = mock_client.capture_ai.call_args[1]
     props = call_args["properties"]
 
     assert call_args["distinct_id"] == "test-id"
@@ -317,7 +344,7 @@ async def test_async_client_groups(
         posthog_groups={"company": "company_123"},
     )
 
-    call_args = mock_client.capture.call_args[1]
+    call_args = mock_client.capture_ai.call_args[1]
     assert call_args["groups"] == {"company": "company_123"}
 
 
@@ -338,7 +365,7 @@ async def test_async_client_privacy_mode_local(
         posthog_privacy_mode=True,
     )
 
-    call_args = mock_client.capture.call_args[1]
+    call_args = mock_client.capture_ai.call_args[1]
     props = call_args["properties"]
     assert props["$ai_input"] is None
     assert props["$ai_output_choices"] is None
@@ -362,7 +389,7 @@ async def test_async_client_privacy_mode_global(
         posthog_distinct_id="test-id",
     )
 
-    call_args = mock_client.capture.call_args[1]
+    call_args = mock_client.capture_ai.call_args[1]
     props = call_args["properties"]
     assert props["$ai_input"] is None
     assert props["$ai_output_choices"] is None
@@ -382,7 +409,7 @@ async def test_async_client_different_input_formats(
     await client.models.generate_content(
         model="gemini-2.0-flash", contents="Hello", posthog_distinct_id="test-id"
     )
-    call_args = mock_client.capture.call_args[1]
+    call_args = mock_client.capture_ai.call_args[1]
     props = call_args["properties"]
     assert props["$ai_input"] == [{"role": "user", "content": "Hello"}]
 
@@ -393,7 +420,7 @@ async def test_async_client_different_input_formats(
         contents=[{"role": "user", "parts": [{"text": "hey"}]}],
         posthog_distinct_id="test-id",
     )
-    call_args = mock_client.capture.call_args[1]
+    call_args = mock_client.capture_ai.call_args[1]
     props = call_args["properties"]
     assert props["$ai_input"] == [
         {"role": "user", "content": [{"type": "text", "text": "hey"}]}
@@ -406,7 +433,7 @@ async def test_async_client_different_input_formats(
         contents=[{"role": "user", "parts": [{"text": "Hello "}, {"text": "world"}]}],
         posthog_distinct_id="test-id",
     )
-    call_args = mock_client.capture.call_args[1]
+    call_args = mock_client.capture_ai.call_args[1]
     props = call_args["properties"]
     assert props["$ai_input"] == [
         {
@@ -419,11 +446,11 @@ async def test_async_client_different_input_formats(
     ]
 
     # Test list input with string
-    mock_client.capture.reset_mock()
+    mock_client.capture_ai.reset_mock()
     await client.models.generate_content(
         model="gemini-2.0-flash", contents=["List item"], posthog_distinct_id="test-id"
     )
-    call_args = mock_client.capture.call_args[1]
+    call_args = mock_client.capture_ai.call_args[1]
     props = call_args["properties"]
     assert props["$ai_input"] == [{"role": "user", "content": "List item"}]
 
@@ -446,7 +473,7 @@ async def test_async_client_model_parameters(
         max_tokens=100,
     )
 
-    call_args = mock_client.capture.call_args[1]
+    call_args = mock_client.capture_ai.call_args[1]
     props = call_args["properties"]
     assert props["$ai_model_parameters"]["temperature"] == 0.7
     assert props["$ai_model_parameters"]["max_tokens"] == 100
@@ -472,7 +499,7 @@ async def test_async_client_default_settings(
     # Call without overriding defaults
     await client.models.generate_content(model="gemini-2.0-flash", contents=["Hello"])
 
-    call_args = mock_client.capture.call_args[1]
+    call_args = mock_client.capture_ai.call_args[1]
     props = call_args["properties"]
 
     assert call_args["distinct_id"] == "default_user"
@@ -507,7 +534,7 @@ async def test_async_client_override_defaults(
         posthog_groups={"organization": "special_org"},
     )
 
-    call_args = mock_client.capture.call_args[1]
+    call_args = mock_client.capture_ai.call_args[1]
     props = call_args["properties"]
 
     # Check overrides
@@ -586,9 +613,9 @@ async def test_async_function_calls_in_output_choices(
     )
 
     assert response == mock_gemini_response_with_function_calls
-    assert mock_client.capture.call_count == 1
+    assert mock_client.capture_ai.call_count == 1
 
-    call_args = mock_client.capture.call_args[1]
+    call_args = mock_client.capture_ai.call_args[1]
     props = call_args["properties"]
 
     assert call_args["distinct_id"] == "test-id"
@@ -649,9 +676,9 @@ async def test_async_cache_and_reasoning_tokens(mock_client, mock_google_genai_c
     )
 
     assert response == mock_response
-    assert mock_client.capture.call_count == 1
+    assert mock_client.capture_ai.call_count == 1
 
-    call_args = mock_client.capture.call_args[1]
+    call_args = mock_client.capture_ai.call_args[1]
     props = call_args["properties"]
 
     # Check that all token types are present
@@ -708,9 +735,9 @@ async def test_async_streaming_cache_and_reasoning_tokens(
     assert len(result) == 2
 
     # Check PostHog capture was called
-    assert mock_client.capture.call_count == 1
+    assert mock_client.capture_ai.call_count == 1
 
-    call_args = mock_client.capture.call_args[1]
+    call_args = mock_client.capture_ai.call_args[1]
     props = call_args["properties"]
 
     # Check that all token types are present (should use final chunk's usage)
@@ -772,9 +799,9 @@ async def test_async_web_search_grounding(mock_client, mock_google_genai_client)
     )
 
     assert response == mock_response
-    assert mock_client.capture.call_count == 1
+    assert mock_client.capture_ai.call_count == 1
 
-    call_args = mock_client.capture.call_args[1]
+    call_args = mock_client.capture_ai.call_args[1]
     props = call_args["properties"]
 
     # Verify web search count is detected (binary for grounding)
@@ -845,9 +872,9 @@ async def test_async_streaming_with_web_search(mock_client, mock_google_genai_cl
         chunks.append(chunk)
 
     assert len(chunks) == 2
-    assert mock_client.capture.call_count == 1
+    assert mock_client.capture_ai.call_count == 1
 
-    call_args = mock_client.capture.call_args[1]
+    call_args = mock_client.capture_ai.call_args[1]
     props = call_args["properties"]
 
     # Verify web search count is detected (binary for grounding)
@@ -899,9 +926,9 @@ async def test_async_embed_content_basic(
     )
 
     assert response == mock_embed_content_response
-    assert mock_client.capture.call_count == 1
+    assert mock_client.capture_ai.call_count == 1
 
-    call_args = mock_client.capture.call_args[1]
+    call_args = mock_client.capture_ai.call_args[1]
     props = call_args["properties"]
 
     assert call_args["distinct_id"] == "test-id"
@@ -935,7 +962,7 @@ async def test_async_embed_content_with_token_counts(
         posthog_distinct_id="test-id",
     )
 
-    props = mock_client.capture.call_args[1]["properties"]
+    props = mock_client.capture_ai.call_args[1]["properties"]
     assert props["$ai_input_tokens"] == 13  # 5 + 8
 
 
@@ -953,8 +980,9 @@ async def test_async_embed_content_without_token_counts(
         posthog_distinct_id="test-id",
     )
 
-    props = mock_client.capture.call_args[1]["properties"]
-    assert props["$ai_input_tokens"] == 0
+    props = mock_client.capture_ai.call_args[1]["properties"]
+    # No embedding carried a token count, so the property is omitted, not 0.
+    assert "$ai_input_tokens" not in props
 
 
 async def test_async_embed_content_privacy_mode(
@@ -972,7 +1000,7 @@ async def test_async_embed_content_privacy_mode(
         posthog_privacy_mode=True,
     )
 
-    props = mock_client.capture.call_args[1]["properties"]
+    props = mock_client.capture_ai.call_args[1]["properties"]
     assert props["$ai_input"] is None
 
 
@@ -989,12 +1017,13 @@ async def test_async_embed_content_no_distinct_id(
         contents="Hello",
     )
 
-    call_args = mock_client.capture.call_args[1]
+    call_args = mock_client.capture_ai.call_args[1]
     props = call_args["properties"]
 
     # Should fall back to trace_id as distinct_id
     assert call_args["distinct_id"] == props["$ai_trace_id"]
-    assert props["$process_person_profile"] is False
+    assert call_args["options"] == {"process_person_profile": False}
+    assert "$process_person_profile" not in props
 
 
 async def test_async_embed_content_default_params(
@@ -1017,7 +1046,7 @@ async def test_async_embed_content_default_params(
         posthog_properties={"extra": "prop"},
     )
 
-    call_args = mock_client.capture.call_args[1]
+    call_args = mock_client.capture_ai.call_args[1]
     props = call_args["properties"]
 
     assert call_args["distinct_id"] == "default-id"
@@ -1043,8 +1072,8 @@ async def test_async_embed_content_error_handling(
         )
 
     # Event should still be captured
-    assert mock_client.capture.call_count == 1
-    props = mock_client.capture.call_args[1]["properties"]
+    assert mock_client.capture_ai.call_count == 1
+    props = mock_client.capture_ai.call_args[1]["properties"]
     assert props["$ai_is_error"] is True
     assert props["$ai_error"] == "API error"
     assert props["$ai_http_status"] == 0
@@ -1088,8 +1117,8 @@ async def test_async_embed_content_integration(mock_client):
     assert all(isinstance(v, float) for v in response.embeddings[0].values)
 
     # Verify event captured
-    assert mock_client.capture.call_count == 1
-    call_args = mock_client.capture.call_args[1]
+    assert mock_client.capture_ai.call_count == 1
+    call_args = mock_client.capture_ai.call_args[1]
     props = call_args["properties"]
     assert call_args["event"] == "$ai_embedding"
     assert props["$ai_provider"] == "gemini"
@@ -1146,7 +1175,44 @@ async def test_async_client_streaming_supports_async_with(
             chunks.append(chunk)
 
     assert len(chunks) == 1
-    assert mock_client.capture.call_count == 1
-    call_args = mock_client.capture.call_args[1]
+    assert mock_client.capture_ai.call_count == 1
+    call_args = mock_client.capture_ai.call_args[1]
     assert call_args["event"] == "$ai_generation"
     assert call_args["properties"]["$ai_provider"] == "gemini"
+
+
+async def test_async_streaming_url_context_on_earlier_chunk_bills_tool_use_tokens(
+    mock_client, mock_google_genai_client
+):
+    from google.genai import types
+
+    first = types.GenerateContentResponse(
+        candidates=[types.Candidate(url_context_metadata=types.UrlContextMetadata())]
+    )
+    last = types.GenerateContentResponse(
+        usage_metadata=types.GenerateContentResponseUsageMetadata(
+            prompt_token_count=20,
+            tool_use_prompt_token_count=300,
+            candidates_token_count=10,
+            total_token_count=330,
+        )
+    )
+
+    async def stream():
+        yield first
+        yield last
+
+    mock_google_genai_client.aio.models.generate_content_stream = AsyncMock(
+        return_value=stream()
+    )
+
+    client = AsyncClient(api_key="test-key", posthog_client=mock_client)
+    response = await client.models.generate_content_stream(
+        model="gemini-2.0-flash", contents=["Summarise this page"]
+    )
+    async for _ in response:
+        pass
+
+    props = mock_client.capture_ai.call_args[1]["properties"]
+    assert props["$ai_input_tokens"] == 320
+    assert props["$ai_output_tokens"] == 10

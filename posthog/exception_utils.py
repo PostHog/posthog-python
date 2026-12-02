@@ -5,6 +5,8 @@
 # 💖open source (under MIT License)
 # We want to keep payloads as similar to Sentry as possible for easy interoperability
 
+import base64
+import binascii
 import dataclasses
 import functools
 import json
@@ -15,7 +17,7 @@ import re
 import sys
 import types
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timezone
 from types import FrameType, TracebackType  # noqa: F401
 from typing import (  # noqa: F401
     TYPE_CHECKING,
@@ -67,6 +69,9 @@ DEFAULT_CODE_VARIABLES_MASK_PATTERNS = [
     r"(?i)conn_str",
     r"(?i)connstr",
     r"(?i)dsn",
+    # The signature parameter of a signed URL, such as an Azure SAS URL. It is matched
+    # as a query parameter, because the bare word `sig` occurs in common names.
+    r"(?i)[?&]sig=",
 ]
 
 DEFAULT_CODE_VARIABLES_IGNORE_PATTERNS = [r"^__.*"]
@@ -98,7 +103,7 @@ _URL_CREDENTIALS_RE = re.compile(
 )
 
 
-def _get_current_otel_span_properties() -> Dict[str, str]:
+def _get_current_otel_span_properties() -> Dict[str, Any]:
     try:
         from opentelemetry import trace
     except ImportError:
@@ -108,9 +113,12 @@ def _get_current_otel_span_properties() -> Dict[str, str]:
         span_context = trace.get_current_span().get_span_context()
         if not span_context.is_valid:
             return {}
+        # An unsampled trace has a valid ID but is never exported, so readers need to
+        # know whether a stored trace can exist before they look one up.
         return {
             "$trace_id": f"{span_context.trace_id:032x}",
             "$span_id": f"{span_context.span_id:016x}",
+            "$trace_sampled": bool(int(span_context.trace_flags) & 0x01),
         }
     except Exception:
         return {}
@@ -122,6 +130,63 @@ def _redact_url_credentials(value):
     return _URL_CREDENTIALS_RE.sub(
         r"\g<1>" + CODE_VARIABLES_REDACTED_VALUE + "@", value
     )
+
+
+# Matches the credential of an HTTP `Authorization` value, e.g. `Bearer <token>` or
+# `Basic <base64 user:pass>`. A header pair list or an ASGI scope holds this value apart
+# from its header name, so the name patterns never see it. The separator also accepts a
+# colon or an opening quote, as in `Bearer: <token>`, but it must not be empty, so that
+# names such as `basicConfig` stay untouched.
+_AUTH_HEADER_CREDENTIALS_RE = re.compile(
+    r"\b(bearer|basic)((?:\s*:\s*|\s+)['\"]?)([A-Za-z0-9._~+/-]+=*)", re.IGNORECASE
+)
+
+# Shorter values are prose, such as "the bearer of", and so is a lowercase word of up to
+# 15 letters, such as "bearer transportation". A random lowercase token is longer than
+# that. A `Basic` credential of any length is still redacted when it decodes to
+# `user:password`, e.g. `YTpi` for `a:b`.
+_AUTH_HEADER_CREDENTIAL_MIN_LENGTH = 8
+_AUTH_HEADER_PROSE_WORD_MAX_LENGTH = 15
+
+
+def _is_basic_credential(credential):
+    try:
+        decoded = base64.b64decode(credential, validate=True).decode("utf-8")
+    except (binascii.Error, ValueError):
+        return False
+    return ":" in decoded
+
+
+def _is_prose_word(credential):
+    return (
+        len(credential) <= _AUTH_HEADER_PROSE_WORD_MAX_LENGTH
+        and credential.isalpha()
+        and credential.islower()
+    )
+
+
+def _redact_auth_header_match(match):
+    scheme, credential = match.group(1), match.group(3)
+    is_basic_pair = scheme.lower() == "basic" and _is_basic_credential(credential)
+    if not is_basic_pair and (
+        len(credential) < _AUTH_HEADER_CREDENTIAL_MIN_LENGTH
+        or _is_prose_word(credential)
+    ):
+        return match.group(0)
+    return scheme + match.group(2) + CODE_VARIABLES_REDACTED_VALUE
+
+
+def _redact_auth_header_credentials(value):
+    return _AUTH_HEADER_CREDENTIALS_RE.sub(_redact_auth_header_match, value)
+
+
+def _redact_embedded_credentials(value, config):
+    """Scrub credentials embedded in otherwise safe text: URL credentials when that toggle
+    is on, then `Authorization` values always. URLs go first, because the `Authorization`
+    pass can consume a URL scheme, as in `Bearer postgresql://user:pass@host`."""
+    if config.mask_url_credentials:
+        value = _redact_url_credentials(value)
+    return _redact_auth_header_credentials(value)
 
 
 DEFAULT_TOTAL_VARIABLES_SIZE_LIMIT = 10 * 1024
@@ -214,6 +279,8 @@ def to_timestamp(value):
 
 def format_timestamp(value):
     # type: (datetime) -> str
+    if value.tzinfo is not None and value.utcoffset() is not None:
+        value = value.astimezone(timezone.utc)
     return value.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
@@ -349,8 +416,40 @@ def get_lines_from_file(
     loader=None,  # type: Optional[Any]
     module=None,  # type: Optional[str]
 ):
-    # type: (...) -> Tuple[List[Annotated[str]], Optional[Annotated[str]], List[Annotated[str]]]
+    # type: (...) -> Tuple[List[str], Optional[str], List[str]]
     context_lines = 5
+    source = _get_source_lines(filename, loader, module)
+
+    if not source:
+        return [], None, []
+
+    lower_bound = max(0, lineno - context_lines)
+    upper_bound = min(lineno + 1 + context_lines, len(source))
+
+    def strip_line(line):
+        # type: (str) -> str
+        # strip_string wraps a truncated line in an AnnotatedValue, which the
+        # event payload can't serialize, so keep only the truncated text.
+        stripped = strip_string(line.strip("\r\n"), max_length=max_length)
+        if isinstance(stripped, AnnotatedValue):
+            return cast(str, stripped.value)
+        return stripped
+
+    try:
+        pre_context = [strip_line(line) for line in source[lower_bound:lineno]]
+        context_line = strip_line(source[lineno])
+        post_context = [
+            strip_line(line)
+            for line in source[(lineno + 1) : upper_bound]  # noqa: E203
+        ]
+        return pre_context, context_line, post_context
+    except IndexError:
+        # the file may have changed since it was loaded into memory
+        return [], None, []
+
+
+def _get_source_lines(filename, loader, module):
+    # type: (str, Optional[Any], Optional[str]) -> Optional[List[str]]
     source = None
     if loader is not None and hasattr(loader, "get_source"):
         try:
@@ -364,28 +463,9 @@ def get_lines_from_file(
         try:
             source = linecache.getlines(filename)
         except (OSError, IOError):
-            return [], None, []
+            return None
 
-    if not source:
-        return [], None, []
-
-    lower_bound = max(0, lineno - context_lines)
-    upper_bound = min(lineno + 1 + context_lines, len(source))
-
-    try:
-        pre_context = [
-            strip_string(line.strip("\r\n"), max_length=max_length)
-            for line in source[lower_bound:lineno]
-        ]
-        context_line = strip_string(source[lineno].strip("\r\n"), max_length=max_length)
-        post_context = [
-            strip_string(line.strip("\r\n"), max_length=max_length)
-            for line in source[(lineno + 1) : upper_bound]  # noqa: E203
-        ]
-        return pre_context, context_line, post_context
-    except IndexError:
-        # the file may have changed since it was loaded into memory
-        return [], None, []
+    return source
 
 
 def get_source_context(
@@ -393,7 +473,7 @@ def get_source_context(
     tb_lineno,  # type: int
     max_value_length=None,  # type: Optional[int]
 ):
-    # type: (...) -> Tuple[List[Annotated[str]], Optional[Annotated[str]], List[Annotated[str]]]
+    # type: (...) -> Tuple[List[str], Optional[str], List[str]]
     try:
         abs_path = frame.f_code.co_filename  # type: Optional[str]
     except Exception:
@@ -507,6 +587,117 @@ def get_error_message(exc_value):
     return safe_str(message)
 
 
+def _valid_mechanism(mechanism):
+    # type: (Optional[Dict[str, Any]]) -> Dict[str, Any]
+    """Validate common mechanism fields without dropping safe extensions."""
+    if not isinstance(mechanism, dict):
+        return {}
+
+    result = {
+        key: value
+        for key, value in mechanism.items()
+        if key
+        not in {"type", "handled", "source", "synthetic", "exception_id", "parent_id"}
+    }
+    for field, field_type in (
+        ("type", str),
+        ("handled", bool),
+        ("source", str),
+        ("synthetic", bool),
+    ):
+        if isinstance(mechanism.get(field), field_type) and (
+            field_type is bool or mechanism[field]
+        ):
+            result[field] = mechanism[field]
+    return result
+
+
+class _ExceptionMechanismMetadata(TypedDict, total=False):
+    """Typed common mechanism fields accepted from SDK-owned integrations."""
+
+    type: str
+    handled: bool
+    source: str
+    synthetic: bool
+
+
+class _ExceptionCaptureMetadata(TypedDict, total=False):
+    """Typed capture-boundary metadata for SDK-owned integrations."""
+
+    level: Literal["fatal", "error", "warning", "log", "info", "debug"]
+    source: str
+    mechanism: _ExceptionMechanismMetadata
+
+
+_EXCEPTION_LEVELS = {
+    "fatal": "fatal",
+    "critical": "fatal",
+    "alert": "fatal",
+    "emergency": "fatal",
+    "error": "error",
+    "warning": "warning",
+    "warn": "warning",
+    "log": "log",
+    "notice": "info",
+    "info": "info",
+    "trace": "debug",
+    "debug": "debug",
+}
+
+
+def _normalize_exception_level(level):
+    # type: (Any) -> Optional[str]
+    return _EXCEPTION_LEVELS.get(level.lower()) if isinstance(level, str) else None
+
+
+# Exception properties the SDK or PostHog owns. A caller's per-call
+# `properties` cannot set them.
+_RESERVED_EXCEPTION_PROPERTIES = frozenset(
+    {
+        "$exception_list",
+        "$exception_level",
+        "$exception_source",
+        "$debug_images",
+        "$exception_handled",
+        "$exception_types",
+        "$exception_values",
+        "$exception_sources",
+        "$exception_functions",
+        "$exception_fingerprint_version",
+        "$exception_fingerprint_record",
+        "$exception_issue_id",
+        "$exception_release",
+        "$cymbal_errors",
+    }
+)
+
+
+def _exception_level(integration_level, level):
+    # type: (Any, Any) -> str
+    """An integration's level wins over the caller's ``level=``; an invalid value counts as unset."""
+    return (
+        _normalize_exception_level(integration_level)
+        or _normalize_exception_level(level)
+        or "error"
+    )
+
+
+def _without_reserved_exception_properties(properties):
+    # type: (Optional[Dict[str, Any]]) -> Dict[str, Any]
+    return {
+        key: value
+        for key, value in (properties or {}).items()
+        if key not in _RESERVED_EXCEPTION_PROPERTIES
+    }
+
+
+def _capture_exception_with_metadata(client, exception, capture_metadata, **kwargs):
+    # type: (Any, ExceptionArg, _ExceptionCaptureMetadata, **Any) -> Optional[str]
+    """Call capture_exception through the SDK-internal typed integration channel."""
+    capture = client.capture_exception  # type: Any
+    return capture(exception, _capture_metadata=capture_metadata, **kwargs)
+
+
 def single_exception_from_error_tuple(
     exc_type,  # type: Optional[type]
     exc_value,  # type: Optional[BaseException]
@@ -521,38 +712,9 @@ def single_exception_from_error_tuple(
     Creates a dict that goes into the events `exception.values` list
     """
     exception_value = {}  # type: Dict[str, Any]
-    exception_value["mechanism"] = (
-        mechanism.copy() if mechanism else {"type": "generic", "handled": True}
+    exception_value["mechanism"] = _exception_mechanism(
+        exc_value, tb, mechanism, exception_id, parent_id, source
     )
-    if exception_id is not None:
-        exception_value["mechanism"]["exception_id"] = exception_id
-
-    if exc_value is not None:
-        errno = get_errno(exc_value)
-    else:
-        errno = None
-
-    if errno is not None:
-        exception_value["mechanism"].setdefault("meta", {}).setdefault(
-            "errno", {}
-        ).setdefault("number", errno)
-
-    if source is not None:
-        exception_value["mechanism"]["source"] = source
-
-    is_root_exception = exception_id == 0
-    if not is_root_exception and parent_id is not None:
-        exception_value["mechanism"]["parent_id"] = parent_id
-        exception_value["mechanism"]["type"] = "chained"
-
-    if is_root_exception and "type" not in exception_value["mechanism"]:
-        exception_value["mechanism"]["type"] = "generic"
-
-    is_exception_group = BaseExceptionGroup is not None and isinstance(
-        exc_value, BaseExceptionGroup
-    )
-    if is_exception_group:
-        exception_value["mechanism"]["is_exception_group"] = True
 
     exception_value["module"] = get_type_module(exc_type)
     exception_value["type"] = get_type_name(exc_type)
@@ -573,6 +735,57 @@ def single_exception_from_error_tuple(
         exception_value["stacktrace"] = {"frames": frames, "type": "raw"}
 
     return exception_value
+
+
+def _exception_mechanism(exc_value, tb, mechanism, exception_id, parent_id, source):
+    # type: (Optional[BaseException], Optional[TracebackType], Optional[Dict[str, Any]], Optional[int], Optional[int], Optional[str]) -> Dict[str, Any]
+    result = _valid_mechanism(mechanism)
+    if exception_id is not None:
+        result["exception_id"] = exception_id
+
+    if exc_value is not None:
+        errno = get_errno(exc_value)
+    else:
+        errno = None
+
+    if errno is not None:
+        result.setdefault("meta", {}).setdefault("errno", {}).setdefault(
+            "number", errno
+        )
+
+    _set_exception_linkage(result, exception_id, parent_id, source)
+
+    # The stack is synthetic only when the SDK built it, which happens for an
+    # exception that was passed to capture without ever being raised.
+    result.setdefault(
+        "synthetic",
+        tb is not None and _is_synthesized_traceback(exc_value, tb),
+    )
+
+    is_exception_group = BaseExceptionGroup is not None and isinstance(
+        exc_value, BaseExceptionGroup
+    )
+    if is_exception_group:
+        result["is_exception_group"] = True
+
+    return result
+
+
+def _set_exception_linkage(result, exception_id, parent_id, source):
+    # type: (Dict[str, Any], Optional[int], Optional[int], Optional[str]) -> None
+    if isinstance(source, str) and source:
+        result["source"] = source
+
+    is_root_exception = exception_id == 0
+    if not is_root_exception and parent_id is not None:
+        result["parent_id"] = parent_id
+        result["type"] = "chained"
+        result.pop("handled", None)
+
+    if is_root_exception:
+        result.setdefault("type", "generic")
+        result.setdefault("handled", True)
+        result.pop("source", None)
 
 
 HAS_CHAINED_EXCEPTIONS = hasattr(Exception, "__suppress_context__")
@@ -616,7 +829,17 @@ else:
         yield exc_info
 
 
-def exceptions_from_error(
+_MAX_EXCEPTION_ENTRIES = 50
+_MAX_EXCEPTION_GROUP_MEMBER_INSPECTIONS = 1_000
+
+
+@dataclasses.dataclass
+class _ExceptionTraversalState:
+    seen_exception_ids: Set[int] = dataclasses.field(default_factory=set)
+    inspected_group_members: int = 0
+
+
+def _exceptions_from_error(
     exc_type,  # type: Optional[type]
     exc_value,  # type: Optional[BaseException]
     tb,  # type: Optional[TracebackType]
@@ -624,12 +847,20 @@ def exceptions_from_error(
     exception_id=0,  # type: int
     parent_id=0,  # type: int
     source=None,  # type: Optional[str]
+    traversal_state=None,  # type: Optional[_ExceptionTraversalState]
 ):
     # type: (...) -> Tuple[int, List[Dict[str, Any]]]
-    """
-    Creates the list of exceptions.
-    This can include chained exceptions and exceptions from an ExceptionGroup.
-    """
+    """Build a bounded, depth-first flattened exception tree."""
+
+    if traversal_state is None:
+        traversal_state = _ExceptionTraversalState()
+    if exc_value is not None:
+        if (
+            id(exc_value) in traversal_state.seen_exception_ids
+            or exception_id >= _MAX_EXCEPTION_ENTRIES
+        ):
+            return (exception_id, [])
+        traversal_state.seen_exception_ids.add(id(exc_value))
 
     parent = single_exception_from_error_tuple(
         exc_type=exc_type,
@@ -645,65 +876,103 @@ def exceptions_from_error(
     parent_id = exception_id
     exception_id += 1
 
-    should_supress_context = (
+    causing_exception, relationship = _exception_cause(exc_value)
+
+    if causing_exception is not None and exception_id < _MAX_EXCEPTION_ENTRIES:
+        (exception_id, child_exceptions) = _exceptions_from_error(
+            exc_type=type(causing_exception),
+            exc_value=causing_exception,
+            tb=getattr(causing_exception, "__traceback__", None),
+            mechanism=None,
+            exception_id=exception_id,
+            parent_id=parent_id,
+            source=relationship,
+            traversal_state=traversal_state,
+        )
+        exceptions.extend(child_exceptions)
+
+    return _append_exception_group_members(
+        exc_value, exception_id, parent_id, traversal_state, exceptions
+    )
+
+
+def _exception_cause(exc_value):
+    # type: (Optional[BaseException]) -> Tuple[Optional[BaseException], str]
+    causing_exception = None  # type: Optional[BaseException]
+    relationship = None  # type: Optional[str]
+    should_suppress_context = (
         hasattr(exc_value, "__suppress_context__") and exc_value.__suppress_context__  # type: ignore
     )
-    if should_supress_context:
-        # Add direct cause.
-        # The field `__cause__` is set when raised with the exception (using the `from` keyword).
-        exception_has_cause = (
-            exc_value
-            and hasattr(exc_value, "__cause__")
-            and exc_value.__cause__ is not None
-        )
-        if exception_has_cause:
-            cause = exc_value.__cause__  # type: ignore
-            (exception_id, child_exceptions) = exceptions_from_error(
-                exc_type=type(cause),
-                exc_value=cause,
-                tb=getattr(cause, "__traceback__", None),
-                mechanism=mechanism,
-                exception_id=exception_id,
-                source="__cause__",
-            )
-            exceptions.extend(child_exceptions)
-
+    if should_suppress_context and exc_value is not None:
+        causing_exception = getattr(exc_value, "__cause__", None)
+        relationship = "cause"
     else:
-        # Add indirect cause.
-        # The field `__context__` is assigned if another exception occurs while handling the exception.
-        exception_has_content = (
-            exc_value
-            and hasattr(exc_value, "__context__")
-            and exc_value.__context__ is not None
-        )
-        if exception_has_content:
-            context = exc_value.__context__  # type: ignore
-            (exception_id, child_exceptions) = exceptions_from_error(
-                exc_type=type(context),
-                exc_value=context,
-                tb=getattr(context, "__traceback__", None),
-                mechanism=mechanism,
-                exception_id=exception_id,
-                source="__context__",
-            )
-            exceptions.extend(child_exceptions)
+        causing_exception = getattr(exc_value, "__context__", None)
+        relationship = "context"
 
-    # Add exceptions from an ExceptionGroup.
-    is_exception_group = exc_value and hasattr(exc_value, "exceptions")
+    return causing_exception, relationship
+
+
+def _append_exception_group_members(
+    exc_value, exception_id, parent_id, traversal_state, exceptions
+):
+    # type: (Optional[BaseException], int, int, _ExceptionTraversalState, List[Dict[str, Any]]) -> Tuple[int, List[Dict[str, Any]]]
+    # Aggregate-member inspection has its own shared budget. Duplicate and cyclic
+    # references still consume it even though they do not produce output entries.
+    # Cause/context traversal does not consume this budget, so the final inspected
+    # member can retain its complete cause chain within the output limit.
+    is_exception_group = BaseExceptionGroup is not None and isinstance(
+        exc_value, BaseExceptionGroup
+    )
     if is_exception_group:
-        for idx, e in enumerate(exc_value.exceptions):  # type: ignore
-            (exception_id, child_exceptions) = exceptions_from_error(
+        members = exc_value.exceptions  # type: ignore
+        member_index = 0
+        while (
+            member_index < len(members)
+            and exception_id < _MAX_EXCEPTION_ENTRIES
+            and traversal_state.inspected_group_members
+            < _MAX_EXCEPTION_GROUP_MEMBER_INSPECTIONS
+        ):
+            # Charge before reading the member, as required by the canonical
+            # exception metadata traversal contract.
+            traversal_state.inspected_group_members += 1
+            e = members[member_index]
+            member_index += 1
+            (exception_id, child_exceptions) = _exceptions_from_error(
                 exc_type=type(e),
                 exc_value=e,
                 tb=getattr(e, "__traceback__", None),
-                mechanism=mechanism,
+                mechanism=None,
                 exception_id=exception_id,
                 parent_id=parent_id,
-                source="exceptions[%s]" % idx,
+                source="member",
+                traversal_state=traversal_state,
             )
             exceptions.extend(child_exceptions)
 
     return (exception_id, exceptions)
+
+
+def exceptions_from_error(
+    exc_type,  # type: Optional[type]
+    exc_value,  # type: Optional[BaseException]
+    tb,  # type: Optional[TracebackType]
+    mechanism=None,  # type: Optional[Dict[str, Any]]
+    exception_id=0,  # type: int
+    parent_id=0,  # type: int
+    source=None,  # type: Optional[str]
+):
+    # type: (...) -> Tuple[int, List[Dict[str, Any]]]
+    """Compatibility wrapper around the bounded exception-tree traversal."""
+    return _exceptions_from_error(
+        exc_type,
+        exc_value,
+        tb,
+        mechanism=mechanism,
+        exception_id=exception_id,
+        parent_id=parent_id,
+        source=source,
+    )
 
 
 def exceptions_from_error_tuple(
@@ -713,26 +982,14 @@ def exceptions_from_error_tuple(
     # type: (...) -> List[Dict[str, Any]]
     exc_type, exc_value, tb = exc_info
 
-    is_exception_group = BaseExceptionGroup is not None and isinstance(
-        exc_value, BaseExceptionGroup
+    (_, exceptions) = _exceptions_from_error(
+        exc_type=exc_type,
+        exc_value=exc_value,
+        tb=tb,
+        mechanism=mechanism,
+        exception_id=0,
+        parent_id=0,
     )
-
-    if is_exception_group:
-        (_, exceptions) = exceptions_from_error(
-            exc_type=exc_type,
-            exc_value=exc_value,
-            tb=tb,
-            mechanism=mechanism,
-            exception_id=0,
-            parent_id=0,
-        )
-
-    else:
-        exceptions = []
-        for exc_type, exc_value, tb in walk_exception_chain(exc_info):
-            exceptions.append(
-                single_exception_from_error_tuple(exc_type, exc_value, tb, mechanism)
-            )
 
     # Canonical ordering: $exception_list[0] is the caught/outermost exception,
     # with each cause appended after its wrapper in unwrap order and the root
@@ -755,13 +1012,16 @@ def iter_event_stacktraces(event):
     if "stacktrace" in event:
         yield event["stacktrace"]
     if "threads" in event:
-        for thread in event["threads"].get("values") or ():
-            if "stacktrace" in thread:
-                yield thread["stacktrace"]
+        yield from _iter_nested_stacktraces(event["threads"].get("values") or ())
     if "exception" in event:
-        for exception in event["exception"].get("values") or ():
-            if "stacktrace" in exception:
-                yield exception["stacktrace"]
+        yield from _iter_nested_stacktraces(event["exception"].get("values") or ())
+
+
+def _iter_nested_stacktraces(entries):
+    # type: (Any) -> Iterator[Dict[str, Any]]
+    for entry in entries:
+        if "stacktrace" in entry:
+            yield entry["stacktrace"]
 
 
 def iter_event_frames(event):
@@ -883,13 +1143,50 @@ def exc_info_from_error(error):
     return exc_info
 
 
+_SYNTHESIZED_TRACEBACK_ATTR = "__posthog_synthesized_traceback"
+
+# Taken from this module's name because the posthoganalytics mirror is the same
+# code under another package name.
+_SDK_PACKAGE = __name__.partition(".")[0]
+
+
+class _SynthesizedTraceback:
+    """Holds the traceback the SDK built for an exception that was never raised."""
+
+    __slots__ = ("traceback",)
+
+    def __init__(self, traceback):
+        # type: (TracebackType) -> None
+        self.traceback = traceback
+
+    def __reduce__(self):
+        # A pickle or deep copy of the exception has no traceback to mark, and a
+        # traceback can't be pickled. Reducing to None also keeps this class out
+        # of the pickle, so it still loads where the SDK isn't installed.
+        return (type(None), ())
+
+
+def _is_synthesized_traceback(exc_value, tb):
+    # type: (Optional[BaseException], TracebackType) -> bool
+    marker = getattr(exc_value, _SYNTHESIZED_TRACEBACK_ATTR, None)
+    return marker is not None and marker.traceback is tb
+
+
+def _is_sdk_frame(frame):
+    # type: (FrameType) -> bool
+    module = frame.f_globals.get("__name__") or ""
+    return module == _SDK_PACKAGE or module.startswith(_SDK_PACKAGE + ".")
+
+
 def construct_artificial_traceback(e):
     # type: (BaseException) -> None
     if getattr(e, "__traceback__", None) is not None:
         return
 
+    # Collect the current stack innermost first, leaving out the SDK's own
+    # capture frames so the stack ends where the application called the SDK.
     depth = 0
-    frames = []
+    frames = []  # type: List[FrameType]
     while True:
         try:
             frame = sys._getframe(depth)
@@ -897,15 +1194,20 @@ def construct_artificial_traceback(e):
         except ValueError:
             break
 
+        if not frames and _is_sdk_frame(frame):
+            continue
         frames.append(frame)
 
-    frames.reverse()
-
+    # Link the traceback from the innermost frame outwards, so that following
+    # tb_next walks from the outermost frame to the innermost one, the same
+    # order the interpreter uses for a raised exception.
     tb = None
     for frame in frames:
         tb = types.TracebackType(tb, frame, frame.f_lasti, frame.f_lineno)
 
-    setattr(e, "__traceback__", tb)
+    if tb is not None:
+        setattr(e, "__traceback__", tb)
+        setattr(e, _SYNTHESIZED_TRACEBACK_ATTR, _SynthesizedTraceback(tb))
 
 
 def _module_in_list(name, items):
@@ -937,11 +1239,10 @@ def _is_in_project_root(abs_path, project_root):
     if project_root is None:
         return False
 
-    # check if path is in the project root
-    if abs_path.startswith(project_root):
-        return True
-
-    return False
+    # check if path is in the project root, matching whole directory names so
+    # that sibling directories sharing a prefix (e.g. /app-shared) don't match
+    root = project_root.rstrip(os.sep)
+    return abs_path == root or abs_path.startswith(root + os.sep)
 
 
 def _truncate_by_bytes(string, max_bytes):
@@ -1142,7 +1443,9 @@ _PATH_WORD_RE = re.compile(r"\A[a-z][a-z.]*\Z")
 # Well-known credential formats, matched regardless of entropy. High-confidence,
 # distinctive-prefix patterns adapted from the gitleaks / detect-secrets rule sets.
 _KNOWN_SECRET_PATTERNS = [
-    # AI / LLM providers
+    # AI / LLM providers. The `sk-` prefix is not anchored to a word boundary, because a
+    # key often follows a letter or digit, e.g. `%3Dsk-...` in a percent-encoded URL or
+    # `\nsk-...` in escaped text. This over-redacts words such as `disk-usage-...`.
     r"sk-ant-[A-Za-z0-9_-]{16,}",  # Anthropic
     r"sk-(?:proj-)?[A-Za-z0-9_-]{20,}",  # OpenAI
     r"hf_[A-Za-z0-9]{34}",  # Hugging Face
@@ -1183,7 +1486,9 @@ _KNOWN_SECRET_PATTERNS = [
 _KNOWN_SECRET_RE = re.compile("|".join(_KNOWN_SECRET_PATTERNS))
 
 _PEM_PRIVATE_KEY_MARKER = "PRIVATE KEY-----"  # covers RSA/EC/OpenSSH/PKCS8
-_KNOWN_SECRET_MAX_SCAN_LENGTH = 200
+# Same cap as the other pattern checks, so a key embedded in a longer string (a SQL query
+# with credentials, a config dump) is still found.
+_KNOWN_SECRET_MAX_SCAN_LENGTH = _MAX_VALUE_LENGTH_FOR_PATTERN_MATCH
 
 
 def _looks_like_path_or_url(value):
@@ -1215,11 +1520,24 @@ def _is_high_entropy_secret(value):
     if not _SECRET_REJECT_CHARS.isdisjoint(distinct):
         return False
 
+    if _secret_character_class_count(distinct) < _SECRET_MIN_CHAR_CLASSES:
+        return False  # identifiers, enums, slugs, numbers
+
+    n = len(value)
+    entropy = 0.0
+    for occurrences in counts.values():
+        p = occurrences / n
+        entropy -= p * math.log2(p)
+    return entropy >= _SECRET_MIN_ENTROPY_BITS
+
+
+def _secret_character_class_count(distinct):
+    """Count token character classes, rejecting whitespace and pure-hex ids."""
     has_lower = has_upper = has_digit = has_symbol = False
     hex_only = True
     for ch in distinct:
         if ch.isspace():
-            return False
+            return 0
         if ch.islower():
             has_lower = True
             if ch not in _HEX_DIGITS:
@@ -1235,45 +1553,40 @@ def _is_high_entropy_secret(value):
             hex_only = False
 
     if hex_only:  # ObjectId / SHA / md5 digest
-        return False
-    if (has_lower + has_upper + has_digit + has_symbol) < _SECRET_MIN_CHAR_CLASSES:
-        return False  # identifiers, enums, slugs, numbers
-
-    n = len(value)
-    entropy = 0.0
-    for occurrences in counts.values():
-        p = occurrences / n
-        entropy -= p * math.log2(p)
-    return entropy >= _SECRET_MIN_ENTROPY_BITS
+        return 0
+    return has_lower + has_upper + has_digit + has_symbol
 
 
 def _looks_like_secret(value):
     """Last-resort credential check, layered cheapest first."""
     if _PEM_PRIVATE_KEY_MARKER in value:
         return True
-    n = len(value)
-    if n < _SECRET_MIN_LENGTH:
-        return False
-    if _is_high_entropy_secret(value):
+    if len(value) >= _SECRET_MIN_LENGTH and _is_high_entropy_secret(value):
         return True
     # Known formats the entropy gate misses (e.g. AWS AKIA ids: only two char classes).
-    if n <= _KNOWN_SECRET_MAX_SCAN_LENGTH:
-        return _KNOWN_SECRET_RE.search(value) is not None
-    return False
+    return _looks_like_known_secret(value)
+
+
+def _looks_like_known_secret(value):
+    """A PEM private key or a known vendor credential format, with no entropy guess."""
+    if _PEM_PRIVATE_KEY_MARKER in value:
+        return True
+    return (
+        _SECRET_MIN_LENGTH <= len(value) <= _KNOWN_SECRET_MAX_SCAN_LENGTH
+        and _KNOWN_SECRET_RE.search(value) is not None
+    )
 
 
 def _mask_string(value, config):
     """Apply the string masking policy: over-length cap, name/value patterns,
-    entropy-based secret detection, then embedded URL credentials."""
+    entropy-based secret detection, then embedded `Authorization` and URL credentials."""
     if len(value) > _MAX_VALUE_LENGTH_FOR_PATTERN_MATCH:
         return CODE_VARIABLES_TOO_LONG_VALUE
     if _matcher_matches(value, config.mask):
         return CODE_VARIABLES_REDACTED_VALUE
     if config.detect_secrets and _looks_like_secret(value):
         return CODE_VARIABLES_REDACTED_VALUE
-    if config.mask_url_credentials:
-        return _redact_url_credentials(value)
-    return value
+    return _redact_embedded_credentials(value, config)
 
 
 def _safe_type_name(value):
@@ -1300,9 +1613,7 @@ def _safe_repr(value, config):
     # A __repr__ that is itself a bare secret would otherwise bypass detection.
     if config.detect_secrets and _looks_like_secret(rendered):
         return CODE_VARIABLES_REDACTED_VALUE
-    if config.mask_url_credentials:
-        return _redact_url_credentials(rendered)
-    return rendered
+    return _redact_embedded_credentials(rendered, config)
 
 
 def _extract_object_attrs(value):
@@ -1368,31 +1679,156 @@ def _masked_type_members(value, config):
     return masked
 
 
+# A mapping can have several redacted keys, so each placeholder carries a number to
+# keep the keys unique.
+_REDACTED_KEY_TEMPLATE = "$$_posthog_redacted_key_{}_$$"
+
+# A string key that matches a mask pattern is kept only when it has this shape. Text with
+# other characters, such as `password=hunter2` or a SQL query, can hold the value itself.
+_FIELD_NAME_RE = re.compile(r"[\w.\-]+")
+
+_CIRCULAR_REF_VALUE = "<circular ref>"
+
+# Markers that show a key probe could not vouch for every part of the key.
+_KEY_PROBE_MARKERS = (
+    CODE_VARIABLES_REDACTED_VALUE,
+    CODE_VARIABLES_TOO_LONG_VALUE,
+    _CIRCULAR_REF_VALUE,
+)
+
+
+def _redacted_key(result):
+    """Return a placeholder key that no key already in ``result`` uses."""
+    n = 0
+    while (candidate := _REDACTED_KEY_TEMPLATE.format(n)) in result:
+        n += 1
+    return candidate
+
+
+def _is_field_name(key, key_is_json_safe):
+    """True when a key that matches a mask pattern names a field, so it is safe to keep.
+    A number or None can't hold a credential, and a string must look like an identifier.
+    Any other key reaches the output as a repr, which can embed field values."""
+    if not key_is_json_safe:
+        return False
+    if isinstance(key, str):
+        return _FIELD_NAME_RE.fullmatch(key) is not None
+    return True
+
+
+class _KeyProbeSeen:
+    """The ``seen`` set for a key probe. The probe stops at every object that the
+    traversal or an earlier probe visited, and its visits count against the same node
+    budget. It records its visits under a separate tag, so an object that a key shares
+    with a value is still masked in full where the value holds it."""
+
+    _TAG = "key_probe"
+
+    def __init__(self, seen):
+        self._seen = seen
+
+    def __contains__(self, obj_id):
+        return obj_id in self._seen or (self._TAG, obj_id) in self._seen
+
+    def add(self, obj_id):
+        self._seen.add((self._TAG, obj_id))
+
+    def __len__(self):
+        return len(self._seen)
+
+
+def _key_parts_fail_masking(key, config, seen, depth):
+    """True when masking ``key`` as a value redacts any part of it, reaches an object
+    that the traversal already visited, or raises. The quotes and brackets of a repr turn
+    off the entropy check, so the parts are checked one by one. A part that was already
+    visited is not checked again, so its text in the key's repr can't be vouched for."""
+    probe_seen = seen if isinstance(seen, _KeyProbeSeen) else _KeyProbeSeen(seen)
+    try:
+        rendered = str(_mask_value(key, config, probe_seen, depth + 1))
+    except Exception:
+        return True
+    return any(marker in rendered for marker in _KEY_PROBE_MARKERS)
+
+
 def _mask_mapping(items, config, seen, depth):
     """Mask a sequence of ``(key, value)`` pairs into a dict. A key matching the mask
     redacts its value; surviving values recurse through ``_mask_value``. Keys are kept
-    JSON-serializable."""
-    result = {}
+    JSON-serializable, and a key whose own text can hold a secret is replaced by a
+    placeholder, because the key text reaches the output as-is."""
+    result: Dict[Any, Any] = {}
     for key, value in items:
-        if type(key) is str:
-            out_key = key_str = key
-        else:
+        try:
             key_str = key if isinstance(key, str) else str(key)
-            # json.dumps only accepts str/int/float/bool/None keys; coerce anything else to
-            # its string form so one exotic key can't make json.dumps fail.
-            key_is_json_safe = (
-                key is None
-                or isinstance(key, (str, int))  # bool is an int subclass
-                or (isinstance(key, float) and math.isfinite(key))
-            )
-            out_key = key if key_is_json_safe else key_str
+        except Exception:
+            # Without the key text, nothing shows whether the key names a secret, so
+            # the value is redacted too.
+            result[_redacted_key(result)] = CODE_VARIABLES_REDACTED_VALUE
+            continue
+        out_key, key_is_json_safe = _mapping_key(key, key_str)
         if len(key_str) > _MAX_VALUE_LENGTH_FOR_PATTERN_MATCH:
-            result[out_key] = CODE_VARIABLES_TOO_LONG_VALUE
-        elif _matcher_matches(key_str, config.mask):
+            # Too long to scan, so the key text can't be vouched for either.
+            result[_redacted_key(result)] = CODE_VARIABLES_TOO_LONG_VALUE
+            continue
+        key_matches_mask = _matcher_matches(key_str, config.mask)
+        out_key = _mask_mapping_key(
+            key,
+            key_str,
+            key_is_json_safe,
+            out_key,
+            key_matches_mask,
+            result,
+            config,
+            seen,
+            depth,
+        )
+        if out_key in result:
+            # Two keys can end up with the same text, for example URLs that differ only in
+            # their credentials. A placeholder keeps the later entry from overwriting.
+            out_key = _redacted_key(result)
+        if key_matches_mask:
             result[out_key] = CODE_VARIABLES_REDACTED_VALUE
         else:
             result[out_key] = _mask_value(value, config, seen, depth + 1)
     return result
+
+
+def _mapping_key(key, key_str):
+    if type(key) is str:
+        return key, True
+    # json.dumps only accepts str/int/float/bool/None keys; coerce anything else to
+    # its string form so one exotic key can't make json.dumps fail. That string form
+    # is a repr, which can embed field values, not only a name.
+    key_is_json_safe = (
+        key is None
+        or isinstance(key, (str, int))  # bool is an int subclass
+        or (isinstance(key, float) and math.isfinite(key))
+    )
+    out_key = key if key_is_json_safe else key_str
+    return out_key, key_is_json_safe
+
+
+def _mask_mapping_key(
+    key,
+    key_str,
+    key_is_json_safe,
+    out_key,
+    key_matches_mask,
+    result,
+    config,
+    seen,
+    depth,
+):
+    if key_matches_mask and not _is_field_name(key, key_is_json_safe):
+        # A name such as `password` is safe to keep, but other text that matches can
+        # hold the value itself, e.g. `BasicAuth(login='u', password='...')`.
+        out_key = _redacted_key(result)
+    elif config.detect_secrets and _looks_like_secret(key_str):
+        out_key = _redacted_key(result)
+    elif not key_is_json_safe and _key_parts_fail_masking(key, config, seen, depth):
+        out_key = _redacted_key(result)
+    elif isinstance(out_key, str):
+        out_key = _redact_embedded_credentials(out_key, config)
+    return out_key
 
 
 def _mask_value(value, config, seen=None, depth=0):
@@ -1416,10 +1852,18 @@ def _mask_value(value, config, seen=None, depth=0):
         return value
     if t is float:
         # Non-finite floats (NaN/Infinity) are invalid JSON, so render them as strings.
-        return value if math.isfinite(value) else str(value)
+        return _mask_float(value)
     if value is None:
         return value
+    return _mask_non_plain_value(value, config, seen, depth)
 
+
+def _mask_float(value):
+    return value if math.isfinite(value) else str(value)
+
+
+def _mask_non_plain_value(value, config, seen, depth):
+    t = type(value)
     if t is not dict and t is not list and t is not tuple:
         # A scalar subclass (e.g. IntEnum, str subclass) - handle before traversing.
         if isinstance(value, str):
@@ -1428,7 +1872,10 @@ def _mask_value(value, config, seen=None, depth=0):
             return str(value)
         if isinstance(value, (bool, int, float)):
             return value
+    return _mask_traversable_value(value, config, seen, depth)
 
+
+def _mask_traversable_value(value, config, seen, depth):
     if depth >= _MAX_MASK_DEPTH:
         # Too deep to keep traversing; fail closed rather than repr (which could leak).
         return CODE_VARIABLES_TOO_LONG_VALUE
@@ -1437,13 +1884,17 @@ def _mask_value(value, config, seen=None, depth=0):
         seen = set()
     obj_id = id(value)
     if obj_id in seen:
-        return "<circular ref>"
+        return _CIRCULAR_REF_VALUE
     seen.add(obj_id)
 
     if len(seen) > _MAX_TOTAL_NODES_TO_MASK:
         return CODE_VARIABLES_TOO_LONG_VALUE
 
-    if t is dict or isinstance(value, dict):
+    return _mask_collection_or_object(value, config, seen, depth)
+
+
+def _mask_collection_or_object(value, config, seen, depth):
+    if type(value) is dict or isinstance(value, dict):
         if len(value) > _MAX_COLLECTION_ITEMS_TO_SCAN:
             return CODE_VARIABLES_TOO_LONG_VALUE
         return _mask_mapping(value.items(), config, seen, depth)
@@ -1451,24 +1902,35 @@ def _mask_value(value, config, seen=None, depth=0):
     # namedtuples are tuples but their fields have names: traverse like an object (so a
     # field named `password` is caught) and emit a dict the encoder can serialize directly.
     if isinstance(value, tuple) and hasattr(value, "_fields"):
-        fields = value._fields
-        if len(fields) > _MAX_COLLECTION_ITEMS_TO_SCAN:
-            return CODE_VARIABLES_TOO_LONG_VALUE
-        masked = _mask_mapping(zip(fields, value), config, seen, depth)
-        masked["__class__"] = _safe_type_name(value)
-        return masked
+        return _mask_namedtuple(value, config, seen, depth)
 
     if isinstance(value, (list, tuple)):
-        if len(value) > _MAX_COLLECTION_ITEMS_TO_SCAN:
-            return CODE_VARIABLES_TOO_LONG_VALUE
-        masked_items = [_mask_value(item, config, seen, depth + 1) for item in value]
-        try:
-            return type(value)(masked_items)
-        except Exception:
-            # A list/tuple subclass whose constructor rejects a single iterable; the items
-            # are already masked, so fall back to a plain list.
-            return masked_items
+        return _mask_sequence(value, config, seen, depth)
+    return _mask_object(value, config, seen, depth)
 
+
+def _mask_sequence(value, config, seen, depth):
+    if len(value) > _MAX_COLLECTION_ITEMS_TO_SCAN:
+        return CODE_VARIABLES_TOO_LONG_VALUE
+    masked_items = [_mask_value(item, config, seen, depth + 1) for item in value]
+    try:
+        return type(value)(masked_items)
+    except Exception:
+        # A list/tuple subclass whose constructor rejects a single iterable; the items
+        # are already masked, so fall back to a plain list.
+        return masked_items
+
+
+def _mask_namedtuple(value, config, seen, depth):
+    fields = value._fields
+    if len(fields) > _MAX_COLLECTION_ITEMS_TO_SCAN:
+        return CODE_VARIABLES_TOO_LONG_VALUE
+    masked = _mask_mapping(zip(fields, value), config, seen, depth)
+    masked["__class__"] = _safe_type_name(value)
+    return masked
+
+
+def _mask_object(value, config, seen, depth):
     # Custom objects: traverse their real attributes so a field named e.g. `password` is
     # caught by name, rather than repr-scanning (which a custom __repr__ could relabel).
     attrs = _extract_object_attrs(value)
@@ -1506,31 +1968,7 @@ def _encode_variable(value, config, limiter):
     try:
         safe = _mask_value(value, config)
 
-        if safe is None:
-            result = "None"
-        elif isinstance(safe, bool):
-            result = str(safe)
-        elif isinstance(safe, float) and not math.isfinite(safe):
-            # Only reachable when masking is disabled; keep NaN/Infinity out of the JSON.
-            result = str(safe)
-        elif isinstance(safe, (int, float)):
-            # Numbers are emitted as raw JSON numbers, so they skip string truncation.
-            result_size = len(str(safe))
-            if not limiter.can_add(result_size):
-                return None
-            limiter.add(result_size)
-            return safe
-        elif isinstance(safe, str):
-            result = safe
-        else:
-            # `default` is a safety net for anything _mask_value left non-serializable.
-            result = json.dumps(
-                safe,
-                default=lambda o: _safe_repr(o, config),
-                allow_nan=False,
-            )
-
-        return _finalize(result, limiter, config.max_length)
+        return _encode_masked_variable(safe, config, limiter)
     except Exception:
         # Fail closed: even if json.dumps chokes, re-render through the masking-aware repr.
         try:
@@ -1538,6 +1976,34 @@ def _encode_variable(value, config, limiter):
         except Exception:
             rendered = f"<{_safe_type_name(value)}>"
         return _finalize(rendered, limiter, config.max_length)
+
+
+def _encode_masked_variable(safe, config, limiter):
+    if safe is None:
+        result = "None"
+    elif isinstance(safe, bool):
+        result = str(safe)
+    elif isinstance(safe, float) and not math.isfinite(safe):
+        # Only reachable when masking is disabled; keep NaN/Infinity out of the JSON.
+        result = str(safe)
+    elif isinstance(safe, (int, float)):
+        # Numbers are emitted as raw JSON numbers, so they skip string truncation.
+        result_size = len(str(safe))
+        if not limiter.can_add(result_size):
+            return None
+        limiter.add(result_size)
+        return safe
+    elif isinstance(safe, str):
+        result = safe
+    else:
+        # `default` is a safety net for anything _mask_value left non-serializable.
+        result = json.dumps(
+            safe,
+            default=lambda o: _safe_repr(o, config),
+            allow_nan=False,
+        )
+
+    return _finalize(result, limiter, config.max_length)
 
 
 def _is_simple_type(value):

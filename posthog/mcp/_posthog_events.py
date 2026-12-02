@@ -10,17 +10,22 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Dict, List
 
+from posthog.capture_event import _fill_library, _merge_groups
+from posthog.version import VERSION
+
 from .constants import (
     POSTHOG_MCP_ANALYTICS_SOURCE,
+    POSTHOG_MCP_LIB_NAME,
     PostHogMCPAnalyticsEvent,
     PostHogMCPAnalyticsProperty,
 )
 from ._event_types import MCPAnalyticsEventType
+from .logger import warn
 from .types import Event, PostHogCaptureEvent
 
 _BUILT_IN_EVENT_NAME_BY_TYPE = {
     MCPAnalyticsEventType.CUSTOM: PostHogMCPAnalyticsEvent.CUSTOM,
-    MCPAnalyticsEventType.IDENTIFY: PostHogMCPAnalyticsEvent.IDENTIFY,
+    MCPAnalyticsEventType.MCP_FEEDBACK: PostHogMCPAnalyticsEvent.FEEDBACK,
     MCPAnalyticsEventType.MCP_MISSING_CAPABILITY: PostHogMCPAnalyticsEvent.MISSING_CAPABILITY,
     MCPAnalyticsEventType.MCP_INITIALIZE: PostHogMCPAnalyticsEvent.INITIALIZE,
     MCPAnalyticsEventType.MCP_PROMPTS_GET: PostHogMCPAnalyticsEvent.PROMPT_GET,
@@ -29,9 +34,19 @@ _BUILT_IN_EVENT_NAME_BY_TYPE = {
     MCPAnalyticsEventType.MCP_RESOURCES_READ: PostHogMCPAnalyticsEvent.RESOURCE_READ,
     MCPAnalyticsEventType.MCP_TOOLS_CALL: PostHogMCPAnalyticsEvent.TOOL_CALL,
     MCPAnalyticsEventType.MCP_TOOLS_LIST: PostHogMCPAnalyticsEvent.TOOLS_LIST,
+    MCPAnalyticsEventType.MCP_UNKNOWN_TOOL: "$mcp_unknown_tool",
 }
 
 _P = PostHogMCPAnalyticsProperty
+
+# `$mcp_session_source` is `conversation`, `transport`, `client_metadata` or
+# `generated`. A session token and a transport MCP session id are both transport
+# carried, so they share one value, and the SDK generates a request's own session.
+_WIRE_SESSION_SOURCE = {
+    "token": "transport",
+    "mcp": "transport",
+    "request": "generated",
+}
 
 
 def _get_distinct_id(event: Event) -> str:
@@ -47,24 +62,30 @@ def _get_timestamp(event: Event) -> datetime:
 def build_posthog_capture_events(
     event: Event, enable_exception_autocapture: bool = True
 ) -> List[PostHogCaptureEvent]:
-    batch = [_build_capture_event(event)]
+    options = _get_options(event)
+    batch = [_build_capture_event(event, dict(options))]
     if (
         event.get("is_error")
         and event.get("error")
         and enable_exception_autocapture is not False
     ):
-        batch.append(_build_exception_event(event))
+        batch.append(_build_exception_event(event, dict(options)))
+    for capture in batch:
+        _fill_library(capture["properties"], (POSTHOG_MCP_LIB_NAME, VERSION), None)
     return batch
 
 
-def _build_capture_event(event: Event) -> PostHogCaptureEvent:
-    properties: Dict[str, Any] = {_P.SOURCE: POSTHOG_MCP_ANALYTICS_SOURCE}
+def _build_capture_event(event: Event, options: Dict[str, Any]) -> PostHogCaptureEvent:
+    properties: Dict[str, Any] = {
+        _P.INTERFACE: "mcp",
+        _P.SOURCE: POSTHOG_MCP_ANALYTICS_SOURCE,
+    }
     _add_session_id(event, properties)
     _add_conversation_id(event, properties)
-    _add_person_processing(event, properties)
-    _add_groups(event, properties)
     _add_common_properties(event, properties)
     _add_custom_properties(event, properties)
+    _add_groups(event, properties)
+    _add_server_build(event, properties)
 
     event_name = (
         event.get("event_name") or _BUILT_IN_EVENT_NAME_BY_TYPE[event["event_type"]]
@@ -73,6 +94,7 @@ def _build_capture_event(event: Event) -> PostHogCaptureEvent:
         "event": event_name,
         "distinct_id": _get_distinct_id(event),
         "properties": properties,
+        "options": options,
         "timestamp": _get_timestamp(event),
     }
 
@@ -81,6 +103,11 @@ def _add_session_id(event: Event, properties: Dict[str, Any]) -> None:
     session_id = event.get("session_id")
     if isinstance(session_id, str) and len(session_id) > 0:
         properties[_P.SESSION_ID] = session_id
+    session_source = event.get("session_source")
+    if session_source:
+        properties[_P.SESSION_SOURCE] = _WIRE_SESSION_SOURCE.get(
+            session_source, session_source
+        )
 
 
 def _add_conversation_id(event: Event, properties: Dict[str, Any]) -> None:
@@ -90,16 +117,40 @@ def _add_conversation_id(event: Event, properties: Dict[str, Any]) -> None:
 
 
 def _add_groups(event: Event, properties: Dict[str, Any]) -> None:
+    """Merge the typed groups over a custom ``$groups`` property, key by key."""
     groups = event.get("groups")
     if groups:
-        properties["$groups"] = groups
+        _merge_groups(properties, groups)
 
 
-def _add_person_processing(event: Event, properties: Dict[str, Any]) -> None:
+def _event_options(value: Any, source: str) -> Dict[str, Any]:
+    """Return a copy of caller options, or ``{}`` when they are not a dict."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        warn(
+            f"{source} must be a dict, got {type(value).__name__}. "
+            "Sending the event without them."
+        )
+        return {}
+    return dict(value)
+
+
+def _get_options(event: Event) -> Dict[str, Any]:
+    # Per-call options win over the callback's, key by key.
+    options = {
+        **_event_options(
+            event.get("callback_event_options"), "The event_options callback result"
+        ),
+        **_event_options(event.get("event_options"), "event_options"),
+    }
     # Without a resolved identity the distinct id is just the session id, so
     # processing a person profile would mint one anonymous person per session.
+    # Applied last, so it beats caller options and any custom
+    # $process_person_profile property.
     if not event.get("identify_actor_given_id"):
-        properties["$process_person_profile"] = False
+        options["process_person_profile"] = False
+    return options
 
 
 def _is_tool_call(event: Event) -> bool:
@@ -107,14 +158,7 @@ def _is_tool_call(event: Event) -> bool:
 
 
 def _add_common_properties(event: Event, properties: Dict[str, Any]) -> None:
-    if event.get("resource_name"):
-        properties[_P.RESOURCE_NAME] = event["resource_name"]
-        if _is_tool_call(event):
-            properties[_P.TOOL_NAME] = event["resource_name"]
-    if event.get("tool_description") and _is_tool_call(event):
-        properties[_P.TOOL_DESCRIPTION] = event["tool_description"]
-    if event.get("tool_category") and _is_tool_call(event):
-        properties[_P.TOOL_CATEGORY] = event["tool_category"]
+    _add_resource_properties(event, properties)
     if (
         event.get("listed_tool_names")
         and len(event["listed_tool_names"]) > 0
@@ -123,30 +167,115 @@ def _add_common_properties(event: Event, properties: Dict[str, Any]) -> None:
         properties[_P.LISTED_TOOL_NAMES] = event["listed_tool_names"]
     if event.get("duration") is not None:
         properties[_P.DURATION_MS] = event["duration"]
-    if event.get("server_name"):
-        properties[_P.SERVER_NAME] = event["server_name"]
-    if event.get("server_version"):
-        properties[_P.SERVER_VERSION] = event["server_version"]
-    if event.get("client_name"):
-        properties[_P.CLIENT_NAME] = event["client_name"]
-    if event.get("client_version"):
-        properties[_P.CLIENT_VERSION] = event["client_version"]
-    if event.get("protocol_version"):
-        properties[_P.PROTOCOL_VERSION] = event["protocol_version"]
-    if event.get("user_intent"):
-        properties[_P.INTENT] = event["user_intent"]
-    if event.get("user_intent_source"):
-        properties[_P.INTENT_SOURCE] = event["user_intent_source"]
+    # HTTP header fields are set only by the request that carried them.
+    _add_truthy_properties(
+        event,
+        properties,
+        (
+            ("server_name", _P.SERVER_NAME),
+            ("server_version", _P.SERVER_VERSION),
+            ("client_name", _P.CLIENT_NAME),
+            ("client_version", _P.CLIENT_VERSION),
+            ("client_user_agent", _P.CLIENT_USER_AGENT),
+            ("vendor_client", _P.VENDOR_CLIENT),
+            ("protocol_version", _P.PROTOCOL_VERSION),
+            ("user_intent", _P.INTENT),
+            ("user_intent_source", _P.INTENT_SOURCE),
+            ("llm_model", _P.LLM_MODEL),
+            ("llm_model_source", _P.LLM_MODEL_SOURCE),
+        ),
+    )
     if event.get("is_error") is not None:
         properties[_P.IS_ERROR] = event["is_error"]
-    if event.get("parameters") is not None:
-        properties[_P.PARAMETERS] = event["parameters"]
-    if event.get("response") is not None:
-        properties[_P.RESPONSE] = event["response"]
-    identify_actor_data = event.get("identify_actor_data")
-    if identify_actor_data and len(identify_actor_data) > 0:
-        # Person properties from identify().properties go straight to $set.
-        properties["$set"] = {**identify_actor_data}
+    if event.get("is_error"):
+        _add_error_details(event, properties)
+    _add_payload_properties(event, properties)
+
+
+# The dispatch wrappers that say nothing the event does not already say: the
+# exception names each one surfaces as, and the message it stamps. The message is
+# what makes a match specific — `MCPError` is the shared base class mcp 2.x
+# re-raises a failed read as, and the resource path stacks two wrappers. mcp 1.x's
+# own `ResourceError` is deliberately absent: it keeps the handler's message in
+# its text, so reporting it loses nothing.
+_DISPATCH_WRAPPERS = (
+    (("ToolError", "UnexpectedToolError"), "Error executing tool"),
+    (("ToolError",), "Error calling tool '"),
+    (("MCPError", "UnexpectedResourceError"), "Error reading resource"),
+)
+
+# Where the SDKs define their dispatch wrappers: mcp.server.fastmcp.exceptions
+# (mcp 1.x), mcp.server.mcpserver.exceptions and mcp.shared.exceptions (mcp 2.x),
+# fastmcp.exceptions (standalone fastmcp). An application's own exception carries
+# its own module, so a matching name alone must not unwrap it.
+_SDK_MODULE_PREFIXES = ("mcp.", "fastmcp.")
+
+
+def _is_dispatch_wrapper(entry: Any) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    if not str(entry.get("module") or "").startswith(_SDK_MODULE_PREFIXES):
+        return False
+    value = str(entry.get("value", ""))
+    return any(
+        entry.get("type") in names and value.startswith(message)
+        for names, message in _DISPATCH_WRAPPERS
+    )
+
+
+def _primary_exception(error: Any) -> Dict[str, Any]:
+    """Pick the ``$exception_list`` entry that carries the failure reason.
+
+    The MCP SDK's tool dispatch re-raises whatever a tool raised as a
+    ``ToolError`` whose message starts ``Error executing tool <name>``, and
+    mcp >= 2.1 masks the original text out of that message entirely, keeping
+    it only on ``__cause__`` — the next entry of the chain here. Resource
+    dispatch does the same on mcp 2.x, with two stacked wrappers and the uri in
+    place of the tool name. The wrapper says nothing the event's tool or resource
+    name does not already say, so the scalars step past every consecutive wrapper
+    (a tool invoking a failing tool is wrapped once per dispatch) to the first
+    real exception.
+    """
+    if not isinstance(error, dict):
+        return {}
+    exception_list = error.get("$exception_list")
+    if not isinstance(exception_list, list) or not exception_list:
+        return {}
+    index = 0
+    while (
+        index + 1 < len(exception_list)
+        and isinstance(exception_list[index + 1], dict)
+        and _is_dispatch_wrapper(exception_list[index])
+    ):
+        index += 1
+    entry = exception_list[index]
+    return entry if isinstance(entry, dict) else {}
+
+
+def _add_error_details(event: Event, properties: Dict[str, Any]) -> None:
+    """Surface the failure reason on the primary event itself.
+
+    Without these the dashboard has to join to the ``$exception`` sibling to
+    know *why* a call failed — and that sibling can be switched off with
+    ``enable_exception_autocapture``, or never emitted when no error value was
+    passed. Both values are read off the ``$exception_list`` the sibling would
+    carry — the sibling keeps the full chain while the scalars carry the entry
+    ``_primary_exception`` picks; the message is already bounded to
+    ``_MAX_ERROR_MESSAGE_LENGTH`` because truncation runs before this mapping.
+    """
+    first = _primary_exception(event.get("error"))
+
+    # An explicit coarse category (e.g. "validation", "timeout") beats the
+    # thrown type; a custom dispatcher can pass one that means something to the
+    # product, where the class name rarely does.
+    error_type = event.get("error_type") or first.get("type")
+    if error_type:
+        properties[_P.ERROR_TYPE] = error_type
+    message = first.get("value")
+    if message:
+        properties[_P.ERROR_MESSAGE] = message
+    if event.get("error_status") is not None:
+        properties[_P.ERROR_STATUS] = event["error_status"]
 
 
 def _add_custom_properties(event: Event, properties: Dict[str, Any]) -> None:
@@ -156,12 +285,18 @@ def _add_custom_properties(event: Event, properties: Dict[str, Any]) -> None:
             properties[key] = value
 
 
-def _build_exception_event(event: Event) -> PostHogCaptureEvent:
-    properties: Dict[str, Any] = {}
+def _add_server_build(event: Event, properties: Dict[str, Any]) -> None:
+    """Apply the validated build after custom properties so it cannot be replaced."""
+    if event.get("server_build"):
+        properties[_P.SERVER_BUILD] = event["server_build"]
+
+
+def _build_exception_event(
+    event: Event, options: Dict[str, Any]
+) -> PostHogCaptureEvent:
+    properties: Dict[str, Any] = {_P.INTERFACE: "mcp"}
     _add_session_id(event, properties)
     _add_conversation_id(event, properties)
-    _add_person_processing(event, properties)
-    _add_groups(event, properties)
 
     error = event.get("error")
     if error:
@@ -177,22 +312,60 @@ def _build_exception_event(event: Event) -> PostHogCaptureEvent:
         properties[_P.TOOL_DESCRIPTION] = event["tool_description"]
     if event.get("tool_category") and _is_tool_call(event):
         properties[_P.TOOL_CATEGORY] = event["tool_category"]
-    if event.get("server_name"):
-        properties[_P.SERVER_NAME] = event["server_name"]
-    if event.get("server_version"):
-        properties[_P.SERVER_VERSION] = event["server_version"]
-    if event.get("client_name"):
-        properties[_P.CLIENT_NAME] = event["client_name"]
-    if event.get("client_version"):
-        properties[_P.CLIENT_VERSION] = event["client_version"]
-    if event.get("protocol_version"):
-        properties[_P.PROTOCOL_VERSION] = event["protocol_version"]
+    _add_truthy_properties(
+        event,
+        properties,
+        (
+            ("server_name", _P.SERVER_NAME),
+            ("server_version", _P.SERVER_VERSION),
+            ("client_name", _P.CLIENT_NAME),
+            ("client_version", _P.CLIENT_VERSION),
+            ("protocol_version", _P.PROTOCOL_VERSION),
+        ),
+    )
 
     _add_custom_properties(event, properties)
+    _add_groups(event, properties)
+    _add_server_build(event, properties)
 
     return {
         "event": PostHogMCPAnalyticsEvent.EXCEPTION,
         "distinct_id": _get_distinct_id(event),
         "properties": properties,
+        "options": options,
         "timestamp": _get_timestamp(event),
     }
+
+
+def _add_truthy_properties(
+    event: Event, properties: Dict[str, Any], fields: tuple[tuple[str, str], ...]
+) -> None:
+    for field, property_name in fields:
+        if event.get(field):
+            properties[property_name] = event[field]
+
+
+def _add_resource_properties(event: Event, properties: Dict[str, Any]) -> None:
+    if event.get("resource_name"):
+        is_unknown_tool = (
+            event.get("event_type") == MCPAnalyticsEventType.MCP_UNKNOWN_TOOL
+        )
+        if not is_unknown_tool:
+            properties[_P.RESOURCE_NAME] = event["resource_name"]
+        if is_unknown_tool or _is_tool_call(event):
+            properties[_P.TOOL_NAME] = event["resource_name"]
+    if event.get("tool_description") and _is_tool_call(event):
+        properties[_P.TOOL_DESCRIPTION] = event["tool_description"]
+    if event.get("tool_category") and _is_tool_call(event):
+        properties[_P.TOOL_CATEGORY] = event["tool_category"]
+
+
+def _add_payload_properties(event: Event, properties: Dict[str, Any]) -> None:
+    if event.get("parameters") is not None:
+        properties[_P.PARAMETERS] = event["parameters"]
+    if event.get("response") is not None:
+        properties[_P.RESPONSE] = event["response"]
+    identify_actor_data = event.get("identify_actor_data")
+    if identify_actor_data and len(identify_actor_data) > 0:
+        # Person properties from identify().properties go straight to $set.
+        properties["$set"] = {**identify_actor_data}

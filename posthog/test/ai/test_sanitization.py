@@ -345,7 +345,7 @@ class TestSanitization(unittest.TestCase):
 
 
 class TestClientMultimodalPassthrough(unittest.TestCase):
-    """Multimodal passthrough is gated on the client's _enable_multimodal_capture."""
+    """Multimodal passthrough is gated on the client's enable_full_ai_capture."""
 
     def setUp(self):
         self.image = "data:image/jpeg;base64," + "A" * 64
@@ -357,7 +357,7 @@ class TestClientMultimodalPassthrough(unittest.TestCase):
         ]
 
     def _client(self, enabled):
-        return types.SimpleNamespace(_enable_multimodal_capture=enabled)
+        return types.SimpleNamespace(enable_full_ai_capture=enabled)
 
     def test_flag_preserves_media_across_entry_points(self):
         client = self._client(True)
@@ -373,7 +373,7 @@ class TestClientMultimodalPassthrough(unittest.TestCase):
                                 "source": {
                                     "type": "base64",
                                     "media_type": "image/jpeg",
-                                    "data": "A" * 64,
+                                    "data": LONG_RAW_BASE64,
                                 },
                             }
                         ]
@@ -388,7 +388,7 @@ class TestClientMultimodalPassthrough(unittest.TestCase):
                             {
                                 "inline_data": {
                                     "mime_type": "image/jpeg",
-                                    "data": "A" * 64,
+                                    "data": LONG_RAW_BASE64,
                                 }
                             }
                         ]
@@ -406,7 +406,9 @@ class TestClientMultimodalPassthrough(unittest.TestCase):
                 ],
             ),
         ]:
-            self.assertEqual(fn(data, ph_client=client), data)
+            with self.subTest(entry_point=fn.__name__):
+                self.assertNotEqual(fn(data, ph_client=self._client(False)), data)
+                self.assertEqual(fn(data, ph_client=client), data)
 
     def test_flag_off_still_redacts(self):
         result = sanitize_openai(self.openai_input, ph_client=self._client(False))
@@ -429,7 +431,7 @@ class TestClientMultimodalPassthrough(unittest.TestCase):
 
 class TestAudioRedaction(unittest.TestCase):
     def _client(self, enabled):
-        return types.SimpleNamespace(_enable_multimodal_capture=enabled)
+        return types.SimpleNamespace(enable_full_ai_capture=enabled)
 
     def test_openai_audio_redacted_by_default(self):
         input_data = [
@@ -452,13 +454,13 @@ class TestAudioRedaction(unittest.TestCase):
             {
                 "role": "assistant",
                 "content": [
-                    {"type": "audio", "data": "base64audiodata", "id": "audio_123"}
+                    {"type": "audio", "data": LONG_RAW_BASE64, "id": "audio_123"}
                 ],
             }
         ]
 
         result = sanitize_openai(input_data, ph_client=self._client(True))
-        self.assertEqual(result[0]["content"][0]["data"], "base64audiodata")
+        self.assertEqual(result[0]["content"][0]["data"], LONG_RAW_BASE64)
 
     def test_gemini_audio_redacted_by_default(self):
         input_data = [
@@ -487,7 +489,7 @@ class TestAudioRedaction(unittest.TestCase):
                     {
                         "inline_data": {
                             "mime_type": "audio/L16;codec=pcm;rate=24000",
-                            "data": "base64audiodata",
+                            "data": LONG_RAW_BASE64,
                         }
                     }
                 ]
@@ -495,9 +497,7 @@ class TestAudioRedaction(unittest.TestCase):
         ]
 
         result = sanitize_gemini(input_data, ph_client=self._client(True))
-        self.assertEqual(
-            result[0]["parts"][0]["inline_data"]["data"], "base64audiodata"
-        )
+        self.assertEqual(result[0]["parts"][0]["inline_data"]["data"], LONG_RAW_BASE64)
 
 
 PNG_B64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 400).decode()
@@ -594,7 +594,7 @@ class TestMediaRedactor:
         assert out["inline_data"]["data"] == "[base64 video redacted]"
 
     def test_bytes_base64d_in_passthrough(self):
-        client = types.SimpleNamespace(_enable_multimodal_capture=True)
+        client = types.SimpleNamespace(enable_full_ai_capture=True)
         raw = b"\x00\x01\x02"
         out = redact_media(
             {"inline_data": {"mime_type": "video/mp4", "data": raw}}, ph_client=client
@@ -602,7 +602,7 @@ class TestMediaRedactor:
         assert out["inline_data"]["data"] == base64.b64encode(raw).decode()
 
     def test_passthrough_leaves_strings(self):
-        client = types.SimpleNamespace(_enable_multimodal_capture=True)
+        client = types.SimpleNamespace(enable_full_ai_capture=True)
         val = {"inline_data": {"mime_type": "image/png", "data": PNG_B64}}
         assert redact_media(val, ph_client=client) == val
 
@@ -672,3 +672,32 @@ def test_sanitize_messages_importable_from_utils():
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMediaPlaceholderMimeHints(unittest.TestCase):
+    def test_media_kind_in_placeholders_preserves_mime_and_format_classification(self):
+        cases = {
+            "audio/wav": "audio",
+            "video/mp4": "video",
+            "application/pdf": "file",
+            "AUDIO": "audio",
+            "video": "video",
+            "image": "image",
+            "mp3": "audio",
+            "webm": "video",
+            "png": "image",
+            "pdf": "file",
+        }
+        for mime, kind in cases.items():
+            with self.subTest(mime=mime):
+                value = {"inline_data": {"mime_type": mime, "data": LONG_RAW_BASE64}}
+                self.assertEqual(
+                    redact_media(value),
+                    {
+                        "inline_data": {
+                            "mime_type": mime,
+                            "data": f"[base64 {kind} redacted]",
+                        }
+                    },
+                )
+                self.assertEqual(value["inline_data"]["data"], LONG_RAW_BASE64)

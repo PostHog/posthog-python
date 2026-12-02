@@ -1,7 +1,10 @@
 import datetime
+import hashlib
+import numbers
 import threading
 import unittest
 
+from decimal import Decimal
 from unittest import mock
 from zoneinfo import ZoneInfo
 from dateutil import parser
@@ -16,11 +19,20 @@ from posthog.feature_flags import (
     PROPERTY_OPERATORS,
     _UNHANDLED_OPERATOR_MESSAGE,
     InconclusiveMatchError,
+    RequiresServerEvaluation,
+    _compute_flag_locally,
+    _FlagEvaluationContext,
+    _get_definition_unresolved_reason,
+    _pick_unresolved_reason,
+    match_cohort,
+    match_feature_flag_properties,
     match_property,
+    match_property_group,
     parse_datetime,
     relative_date_parse_for_feature_flag_matching,
 )
 from posthog.request import APIError, GetResponse
+from posthog.types import FeatureFlagEvaluationRuntime, UnresolvedFlagReason
 from posthog.test.test_utils import FAKE_TEST_API_KEY
 from posthog.utils import FlagCache
 
@@ -35,6 +47,904 @@ pytestmark = [
         r"ignore:send_feature_flag_events is deprecated in get_feature_flag_payload:DeprecationWarning"
     ),
 ]
+
+
+class TestCohortMatching(unittest.TestCase):
+    def setUp(self):
+        self.cohorts = {
+            "1": {
+                "type": "AND",
+                "values": [
+                    {
+                        "key": "country",
+                        "value": "US",
+                        "operator": "exact",
+                        "type": "person",
+                    }
+                ],
+            }
+        }
+
+    def test_cohort_membership_operators(self):
+        for operator in (None, "exact", "in"):
+            with self.subTest(operator=operator):
+                prop = {"value": 1, "operator": operator, "type": "cohort"}
+                self.assertTrue(match_cohort(prop, {"country": "US"}, self.cohorts))
+                self.assertFalse(match_cohort(prop, {"country": "UK"}, self.cohorts))
+
+        not_in = {"value": 1, "operator": "not_in", "type": "cohort"}
+        self.assertFalse(match_cohort(not_in, {"country": "US"}, self.cohorts))
+        self.assertTrue(match_cohort(not_in, {"country": "UK"}, self.cohorts))
+
+    def test_only_canonical_empty_groups_match(self):
+        self.assertTrue(match_property_group({}, {}, {}))
+        self.assertTrue(match_property_group({"type": "AND", "values": []}, {}, {}))
+        self.assertTrue(
+            match_property_group(
+                {"type": "AND", "values": [{"type": "AND", "values": []}, {}]},
+                {},
+                {},
+            )
+        )
+
+        malformed_groups = [
+            None,
+            "invalid",
+            {"type": "AND"},
+            {"type": "AND", "values": {}},
+            {"values": []},
+            {"type": "INVALID", "values": []},
+        ]
+        for group in malformed_groups:
+            with self.subTest(group=group):
+                with self.assertRaises(RequiresServerEvaluation):
+                    match_property_group(group, {}, {})
+
+    def test_missing_nested_cohort_always_requires_server_evaluation(self):
+        matching_leaf = {
+            "key": "country",
+            "value": "US",
+            "operator": "exact",
+            "type": "person",
+        }
+        missing_cohort = {"key": "id", "value": 999, "type": "cohort"}
+
+        cases = [
+            ("OR", "US", [matching_leaf, missing_cohort]),
+            ("OR", "US", [missing_cohort, matching_leaf]),
+            ("AND", "UK", [matching_leaf, missing_cohort]),
+            ("AND", "UK", [missing_cohort, matching_leaf]),
+        ]
+        for group_type, country, values in cases:
+            with self.subTest(group_type=group_type, values=values):
+                with self.assertRaises(RequiresServerEvaluation):
+                    match_property_group(
+                        {"type": group_type, "values": values},
+                        {"country": country},
+                        {},
+                    )
+
+
+class _NumpyLikeInt:
+    def __init__(self, value):
+        self.value = value
+
+    def __int__(self):
+        return self.value
+
+    def __str__(self):
+        return f"np.int64({self.value})"
+
+
+numbers.Integral.register(_NumpyLikeInt)
+
+
+class TestGroupKeyBucketing(unittest.TestCase):
+    def setUp(self):
+        self.client = Client(FAKE_TEST_API_KEY, send=False)
+        self.client.group_type_mapping = {"0": "company"}
+
+    def tearDown(self):
+        self.client.shutdown()
+
+    def set_group_flag(self, mixed=False, rollout=50):
+        condition = {"properties": [], "rollout_percentage": rollout}
+        filters = {"groups": [condition]}
+        if mixed:
+            condition["aggregation_group_type_index"] = 0
+        else:
+            filters["aggregation_group_type_index"] = 0
+        self.client.feature_flags = [
+            {"id": 1, "key": "group-beta", "active": True, "filters": filters}
+        ]
+
+    @parameterized.expand([(False,), (True,)])
+    @mock.patch("posthog.client.flags")
+    def test_numeric_group_keys_use_server_representation(self, mixed, patch_flags):
+        self.set_group_flag(mixed)
+        # For this flag, "0.00001" hashes below 50%, but Python's "1e-05"
+        # hashes above it. Integer keys should keep their existing bucketing.
+        for group_key in (0.00001, "0.00001", 42, "42", _NumpyLikeInt(42)):
+            with self.subTest(group_key=group_key):
+                self.assertTrue(
+                    self.client.get_feature_flag(
+                        "group-beta",
+                        "user-1",
+                        groups={"company": group_key},
+                        only_evaluate_locally=True,
+                        send_feature_flag_events=False,
+                    )
+                )
+                flags = self.client.evaluate_flags(
+                    "user-1",
+                    groups={"company": group_key},
+                    only_evaluate_locally=True,
+                )
+                self.assertTrue(flags.get_flag("group-beta"))
+        patch_flags.assert_not_called()
+
+    @parameterized.expand([(False,), (True,)])
+    @mock.patch("posthog.client.flags")
+    def test_non_finite_number_group_keys_require_remote_evaluation(
+        self, mixed, patch_flags
+    ):
+        self.set_group_flag(mixed, rollout=100)
+        patch_flags.return_value = {"featureFlags": {"group-beta": "remote"}}
+        for group_key in (float("inf"), float("nan")):
+            with self.subTest(group_key=group_key):
+                self.assertIsNone(
+                    self.client.get_feature_flag(
+                        "group-beta",
+                        "user-1",
+                        groups={"company": group_key},
+                        only_evaluate_locally=True,
+                        send_feature_flag_events=False,
+                    )
+                )
+                flags = self.client.evaluate_flags(
+                    "user-1",
+                    groups={"company": group_key},
+                    only_evaluate_locally=True,
+                )
+                self.assertNotIn("group-beta", flags.keys)
+                patch_flags.assert_not_called()
+                self.assertEqual(
+                    self.client.get_feature_flag(
+                        "group-beta",
+                        "user-1",
+                        groups={"company": group_key},
+                        send_feature_flag_events=False,
+                    ),
+                    "remote",
+                )
+                patch_flags.assert_called_once()
+                patch_flags.reset_mock()
+
+
+# A usable group key is a non-empty string or a number; any other value counts as
+# no group key (sdk-specs#250).
+UNUSABLE_GROUP_KEYS = [
+    ("empty_string", ""),
+    ("none", None),
+    ("true", True),
+    ("false", False),
+    ("list", []),
+    ("dict", {}),
+]
+
+
+class TestUnusableGroupKeys(unittest.TestCase):
+    def setUp(self):
+        self.client = Client(FAKE_TEST_API_KEY, send=False)
+        self.client.group_type_mapping = {"0": "company"}
+        self.group_flag = {
+            "id": 1,
+            "key": "group-beta",
+            "active": True,
+            "filters": {
+                "aggregation_group_type_index": 0,
+                "groups": [{"properties": [], "rollout_percentage": 100}],
+            },
+        }
+        self.mixed_flag = {
+            "id": 2,
+            "key": "mixed-flag",
+            "active": True,
+            "filters": {
+                "groups": [
+                    {
+                        "aggregation_group_type_index": 0,
+                        "properties": [],
+                        "rollout_percentage": 100,
+                    },
+                    {
+                        "properties": [
+                            {
+                                "key": "email",
+                                "value": "a@example.com",
+                                "operator": "exact",
+                                "type": "person",
+                            }
+                        ],
+                        "rollout_percentage": 100,
+                    },
+                ]
+            },
+        }
+        self.dependent_flag = {
+            "id": 3,
+            "key": "depends-on-group",
+            "active": True,
+            "filters": {
+                "groups": [
+                    {
+                        "properties": [
+                            {
+                                "key": "group-beta",
+                                "operator": "flag_evaluates_to",
+                                "value": False,
+                                "type": "flag",
+                                "dependency_chain": ["group-beta"],
+                            }
+                        ],
+                        "rollout_percentage": 100,
+                    }
+                ]
+            },
+        }
+        self.client.feature_flags = [
+            self.group_flag,
+            self.mixed_flag,
+            self.dependent_flag,
+        ]
+
+    def tearDown(self):
+        self.client.shutdown()
+
+    @parameterized.expand(UNUSABLE_GROUP_KEYS)
+    @mock.patch("posthog.client.flags")
+    def test_group_flag_is_false_without_remote_evaluation(
+        self, _name, group_key, patch_flags
+    ):
+        patch_flags.return_value = {"featureFlags": {"group-beta": "remote"}}
+        groups = {"company": group_key}
+        group_properties = {"company": {"plan": "enterprise"}}
+        # Resolves the mixed flag's person condition, so the bulk calls need no
+        # server fallback for other flags.
+        person_properties = {"email": "b@example.com"}
+        for only_evaluate_locally in (True, False):
+            with self.subTest(only_evaluate_locally=only_evaluate_locally):
+                self.assertIs(
+                    self.client.get_feature_flag(
+                        "group-beta",
+                        "user-1",
+                        groups=groups,
+                        group_properties=group_properties,
+                        only_evaluate_locally=only_evaluate_locally,
+                        send_feature_flag_events=False,
+                    ),
+                    False,
+                )
+                flags = self.client.evaluate_flags(
+                    "user-1",
+                    groups=groups,
+                    person_properties=person_properties,
+                    group_properties=group_properties,
+                    only_evaluate_locally=only_evaluate_locally,
+                )
+                self.assertIs(flags.get_flag("group-beta"), False)
+                all_flags = self.client.get_all_flags(
+                    "user-1",
+                    groups=groups,
+                    person_properties=person_properties,
+                    group_properties=group_properties,
+                    only_evaluate_locally=only_evaluate_locally,
+                )
+                self.assertIs(all_flags["group-beta"], False)
+        patch_flags.assert_not_called()
+
+    @parameterized.expand(UNUSABLE_GROUP_KEYS)
+    @mock.patch("posthog.client.flags")
+    def test_mixed_flag_skips_group_condition(self, _name, group_key, patch_flags):
+        groups = {"company": group_key}
+        for email, expected in (("a@example.com", True), ("b@example.com", False)):
+            with self.subTest(email=email):
+                self.assertIs(
+                    self.client.get_feature_flag(
+                        "mixed-flag",
+                        "user-1",
+                        groups=groups,
+                        person_properties={"email": email},
+                        group_properties={"company": {}},
+                        send_feature_flag_events=False,
+                    ),
+                    expected,
+                )
+                flags = self.client.evaluate_flags(
+                    "user-1",
+                    groups=groups,
+                    person_properties={"email": email},
+                    group_properties={"company": {}},
+                )
+                self.assertIs(flags.get_flag("mixed-flag"), expected)
+        patch_flags.assert_not_called()
+
+    @parameterized.expand(UNUSABLE_GROUP_KEYS)
+    @mock.patch("posthog.client.flags")
+    def test_group_dependency_is_false(self, _name, group_key, patch_flags):
+        self.assertIs(
+            self.client.get_feature_flag(
+                "depends-on-group",
+                "user-1",
+                groups={"company": group_key},
+                group_properties={"company": {}},
+                send_feature_flag_events=False,
+            ),
+            True,
+        )
+        patch_flags.assert_not_called()
+
+    @parameterized.expand(UNUSABLE_GROUP_KEYS)
+    @mock.patch("posthog.client.flags")
+    def test_compute_flag_locally_returns_false(self, _name, group_key, patch_flags):
+        context = _FlagEvaluationContext(
+            distinct_id="user-1",
+            groups={"company": group_key},
+            person_properties={"email": "b@example.com"},
+            group_properties={"company": {}},
+            group_type_mapping={"0": "company"},
+            device_id=None,
+        )
+        flags_by_key = {flag["key"]: flag for flag in self.client.feature_flags}
+        for flag in (self.group_flag, self.mixed_flag):
+            with self.subTest(flag=flag["key"]):
+                self.assertIs(
+                    _compute_flag_locally(
+                        flag,
+                        context,
+                        cohort_properties={},
+                        flags_by_key=flags_by_key,
+                        property_matching_version=1,
+                        evaluation_cache={},
+                        warn_on_unknown_groups=False,
+                    ),
+                    False,
+                )
+        patch_flags.assert_not_called()
+
+    @parameterized.expand(UNUSABLE_GROUP_KEYS)
+    @mock.patch("posthog.client.flags")
+    def test_capture_with_feature_flags_does_not_raise(
+        self, _name, group_key, patch_flags
+    ):
+        with mock.patch.object(self.client, "_enqueue") as enqueue:
+            self.client.capture(
+                "event",
+                distinct_id="user-1",
+                groups={"company": group_key},
+                send_feature_flags={"only_evaluate_locally": True},
+            )
+        properties = enqueue.call_args.kwargs["flag_properties"]
+        self.assertIs(properties["$feature/group-beta"], False)
+        self.assertIs(properties["$feature/depends-on-group"], True)
+        patch_flags.assert_not_called()
+
+    @mock.patch("posthog.client.flags")
+    def test_usable_group_keys_still_evaluate(self, patch_flags):
+        patch_flags.return_value = {"featureFlags": {"group-beta": "remote"}}
+        for group_key in ("acme", 42, 0):
+            with self.subTest(group_key=group_key):
+                self.assertIs(
+                    self.client.get_feature_flag(
+                        "group-beta",
+                        "user-1",
+                        groups={"company": group_key},
+                        group_properties={"company": {}},
+                        send_feature_flag_events=False,
+                    ),
+                    True,
+                )
+        patch_flags.assert_not_called()
+        # A usable key without the group properties the flag needs is still
+        # inconclusive and falls back to the server.
+        group_with_property = {
+            **self.group_flag,
+            "filters": {
+                "aggregation_group_type_index": 0,
+                "groups": [
+                    {
+                        "properties": [
+                            {
+                                "key": "plan",
+                                "value": "enterprise",
+                                "operator": "exact",
+                                "type": "group",
+                                "group_type_index": 0,
+                            }
+                        ],
+                        "rollout_percentage": 100,
+                    }
+                ],
+            },
+        }
+        self.client.feature_flags = [group_with_property]
+        self.assertEqual(
+            self.client.get_feature_flag(
+                "group-beta",
+                "user-1",
+                groups={"company": "acme"},
+                group_properties={"company": {"name": "Acme"}},
+                send_feature_flag_events=False,
+            ),
+            "remote",
+        )
+        patch_flags.assert_called_once()
+
+
+def _plan_is_pro_condition(**condition):
+    return {
+        "properties": [
+            {"key": "plan", "value": "pro", "operator": "exact", "type": "person"}
+        ],
+        "rollout_percentage": 100,
+        **condition,
+    }
+
+
+def _company_flag(key, conditions, **filters):
+    return {
+        "id": 1,
+        "key": key,
+        "active": True,
+        "filters": {"aggregation_group_type_index": 0, "groups": conditions, **filters},
+    }
+
+
+# Each condition uses its own aggregation, falling back to the flag-level one, and
+# only a condition aggregated by a group without a usable key is skipped (sdk-specs#250).
+class TestGroupConditionsWithoutGroupKey(unittest.TestCase):
+    MISSING_GROUP_KEYS = [("omitted", None), ("empty_string", {"company": ""})]
+
+    def setUp(self):
+        self.client = Client(FAKE_TEST_API_KEY, send=False)
+        self.client.group_type_mapping = {"0": "company"}
+        self.client.feature_flags = [
+            _company_flag(
+                "person-condition",
+                [_plan_is_pro_condition(aggregation_group_type_index=None)],
+            ),
+            _company_flag(
+                "group-then-person",
+                [
+                    {"properties": [], "rollout_percentage": 100},
+                    _plan_is_pro_condition(aggregation_group_type_index=None),
+                ],
+            ),
+            _company_flag(
+                "group-only", [{"properties": [], "rollout_percentage": 100}]
+            ),
+            {
+                "id": 2,
+                "key": "depends-on-person-condition",
+                "active": True,
+                "filters": {
+                    "groups": [
+                        {
+                            "properties": [
+                                {
+                                    "key": "person-condition",
+                                    "operator": "flag_evaluates_to",
+                                    "value": True,
+                                    "type": "flag",
+                                    "dependency_chain": ["person-condition"],
+                                }
+                            ],
+                            "rollout_percentage": 100,
+                        }
+                    ]
+                },
+            },
+        ]
+
+    def tearDown(self):
+        self.client.shutdown()
+
+    def evaluate(self, key, groups, plan):
+        kwargs = {"groups": groups} if groups is not None else {}
+        value = self.client.get_feature_flag(
+            key,
+            "user-1",
+            person_properties={"plan": plan},
+            send_feature_flag_events=False,
+            **kwargs,
+        )
+        flags = self.client.evaluate_flags(
+            "user-1", person_properties={"plan": plan}, **kwargs
+        )
+        self.assertIs(flags.get_flag(key), value)
+        self.assertEqual(dict(flags.unresolved_flags), {})
+        return value
+
+    @parameterized.expand(MISSING_GROUP_KEYS)
+    @mock.patch("posthog.client.flags")
+    def test_person_condition_of_group_flag_still_runs(
+        self, _name, groups, patch_flags
+    ):
+        for key in ("person-condition", "group-then-person"):
+            with self.subTest(key=key):
+                self.assertIs(self.evaluate(key, groups, "pro"), True)
+                self.assertIs(self.evaluate(key, groups, "free"), False)
+        patch_flags.assert_not_called()
+
+    @parameterized.expand(MISSING_GROUP_KEYS)
+    @mock.patch("posthog.client.flags")
+    def test_dependency_on_person_condition_of_group_flag(
+        self, _name, groups, patch_flags
+    ):
+        key = "depends-on-person-condition"
+        self.assertIs(self.evaluate(key, groups, "pro"), True)
+        self.assertIs(self.evaluate(key, groups, "free"), False)
+        patch_flags.assert_not_called()
+
+    @parameterized.expand(MISSING_GROUP_KEYS)
+    @mock.patch("posthog.client.flags")
+    def test_group_only_flag_is_false(self, _name, groups, patch_flags):
+        self.assertIs(self.evaluate("group-only", groups, "pro"), False)
+        patch_flags.assert_not_called()
+
+    @parameterized.expand([*MISSING_GROUP_KEYS, ("usable", {"company": "acme"})])
+    @mock.patch("posthog.client.flags")
+    def test_person_condition_buckets_on_distinct_id(self, _name, groups, patch_flags):
+        self.client.feature_flags = [
+            _company_flag(
+                "person-rollout",
+                [
+                    {
+                        "aggregation_group_type_index": None,
+                        "properties": [],
+                        "rollout_percentage": 50,
+                    }
+                ],
+            )
+        ]
+        kwargs = {"groups": groups} if groups is not None else {}
+        # "user-0" hashes below 50% for this flag, "user-1" above it. The empty
+        # and "acme" group keys both hash above it.
+        for distinct_id, expected in (("user-0", True), ("user-1", False)):
+            with self.subTest(distinct_id=distinct_id):
+                self.assertIs(
+                    self.client.get_feature_flag(
+                        "person-rollout",
+                        distinct_id,
+                        group_properties={"company": {}},
+                        send_feature_flag_events=False,
+                        **kwargs,
+                    ),
+                    expected,
+                )
+        patch_flags.assert_not_called()
+
+    @mock.patch("posthog.client.flags")
+    def test_person_condition_reads_person_properties_with_group_key(self, patch_flags):
+        for plan, expected in (("pro", True), ("free", False)):
+            with self.subTest(plan=plan):
+                self.assertIs(
+                    self.client.get_feature_flag(
+                        "person-condition",
+                        "user-1",
+                        groups={"company": "acme"},
+                        person_properties={"plan": plan},
+                        group_properties={"company": {"plan": "enterprise"}},
+                        send_feature_flag_events=False,
+                    ),
+                    expected,
+                )
+        patch_flags.assert_not_called()
+
+
+class TestDirectGroupFlagMatchWithoutGroups(unittest.TestCase):
+    """A direct match_feature_flag_properties call without groups passes the
+    flag-level group's properties and bucketing value, so its conditions run."""
+
+    def match(self, conditions, **kwargs):
+        return match_feature_flag_properties(
+            _company_flag("group-flag", conditions),
+            "acme",
+            {"plan": "pro"},
+            bucketing_value="acme",
+            **kwargs,
+        )
+
+    def test_group_condition_matches_passed_properties(self):
+        self.assertIs(self.match([_plan_is_pro_condition()]), True)
+        self.assertIs(self.match([{"properties": [], "rollout_percentage": 100}]), True)
+
+    def test_group_condition_does_not_match_passed_properties(self):
+        condition = _plan_is_pro_condition()
+        condition["properties"][0]["value"] = "free"
+        self.assertIs(self.match([condition]), False)
+
+    def test_person_condition_matches_passed_properties(self):
+        self.assertIs(
+            self.match([_plan_is_pro_condition(aggregation_group_type_index=None)]),
+            True,
+        )
+
+    def test_group_condition_matches_with_groups_and_no_mapping(self):
+        self.assertIs(
+            self.match(
+                [_plan_is_pro_condition()],
+                groups={"company": "acme"},
+                group_properties={"company": {"plan": "pro"}},
+            ),
+            True,
+        )
+
+    def test_explicit_empty_groups_skip_group_conditions(self):
+        self.assertIs(
+            self.match(
+                [{"properties": [], "rollout_percentage": 100}],
+                groups={},
+                group_type_mapping={"0": "company"},
+            ),
+            False,
+        )
+        self.assertIs(
+            self.match([{"properties": [], "rollout_percentage": 100}], groups={}),
+            False,
+        )
+
+
+class TestGroupFlagHoldoutWithoutGroupKey(unittest.TestCase):
+    def setUp(self):
+        self.client = Client(FAKE_TEST_API_KEY, send=False)
+        self.client.group_type_mapping = {"0": "company"}
+
+    def tearDown(self):
+        self.client.shutdown()
+
+    def set_holdout_flag(self, exclusion_percentage):
+        self.client.feature_flags = [
+            _company_flag(
+                "held-out",
+                [{"properties": [], "rollout_percentage": 100}],
+                holdout={"id": 727, "exclusion_percentage": exclusion_percentage},
+            )
+        ]
+
+    @parameterized.expand(TestGroupConditionsWithoutGroupKey.MISSING_GROUP_KEYS)
+    @mock.patch("posthog.client.flags")
+    def test_holdout_without_group_key_is_missing_context(
+        self, _name, groups, patch_flags
+    ):
+        self.set_holdout_flag(50)
+        kwargs = {"groups": groups} if groups is not None else {}
+        patch_flags.return_value = {"featureFlags": {"held-out": "remote"}}
+
+        self.assertIsNone(
+            self.client.get_feature_flag(
+                "held-out",
+                "user-1",
+                only_evaluate_locally=True,
+                send_feature_flag_events=False,
+                **kwargs,
+            )
+        )
+        flags = self.client.evaluate_flags(
+            "user-1", only_evaluate_locally=True, **kwargs
+        )
+        self.assertEqual(
+            dict(flags.unresolved_flags),
+            {"held-out": UnresolvedFlagReason.MISSING_CONTEXT},
+        )
+        patch_flags.assert_not_called()
+
+        self.assertEqual(
+            self.client.get_feature_flag(
+                "held-out", "user-1", send_feature_flag_events=False, **kwargs
+            ),
+            "remote",
+        )
+        patch_flags.assert_called_once()
+
+    @mock.patch("posthog.client.flags")
+    def test_holdout_with_group_key_is_evaluated_locally(self, patch_flags):
+        self.set_holdout_flag(100)
+        self.assertEqual(
+            self.client.get_feature_flag(
+                "held-out",
+                "user-1",
+                groups={"company": "acme"},
+                group_properties={"company": {}},
+                send_feature_flag_events=False,
+            ),
+            "holdout-727",
+        )
+        patch_flags.assert_not_called()
+
+    @parameterized.expand(
+        [
+            (
+                "unsupported_operator",
+                {
+                    "key": "plan",
+                    "type": "group",
+                    "group_type_index": 0,
+                    "operator": "some_future_operator",
+                    "value": "pro",
+                },
+                {},
+                UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+            ),
+            (
+                "missing_cohort",
+                {"key": "id", "type": "cohort", "value": 999},
+                {},
+                UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+            ),
+            (
+                "feature_enrollment",
+                None,
+                {"feature_enrollment": True},
+                UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+            ),
+            (
+                "call_dependent_dependency",
+                {
+                    "key": "dep",
+                    "type": "flag",
+                    "value": True,
+                    "operator": "flag_evaluates_to",
+                    "dependency_chain": ["dep"],
+                },
+                {},
+                UnresolvedFlagReason.MISSING_CONTEXT,
+            ),
+        ]
+    )
+    @mock.patch("posthog.client.flags")
+    def test_holdout_without_group_key_keeps_definition_reason(
+        self, _name, prop, filters, expected, patch_flags
+    ):
+        self.client.feature_flags = [
+            _company_flag(
+                "held-out",
+                [
+                    {
+                        "properties": [prop] if prop else [],
+                        "rollout_percentage": 100,
+                    }
+                ],
+                holdout={"id": 727, "exclusion_percentage": 50},
+                **filters,
+            ),
+            {
+                "id": 2,
+                "key": "dep",
+                "active": True,
+                "ensure_experience_continuity": True,
+                "filters": {"groups": [{"properties": [], "rollout_percentage": 100}]},
+            },
+        ]
+        flags = self.client.evaluate_flags(
+            "user-1", flag_keys=["held-out"], only_evaluate_locally=True
+        )
+        self.assertEqual(dict(flags.unresolved_flags), {"held-out": expected})
+        patch_flags.assert_not_called()
+
+    @parameterized.expand(TestGroupConditionsWithoutGroupKey.MISSING_GROUP_KEYS)
+    @mock.patch("posthog.client.flags")
+    def test_zero_percent_holdout_without_group_key_is_false(
+        self, _name, groups, patch_flags
+    ):
+        self.set_holdout_flag(0)
+        kwargs = {"groups": groups} if groups is not None else {}
+        self.assertIs(
+            self.client.get_feature_flag(
+                "held-out", "user-1", send_feature_flag_events=False, **kwargs
+            ),
+            False,
+        )
+        patch_flags.assert_not_called()
+
+
+class TestNumericOrderingLocalEvaluation(unittest.TestCase):
+    def setUp(self):
+        self.client = Client(FAKE_TEST_API_KEY)
+
+    def tearDown(self):
+        self.client.shutdown()
+
+    @parameterized.expand([("get_feature_flag",), ("evaluate_flags",)])
+    @mock.patch("posthog.client.flags")
+    @mock.patch.object(Client, "capture")
+    def test_numeric_ordering_and_remote_fallback(self, api, _capture, remote):
+        cases = (
+            ("gt", 2, {"amount": "10"}, True, False),
+            ("lt", 30, {"amount": "100"}, False, False),
+            ("gte", "5", {"amount": "10"}, True, False),
+            ("lte", "5", {"amount": "10"}, False, False),
+            ("gt", "5", {"amount": "10px"}, False, False),
+            ("gt", "5", {"amount": None}, False, False),
+            ("gt", "5px", {"amount": "10"}, True, True),
+            ("gt", "5px", {"amount": None}, True, True),
+            ("gt", "5", {}, True, True),
+            ("gt", "2", {"amount": Decimal(10)}, True, False),
+            ("gte", "5", {"amount": Decimal(5)}, True, False),
+            ("lt", "5", {"amount": Decimal(2)}, True, False),
+            ("lte", "5", {"amount": Decimal(5)}, True, False),
+            (
+                "gt",
+                "9007199254740992",
+                {"amount": Decimal(9007199254740993)},
+                False,
+                False,
+            ),
+            ("gte", "0.1", {"amount": Decimal("0.1")}, True, False),
+            ("lte", "0", {"amount": Decimal("1e-400")}, True, False),
+            ("gt", "2", {"amount": Decimal("1e10000")}, False, False),
+            ("gt", "2", {"amount": Decimal("-1e10000")}, False, False),
+            ("gt", "2", {"amount": Decimal("NaN")}, False, False),
+            ("gt", "2", {"amount": Decimal("sNaN")}, False, False),
+            ("gt", "2", {"amount": Decimal("Infinity")}, False, False),
+            ("gt", "2", {"amount": Decimal("-Infinity")}, False, False),
+        )
+        for operator, condition, properties, expected, fallback in cases:
+            for local_only in (False, True):
+                with self.subTest(
+                    operator=operator,
+                    condition=condition,
+                    properties=properties,
+                    local_only=local_only,
+                ):
+                    self.client.feature_flags = [
+                        {
+                            "id": 1,
+                            "key": "numeric-flag",
+                            "active": True,
+                            "filters": {
+                                "groups": [
+                                    {
+                                        "properties": [
+                                            {
+                                                "key": "amount",
+                                                "operator": operator,
+                                                "value": condition,
+                                                "type": "person",
+                                            }
+                                        ],
+                                        "rollout_percentage": 100,
+                                    }
+                                ]
+                            },
+                        }
+                    ]
+                    remote.reset_mock()
+                    remote.return_value = {
+                        "flags": {"numeric-flag": {"enabled": True, "variant": None}}
+                    }
+                    kwargs = {
+                        "person_properties": properties,
+                        "only_evaluate_locally": local_only,
+                    }
+                    if api == "get_feature_flag":
+                        result = self.client.get_feature_flag(
+                            "numeric-flag",
+                            "user-1",
+                            send_feature_flag_events=False,
+                            **kwargs,
+                        )
+                    else:
+                        result = self.client.evaluate_flags(
+                            "user-1", **kwargs
+                        ).get_flag("numeric-flag")
+                    if fallback and local_only:
+                        self.assertIsNone(result)
+                    else:
+                        self.assertIs(result, expected)
+                    self.assertEqual(
+                        remote.call_count, int(fallback and not local_only)
+                    )
 
 
 class TestLocalEvaluation(unittest.TestCase):
@@ -138,7 +1048,7 @@ class TestLocalEvaluation(unittest.TestCase):
         self.assertEqual(person_properties, {"region": "USA"})
         self.assertEqual(patch_flags.call_count, 0)
 
-    def test_case_insensitive_matching(self):
+    def test_exact_matching_uses_unicode_lowercase(self):
         self.client.feature_flags = [
             {
                 "id": 1,
@@ -180,6 +1090,16 @@ class TestLocalEvaluation(unittest.TestCase):
                 "person-flag",
                 "some-distinct-id",
                 person_properties={"location": "straße"},
+                only_evaluate_locally=True,
+            )
+        )
+
+        self.assertFalse(
+            self.client.get_feature_flag(
+                "person-flag",
+                "some-distinct-id",
+                person_properties={"location": "strasse"},
+                only_evaluate_locally=True,
             )
         )
 
@@ -187,19 +1107,17 @@ class TestLocalEvaluation(unittest.TestCase):
             self.client.get_feature_flag(
                 "person-flag",
                 "some-distinct-id",
-                person_properties={"location": "strasse"},
+                person_properties={"star": "ſun"},
+                only_evaluate_locally=True,
             )
         )
 
-        self.assertTrue(
+        self.assertFalse(
             self.client.get_feature_flag(
-                "person-flag", "some-distinct-id", person_properties={"star": "ſun"}
-            )
-        )
-
-        self.assertTrue(
-            self.client.get_feature_flag(
-                "person-flag", "some-distinct-id", person_properties={"star": "sun"}
+                "person-flag",
+                "some-distinct-id",
+                person_properties={"star": "sun"},
+                only_evaluate_locally=True,
             )
         )
 
@@ -283,6 +1201,54 @@ class TestLocalEvaluation(unittest.TestCase):
             self.client.get_feature_flag("early-exit-flag", "some-distinct-id")
         )
 
+    @mock.patch("posthog.client.flags")
+    def test_early_exit_preserves_fallback_after_inconclusive_presence_condition(
+        self, patch_flags
+    ):
+        patch_flags.return_value = {
+            "featureFlags": {"early-exit-presence-flag": "server-fallback"}
+        }
+
+        for operator in ("is_set", "is_not_set"):
+            with self.subTest(operator=operator):
+                self.client.feature_flags = [
+                    {
+                        "id": 1,
+                        "name": "Early Exit Presence Feature",
+                        "key": "early-exit-presence-flag",
+                        "active": True,
+                        "filters": {
+                            "early_exit": True,
+                            "groups": [
+                                {
+                                    "properties": [
+                                        {
+                                            "key": "plan",
+                                            "operator": operator,
+                                            "value": "",
+                                            "type": "person",
+                                        }
+                                    ],
+                                    "rollout_percentage": 100,
+                                },
+                                {"properties": [], "rollout_percentage": 0},
+                                # Early exit must stop before this conclusive match,
+                                # preserving the earlier missing-context fallback.
+                                {"properties": [], "rollout_percentage": 100},
+                            ],
+                        },
+                    }
+                ]
+
+                self.assertEqual(
+                    "server-fallback",
+                    self.client.get_feature_flag(
+                        "early-exit-presence-flag", "some-distinct-id"
+                    ),
+                )
+
+        self.assertEqual(patch_flags.call_count, 2)
+
     def test_early_exit_does_not_trigger_on_property_mismatch(self):
         # First group fails on its property (region mismatch), not rollout — so even with
         # early_exit enabled, evaluation must continue to the second group, which matches.
@@ -329,6 +1295,101 @@ class TestLocalEvaluation(unittest.TestCase):
                 person_properties={"region": "USA"},
             )
         )
+
+    def _holdout_flag(self, exclusion_percentage, rollout_percentage=100):
+        return [
+            {
+                "id": 1,
+                "name": "Experiment Flag",
+                "key": "experiment-flag",
+                "active": True,
+                "filters": {
+                    "multivariate": {
+                        "variants": [
+                            {"key": "control", "rollout_percentage": 50},
+                            {"key": "test", "rollout_percentage": 50},
+                        ]
+                    },
+                    "groups": [
+                        {"properties": [], "rollout_percentage": rollout_percentage}
+                    ],
+                    "holdout": {
+                        "id": 727,
+                        "exclusion_percentage": exclusion_percentage,
+                    },
+                },
+            }
+        ]
+
+    def test_holdout_at_100_percent_excludes_every_distinct_id(self):
+        self.client.feature_flags = self._holdout_flag(100)
+
+        for distinct_id in ["user_1", "user_2", "user_3", "user_4", "user_5"]:
+            self.assertEqual(
+                self.client.get_feature_flag(
+                    "experiment-flag", distinct_id, only_evaluate_locally=True
+                ),
+                "holdout-727",
+            )
+
+    def test_holdout_at_0_percent_excludes_nobody(self):
+        self.client.feature_flags = self._holdout_flag(0)
+
+        for distinct_id in ["user_1", "user_2", "user_3", "user_4", "user_5"]:
+            self.assertIn(
+                self.client.get_feature_flag(
+                    "experiment-flag", distinct_id, only_evaluate_locally=True
+                ),
+                ["control", "test"],
+            )
+
+    def test_holdout_is_evaluated_before_release_conditions(self):
+        # The flag releases to nobody, but a held-out user is excluded before targeting
+        # is consulted, so they still get the holdout variant rather than False.
+        self.client.feature_flags = self._holdout_flag(100, rollout_percentage=0)
+
+        self.assertEqual(
+            self.client.get_feature_flag(
+                "experiment-flag", "user_1", only_evaluate_locally=True
+            ),
+            "holdout-727",
+        )
+
+    def test_holdout_membership_matches_server_bucketing(self):
+        # The server hashes "holdout-<distinct_id>". Pinning the exact membership set
+        # guards the string construction: reusing the flag hash helper, which joins with
+        # a dot, still looks uniform and deterministic but holds out different people.
+        distinct_ids = [f"user_{n}" for n in range(1, 21)]
+        exclusion_percentage = 20
+
+        def server_hash(prefix, distinct_id):
+            digest = hashlib.sha1(f"{prefix}{distinct_id}".encode("utf-8")).hexdigest()
+            return int(digest[:15], 16) / float(0xFFFFFFFFFFFFFFF)
+
+        expected = {
+            distinct_id
+            for distinct_id in distinct_ids
+            if server_hash("holdout-", distinct_id) <= exclusion_percentage / 100
+        }
+        dot_joined = {
+            distinct_id
+            for distinct_id in distinct_ids
+            if server_hash("holdout.", distinct_id) <= exclusion_percentage / 100
+        }
+        # Guard the guard: if these ever coincide the test would pass with the bug present.
+        self.assertNotEqual(expected, dot_joined)
+
+        self.client.feature_flags = self._holdout_flag(exclusion_percentage)
+        held_out = {
+            distinct_id
+            for distinct_id in distinct_ids
+            if self.client.get_feature_flag(
+                "experiment-flag", distinct_id, only_evaluate_locally=True
+            )
+            == "holdout-727"
+        }
+
+        self.assertEqual(held_out, expected)
 
     def test_early_exit_on_multivariate_flag(self):
         self.client.feature_flags = [
@@ -860,6 +1921,78 @@ class TestLocalEvaluation(unittest.TestCase):
         )
         self.assertEqual(patch_flags.call_count, 1)
 
+    @parameterized.expand(
+        [
+            ("enrollment not passed", {}, 0, "flags-fallback-value", 1, False),
+            (
+                "enrolled",
+                {"$feature_enrollment/beta-feature": "true"},
+                0,
+                True,
+                0,
+                False,
+            ),
+            (
+                "opted out",
+                {"$feature_enrollment/beta-feature": False},
+                100,
+                False,
+                0,
+                False,
+            ),
+            (
+                "not a true value",
+                {"$feature_enrollment/beta-feature": 1},
+                100,
+                False,
+                0,
+                False,
+            ),
+            (
+                "group flag",
+                {"$feature_enrollment/beta-feature": False},
+                100,
+                "flags-fallback-value",
+                1,
+                True,
+            ),
+        ]
+    )
+    def test_feature_enrollment_flag(
+        self, _name, person_properties, rollout, expected, flags_calls, group
+    ):
+        client = Client(FAKE_TEST_API_KEY, secret_key="test")
+        client.feature_flags = [
+            {
+                "id": 1,
+                "key": "beta-feature",
+                "active": True,
+                "filters": {
+                    "groups": [{"properties": [], "rollout_percentage": rollout}],
+                    "feature_enrollment": True,
+                    "aggregation_group_type_index": 0 if group else None,
+                },
+            }
+        ]
+        client.group_type_mapping = {"0": "company"}
+        with mock.patch("posthog.client.flags") as patch_flags:
+            patch_flags.return_value = {
+                "featureFlags": {"beta-feature": "flags-fallback-value"}
+            }
+            value = client.get_feature_flag(
+                "beta-feature",
+                "distinct_id",
+                person_properties=person_properties,
+                groups={"company": "acme"} if group else None,
+                group_properties={
+                    "company": {"$feature_enrollment/beta-feature": "true"}
+                }
+                if group
+                else None,
+            )
+
+        self.assertEqual((value, patch_flags.call_count), (expected, flags_calls))
+
     @mock.patch.object(Client, "capture")
     @mock.patch("posthog.client.flags")
     def test_get_all_flags_with_fallback(self, patch_flags, patch_capture):
@@ -1131,7 +2264,7 @@ class TestLocalEvaluation(unittest.TestCase):
         ]
         self.assertEqual(
             client.get_all_flags_and_payloads("distinct_id")["featureFlagPayloads"],
-            {"beta-feature": "new"},
+            {"beta-feature": None},
         )
         # /flags is not called because this can be evaluated locally
         self.assertEqual(patch_flags.call_count, 0)
@@ -1271,7 +2404,7 @@ class TestLocalEvaluation(unittest.TestCase):
             client.get_all_flags_and_payloads(
                 "distinct_id", only_evaluate_locally=True
             )["featureFlagPayloads"],
-            {"beta-feature": "some-payload"},
+            {"beta-feature": None},
         )
         self.assertEqual(patch_flags.call_count, 0)
         self.assertEqual(patch_capture.call_count, 0)
@@ -1360,9 +2493,11 @@ class TestLocalEvaluation(unittest.TestCase):
         self.assertEqual(patch_capture.call_count, 0)
 
     @mock.patch("posthog.client.flags")
-    @mock.patch("posthog.client.get")
-    def test_feature_flags_local_evaluation_None_values(self, patch_get, patch_flags):
+    def test_feature_flags_local_evaluation_None_values(self, patch_flags):
         client = Client(FAKE_TEST_API_KEY, secret_key=FAKE_TEST_API_KEY)
+        load_patch = mock.patch.object(client, "_load_feature_flags")
+        patch_load = load_patch.start()
+        self.addCleanup(load_patch.stop)
         client.feature_flags = [
             {
                 id: 1,
@@ -1419,7 +2554,7 @@ class TestLocalEvaluation(unittest.TestCase):
 
         self.assertEqual(feature_flag_match, False)
         self.assertEqual(patch_flags.call_count, 0)
-        self.assertEqual(patch_get.call_count, 0)
+        patch_load.assert_not_called()
 
         feature_flag_match = client.get_feature_flag(
             "beta-feature",
@@ -1435,9 +2570,11 @@ class TestLocalEvaluation(unittest.TestCase):
         self.assertEqual(feature_flag_match, True)
 
     @mock.patch("posthog.client.flags")
-    @mock.patch("posthog.client.get")
-    def test_feature_flags_local_evaluation_for_cohorts(self, patch_get, patch_flags):
+    def test_feature_flags_local_evaluation_for_cohorts(self, patch_flags):
         client = Client(FAKE_TEST_API_KEY, secret_key=FAKE_TEST_API_KEY)
+        load_patch = mock.patch.object(client, "_load_feature_flags")
+        patch_load = load_patch.start()
+        self.addCleanup(load_patch.stop)
         client.feature_flags = [
             {
                 "id": 2,
@@ -1499,7 +2636,7 @@ class TestLocalEvaluation(unittest.TestCase):
 
         self.assertEqual(feature_flag_match, False)
         self.assertEqual(patch_flags.call_count, 0)
-        self.assertEqual(patch_get.call_count, 0)
+        patch_load.assert_not_called()
 
         feature_flag_match = client.get_feature_flag(
             "beta-feature",
@@ -1509,7 +2646,7 @@ class TestLocalEvaluation(unittest.TestCase):
         # even though 'other' property is not present, the cohort should still match since it's an OR condition
         self.assertEqual(feature_flag_match, True)
         self.assertEqual(patch_flags.call_count, 0)
-        self.assertEqual(patch_get.call_count, 0)
+        patch_load.assert_not_called()
 
         feature_flag_match = client.get_feature_flag(
             "beta-feature",
@@ -1518,14 +2655,14 @@ class TestLocalEvaluation(unittest.TestCase):
         )
         self.assertEqual(feature_flag_match, True)
         self.assertEqual(patch_flags.call_count, 0)
-        self.assertEqual(patch_get.call_count, 0)
+        patch_load.assert_not_called()
 
     @mock.patch("posthog.client.flags")
-    @mock.patch("posthog.client.get")
-    def test_feature_flags_local_evaluation_for_negated_cohorts(
-        self, patch_get, patch_flags
-    ):
+    def test_feature_flags_local_evaluation_for_negated_cohorts(self, patch_flags):
         client = Client(FAKE_TEST_API_KEY, secret_key=FAKE_TEST_API_KEY)
+        load_patch = mock.patch.object(client, "_load_feature_flags")
+        patch_load = load_patch.start()
+        self.addCleanup(load_patch.stop)
         client.feature_flags = [
             {
                 "id": 2,
@@ -1588,7 +2725,7 @@ class TestLocalEvaluation(unittest.TestCase):
 
         self.assertEqual(feature_flag_match, False)
         self.assertEqual(patch_flags.call_count, 0)
-        self.assertEqual(patch_get.call_count, 0)
+        patch_load.assert_not_called()
 
         feature_flag_match = client.get_feature_flag(
             "beta-feature",
@@ -1598,7 +2735,7 @@ class TestLocalEvaluation(unittest.TestCase):
         # even though 'other' property is not present, the cohort should still match since it's an OR condition
         self.assertEqual(feature_flag_match, True)
         self.assertEqual(patch_flags.call_count, 0)
-        self.assertEqual(patch_get.call_count, 0)
+        patch_load.assert_not_called()
 
         feature_flag_match = client.get_feature_flag(
             "beta-feature",
@@ -1607,7 +2744,7 @@ class TestLocalEvaluation(unittest.TestCase):
         )
         # since 'other' is negated, we return False. Since 'nation' is not present, we can't tell whether the flag should be true or false, so fall back to /flags
         self.assertEqual(patch_flags.call_count, 1)
-        self.assertEqual(patch_get.call_count, 0)
+        patch_load.assert_not_called()
 
         patch_flags.reset_mock()
 
@@ -1618,17 +2755,17 @@ class TestLocalEvaluation(unittest.TestCase):
         )
         self.assertEqual(feature_flag_match, True)
         self.assertEqual(patch_flags.call_count, 0)
-        self.assertEqual(patch_get.call_count, 0)
+        patch_load.assert_not_called()
 
     @mock.patch("posthog.feature_flags.log")
     @mock.patch("posthog.client.flags")
-    @mock.patch("posthog.client.get")
-    def test_feature_flags_with_flag_dependencies(
-        self, patch_get, patch_flags, mock_log
-    ):
+    def test_feature_flags_with_flag_dependencies(self, patch_flags, mock_log):
         # Mock remote flags call to return empty for this flag (fallback returns None)
         patch_flags.return_value = {"featureFlags": {}}
         client = Client(FAKE_TEST_API_KEY, secret_key=FAKE_TEST_API_KEY)
+        load_patch = mock.patch.object(client, "_load_feature_flags")
+        patch_load = load_patch.start()
+        self.addCleanup(load_patch.stop)
         client.feature_flags = [
             {
                 "id": 1,
@@ -1671,17 +2808,18 @@ class TestLocalEvaluation(unittest.TestCase):
         )
         self.assertIsNone(feature_flag_match)
         self.assertEqual(patch_flags.call_count, 1)
-        self.assertEqual(patch_get.call_count, 0)
+        patch_load.assert_not_called()
 
-        # Test with email that doesn't match (should also fall back to remote due to missing dependency)
+        # An email that doesn't match rules the condition out whatever the missing
+        # dependency would evaluate to, so the flag resolves locally.
         feature_flag_match = client.get_feature_flag(
             "flag-with-dependencies",
             "test-user-2",
             person_properties={"email": "test@other.com"},
         )
-        self.assertIsNone(feature_flag_match)
-        self.assertEqual(patch_flags.call_count, 2)  # Called twice now
-        self.assertEqual(patch_get.call_count, 0)
+        self.assertIs(feature_flag_match, False)
+        self.assertEqual(patch_flags.call_count, 1)
+        patch_load.assert_not_called()
 
     @mock.patch("posthog.client.flags")
     @mock.patch("posthog.client.get")
@@ -4916,6 +6054,116 @@ class TestLocalEvaluation(unittest.TestCase):
         self.assertEqual(patch_flags.call_count, 1)
 
 
+class TestEvaluationRuntime(unittest.TestCase):
+    def setUp(self):
+        self.client = Client(FAKE_TEST_API_KEY)
+        self.client.feature_flags = [
+            {"id": 1, "key": "everywhere-flag", "evaluation_runtime": "all"},
+            {"id": 2, "key": "browser-flag", "evaluation_runtime": "client"},
+            {"id": 3, "key": "backend-flag", "evaluation_runtime": "server"},
+            {"id": 4, "key": "unset-flag", "evaluation_runtime": None},
+            {"id": 5, "key": "legacy-flag"},
+        ]
+
+    @parameterized.expand(
+        [
+            ("everywhere-flag", FeatureFlagEvaluationRuntime.ALL),
+            ("browser-flag", FeatureFlagEvaluationRuntime.CLIENT),
+            ("backend-flag", FeatureFlagEvaluationRuntime.SERVER),
+            # A definition without a runtime reports the default PostHog applies.
+            ("unset-flag", FeatureFlagEvaluationRuntime.ALL),
+            ("legacy-flag", FeatureFlagEvaluationRuntime.ALL),
+        ]
+    )
+    def test_runtime_of_loaded_flag(self, key, expected):
+        self.assertEqual(self.client.get_feature_flag_evaluation_runtime(key), expected)
+
+    def test_runtime_of_unknown_flag_is_none(self):
+        self.assertIsNone(
+            self.client.get_feature_flag_evaluation_runtime("no-such-flag")
+        )
+
+    def test_runtime_before_definitions_are_loaded_is_none(self):
+        client = Client(FAKE_TEST_API_KEY)
+        self.assertIsNone(client.get_feature_flag_evaluation_runtime("browser-flag"))
+        self.assertEqual(
+            client.get_feature_flag_keys_by_evaluation_runtime("client"), []
+        )
+
+    @parameterized.expand(
+        [
+            (
+                FeatureFlagEvaluationRuntime.CLIENT,
+                ["everywhere-flag", "browser-flag", "unset-flag", "legacy-flag"],
+            ),
+            (
+                FeatureFlagEvaluationRuntime.SERVER,
+                ["everywhere-flag", "backend-flag", "unset-flag", "legacy-flag"],
+            ),
+            (
+                FeatureFlagEvaluationRuntime.ALL,
+                [
+                    "everywhere-flag",
+                    "browser-flag",
+                    "backend-flag",
+                    "unset-flag",
+                    "legacy-flag",
+                ],
+            ),
+            (
+                "client",
+                ["everywhere-flag", "browser-flag", "unset-flag", "legacy-flag"],
+            ),
+        ]
+    )
+    def test_keys_by_evaluation_runtime(self, runtime, expected):
+        self.assertEqual(
+            self.client.get_feature_flag_keys_by_evaluation_runtime(runtime), expected
+        )
+
+    def test_unrecognized_runtime_argument_raises(self):
+        with self.assertRaises(ValueError):
+            self.client.get_feature_flag_keys_by_evaluation_runtime("serverless")
+
+    @mock.patch("posthog.client.Poller")
+    @mock.patch("posthog.client.get")
+    def test_runtime_survives_a_local_evaluation_fetch(self, patch_get, patch_poll):
+        patch_get.return_value = GetResponse(
+            data={
+                "flags": [
+                    {
+                        "id": 1,
+                        "name": "Browser Feature",
+                        "key": "browser-feature",
+                        "active": True,
+                        "evaluation_runtime": "client",
+                    }
+                ],
+                "group_type_mapping": {},
+                "cohorts": {},
+            }
+        )
+        client = Client(FAKE_TEST_API_KEY, secret_key="test")
+        client.load_feature_flags()
+
+        self.assertEqual(
+            client.get_feature_flag_evaluation_runtime("browser-feature"),
+            FeatureFlagEvaluationRuntime.CLIENT,
+        )
+        self.assertEqual(
+            client.get_feature_flag_keys_by_evaluation_runtime(
+                FeatureFlagEvaluationRuntime.CLIENT
+            ),
+            ["browser-feature"],
+        )
+        self.assertEqual(
+            client.get_feature_flag_keys_by_evaluation_runtime(
+                FeatureFlagEvaluationRuntime.SERVER
+            ),
+            [],
+        )
+
+
 class TestMatchProperties(unittest.TestCase):
     def property(self, key, value, operator=None):
         result = {"key": key, "value": value}
@@ -4923,6 +6171,153 @@ class TestMatchProperties(unittest.TestCase):
             result.update({"operator": operator})
 
         return result
+
+    @parameterized.expand(
+        [
+            ("unknown_operator", "x", "bogus", {"key": "x"}, "UNSUPPORTED_DEFINITION"),
+            ("missing_property", "x", "exact", {}, "MISSING_CONTEXT"),
+            (
+                "invalid_flag_date",
+                "not-a-date",
+                "is_date_before",
+                {"key": "2024-01-01"},
+                "UNSUPPORTED_DEFINITION",
+            ),
+            (
+                "invalid_property_date",
+                "2024-01-01",
+                "is_date_before",
+                {"key": "not-a-date"},
+                "MISSING_CONTEXT",
+            ),
+            (
+                "invalid_flag_semver",
+                "x.y",
+                "semver_gt",
+                {"key": "1.2.3"},
+                "UNSUPPORTED_DEFINITION",
+            ),
+            (
+                "invalid_property_semver",
+                "1.2.3",
+                "semver_gt",
+                {"key": "x.y"},
+                "MISSING_CONTEXT",
+            ),
+            (
+                "invalid_flag_and_property_semver",
+                "x.y",
+                "semver_gt",
+                {"key": "a.b"},
+                "UNSUPPORTED_DEFINITION",
+            ),
+            (
+                "invalid_flag_semver_and_missing_property",
+                "x.y",
+                "semver_gt",
+                {},
+                "UNSUPPORTED_DEFINITION",
+            ),
+            (
+                "invalid_flag_wildcard_and_property",
+                "1x.*",
+                "semver_wildcard",
+                {"key": "a.b"},
+                "UNSUPPORTED_DEFINITION",
+            ),
+            (
+                "boolean_flag_date",
+                True,
+                "is_date_after",
+                {"key": "2024-01-01"},
+                "UNSUPPORTED_DEFINITION",
+            ),
+            (
+                "non_date_property",
+                "2024-01-01",
+                "is_date_after",
+                {"key": 5},
+                "MISSING_CONTEXT",
+            ),
+            (
+                "invalid_flag_number",
+                "abc",
+                "gt",
+                {"key": 5},
+                "UNSUPPORTED_DEFINITION",
+            ),
+            (
+                "invalid_flag_number_and_missing_property",
+                "abc",
+                "gt",
+                {},
+                "UNSUPPORTED_DEFINITION",
+            ),
+            (
+                "non_json_property",
+                "x",
+                "exact",
+                {"key": object()},
+                "MISSING_CONTEXT",
+            ),
+            (
+                "non_finite_property",
+                "x",
+                "icontains",
+                {"key": float("nan")},
+                "MISSING_CONTEXT",
+            ),
+            (
+                "non_finite_flag_value",
+                float("nan"),
+                "exact",
+                {"key": "x"},
+                "UNSUPPORTED_DEFINITION",
+            ),
+            (
+                "non_finite_flag_value_and_property",
+                [float("inf")],
+                "exact",
+                {"key": float("nan")},
+                "UNSUPPORTED_DEFINITION",
+            ),
+            (
+                "non_finite_flag_value_and_missing_property",
+                float("nan"),
+                "icontains",
+                {},
+                "UNSUPPORTED_DEFINITION",
+            ),
+            (
+                "deferred_regex",
+                r"\bfoo",
+                "regex",
+                {"key": "foo"},
+                "UNSUPPORTED_DEFINITION",
+            ),
+            (
+                "deferred_regex_and_missing_property",
+                r"\bfoo",
+                "regex",
+                {},
+                "UNSUPPORTED_DEFINITION",
+            ),
+            (
+                "regex_deferred_for_property_value",
+                r"\w+",
+                "regex",
+                {"key": "é"},
+                "UNSUPPORTED_DEFINITION",
+            ),
+        ]
+    )
+    def test_inconclusive_match_reports_reason(
+        self, _name, value, operator, properties, reason
+    ):
+        with self.assertRaises(InconclusiveMatchError) as ctx:
+            match_property(self.property("key", value, operator), properties)
+
+        self.assertEqual(ctx.exception.reason, UnresolvedFlagReason[reason])
 
     def test_every_supported_operator_has_a_dispatch_branch(self):
         # PROPERTY_OPERATORS gates local evaluation, but match_property dispatches
@@ -4966,6 +6361,115 @@ class TestMatchProperties(unittest.TestCase):
         with self.assertRaises(InconclusiveMatchError):
             match_property(property_c, {"key2": "value"})
 
+    @parameterized.expand(
+        [
+            ("non_ascii_case_variant", "Ä", "ä", True),
+            ("float_stringification", "323.0", 323.0, True),
+            ("casefold_expansion", "ß", "ss", False),
+            ("single_final_sigma", "Σ", "ς", False),
+            ("word_final_sigma", "ΟΔΟΣ", "οδος", True),
+            ("word_medial_sigma", "ΟΔΟΣ", "οδοσ", False),
+            ("dotted_capital_i", "İ", "i\u0307", True),
+            ("plain_i", "İ", "i", False),
+        ]
+    )
+    def test_match_properties_exact_uses_unicode_lowercase(
+        self, _name, filter_value, property_value, expected
+    ):
+        exact = self.property("key", filter_value, "exact")
+        is_not = self.property("key", filter_value, "is_not")
+        self.assertEqual(expected, match_property(exact, {"key": property_value}))
+        self.assertEqual(not expected, match_property(is_not, {"key": property_value}))
+
+    def test_match_properties_exact_array_uses_unicode_lowercase(self):
+        exact_array = self.property("key", ["free", "Ä"], "exact")
+        is_not_array = self.property("key", ["free", "Ä"], "is_not")
+        self.assertTrue(match_property(exact_array, {"key": "ä"}))
+        self.assertFalse(match_property(is_not_array, {"key": "ä"}))
+        self.assertFalse(match_property(exact_array, {"key": "paid"}))
+        self.assertTrue(match_property(is_not_array, {"key": "paid"}))
+
+    @parameterized.expand(
+        [
+            ("false_matches_non_truthy_string", False, "banana", True),
+            ("false_string_matches_zero", "false", 0, True),
+            ("false_array_matches_null", ["false"], None, True),
+            ("mixed_boolean_array_rejects_true", ["true", "false"], "true", False),
+            ("mixed_boolean_array_matches_non_truthy", ["true", "false"], "pro", True),
+            ("empty_array_matches_true", [], True, True),
+            ("empty_array_matches_empty_array", [], [], True),
+            ("empty_array_rejects_false", [], False, False),
+            ("ordinary_array_uses_any", ["FREE", "PRO"], "pro", True),
+        ]
+    )
+    def test_match_properties_exact_uses_backend_boolean_precedence(
+        self, _name, filter_value, property_value, expected
+    ):
+        exact = self.property("key", filter_value, "exact")
+        is_not = self.property("key", filter_value, "is_not")
+        self.assertEqual(expected, match_property(exact, {"key": property_value}))
+        self.assertEqual(not expected, match_property(is_not, {"key": property_value}))
+
+    @parameterized.expand(
+        [
+            ("compact_array", "[1,2]", [1, 2], True),
+            ("python_array_spelling", "[1, 2]", [1, 2], False),
+            (
+                "sorted_object",
+                '{"a":1,"b":2}',
+                {"b": 2, "a": 1},
+                True,
+            ),
+            (
+                "recursive_sorting",
+                '{"a":"x","z":[{"a":2,"b":1}]}',
+                {"z": [{"b": 1, "a": 2}], "a": "x"},
+                True,
+            ),
+        ]
+    )
+    def test_match_properties_exact_uses_backend_json_stringification(
+        self, _name, filter_value, property_value, expected
+    ):
+        exact = self.property("key", filter_value, "exact")
+        is_not = self.property("key", filter_value, "is_not")
+        self.assertEqual(expected, match_property(exact, {"key": property_value}))
+        self.assertEqual(not expected, match_property(is_not, {"key": property_value}))
+
+    @parameterized.expand(
+        [
+            ("integral_float", "323.0", 323.0, True),
+            ("negative_zero", "-0.0", -0.0, True),
+            ("small_exponent", "1e-7", 1e-7, True),
+            ("large_exponent", "1e+16", 1e16, True),
+            ("fixed_small_decimal", "0.00001", 1e-5, True),
+            ("fixed_small_decimal_fraction", "0.000099", 9.9e-5, True),
+            ("python_padded_exponent", "1e-07", 1e-7, False),
+        ]
+    )
+    def test_match_properties_exact_uses_backend_float_stringification(
+        self, _name, filter_value, property_value, expected
+    ):
+        exact = self.property("key", filter_value, "exact")
+        is_not = self.property("key", filter_value, "is_not")
+        self.assertEqual(expected, match_property(exact, {"key": property_value}))
+        self.assertEqual(not expected, match_property(is_not, {"key": property_value}))
+
+    @parameterized.expand(
+        [
+            ("nan", "value", float("nan")),
+            ("positive_infinity", "value", float("inf")),
+            ("negative_infinity", "value", float("-inf")),
+            ("boolean_filter_with_nan", False, float("nan")),
+        ]
+    )
+    def test_match_properties_exact_non_json_numbers_are_inconclusive(
+        self, _name, filter_value, property_value
+    ):
+        exact = self.property("key", filter_value, "exact")
+        with self.assertRaises(InconclusiveMatchError):
+            match_property(exact, {"key": property_value})
+
     def test_match_properties_not_in(self):
         property_a = self.property(key="key", value="value", operator="is_not")
         self.assertTrue(match_property(property_a, {"key": "value2"}))
@@ -4989,16 +6493,33 @@ class TestMatchProperties(unittest.TestCase):
             match_property(property_a, {"key2": "value"})
             match_property(property_c, {"key2": "value1"})  # overrides don't have 'key'
 
-    def test_match_properties_is_set(self):
-        property_a = self.property(key="key", value="is_set", operator="is_set")
-        self.assertTrue(match_property(property_a, {"key": "value"}))
-        self.assertTrue(match_property(property_a, {"key": "value2"}))
-        self.assertTrue(match_property(property_a, {"key": ""}))
-        self.assertFalse(match_property(property_a, {"key": None}))
+    @parameterized.expand(
+        [
+            ("is_set_none", "is_set", None, True),
+            ("is_set_false", "is_set", False, True),
+            ("is_set_zero", "is_set", 0, True),
+            ("is_set_empty_string", "is_set", "", True),
+            ("is_set_empty_list", "is_set", [], True),
+            ("is_set_empty_dict", "is_set", {}, True),
+            ("is_not_set_none", "is_not_set", None, False),
+            ("is_not_set_false", "is_not_set", False, False),
+            ("is_not_set_zero", "is_not_set", 0, False),
+            ("is_not_set_empty_string", "is_not_set", "", False),
+            ("is_not_set_empty_list", "is_not_set", [], False),
+            ("is_not_set_empty_dict", "is_not_set", {}, False),
+        ]
+    )
+    def test_match_properties_presence_operator_with_present_key(
+        self, _name, operator, value, expected
+    ):
+        prop = self.property(key="key", value=operator, operator=operator)
+        self.assertEqual(expected, match_property(prop, {"key": value}))
 
+    @parameterized.expand([("is_set", "is_set"), ("is_not_set", "is_not_set")])
+    def test_match_properties_presence_operator_with_omitted_key(self, _name, operator):
+        prop = self.property(key="key", value=operator, operator=operator)
         with self.assertRaises(InconclusiveMatchError):
-            match_property(property_a, {"key2": "value"})
-            match_property(property_a, {})
+            match_property(prop, {})
 
     def test_match_properties_icontains(self):
         property_a = self.property(key="key", value="valUe", operator="icontains")
@@ -5057,6 +6578,69 @@ class TestMatchProperties(unittest.TestCase):
             with self.assertRaises(InconclusiveMatchError):
                 match_property(prop, missing_properties)
 
+    @parameterized.expand(
+        [
+            ("icontains", "prefixÄsuffix"),
+            ("starts_with", "Äsuffix"),
+            ("ends_with", "prefixÄ"),
+        ]
+    )
+    def test_string_operators_use_ascii_only_case_folding(self, operator, value):
+        positive = self.property("key", "ä", operator)
+        negative = self.property("key", "ä", f"not_{operator}")
+        self.assertFalse(match_property(positive, {"key": value}))
+        self.assertTrue(match_property(negative, {"key": value}))
+
+    @parameterized.expand(
+        [
+            ("icontains_integral_float", "icontains", ".0", 323.0),
+            ("starts_with_integral_float", "starts_with", "323", 323.0),
+            ("ends_with_integral_float", "ends_with", ".0", 323.0),
+            ("small_exponent", "ends_with", "e-7", 1e-7),
+            ("fixed_small_decimal", "starts_with", "0.00001", 1e-5),
+        ]
+    )
+    def test_string_operators_preserve_float_stringification(
+        self, _name, operator, value, property_value
+    ):
+        prop = self.property("key", value, operator)
+        self.assertTrue(match_property(prop, {"key": property_value}))
+
+    @parameterized.expand(
+        [
+            ("icontains", "nul", True),
+            ("icontains", "x", False),
+            ("not_icontains", "x", True),
+            ("not_icontains", "nul", False),
+            ("starts_with", "NU", True),
+            ("starts_with", "x", False),
+            ("not_starts_with", "x", True),
+            ("not_starts_with", "nu", False),
+            ("ends_with", "LL", True),
+            ("ends_with", "x", False),
+            ("not_ends_with", "x", True),
+            ("not_ends_with", "ll", False),
+            ("regex", "^nu", True),
+            ("regex", "Nu", False),
+            ("regex", "^None$", False),
+            ("regex", "x", False),
+            ("not_regex", "x", True),
+            ("not_regex", "^nu", False),
+            ("not_regex", "^None$", True),
+            ("regex", "[", False),
+            ("not_regex", "[", False),
+        ]
+    )
+    def test_string_operators_match_explicit_null(self, operator, value, expected):
+        prop = self.property("key", value, operator)
+        self.assertEqual(expected, match_property(prop, {"key": None}))
+
+    def test_string_operators_with_omitted_key_are_inconclusive(self):
+        for operator in posthog.feature_flags.STRING_OPERATORS:
+            with self.subTest(operator=operator):
+                with self.assertRaises(InconclusiveMatchError):
+                    match_property(self.property("key", "x", operator), {})
+
     def test_match_properties_regex(self):
         property_a = self.property(key="key", value=r"\.com$", operator="regex")
         self.assertTrue(match_property(property_a, {"key": "value.com"}))
@@ -5087,6 +6671,25 @@ class TestMatchProperties(unittest.TestCase):
         self.assertTrue(match_property(property_d, {"key": 4}))
 
         self.assertFalse(match_property(property_d, {"key": "value"}))
+
+    @parameterized.expand(
+        [
+            ("list", r"\[1,2\]", [1, 2], True),
+            ("bool", "^true$", True, True),
+            ("python_bool_spelling", "True", True, False),
+            ("object", r'^\{"a":1,"b":\[null\]\}$', {"b": [None], "a": 1}, True),
+            ("python_object_spelling", "'a'", {"a": 1}, False),
+        ]
+    )
+    def test_regex_stringifies_non_string_properties_as_compact_json(
+        self, _name, pattern, property_value, expected
+    ):
+        regex = self.property("key", pattern, "regex")
+        not_regex = self.property("key", pattern, "not_regex")
+        self.assertEqual(expected, match_property(regex, {"key": property_value}))
+        self.assertEqual(
+            not expected, match_property(not_regex, {"key": property_value})
+        )
 
     def test_match_properties_math_operators(self):
         property_a = self.property(key="key", value=1, operator="gt")
@@ -5128,16 +6731,121 @@ class TestMatchProperties(unittest.TestCase):
         property_e = self.property(key="key", value="30", operator="lt")
         self.assertTrue(match_property(property_e, {"key": "29"}))
 
-        # depending on the type of override, we adjust type comparison
-        self.assertTrue(match_property(property_e, {"key": "100"}))
+        self.assertFalse(match_property(property_e, {"key": "100"}))
         self.assertFalse(match_property(property_e, {"key": 100}))
 
         property_f = self.property(key="key", value="123aloha", operator="gt")
-        self.assertFalse(match_property(property_f, {"key": "123"}))
-        self.assertFalse(match_property(property_f, {"key": 122}))
+        for actual in ("123", 122, 129):
+            with self.assertRaises(InconclusiveMatchError):
+                match_property(property_f, {"key": actual})
 
-        # this turns into a string comparison
-        self.assertTrue(match_property(property_f, {"key": 129}))
+    @parameterized.expand(
+        [
+            ("gt", "10", 2, True),
+            ("lt", "100", 30, False),
+            ("gte", "10", "5", True),
+            ("lte", "10", "5", False),
+            ("gt", "+1.e1", "+.5e+1", True),
+            ("lt", "-1.25E+2", "-12.5", True),
+            ("gte", "-.5", "-5e-1", True),
+            ("lte", "1e-400", 0, True),
+            ("gte", "1.7976931348623157e308", 1e308, True),
+            ("gt", "9007199254740993", "9007199254740992", False),
+            ("gt", 9007199254740993, 9007199254740992, False),
+            ("gt", Decimal(9007199254740993), "9007199254740992", False),
+            ("gte", Decimal("0.1"), "0.1", True),
+            ("lte", Decimal("1e-400"), "0", True),
+        ]
+    )
+    def test_numeric_ordering_regressions(self, operator, actual, condition, expected):
+        for version in (1, 2):
+            with self.subTest(version=version):
+                self.assertEqual(
+                    match_property(
+                        self.property("key", condition, operator),
+                        {"key": actual},
+                        property_matching_version=version,
+                    ),
+                    expected,
+                )
+
+    def test_numeric_ordering_operand_types_and_boundaries(self):
+        for operator, expected_results in (
+            ("gt", (False, False, True)),
+            ("gte", (False, True, True)),
+            ("lt", (True, False, False)),
+            ("lte", (True, True, False)),
+        ):
+            for condition in (5, 5.0, "5"):
+                prop = self.property("key", condition, operator)
+                for actuals, expected in zip(
+                    (
+                        (2, 2.0, "2", Decimal(2)),
+                        (5, 5.0, "5", Decimal(5)),
+                        (10, 10.0, "10", Decimal(10)),
+                    ),
+                    expected_results,
+                ):
+                    for actual in actuals:
+                        with self.subTest(
+                            operator=operator, condition=condition, actual=actual
+                        ):
+                            self.assertEqual(
+                                match_property(prop, {"key": actual}), expected
+                            )
+
+    def test_numeric_ordering_invalid_operands(self):
+        invalid_values = (
+            "",
+            "abc",
+            "10px",
+            " 10",
+            "10 ",
+            "10\n",
+            "1_0",
+            "1,0",
+            "1e",
+            "0x10",
+            "١٠",
+            "NaN",
+            "Infinity",
+            "-inf",
+            "1e309",
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            Decimal("1e10000"),
+            Decimal("-1e10000"),
+            Decimal("NaN"),
+            Decimal("sNaN"),
+            Decimal("Infinity"),
+            Decimal("-Infinity"),
+            10**400,
+            True,
+            False,
+            None,
+            [],
+            [10],
+            {},
+            {"value": 10},
+            b"10",
+        )
+        for operator in ("gt", "gte", "lt", "lte"):
+            for invalid in invalid_values:
+                with self.subTest(operator=operator, invalid=invalid):
+                    for condition in (5, "5"):
+                        prop = self.property("key", condition, operator)
+                        self.assertFalse(match_property(prop, {"key": invalid}))
+                    prop = self.property("key", invalid, operator)
+                    for actual in (10, "10", None):
+                        with self.assertRaises(InconclusiveMatchError):
+                            match_property(prop, {"key": actual})
+            for condition in (5, "5"):
+                prop = self.property("key", condition, operator)
+                with self.assertRaises(InconclusiveMatchError):
+                    match_property(prop, {})
+            with self.assertRaises(InconclusiveMatchError):
+                match_property({"key": "key", "operator": operator}, {"key": 10})
 
     def test_match_property_date_operators(self):
         property_a = self.property(
@@ -5369,11 +7077,11 @@ class TestMatchProperties(unittest.TestCase):
 
     def test_none_property_value_with_all_operators(self):
         property_a = self.property(key="key", value="none", operator="is_not")
-        self.assertFalse(match_property(property_a, {"key": None}))
+        self.assertTrue(match_property(property_a, {"key": None}))
         self.assertTrue(match_property(property_a, {"key": "non"}))
 
-        property_b = self.property(key="key", value=None, operator="is_set")
-        self.assertFalse(match_property(property_b, {"key": None}))
+        exact_null = self.property(key="key", value="null", operator="exact")
+        self.assertTrue(match_property(exact_null, {"key": None}))
 
         property_c = self.property(key="key", value="no", operator="icontains")
         self.assertFalse(match_property(property_c, {"key": None}))
@@ -5392,10 +7100,12 @@ class TestMatchProperties(unittest.TestCase):
         self.assertFalse(match_property(property_f, {"key": None}))
 
         property_g = self.property(key="key", value="xyz", operator="gte")
-        self.assertFalse(match_property(property_g, {"key": None}))
+        with self.assertRaises(InconclusiveMatchError):
+            match_property(property_g, {"key": None})
 
         property_h = self.property(key="key", value="Oo", operator="lte")
-        self.assertFalse(match_property(property_h, {"key": None}))
+        with self.assertRaises(InconclusiveMatchError):
+            match_property(property_h, {"key": None})
 
         property_i = self.property(
             key="key", value="2022-05-01", operator="is_date_before"
@@ -5664,6 +7374,399 @@ class TestMatchProperties(unittest.TestCase):
         )
 
 
+PLAN_IS_PRO = {"key": "plan", "operator": "exact", "value": "pro", "type": "person"}
+PLAN_IS_FREE = {"key": "plan", "operator": "exact", "value": "free", "type": "person"}
+EMAIL_IS_SET = {"key": "email", "operator": "is_set", "type": "person"}
+UNKNOWN_OPERATOR = {"key": "plan", "operator": "bogus", "value": "x", "type": "person"}
+STATIC_COHORT = {"key": "id", "value": 42, "type": "cohort"}
+
+
+def _depends_on(key):
+    return {
+        "key": key,
+        "type": "flag",
+        "value": True,
+        "operator": "flag_evaluates_to",
+        "dependency_chain": [key],
+    }
+
+
+def _flag(key, *conditions, **extra):
+    return {
+        "key": key,
+        "active": True,
+        "filters": {
+            "groups": [
+                {"properties": list(properties), "rollout_percentage": 100}
+                for properties in conditions
+            ]
+        },
+        **extra,
+    }
+
+
+class TestUnresolvedReasons(unittest.TestCase):
+    def evaluate(self, flag, properties, flags=(), cohorts=None):
+        return match_feature_flag_properties(
+            flag,
+            "user-123",
+            properties,
+            cohort_properties=cohorts or {},
+            flags_by_key={f["key"]: f for f in (flag, *flags)},
+            evaluation_cache={},
+            bucketing_value="user-123",
+        )
+
+    def assert_unresolved(
+        self, error_type, reason, flag, properties, flags=(), cohorts=None
+    ):
+        with self.assertRaises(error_type) as ctx:
+            self.evaluate(flag, properties, flags, cohorts)
+        self.assertIs(type(ctx.exception), error_type)
+        self.assertEqual(ctx.exception.reason, reason)
+
+    @parameterized.expand(
+        [
+            (
+                "experience_continuity_first",
+                [None, UnresolvedFlagReason.EXPERIENCE_CONTINUITY],
+                UnresolvedFlagReason.EXPERIENCE_CONTINUITY,
+            ),
+            (
+                "unsupported_over_missing",
+                [
+                    UnresolvedFlagReason.MISSING_CONTEXT,
+                    UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+                ],
+                UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+            ),
+            (
+                "dependency_over_missing",
+                [
+                    UnresolvedFlagReason.MISSING_CONTEXT,
+                    UnresolvedFlagReason.UNRESOLVED_DEPENDENCY,
+                ],
+                UnresolvedFlagReason.UNRESOLVED_DEPENDENCY,
+            ),
+            (
+                "unsupported_kept_over_dependency",
+                [
+                    UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+                    UnresolvedFlagReason.UNRESOLVED_DEPENDENCY,
+                ],
+                UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+            ),
+            (
+                "experience_continuity_kept",
+                [
+                    UnresolvedFlagReason.EXPERIENCE_CONTINUITY,
+                    UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+                ],
+                UnresolvedFlagReason.EXPERIENCE_CONTINUITY,
+            ),
+        ]
+    )
+    def test_pick_unresolved_reason_follows_spec_order(self, _name, reasons, expected):
+        current, new = reasons
+        self.assertEqual(_pick_unresolved_reason(current, new), expected)
+
+    @parameterized.expand(
+        [
+            ("missing_property_first", [EMAIL_IS_SET, PLAN_IS_FREE]),
+            ("missing_property_last", [PLAN_IS_FREE, EMAIL_IS_SET]),
+            ("static_cohort_first", [STATIC_COHORT, PLAN_IS_FREE]),
+            ("unknown_operator_first", [UNKNOWN_OPERATOR, PLAN_IS_FREE]),
+        ]
+    )
+    def test_filter_that_does_not_match_rules_condition_out(self, _name, properties):
+        self.assertIs(
+            self.evaluate(_flag("checkout", properties), {"plan": "pro"}), False
+        )
+
+        with self.assertRaises((InconclusiveMatchError, RequiresServerEvaluation)):
+            self.evaluate(_flag("checkout", properties), {"plan": "free"})
+
+    def test_condition_reports_highest_precedence_reason(self):
+        self.assert_unresolved(
+            InconclusiveMatchError,
+            UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+            _flag("checkout", [PLAN_IS_PRO, UNKNOWN_OPERATOR]),
+            {},
+        )
+
+    def test_static_cohort_first_unchecked_filter_requires_server(self):
+        self.assert_unresolved(
+            RequiresServerEvaluation,
+            UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+            _flag("checkout", [STATIC_COHORT, PLAN_IS_PRO]),
+            {},
+        )
+
+    def test_static_cohort_after_unchecked_filter_lets_later_conditions_resolve(self):
+        flag = _flag("checkout", [PLAN_IS_PRO, STATIC_COHORT], [EMAIL_IS_SET])
+
+        self.assertIs(self.evaluate(flag, {"email": "a@b.c"}), True)
+        self.assert_unresolved(
+            InconclusiveMatchError,
+            UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+            flag,
+            {},
+        )
+
+    def test_later_static_cohort_condition_keeps_higher_precedence_reason(self):
+        self.assert_unresolved(
+            RequiresServerEvaluation,
+            UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+            _flag("checkout", [PLAN_IS_PRO], [STATIC_COHORT]),
+            {},
+        )
+
+    @parameterized.expand(
+        [
+            ("dependency_only", [[_depends_on("base")]], "unresolved_dependency"),
+            (
+                "unknown_operator_first",
+                [[UNKNOWN_OPERATOR], [_depends_on("base")]],
+                "unsupported_definition",
+            ),
+            (
+                "dependency_first",
+                [[_depends_on("base")], [UNKNOWN_OPERATOR]],
+                "unsupported_definition",
+            ),
+            (
+                "dependency_reused_after_unchecked_filter",
+                [[EMAIL_IS_SET, _depends_on("base")], [_depends_on("base")]],
+                "unresolved_dependency",
+            ),
+            (
+                "unknown_operator_after_dependency_in_same_condition",
+                [[_depends_on("base"), UNKNOWN_OPERATOR]],
+                "unsupported_definition",
+            ),
+            (
+                "cohort_with_dependency_first",
+                [[{"key": "id", "value": 1, "type": "cohort"}]],
+                "unsupported_definition",
+            ),
+            (
+                "cohort_with_unknown_operator_first",
+                [[{"key": "id", "value": 2, "type": "cohort"}]],
+                "unsupported_definition",
+            ),
+        ]
+    )
+    def test_dependency_requiring_server_requires_server(
+        self, _name, conditions, reason
+    ):
+        cohorts = {
+            "1": {"type": "AND", "values": [_depends_on("base"), UNKNOWN_OPERATOR]},
+            "2": {"type": "AND", "values": [UNKNOWN_OPERATOR, _depends_on("base")]},
+        }
+
+        self.assert_unresolved(
+            RequiresServerEvaluation,
+            UnresolvedFlagReason(reason),
+            _flag("checkout", *conditions),
+            {"plan": "pro"},
+            flags=[_flag("base", [STATIC_COHORT])],
+            cohorts=cohorts,
+        )
+
+    def test_unexpected_error_after_inconclusive_filter_lets_later_conditions_resolve(
+        self,
+    ):
+        malformed_filter = "not-a-filter"
+
+        self.assertIs(
+            self.evaluate(
+                _flag("checkout", [PLAN_IS_PRO, malformed_filter], [EMAIL_IS_SET]),
+                {"email": "a@b.c"},
+            ),
+            True,
+        )
+        with self.assertRaises(AttributeError):
+            self.evaluate(
+                _flag("checkout", [malformed_filter, PLAN_IS_PRO], [EMAIL_IS_SET]),
+                {"email": "a@b.c"},
+            )
+
+    def test_dependency_with_experience_continuity_is_unresolved_dependency(self):
+        base = _flag("base", [], ensure_experience_continuity=True)
+
+        self.assert_unresolved(
+            InconclusiveMatchError,
+            UnresolvedFlagReason.UNRESOLVED_DEPENDENCY,
+            _flag("checkout", [_depends_on("base")]),
+            {},
+            flags=[base],
+        )
+
+    def test_inactive_dependency_with_experience_continuity_is_false(self):
+        base = _flag("base", [], active=False, ensure_experience_continuity=True)
+        checkout = _flag("checkout", [{**_depends_on("base"), "value": False}])
+
+        self.assertIs(self.evaluate(checkout, {}, flags=[base]), True)
+
+    def test_missing_dependency_outranks_inconclusive_one_earlier_in_chain(self):
+        base = _flag("base", [PLAN_IS_PRO])
+        dependency = {**_depends_on("missing"), "dependency_chain": ["base", "missing"]}
+
+        self.assert_unresolved(
+            InconclusiveMatchError,
+            UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+            _flag("checkout", [dependency]),
+            {},
+            flags=[base],
+        )
+
+    @parameterized.expand(
+        [
+            ("circular", []),
+            ("not_a_list", None),
+        ]
+    )
+    def test_malformed_dependency_chain_is_unsupported_definition(
+        self, _name, dependency_chain
+    ):
+        dependency = {**_depends_on("base"), "dependency_chain": dependency_chain}
+
+        self.assert_unresolved(
+            InconclusiveMatchError,
+            UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+            _flag("checkout", [dependency]),
+            {},
+            flags=[_flag("base", [])],
+        )
+
+    def test_missing_group_properties_is_missing_context(self):
+        flag = _flag("checkout", [])
+        flag["filters"]["groups"][0]["aggregation_group_type_index"] = 0
+
+        with self.assertRaises(InconclusiveMatchError) as ctx:
+            match_feature_flag_properties(
+                flag,
+                "user-123",
+                {},
+                flags_by_key={"checkout": flag},
+                evaluation_cache={},
+                bucketing_value="user-123",
+                group_type_mapping={"0": "company"},
+                groups={"company": "acme"},
+            )
+        self.assertEqual(ctx.exception.reason, UnresolvedFlagReason.MISSING_CONTEXT)
+
+    def test_unsupported_cohort_operator_outranks_member_missing_context(self):
+        with self.assertRaises(InconclusiveMatchError) as ctx:
+            match_cohort(
+                {"key": "id", "value": 1, "type": "cohort", "operator": "bogus"},
+                {},
+                {"1": {"type": "AND", "values": [PLAN_IS_PRO]}},
+            )
+        self.assertEqual(
+            ctx.exception.reason, UnresolvedFlagReason.UNSUPPORTED_DEFINITION
+        )
+
+    def test_cohort_group_keeps_highest_precedence_reason(self):
+        with self.assertRaises(InconclusiveMatchError) as ctx:
+            match_property_group(
+                {"type": "AND", "values": [PLAN_IS_PRO, UNKNOWN_OPERATOR]}, {}, {}
+            )
+        self.assertEqual(
+            ctx.exception.reason, UnresolvedFlagReason.UNSUPPORTED_DEFINITION
+        )
+
+    @parameterized.expand(
+        [
+            ("resolvable", _flag("checkout", [PLAN_IS_PRO]), None),
+            ("inactive", _flag("checkout", [STATIC_COHORT], active=False), None),
+            (
+                "experience_continuity",
+                _flag("checkout", [STATIC_COHORT], ensure_experience_continuity=True),
+                UnresolvedFlagReason.EXPERIENCE_CONTINUITY,
+            ),
+            (
+                "static_cohort",
+                _flag("checkout", [PLAN_IS_PRO], [STATIC_COHORT]),
+                UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+            ),
+            (
+                "unknown_operator",
+                _flag("checkout", [UNKNOWN_OPERATOR]),
+                UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+            ),
+            (
+                "malformed_value",
+                _flag(
+                    "checkout",
+                    [{"key": "n", "operator": "gt", "value": "abc", "type": "person"}],
+                ),
+                UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+            ),
+            (
+                "missing_dependency",
+                _flag("checkout", [_depends_on("missing")]),
+                UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+            ),
+            (
+                "circular_dependency",
+                _flag(
+                    "checkout", [{**_depends_on("checkout"), "dependency_chain": []}]
+                ),
+                UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+            ),
+            (
+                "malformed_dependency_shape",
+                _flag("checkout", [{**_depends_on("missing"), "operator": "exact"}]),
+                None,
+            ),
+            (
+                "unknown_group_type",
+                {
+                    **_flag("checkout", []),
+                    "filters": {"aggregation_group_type_index": 9, "groups": []},
+                },
+                UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+            ),
+            (
+                "static_cohort_nested_in_cohort",
+                _flag("checkout", [{"key": "id", "value": 1, "type": "cohort"}]),
+                UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+            ),
+            (
+                "cohort_cycle",
+                _flag("checkout", [{"key": "id", "value": 2, "type": "cohort"}]),
+                None,
+            ),
+            (
+                "unknown_cohort_operator",
+                _flag(
+                    "checkout",
+                    [{"key": "id", "value": 2, "type": "cohort", "operator": "bogus"}],
+                ),
+                UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+            ),
+        ]
+    )
+    def test_definition_unresolved_reason(self, _name, flag, expected):
+        cohorts = {
+            "1": {"type": "OR", "values": [STATIC_COHORT]},
+            "2": {
+                "type": "OR",
+                "values": [{"key": "id", "value": 3, "type": "cohort"}],
+            },
+            "3": {
+                "type": "OR",
+                "values": [{"key": "id", "value": 2, "type": "cohort"}],
+            },
+        }
+
+        self.assertEqual(
+            _get_definition_unresolved_reason(flag, {flag["key"]: flag}, cohorts, {}),
+            expected,
+        )
+
+
 class TestDateParsing(unittest.TestCase):
     @parameterized.expand(
         [
@@ -5873,6 +7976,40 @@ class TestRelativeDateParsing(unittest.TestCase):
                 "1y"
             ) == now - relativedelta(years=1)
 
+    def test_month_parsing_clamps_after_every_step(self):
+        cases = [
+            ("2025-03-31T12:00:00Z", "2m", (2025, 1, 28)),
+            ("2024-03-31T12:00:00Z", "2m", (2024, 1, 29)),
+            ("2025-05-31T12:00:00Z", "2m", (2025, 3, 30)),
+            ("2025-05-31T12:00:00Z", "4m", (2025, 1, 28)),
+            ("2025-01-31T12:00:00Z", "11m", (2024, 2, 29)),
+            ("2025-03-30T12:00:00Z", "13m", (2024, 2, 28)),
+        ]
+        for now, value, expected in cases:
+            with self.subTest(now=now, value=value), freeze_time(now):
+                assert relative_date_parse_for_feature_flag_matching(
+                    value
+                ) == datetime.datetime(*expected, 12, tzinfo=datetime.timezone.utc)
+
+    def test_year_parsing_clamps_after_every_step(self):
+        cases = [
+            ("2024-02-29T12:00:00Z", "4y", (2020, 2, 28)),
+            ("2024-02-29T12:00:00Z", "2y", (2022, 2, 28)),
+            ("2024-03-31T12:00:00Z", "4y", (2020, 3, 31)),
+            ("2024-02-28T12:00:00Z", "4y", (2020, 2, 28)),
+        ]
+        for now, value, expected in cases:
+            with self.subTest(now=now, value=value), freeze_time(now):
+                assert relative_date_parse_for_feature_flag_matching(
+                    value
+                ) == datetime.datetime(*expected, 12, tzinfo=datetime.timezone.utc)
+
+    def test_month_and_year_parsing_with_zero_keeps_the_date(self):
+        with freeze_time("2024-02-29T12:00:00Z"):
+            now = datetime.datetime.now(datetime.timezone.utc)
+            assert relative_date_parse_for_feature_flag_matching("0m") == now
+            assert relative_date_parse_for_feature_flag_matching("0y") == now
+
     def test_year_parsing(self):
         with freeze_time("2020-01-01T12:01:20.1340Z"):
             assert relative_date_parse_for_feature_flag_matching(
@@ -5898,6 +8035,41 @@ class TestRelativeDateParsing(unittest.TestCase):
 
 
 class TestCaptureCalls(unittest.TestCase):
+    @parameterized.expand(
+        [
+            ("get_feature_flag", lambda c: c.get_feature_flag),
+            ("feature_enabled", lambda c: c.feature_enabled),
+            ("get_feature_flag_result", lambda c: c.get_feature_flag_result),
+        ]
+    )
+    @mock.patch.object(Client, "capture")
+    @mock.patch("posthog.client.flags")
+    def test_locally_evaluated_flag_called_event_carries_definition_id_and_version(
+        self, _name, getter, patch_flags, patch_capture
+    ):
+        client = Client(FAKE_TEST_API_KEY, secret_key=FAKE_TEST_API_KEY)
+        client.feature_flags = [
+            {
+                "id": 4211,
+                "version": 7,
+                "name": "Local Feature",
+                "key": "local-flag",
+                "active": True,
+                "filters": {
+                    "groups": [{"properties": [], "rollout_percentage": 100}],
+                },
+            }
+        ]
+
+        self.assertTrue(getter(client)("local-flag", "some-distinct-id"))
+
+        patch_flags.assert_not_called()
+        patch_capture.assert_called_once()
+        properties = patch_capture.call_args[1]["properties"]
+        self.assertTrue(properties["locally_evaluated"])
+        self.assertEqual(properties["$feature_flag_id"], 4211)
+        self.assertEqual(properties["$feature_flag_version"], 7)
+
     @mock.patch.object(Client, "capture")
     @mock.patch("posthog.client.flags")
     def test_capture_is_called(self, patch_flags, patch_capture):
@@ -5936,6 +8108,7 @@ class TestCaptureCalls(unittest.TestCase):
                 "$feature_flag_response": True,
                 "locally_evaluated": True,
                 "$feature/complex-flag": True,
+                "$feature_flag_id": 1,
             },
             groups={},
             disable_geoip=None,
@@ -5970,6 +8143,7 @@ class TestCaptureCalls(unittest.TestCase):
                 "$feature_flag_response": True,
                 "locally_evaluated": True,
                 "$feature/complex-flag": True,
+                "$feature_flag_id": 1,
             },
             groups={},
             disable_geoip=None,
@@ -6308,6 +8482,7 @@ class TestCaptureCalls(unittest.TestCase):
                 "$feature_flag_response": True,
                 "locally_evaluated": True,
                 "$feature/complex-flag": True,
+                "$feature_flag_id": 1,
             },
             groups={},
             disable_geoip=False,
@@ -6430,6 +8605,7 @@ class TestCaptureCalls(unittest.TestCase):
                         "$feature_flag_response": True,
                         "locally_evaluated": True,
                         "$feature/complex-flag": True,
+                        "$feature_flag_id": 1,
                     },
                     groups={},
                     disable_geoip=None,

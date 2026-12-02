@@ -17,6 +17,7 @@ from posthog.flag_definition_cache import (
 )
 from posthog.request import GetResponse
 from posthog.test.test_utils import FAKE_TEST_API_KEY
+from posthog.test.capture_helpers import patch_capture_send
 
 
 class MockCacheProvider:
@@ -94,8 +95,8 @@ class TestFlagDefinitionCacheProvider(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         # Prevent real HTTP requests
-        cls.client_post_patcher = mock.patch("posthog.client.batch_post")
-        cls.consumer_post_patcher = mock.patch("posthog.consumer.batch_post")
+        cls.client_post_patcher = patch_capture_send("client")
+        cls.consumer_post_patcher = patch_capture_send("consumer")
         cls.client_post_patcher.start()
         cls.consumer_post_patcher.start()
 
@@ -462,7 +463,11 @@ class TestAsyncCacheProvider(TestFlagDefinitionCacheProvider):
         # the flag definitions so it survives cache round-trips.
         self.assertEqual(
             self.cache_provider.stored_data,
-            {**self.sample_flags_data, "minimal_flag_called_events": False},
+            {
+                **self.sample_flags_data,
+                "minimal_flag_called_events": False,
+                "property_matching_version": 1,
+            },
         )
         self.assertEqual(len(set(self.cache_provider.loop_ids)), 1)
 
@@ -618,9 +623,7 @@ class TestShutdownLifecycle(TestFlagDefinitionCacheProvider):
         client.join()
         client.join()
 
-        # Shutdown should be called each time (current behavior - no guard)
-        # This test documents the current behavior
-        self.assertGreaterEqual(self.cache_provider.shutdown_call_count, 1)
+        self.assertEqual(self.cache_provider.shutdown_call_count, 1)
 
 
 class TestBackwardCompatibility(TestFlagDefinitionCacheProvider):

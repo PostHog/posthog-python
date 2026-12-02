@@ -1,36 +1,36 @@
-import os
+import logging
 import time
-import uuid
 from typing import Any, Dict, Optional
 
-from posthog.ai.stream import AsyncStreamWrapper
-from posthog.ai.types import TokenUsage, StreamingEventData
-from posthog.ai.utils import merge_system_prompt
-
-try:
-    from google import genai
-except ImportError:
-    raise ModuleNotFoundError(
-        "Please install the Google Gemini SDK to use this feature: 'pip install google-genai'"
-    )
-
-from posthog import setup
-from posthog.ai.utils import (
+from ... import setup as setup
+from ...client import Client as PostHogClient
+from ..stream import AsyncStreamWrapper
+from ..types import StreamingEventData as StreamingEventData
+from ..types import TokenUsage
+from ..utils import (
+    _resolve_ai_client,
     call_llm_and_track_usage_async,
-    _capture_ai_event,
-    capture_streaming_event,
-    finalize_ai_content,
+    capture_streaming_event as capture_streaming_event,
+    finalize_ai_content as finalize_ai_content,
+    merge_system_prompt as merge_system_prompt,
     merge_usage_stats,
+    with_privacy_mode as with_privacy_mode,
 )
-from posthog.ai.gemini.gemini_converter import (
-    extract_gemini_embedding_token_count,
-    extract_gemini_usage_from_chunk,
+from ._shared import (
+    _GeminiAioNamespace,
+    _GeminiModelsPolicy,
+    _build_gemini_client,
+)
+from .gemini_converter import (
     extract_gemini_content_from_chunk,
+    extract_gemini_embedding_token_count as extract_gemini_embedding_token_count,
     extract_gemini_stop_reason_from_chunk,
-    format_gemini_streaming_output,
+    extract_gemini_usage_from_chunk,
+    has_gemini_url_context,
+    format_gemini_streaming_output as format_gemini_streaming_output,
 )
-from posthog.ai.utils import with_privacy_mode
-from posthog.client import Client as PostHogClient
+
+_log = logging.getLogger("posthog")
 
 
 class AsyncClient:
@@ -49,6 +49,11 @@ class AsyncClient:
             contents=["Hello world"],
             posthog_distinct_id="specific_user"  # Override default
         )
+
+    ``models`` is already the async surface, and ``aio.models`` is an alias for
+    it so code copied from the Google SDK docs keeps working. ``files`` (and
+    ``aio.files``) pass straight through to the provider's async Files API;
+    uploads are not generations, so they emit no PostHog events.
     """
 
     _ph_client: PostHogClient
@@ -67,11 +72,12 @@ class AsyncClient:
         posthog_properties: Optional[Dict[str, Any]] = None,
         posthog_privacy_mode: bool = False,
         posthog_groups: Optional[Dict[str, Any]] = None,
+        posthog_options: Optional[Dict[str, Any]] = None,
         **kwargs,
     ):
         """
         Args:
-            api_key: Google AI API key. If not provided, will use GOOGLE_API_KEY or API_KEY environment variable (not required for Vertex AI)
+            api_key: Google AI API key. If not provided, will use GOOGLE_API_KEY, GEMINI_API_KEY, or API_KEY environment variables in that order (not required for Vertex AI)
             vertexai: Whether to use Vertex AI authentication
             credentials: Vertex AI credentials object
             project: GCP project ID for Vertex AI
@@ -81,17 +87,18 @@ class AsyncClient:
             posthog_client: PostHog client for tracking usage
             posthog_distinct_id: Default distinct ID for all calls (can be overridden per call)
             posthog_properties: Default properties for all calls (can be overridden per call)
-            posthog_privacy_mode: Default privacy mode for all calls (can be overridden per call)
+            posthog_privacy_mode: Default privacy mode for all calls (a call can enable it, not disable it)
             posthog_groups: Default groups for all calls (can be overridden per call)
+            posthog_options: Default capture options for all calls, such as
+                ``{"cookieless_mode": True}`` (can be overridden per call)
             **kwargs: Additional arguments (for future compatibility)
         """
 
-        self._ph_client = posthog_client or setup()
+        self._ph_client = _resolve_ai_client(posthog_client)
 
-        if self._ph_client is None:
-            raise ValueError("posthog_client is required for PostHog tracking")
-
-        self.models = AsyncModels(
+        # Built once here and shared by every surface, so `models`, `aio.models`
+        # and `files` all go through a single provider client.
+        self._provider_client = _build_gemini_client(
             api_key=api_key,
             vertexai=vertexai,
             credentials=credentials,
@@ -99,16 +106,23 @@ class AsyncClient:
             location=location,
             debug_config=debug_config,
             http_options=http_options,
+        )
+
+        self.models = AsyncModels(
+            provider_client=self._provider_client,
             posthog_client=self._ph_client,
             posthog_distinct_id=posthog_distinct_id,
             posthog_properties=posthog_properties,
             posthog_privacy_mode=posthog_privacy_mode,
             posthog_groups=posthog_groups,
+            posthog_options=posthog_options,
             **kwargs,
         )
+        self.files = self._provider_client.aio.files
+        self.aio = _GeminiAioNamespace(models=self.models, files=self.files)
 
 
-class AsyncModels:
+class AsyncModels(_GeminiModelsPolicy):
     """
     Async Models interface that mimics genai.Client().aio.models with PostHog tracking.
     """
@@ -129,11 +143,13 @@ class AsyncModels:
         posthog_properties: Optional[Dict[str, Any]] = None,
         posthog_privacy_mode: bool = False,
         posthog_groups: Optional[Dict[str, Any]] = None,
+        provider_client: Optional[Any] = None,
+        posthog_options: Optional[Dict[str, Any]] = None,
         **kwargs,
     ):
         """
         Args:
-            api_key: Google AI API key. If not provided, will use GOOGLE_API_KEY or API_KEY environment variable (not required for Vertex AI)
+            api_key: Google AI API key. If not provided, will use GOOGLE_API_KEY, GEMINI_API_KEY, or API_KEY environment variables in that order (not required for Vertex AI)
             vertexai: Whether to use Vertex AI authentication
             credentials: Vertex AI credentials object
             project: GCP project ID for Vertex AI
@@ -145,95 +161,29 @@ class AsyncModels:
             posthog_properties: Default properties for all calls
             posthog_privacy_mode: Default privacy mode for all calls
             posthog_groups: Default groups for all calls
+            provider_client: An already-built genai.Client to reuse instead of
+                constructing one from the connection arguments above
+            posthog_options: Default capture options for all calls, such as
+                ``{"cookieless_mode": True}`` (can be overridden per call)
             **kwargs: Additional arguments (for future compatibility)
         """
 
-        self._ph_client = posthog_client or setup()
-
-        if self._ph_client is None:
-            raise ValueError("posthog_client is required for PostHog tracking")
-
-        # Store default PostHog settings
-        self._default_distinct_id = posthog_distinct_id
-        self._default_properties = posthog_properties or {}
-        self._default_privacy_mode = posthog_privacy_mode
-        self._default_groups = posthog_groups
-
-        # Build genai.Client arguments
-        client_args: Dict[str, Any] = {}
-
-        # Add Vertex AI parameters if provided
-        if vertexai is not None:
-            client_args["vertexai"] = vertexai
-
-        if credentials is not None:
-            client_args["credentials"] = credentials
-
-        if project is not None:
-            client_args["project"] = project
-
-        if location is not None:
-            client_args["location"] = location
-
-        if debug_config is not None:
-            client_args["debug_config"] = debug_config
-
-        if http_options is not None:
-            client_args["http_options"] = http_options
-
-        # Handle API key authentication
-        if vertexai:
-            # For Vertex AI, api_key is optional
-            if api_key is not None:
-                client_args["api_key"] = api_key
-        else:
-            # For non-Vertex AI mode, api_key is required (backwards compatibility)
-            if api_key is None:
-                api_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("API_KEY")
-
-            if api_key is None:
-                raise ValueError(
-                    "API key must be provided either as parameter or via GOOGLE_API_KEY/API_KEY environment variable"
-                )
-
-            client_args["api_key"] = api_key
-
-        self._client = genai.Client(**client_args)
-        self._base_url = "https://generativelanguage.googleapis.com"
-
-    def _merge_posthog_params(
-        self,
-        call_distinct_id: Optional[str],
-        call_trace_id: Optional[str],
-        call_properties: Optional[Dict[str, Any]],
-        call_privacy_mode: Optional[bool],
-        call_groups: Optional[Dict[str, Any]],
-    ):
-        """Merge call-level PostHog parameters with client defaults."""
-
-        # Use call-level values if provided, otherwise fall back to defaults
-        distinct_id = (
-            call_distinct_id
-            if call_distinct_id is not None
-            else self._default_distinct_id
+        self._initialize_policy(
+            api_key=api_key,
+            vertexai=vertexai,
+            credentials=credentials,
+            project=project,
+            location=location,
+            debug_config=debug_config,
+            http_options=http_options,
+            posthog_client=posthog_client,
+            posthog_distinct_id=posthog_distinct_id,
+            posthog_properties=posthog_properties,
+            posthog_privacy_mode=posthog_privacy_mode,
+            posthog_groups=posthog_groups,
+            posthog_options=posthog_options,
+            provider_client=provider_client,
         )
-        privacy_mode = (
-            call_privacy_mode
-            if call_privacy_mode is not None
-            else self._default_privacy_mode
-        )
-        groups = call_groups if call_groups is not None else self._default_groups
-
-        # Merge properties: default properties + call properties (call properties override)
-        properties = dict(self._default_properties)
-
-        if call_properties:
-            properties.update(call_properties)
-
-        if call_trace_id is None:
-            call_trace_id = str(uuid.uuid4())
-
-        return distinct_id, call_trace_id, properties, privacy_mode, groups
 
     async def generate_content(
         self,
@@ -244,6 +194,7 @@ class AsyncModels:
         posthog_properties: Optional[Dict[str, Any]] = None,
         posthog_privacy_mode: Optional[bool] = None,
         posthog_groups: Optional[Dict[str, Any]] = None,
+        posthog_options: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ):
         """
@@ -258,8 +209,12 @@ class AsyncModels:
             posthog_distinct_id: ID to associate with the usage event (overrides client default)
             posthog_trace_id: Trace UUID for linking events (auto-generated if not provided)
             posthog_properties: Extra properties to include in the event (merged with client defaults)
-            posthog_privacy_mode: Whether to redact sensitive information (overrides client default)
+            posthog_privacy_mode: Whether to redact sensitive information (cannot disable a client default of True)
             posthog_groups: Group analytics properties (overrides client default)
+            posthog_options: Capture options for the event, such as
+                ``{"cookieless_mode": True}``, merged with client defaults. They
+                win over context options and ``super_options``. An event without
+                a distinct ID always sends ``process_person_profile: False``.
             **kwargs: Arguments passed to Gemini's generate_content
         """
 
@@ -273,6 +228,7 @@ class AsyncModels:
                 posthog_groups,
             )
         )
+        options = self._merge_posthog_options(posthog_options)
 
         kwargs_with_contents = {"model": model, "contents": contents, **kwargs}
 
@@ -286,6 +242,7 @@ class AsyncModels:
             groups,
             self._base_url,
             self._client.aio.models.generate_content,
+            posthog_options=options,
             **kwargs_with_contents,
         )
 
@@ -298,27 +255,57 @@ class AsyncModels:
         properties: Optional[Dict[str, Any]],
         privacy_mode: bool,
         groups: Optional[Dict[str, Any]],
+        options: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ):
         start_time = time.time()
-        usage_stats: TokenUsage = TokenUsage(input_tokens=0, output_tokens=0)
-        accumulated_content = []
+        usage_stats: TokenUsage = TokenUsage()
+        accumulated_content: list[Any] = []
         stop_reason: Optional[str] = None
 
         kwargs_without_stream = {"model": model, "contents": contents, **kwargs}
-        response = await self._client.aio.models.generate_content_stream(
-            **kwargs_without_stream
-        )
+        try:
+            response = await self._client.aio.models.generate_content_stream(
+                **kwargs_without_stream
+            )
+        except Exception as exc:
+            try:
+                self._capture_streaming_event(
+                    model,
+                    contents,
+                    distinct_id,
+                    trace_id,
+                    properties,
+                    privacy_mode,
+                    groups,
+                    kwargs,
+                    usage_stats,
+                    time.time() - start_time,
+                    accumulated_content,
+                    stop_reason=stop_reason,
+                    error=exc,
+                    options=options,
+                )
+            except Exception:
+                # Telemetry must never replace the provider's own error, and the
+                # fixed text avoids echoing prompt or error content into logs.
+                _log.warning("[PostHog] Failed to capture streaming connect error")
+            raise
 
         async def async_generator():
             nonlocal usage_stats
             nonlocal accumulated_content
             nonlocal stop_reason
 
+            stream_error: Optional[BaseException] = None
+            url_context_seen = False
             try:
                 async for chunk in response:
                     # Extract usage stats from chunk
-                    chunk_usage = extract_gemini_usage_from_chunk(chunk)
+                    url_context_seen = url_context_seen or has_gemini_url_context(chunk)
+                    chunk_usage = extract_gemini_usage_from_chunk(
+                        chunk, url_context_seen=url_context_seen
+                    )
 
                     if chunk_usage:
                         # Gemini reports cumulative totals, not incremental values
@@ -337,6 +324,9 @@ class AsyncModels:
 
                     yield chunk
 
+            except Exception as exc:
+                stream_error = exc
+                raise
             finally:
                 end_time = time.time()
                 latency = end_time - start_time
@@ -354,53 +344,11 @@ class AsyncModels:
                     latency,
                     accumulated_content,
                     stop_reason=stop_reason,
+                    error=stream_error,
+                    options=options,
                 )
 
         return AsyncStreamWrapper(async_generator(), stream=response)
-
-    def _capture_streaming_event(
-        self,
-        model: str,
-        contents,
-        distinct_id: Optional[str],
-        trace_id: Optional[str],
-        properties: Optional[Dict[str, Any]],
-        privacy_mode: bool,
-        groups: Optional[Dict[str, Any]],
-        kwargs: Dict[str, Any],
-        usage_stats: TokenUsage,
-        latency: float,
-        output: Any,
-        stop_reason: Optional[str] = None,
-    ):
-        formatted_input = self._format_input(contents, **kwargs)
-
-        event_data = StreamingEventData(
-            provider="gemini",
-            model=model,
-            base_url=self._base_url,
-            kwargs=kwargs,
-            formatted_input=formatted_input,
-            formatted_output=format_gemini_streaming_output(output),
-            usage_stats=usage_stats,
-            latency=latency,
-            distinct_id=distinct_id,
-            trace_id=trace_id,
-            properties=properties,
-            privacy_mode=privacy_mode,
-            groups=groups,
-            stop_reason=stop_reason,
-        )
-
-        # Use the common capture function
-        capture_streaming_event(self._ph_client, event_data)
-
-    def _format_input(self, contents, **kwargs):
-        """Format input contents for PostHog tracking"""
-
-        # Create kwargs dict with contents for merge_system_prompt
-        input_kwargs = {"contents": contents, **kwargs}
-        return merge_system_prompt(input_kwargs, "gemini")
 
     async def generate_content_stream(
         self,
@@ -411,6 +359,7 @@ class AsyncModels:
         posthog_properties: Optional[Dict[str, Any]] = None,
         posthog_privacy_mode: Optional[bool] = None,
         posthog_groups: Optional[Dict[str, Any]] = None,
+        posthog_options: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ):
         """
@@ -425,6 +374,10 @@ class AsyncModels:
             posthog_privacy_mode: Whether to redact captured input and output,
                 overriding the client default.
             posthog_groups: Optional PostHog groups, overriding the client default.
+            posthog_options: Capture options for the event, such as
+                ``{"cookieless_mode": True}``, merged with client defaults. They
+                win over context options and ``super_options``. An event without
+                a distinct ID always sends ``process_person_profile: False``.
             **kwargs: Arguments passed to Gemini's async ``generate_content_stream`` API.
 
         Returns:
@@ -440,6 +393,7 @@ class AsyncModels:
                 posthog_groups,
             )
         )
+        options = self._merge_posthog_options(posthog_options)
 
         return await self._generate_content_streaming(
             model,
@@ -449,6 +403,7 @@ class AsyncModels:
             properties,
             privacy_mode,
             groups,
+            options=options,
             **kwargs,
         )
 
@@ -461,6 +416,7 @@ class AsyncModels:
         posthog_properties: Optional[Dict[str, Any]] = None,
         posthog_privacy_mode: Optional[bool] = None,
         posthog_groups: Optional[Dict[str, Any]] = None,
+        posthog_options: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ):
         """
@@ -472,8 +428,12 @@ class AsyncModels:
             posthog_distinct_id: ID to associate with the usage event (overrides client default)
             posthog_trace_id: Trace UUID for linking events (auto-generated if not provided)
             posthog_properties: Extra properties to include in the event (merged with client defaults)
-            posthog_privacy_mode: Whether to redact sensitive information (overrides client default)
+            posthog_privacy_mode: Whether to redact sensitive information (cannot disable a client default of True)
             posthog_groups: Group analytics properties (overrides client default)
+            posthog_options: Capture options for the event, such as
+                ``{"cookieless_mode": True}``, merged with client defaults. They
+                win over context options and ``super_options``. An event without
+                a distinct ID always sends ``process_person_profile: False``.
             **kwargs: Arguments passed to Gemini's embed_content (e.g., config)
         """
         distinct_id, trace_id, properties, privacy_mode, groups = (
@@ -485,11 +445,11 @@ class AsyncModels:
                 posthog_groups,
             )
         )
+        options = self._merge_posthog_options(posthog_options)
 
         start_time = time.time()
         response = None
         error = None
-        http_status = 200
 
         try:
             response = await self._client.aio.models.embed_content(
@@ -497,44 +457,19 @@ class AsyncModels:
             )
         except Exception as exc:
             error = exc
-            http_status = getattr(exc, "status_code", 0)
         finally:
-            end_time = time.time()
-            latency = end_time - start_time
-
-            input_tokens = (
-                extract_gemini_embedding_token_count(response) if response else 0
-            )
-
-            event_properties = {
-                "$ai_provider": "gemini",
-                "$ai_model": model,
-                "$ai_input": with_privacy_mode(
-                    self._ph_client,
-                    privacy_mode,
-                    finalize_ai_content(contents, self._ph_client),
-                ),
-                "$ai_http_status": http_status,
-                "$ai_input_tokens": input_tokens,
-                "$ai_latency": latency,
-                "$ai_trace_id": trace_id,
-                "$ai_base_url": self._base_url,
-                **(properties or {}),
-            }
-
-            if error:
-                event_properties["$ai_is_error"] = True
-                event_properties["$ai_error"] = str(error)
-
-            if distinct_id is None:
-                event_properties["$process_person_profile"] = False
-
-            _capture_ai_event(
-                self._ph_client,
-                "$ai_embedding",
-                distinct_id=distinct_id or trace_id,
-                properties=event_properties,
+            self._capture_embedding_outcome(
+                model=model,
+                contents=contents,
+                distinct_id=distinct_id,
+                trace_id=trace_id,
+                properties=properties,
+                privacy_mode=privacy_mode,
                 groups=groups,
+                options=options,
+                response=response,
+                error=error,
+                latency=time.time() - start_time,
             )
 
         if error:

@@ -1,14 +1,27 @@
+import asyncio
+import copy
+import functools
+import logging
+import re
+import sys
 import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 
-from posthog import get_tags, identify_context, new_context, tag, contexts
+from posthog import get_tags, identify_context, new_context, setup, tag, contexts
 from posthog.ai.gateway import warn_if_posthog_ai_gateway
-from posthog.ai.sanitization import _multimodal_capture_enabled, redact_media
+from posthog.ai.sanitization import redact_media
 from posthog.ai.sanitization import sanitize_messages  # noqa: F401 -- re-exported for back-compat
 from posthog.ai.types import FormattedMessage, StreamingEventData, TokenUsage
-from posthog.client import Client as PostHogClient
+from posthog.client import Client as PostHogClient, _explicit_distinct_id
 
+from ..version import VERSION as _POSTHOG_VERSION
+
+
+_AI_LIB_PROPERTIES = {
+    "$ai_lib": "posthog-ai",
+    "$ai_lib_version": _POSTHOG_VERSION,
+}
 
 _TOKEN_PROPERTY_KEYS = frozenset(
     {
@@ -56,25 +69,111 @@ def _get_tokens_source(
     return "sdk"
 
 
-def _ai_lane_enabled(ph_client) -> bool:
-    """The client's private, unstable AI-lane opt-in; multimodal implies it."""
-    # `is True` tolerates unspecced Mock clients whose auto-generated attrs are truthy.
-    opted_in = getattr(ph_client, "_use_ai_lane", False) is True
-    return opted_in or _multimodal_capture_enabled(ph_client)
+def _user_distinct_id(distinct_id: Any) -> Any:
+    """The caller's distinct id as given, or None when it is missing, empty or whitespace."""
+    return distinct_id if _explicit_distinct_id(distinct_id) is not None else None
 
 
-def _capture_ai_event(ph_client, event: str, **kwargs):
-    """Capture a wrapper-emitted AI event.
+def _ai_event_options(value: Any) -> Dict[str, Any]:
+    """Return a copy of a caller's ``posthog_options``, or ``{}`` when it is not a dict."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        logging.getLogger("posthog").warning(
+            "posthog_options must be a dict, got %s. Sending the event without them.",
+            type(value).__name__,
+        )
+        return {}
+    return dict(value)
 
-    When the client opted into the AI lane, the event rides it via
-    `_capture_ai`. Otherwise — including duck-typed client-likes without the
-    lane — events keep the plain `capture()` path they have today.
+
+def _capture_ai_event(ph_client, event: str, *, personless: bool = False, **kwargs):
+    """Capture a wrapper-emitted AI event with the PostHog AI library identity.
+
+    ``options`` are the caller's per-event options. ``personless`` marks an
+    event whose distinct ID is a fallback, such as a trace ID, not a real user.
     """
-    if _ai_lane_enabled(ph_client):
-        capture_ai = getattr(ph_client, "_capture_ai", None)
-        if callable(capture_ai):
-            return capture_ai(event=event, **kwargs)
-    return ph_client.capture(event=event, **kwargs)
+    kwargs["properties"] = {
+        **_AI_LIB_PROPERTIES,
+        **(kwargs.get("properties") or {}),
+    }
+    options = _ai_event_options(kwargs.pop("options", None))
+    if personless:
+        # Set last, so it beats the caller's options as well as legacy
+        # properties and global or context options: a person profile for a
+        # fallback ID is always wrong. before_send can still change it.
+        options["process_person_profile"] = False
+    if options:
+        kwargs["options"] = options
+    return ph_client.capture_ai(event=event, **kwargs)
+
+
+class _AICaptureDisabled:
+    """Stands in for a client without ``capture_ai``: AI events are dropped, and
+    every other attribute comes from the client."""
+
+    def __init__(self, client: Any) -> None:
+        self._client = client
+
+    def capture_ai(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._client, name)
+
+
+def _resolve_ai_client(posthog_client: Optional[PostHogClient]) -> PostHogClient:
+    """Return the client an AI integration sends through, or the global client.
+
+    The check runs when the integration is built, so the error log appears at
+    setup. A client object without ``capture_ai`` turns AI capture off for the
+    integration, and provider calls still work.
+    """
+    client = posthog_client or setup()
+    if not callable(getattr(client, "capture_ai", None)):
+        logging.getLogger("posthog").error(
+            "The PostHog client for an AI integration must implement capture_ai(). "
+            "AI events from this integration are not captured."
+        )
+        return cast(PostHogClient, _AICaptureDisabled(client))
+    return client
+
+
+def _capture_processor_event(
+    ph_client: Any,
+    event: str,
+    properties: Dict[str, Any],
+    *,
+    default_properties: Optional[Dict[str, Any]] = None,
+    distinct_id: Optional[str] = None,
+    groups: Optional[Dict[str, Any]] = None,
+    personless: bool = False,
+    options: Optional[Dict[str, Any]] = None,
+    default_options: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Apply the shared capture policy used by AI SDK processors.
+
+    ``default_options`` win over ``options`` key by key, like
+    ``default_properties`` over ``properties``.
+    """
+    try:
+        if not callable(getattr(ph_client, "capture_ai", None)):
+            return
+
+        _capture_ai_event(
+            ph_client,
+            event,
+            distinct_id=distinct_id or "unknown",
+            properties={**properties, **(default_properties or {})},
+            groups=groups,
+            personless=personless,
+            options={
+                **_ai_event_options(options),
+                **_ai_event_options(default_options),
+            },
+        )
+    except Exception as exc:
+        logging.getLogger("posthog").debug("Failed to capture PostHog event: %s", exc)
 
 
 def serialize_raw_usage(raw_usage: Any) -> Optional[Dict[str, Any]]:
@@ -172,6 +271,12 @@ def merge_usage_stats(
             current = target.get("web_search_count") or 0
             target["web_search_count"] = max(current, source_web_search)
 
+        # Carried across, never accumulated: this describes the provider's accounting
+        # model, so it is the same on every chunk.
+        source_exclusive = source.get("cache_reporting_exclusive")
+        if source_exclusive is not None:
+            target["cache_reporting_exclusive"] = source_exclusive
+
         # Merge raw_usage to avoid losing data from earlier events
         # For Anthropic streaming: message_start has input tokens, message_delta has output
         # Note: raw_usage is already serialized by converters, so it's a dict
@@ -199,6 +304,8 @@ def merge_usage_stats(
             target["reasoning_tokens"] = source["reasoning_tokens"]
         if source.get("web_search_count") is not None:
             target["web_search_count"] = source["web_search_count"]
+        if source.get("cache_reporting_exclusive") is not None:
+            target["cache_reporting_exclusive"] = source["cache_reporting_exclusive"]
         # Note: raw_usage is already serialized by converters, so it's a dict
         if source.get("raw_usage") is not None:
             target["raw_usage"] = source["raw_usage"]
@@ -207,9 +314,12 @@ def merge_usage_stats(
         raise ValueError(f"Invalid mode: {mode}. Must be 'incremental' or 'cumulative'")
 
 
-def get_model_params(kwargs: Dict[str, Any]) -> Dict[str, Any]:
+def get_model_params(
+    kwargs: Dict[str, Any], served_service_tier: Optional[str] = None
+) -> Dict[str, Any]:
     """
-    Extracts model parameters from the kwargs dictionary.
+    Extracts model parameters from the kwargs dictionary. The service tier comes
+    from the response instead, because a requested tier can be refused.
     """
     model_params = {}
     for param in [
@@ -226,6 +336,8 @@ def get_model_params(kwargs: Dict[str, Any]) -> Dict[str, Any]:
     ]:
         if param in kwargs and kwargs[param] is not None:
             model_params[param] = kwargs[param]
+    if served_service_tier is not None:
+        model_params["service_tier"] = served_service_tier
     return model_params
 
 
@@ -253,7 +365,7 @@ def get_usage(response, provider: str) -> TokenUsage:
 
         return extract_gemini_usage_from_response(response)
 
-    return TokenUsage(input_tokens=0, output_tokens=0)
+    return TokenUsage()
 
 
 def format_response(response, provider: str):
@@ -273,6 +385,35 @@ def format_response(response, provider: str):
 
         return format_gemini_response(response)
     return []
+
+
+# A Responses API run is only finished on these statuses; `queued` and
+# `in_progress` are lifecycle states a background run passes through.
+_TERMINAL_RESPONSE_STATUSES = frozenset(
+    {"completed", "failed", "cancelled", "incomplete"}
+)
+
+
+def _read_response_field(source: Any, key: str) -> Any:
+    return source.get(key) if isinstance(source, dict) else getattr(source, key, None)
+
+
+def _responses_stop_reason(response: Any) -> Optional[str]:
+    """
+    Map a Responses API outcome to a `$ai_stop_reason`: an incomplete run is
+    named by what cut it short (`incomplete_details.reason`, e.g.
+    `max_output_tokens`), the other terminal statuses stand for themselves,
+    and a non-terminal status yields None. Accepts an SDK response object or
+    a LangChain `response_metadata` dict.
+    """
+    status = _read_response_field(response, "status")
+    if not isinstance(status, str) or status not in _TERMINAL_RESPONSE_STATUSES:
+        return None
+    details = _read_response_field(response, "incomplete_details")
+    reason = _read_response_field(details, "reason")
+    if status == "incomplete" and isinstance(reason, str) and reason:
+        return reason
+    return status
 
 
 def extract_stop_reason(response: Any, provider: str) -> Optional[str]:
@@ -379,6 +520,54 @@ def merge_system_prompt(
     return []
 
 
+# https://docs.anthropic.com/en/api/errors
+_ANTHROPIC_ERROR_TYPE_STATUS = {
+    "invalid_request_error": 400,
+    "authentication_error": 401,
+    "billing_error": 402,
+    "permission_error": 403,
+    "not_found_error": 404,
+    "request_too_large": 413,
+    "rate_limit_error": 429,
+    "api_error": 500,
+    "timeout_error": 504,
+    "overloaded_error": 529,
+}
+
+
+def _stream_error_event_status(exc: BaseException, status: int) -> int:
+    """Status of an error that arrived as an `error` event inside a stream.
+
+    Anthropic sends errors that happen after a stream starts (such as
+    overloaded_error) as an SSE `error` event, and its SDK raises them with the
+    stream's own 200 status. Use the status that the error type stands for, or
+    0 when it is unknown, so the event is not recorded as a 200.
+    """
+    if status < 400:
+        body = getattr(exc, "body", None)
+        error = body.get("error") if isinstance(body, dict) else None
+        error_type = error.get("type") if isinstance(error, dict) else None
+        if isinstance(error_type, str):
+            return _ANTHROPIC_ERROR_TYPE_STATUS.get(error_type, 0)
+        return 0
+    return status
+
+
+def _get_http_status(exc: BaseException) -> int:
+    """HTTP status of an SDK exception, 0 when it has none.
+
+    OpenAI and Anthropic errors carry `status_code`; google-genai's `APIError`
+    carries the status as `code`.
+    """
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return _stream_error_event_status(exc, status)
+    code = getattr(exc, "code", None)
+    if isinstance(code, int) and not isinstance(code, bool) and 100 <= code <= 599:
+        return code
+    return 0
+
+
 def call_llm_and_track_usage(
     posthog_distinct_id: Optional[str],
     ph_client: PostHogClient,
@@ -389,11 +578,15 @@ def call_llm_and_track_usage(
     posthog_groups: Optional[Dict[str, Any]],
     base_url: str,
     call_method: Callable[..., Any],
+    *,
+    posthog_options: Optional[Dict[str, Any]] = None,
     **kwargs: Any,
 ) -> Any:
     """
     Common usage-tracking logic for both sync and async calls.
     call_method: the llm call method (e.g. openai.chat.completions.create)
+    posthog_options: capture options for the event. They are not passed to
+        ``call_method``.
     """
     start_time = time.time()
     response = None
@@ -410,12 +603,10 @@ def call_llm_and_track_usage(
             response = call_method(**kwargs)
         except Exception as exc:
             error = exc
-            http_status = getattr(
-                exc, "status_code", 0
-            )  # default to 0 becuase its likely an SDK error
+            http_status = _get_http_status(exc)  # 0 because its likely an SDK error
             error_params = {
                 "$ai_is_error": True,
-                "$ai_error": exc.__str__(),
+                "$ai_error": _format_ai_error(ph_client, posthog_privacy_mode, exc),
             }
             # TODO: Add exception capture for OpenAI/Anthropic/Gemini wrappers when
             # enable_exception_autocapture is True, similar to LangChain callbacks.
@@ -429,8 +620,8 @@ def call_llm_and_track_usage(
 
             # Check if we have a real user distinct_id (from param or outer context)
             has_person_distinct_id = (
-                posthog_distinct_id is not None
-                or contexts.get_context_distinct_id() is not None
+                _user_distinct_id(posthog_distinct_id) is not None
+                or _user_distinct_id(contexts.get_context_distinct_id()) is not None
             )
 
             if not has_person_distinct_id:
@@ -448,7 +639,11 @@ def call_llm_and_track_usage(
 
             tag("$ai_provider", provider)
             tag("$ai_model", kwargs.get("model") or getattr(response, "model", None))
-            tag("$ai_model_parameters", get_model_params(kwargs))
+            served_service_tier = getattr(response, "service_tier", None)
+            tag("$ai_model_parameters", get_model_params(kwargs, served_service_tier))
+            if served_service_tier is not None:
+                # The explicit served-tier signal cost processing prices from.
+                tag("$ai_service_tier", served_service_tier)
             tag(
                 "$ai_input",
                 with_privacy_mode(ph_client, posthog_privacy_mode, sanitized_messages),
@@ -462,8 +657,14 @@ def call_llm_and_track_usage(
                 ),
             )
             tag("$ai_http_status", http_status)
-            tag("$ai_input_tokens", usage.get("input_tokens", 0))
-            tag("$ai_output_tokens", usage.get("output_tokens", 0))
+            # Omitted when the provider never reported a count: absent means
+            # unknown, 0 is a report of nothing.
+            input_tokens = usage.get("input_tokens")
+            if input_tokens is not None:
+                tag("$ai_input_tokens", input_tokens)
+            output_tokens = usage.get("output_tokens")
+            if output_tokens is not None:
+                tag("$ai_output_tokens", output_tokens)
             tag("$ai_latency", latency)
             tag("$ai_trace_id", posthog_trace_id)
             tag("$ai_base_url", str(base_url))
@@ -482,6 +683,10 @@ def call_llm_and_track_usage(
             if cache_creation is not None and cache_creation > 0:
                 tag("$ai_cache_creation_input_tokens", cache_creation)
 
+            cache_reporting_exclusive = usage.get("cache_reporting_exclusive")
+            if cache_reporting_exclusive is not None:
+                tag("$ai_cache_reporting_exclusive", cache_reporting_exclusive)
+
             reasoning = usage.get("reasoning_tokens")
             if reasoning is not None and reasoning > 0:
                 tag("$ai_reasoning_tokens", reasoning)
@@ -499,9 +704,6 @@ def call_llm_and_track_usage(
             if stop_reason is not None:
                 tag("$ai_stop_reason", stop_reason)
 
-            if not has_person_distinct_id:
-                tag("$process_person_profile", False)
-
             # Process instructions for Responses API
             if provider == "openai" and kwargs.get("instructions") is not None:
                 tag(
@@ -512,7 +714,7 @@ def call_llm_and_track_usage(
                 )
 
             # send the event to posthog
-            if hasattr(ph_client, "capture") and callable(ph_client.capture):
+            if callable(getattr(ph_client, "capture_ai", None)):
                 sdk_tags = get_tags()
                 merged_properties = {
                     **sdk_tags,
@@ -528,6 +730,8 @@ def call_llm_and_track_usage(
                     distinct_id=contexts.get_context_distinct_id(),
                     properties=merged_properties,
                     groups=posthog_groups,
+                    personless=not has_person_distinct_id,
+                    options=posthog_options,
                 )
 
         if error:
@@ -546,6 +750,8 @@ async def call_llm_and_track_usage_async(
     posthog_groups: Optional[Dict[str, Any]],
     base_url: str,
     call_async_method: Callable[..., Any],
+    *,
+    posthog_options: Optional[Dict[str, Any]] = None,
     **kwargs: Any,
 ) -> Any:
     start_time = time.time()
@@ -561,14 +767,19 @@ async def call_llm_and_track_usage_async(
 
         try:
             response = await call_async_method(**kwargs)
-        except Exception as exc:
-            error = exc
-            http_status = getattr(
-                exc, "status_code", 0
-            )  # default to 0 because its likely an SDK error
+        except asyncio.CancelledError:
+            http_status = 0
             error_params = {
                 "$ai_is_error": True,
-                "$ai_error": exc.__str__(),
+                "$ai_error": "cancelled",
+            }
+            raise
+        except Exception as exc:
+            error = exc
+            http_status = _get_http_status(exc)  # 0 because its likely an SDK error
+            error_params = {
+                "$ai_is_error": True,
+                "$ai_error": _format_ai_error(ph_client, posthog_privacy_mode, exc),
             }
             # TODO: Add exception capture for OpenAI/Anthropic/Gemini wrappers when
             # enable_exception_autocapture is True, similar to LangChain callbacks.
@@ -582,8 +793,8 @@ async def call_llm_and_track_usage_async(
 
             # Check if we have a real user distinct_id (from param or outer context)
             has_person_distinct_id = (
-                posthog_distinct_id is not None
-                or contexts.get_context_distinct_id() is not None
+                _user_distinct_id(posthog_distinct_id) is not None
+                or _user_distinct_id(contexts.get_context_distinct_id()) is not None
             )
 
             if not has_person_distinct_id:
@@ -601,7 +812,11 @@ async def call_llm_and_track_usage_async(
 
             tag("$ai_provider", provider)
             tag("$ai_model", kwargs.get("model") or getattr(response, "model", None))
-            tag("$ai_model_parameters", get_model_params(kwargs))
+            served_service_tier = getattr(response, "service_tier", None)
+            tag("$ai_model_parameters", get_model_params(kwargs, served_service_tier))
+            if served_service_tier is not None:
+                # The explicit served-tier signal cost processing prices from.
+                tag("$ai_service_tier", served_service_tier)
             tag(
                 "$ai_input",
                 with_privacy_mode(ph_client, posthog_privacy_mode, sanitized_messages),
@@ -615,8 +830,14 @@ async def call_llm_and_track_usage_async(
                 ),
             )
             tag("$ai_http_status", http_status)
-            tag("$ai_input_tokens", usage.get("input_tokens", 0))
-            tag("$ai_output_tokens", usage.get("output_tokens", 0))
+            # Omitted when the provider never reported a count: absent means
+            # unknown, 0 is a report of nothing.
+            input_tokens = usage.get("input_tokens")
+            if input_tokens is not None:
+                tag("$ai_input_tokens", input_tokens)
+            output_tokens = usage.get("output_tokens")
+            if output_tokens is not None:
+                tag("$ai_output_tokens", output_tokens)
             tag("$ai_latency", latency)
             tag("$ai_trace_id", posthog_trace_id)
             tag("$ai_base_url", str(base_url))
@@ -635,6 +856,10 @@ async def call_llm_and_track_usage_async(
             if cache_creation is not None and cache_creation > 0:
                 tag("$ai_cache_creation_input_tokens", cache_creation)
 
+            cache_reporting_exclusive = usage.get("cache_reporting_exclusive")
+            if cache_reporting_exclusive is not None:
+                tag("$ai_cache_reporting_exclusive", cache_reporting_exclusive)
+
             reasoning = usage.get("reasoning_tokens")
             if reasoning is not None and reasoning > 0:
                 tag("$ai_reasoning_tokens", reasoning)
@@ -652,9 +877,6 @@ async def call_llm_and_track_usage_async(
             if stop_reason is not None:
                 tag("$ai_stop_reason", stop_reason)
 
-            if not has_person_distinct_id:
-                tag("$process_person_profile", False)
-
             # Process instructions for Responses API
             if provider == "openai" and kwargs.get("instructions") is not None:
                 tag(
@@ -665,7 +887,7 @@ async def call_llm_and_track_usage_async(
                 )
 
             # send the event to posthog
-            if hasattr(ph_client, "capture") and callable(ph_client.capture):
+            if callable(getattr(ph_client, "capture_ai", None)):
                 sdk_tags = get_tags()
                 merged_properties = {
                     **sdk_tags,
@@ -681,6 +903,8 @@ async def call_llm_and_track_usage_async(
                     distinct_id=contexts.get_context_distinct_id(),
                     properties=merged_properties,
                     groups=posthog_groups,
+                    personless=not has_person_distinct_id,
+                    options=posthog_options,
                 )
 
         if error:
@@ -699,10 +923,305 @@ def finalize_ai_content(value: Any, ph_client: Any = None) -> Any:
     return redact_media(value, ph_client=ph_client)
 
 
+def _privacy_mode_enabled(ph_client: Any, privacy_mode: Optional[bool]) -> bool:
+    return bool(getattr(ph_client, "privacy_mode", False) or privacy_mode)
+
+
 def with_privacy_mode(ph_client: PostHogClient, privacy_mode: bool, value: Any):
-    if ph_client.privacy_mode or privacy_mode:
+    if _privacy_mode_enabled(ph_client, privacy_mode):
         return None
     return value
+
+
+_ERROR_CLASS_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]{0,127}$")
+_ERROR_PROVIDER_CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_ERROR_PARAM_RE = re.compile(r"^[A-Za-z0-9_.\[\]-]{1,128}$")
+_ERROR_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_ERROR_CODE_FIELDS = ("code", "type", "status")
+_ERROR_STATUS_FIELDS = ("status_code", "status", "code")
+_MAX_ERROR_CAUSES = 3
+_FALLBACK_ERROR_CLASS_NAME = "Exception"
+
+
+def _read_error_field(source: Any, key: str) -> Any:
+    if source is None:
+        return None
+    try:
+        if isinstance(source, dict):
+            return source.get(key)
+        return getattr(source, key, None)
+    except Exception:
+        return None
+
+
+def _matching(value: object, grammar: "re.Pattern[str]") -> Optional[str]:
+    if isinstance(value, str) and grammar.fullmatch(value):
+        return value
+    return None
+
+
+def _first_matching(values: List[Any], grammar: "re.Pattern[str]") -> Optional[str]:
+    for value in values:
+        match = _matching(value, grammar)
+        if match is not None:
+            return match
+    return None
+
+
+def _error_class_name(name: object) -> str:
+    return _matching(name, _ERROR_CLASS_NAME_RE) or _FALLBACK_ERROR_CLASS_NAME
+
+
+def _error_http_status(exc: BaseException) -> Optional[int]:
+    for key in _ERROR_STATUS_FIELDS:
+        value = _read_error_field(exc, key)
+        if (
+            isinstance(value, int)
+            and not isinstance(value, bool)
+            and 100 <= value <= 599
+        ):
+            return value
+    return None
+
+
+def _error_body(exc: BaseException) -> Any:
+    # Anthropic nests the detail as `{"type": "error", "error": {"type": ...}}`.
+    body = _read_error_field(exc, "body")
+    inner = _read_error_field(body, "error")
+    return inner if isinstance(inner, dict) else body
+
+
+def _error_cause_names(exc: BaseException) -> List[str]:
+    names: List[str] = []
+    cause = exc.__cause__ or exc.__context__
+    while cause is not None and len(names) < _MAX_ERROR_CAUSES:
+        names.append(_error_class_name(type(cause).__name__))
+        cause = cause.__cause__ or cause.__context__
+    return names
+
+
+def _format_error_summary(
+    name: object,
+    *,
+    status: Optional[int] = None,
+    codes: Optional[List[str]] = None,
+    param: Optional[str] = None,
+    request_id: Optional[str] = None,
+    causes: Optional[List[str]] = None,
+) -> str:
+    """Render the privacy-safe `$ai_error` format shared with the JS SDK."""
+    summary = _error_class_name(name)
+    if status is not None:
+        summary += f": {status}"
+    for code in dict.fromkeys(codes or []):
+        summary += f" {code}"
+    if param is not None:
+        summary += f" param={param}"
+    if request_id is not None:
+        summary += f" request_id={request_id}"
+    if causes:
+        summary += f" (caused by {', '.join(causes)})"
+    return summary
+
+
+def _summarize_error_for_privacy(exc: BaseException) -> str:
+    """
+    Describe an exception for `$ai_error` without its message, traceback or
+    arbitrary attributes, which routinely echo prompts and model output.
+    Only structured fields that pass a strict grammar are kept.
+    """
+    try:
+        sources = [exc, _error_body(exc)]
+        codes = [
+            code
+            for source in sources
+            for key in _ERROR_CODE_FIELDS
+            if (
+                code := _matching(
+                    _read_error_field(source, key), _ERROR_PROVIDER_CODE_RE
+                )
+            )
+            is not None
+        ]
+        return _format_error_summary(
+            type(exc).__name__,
+            status=_error_http_status(exc),
+            codes=codes,
+            param=_first_matching(
+                [_read_error_field(source, "param") for source in sources],
+                _ERROR_PARAM_RE,
+            ),
+            request_id=_matching(
+                _read_error_field(exc, "request_id"), _ERROR_REQUEST_ID_RE
+            ),
+            causes=_error_cause_names(exc),
+        )
+    except Exception:
+        return _FALLBACK_ERROR_CLASS_NAME
+
+
+_PRIVACY_SAFE_MESSAGE_ATTR = "_posthog_privacy_safe_message"
+
+
+def _with_privacy_safe_message(exc: BaseException) -> BaseException:
+    """Mark an SDK-built exception whose message is fixed text, so privacy mode keeps it."""
+    setattr(exc, _PRIVACY_SAFE_MESSAGE_ATTR, True)
+    return exc
+
+
+def _format_ai_error(
+    ph_client: Any,
+    privacy_mode: Optional[bool],
+    exc: BaseException,
+    describe: Callable[[BaseException], str] = str,
+) -> str:
+    """The `$ai_error` value for `exc`, summarized when privacy mode is on."""
+    if _privacy_mode_enabled(ph_client, privacy_mode) and (
+        getattr(exc, _PRIVACY_SAFE_MESSAGE_ATTR, False) is not True
+    ):
+        return _summarize_error_for_privacy(exc)
+    return describe(exc)
+
+
+_MCP_TOOL_CREDENTIAL_FIELDS = ("headers", "authorization")
+_REDACTED_MCP_CREDENTIAL = "[REDACTED]"
+
+# Vercel AI SDK provider tools that configure a remote MCP server, keyed by their `id`.
+# They reach this SDK through OpenTelemetry tool definition attributes.
+_MCP_PROVIDER_TOOL_IDS = frozenset({"openai.mcp", "xai.mcp", "google.mcp_server"})
+
+
+def _without_mcp_credentials(config: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        key: (
+            _REDACTED_MCP_CREDENTIAL
+            if key in _MCP_TOOL_CREDENTIAL_FIELDS and value is not None
+            else value
+        )
+        for key, value in config.items()
+    }
+
+
+def _is_mcp_provider_tool(tool: Dict[str, Any]) -> bool:
+    return (
+        tool.get("type") in ("provider", "provider-defined")
+        and tool.get("id") in _MCP_PROVIDER_TOOL_IDS
+        and isinstance(tool.get("args"), dict)
+    )
+
+
+# Credential keys in google-genai `Tool` configs, such as retrieval and Maps
+# auth, search provider API keys, and MCP server headers. Function declarations
+# hold the caller's own parameter schemas and are never masked.
+_GEMINI_CREDENTIAL_KEYS = frozenset(
+    {"api_auth", "apiAuth", "auth_config", "authConfig", "api_key", "apiKey", "headers"}
+)
+_GEMINI_SCHEMA_FIELDS = frozenset({"function_declarations", "functionDeclarations"})
+
+
+def _gemini_tool_class() -> Optional[type]:
+    # Gemini tools only exist once the caller has loaded google-genai, so look it
+    # up instead of importing it on every provider's capture path.
+    return getattr(sys.modules.get("google.genai.types"), "Tool", None)
+
+
+@functools.lru_cache(maxsize=4)
+def _model_field_names(model_class: type) -> frozenset:
+    fields = model_class.model_fields  # type: ignore[attr-defined]
+    return frozenset({*fields, *(f.alias for f in fields.values() if f.alias)})
+
+
+def _gemini_tool_fields() -> frozenset:
+    # Read from the SDK so tools Google adds later are covered too.
+    tool_class = _gemini_tool_class()
+    return _model_field_names(tool_class) if tool_class else frozenset()
+
+
+def _without_gemini_credentials(value: Any) -> Any:
+    model_dump = getattr(value, "model_dump", None)
+    if callable(model_dump):
+        dumped = model_dump()
+        if isinstance(dumped, dict):
+            return _without_gemini_credentials(dumped)
+    if isinstance(value, dict):
+        return {
+            key: (
+                _REDACTED_MCP_CREDENTIAL
+                if key in _GEMINI_CREDENTIAL_KEYS and item is not None
+                else _without_gemini_credentials(item)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_without_gemini_credentials(item) for item in value]
+    return value
+
+
+def _is_gemini_tool_with_config(tool: Any) -> bool:
+    tool_class = _gemini_tool_class()
+    return (
+        tool_class is not None
+        and isinstance(tool, tool_class)
+        and any(
+            getattr(tool, name, None) is not None
+            for name in tool_class.model_fields  # type: ignore[attr-defined]
+            if name not in _GEMINI_SCHEMA_FIELDS
+        )
+    )
+
+
+def _is_gemini_tool_dict(tool: Dict[str, Any]) -> bool:
+    return any(
+        key in _gemini_tool_fields() and key not in _GEMINI_SCHEMA_FIELDS
+        for key in tool
+    )
+
+
+def _redact_mcp_tool(tool: Any) -> Any:
+    if not isinstance(tool, dict):
+        if _is_gemini_tool_with_config(tool):
+            return _redact_mcp_tool(tool.model_dump())
+        if getattr(tool, "type", None) != "mcp":
+            return tool
+        model_dump = getattr(tool, "model_dump", None)
+        if callable(model_dump):
+            return _redact_mcp_tool(model_dump())
+        try:
+            redacted = copy.copy(tool)
+            for field in _MCP_TOOL_CREDENTIAL_FIELDS:
+                if getattr(tool, field, None) is not None:
+                    setattr(redacted, field, _REDACTED_MCP_CREDENTIAL)
+            return redacted
+        except Exception:
+            return {"type": "mcp"}
+    if tool.get("type") == "mcp":
+        return _without_mcp_credentials(tool)
+    if _is_mcp_provider_tool(tool):
+        return {**tool, "args": _without_mcp_credentials(tool["args"])}
+    if _is_gemini_tool_dict(tool):
+        return {
+            key: (
+                value
+                if key in _GEMINI_SCHEMA_FIELDS
+                else _without_gemini_credentials(value)
+            )
+            for key, value in tool.items()
+        }
+    return tool
+
+
+def _redact_mcp_tool_credentials(tools: Any) -> Any:
+    """
+    Mask the credentials in tool definitions: the `headers` and `authorization`
+    of MCP tools, and the API keys, auth configs, and headers in Gemini tool
+    configs. Returns copies; the caller's tools are left untouched.
+    """
+    if not isinstance(tools, (list, tuple)):
+        return tools
+    redacted = [_redact_mcp_tool(tool) for tool in tools]
+    if all(new is old for new, old in zip(redacted, tools)):
+        return tools
+    return redacted
 
 
 def capture_streaming_event(
@@ -728,12 +1247,25 @@ def capture_streaming_event(
         event_data: Standardized streaming event data containing all necessary information
     """
     trace_id = event_data.get("trace_id") or str(uuid.uuid4())
+    error = event_data.get("error")
+
+    # Omitted when the provider never reported a count: absent means unknown,
+    # 0 is a report of nothing. An interrupted stream often reports neither.
+    input_tokens = event_data["usage_stats"].get("input_tokens")
+    output_tokens = event_data["usage_stats"].get("output_tokens")
 
     # Build base event properties
     event_properties = {
         "$ai_provider": event_data["provider"],
         "$ai_model": event_data["model"],
-        "$ai_model_parameters": get_model_params(event_data["kwargs"]),
+        "$ai_model_parameters": get_model_params(
+            event_data["kwargs"], event_data.get("service_tier")
+        ),
+        **(
+            {"$ai_service_tier": event_data["service_tier"]}
+            if event_data.get("service_tier") is not None
+            else {}
+        ),
         "$ai_input": with_privacy_mode(
             ph_client,
             event_data["privacy_mode"],
@@ -744,13 +1276,23 @@ def capture_streaming_event(
             event_data["privacy_mode"],
             finalize_ai_content(event_data["formatted_output"], ph_client),
         ),
-        "$ai_http_status": 200,
-        "$ai_input_tokens": event_data["usage_stats"].get("input_tokens", 0),
-        "$ai_output_tokens": event_data["usage_stats"].get("output_tokens", 0),
+        "$ai_http_status": (_get_http_status(error) if error is not None else 200),
+        **({"$ai_input_tokens": input_tokens} if input_tokens is not None else {}),
+        **({"$ai_output_tokens": output_tokens} if output_tokens is not None else {}),
         "$ai_latency": event_data["latency"],
         "$ai_trace_id": trace_id,
         "$ai_base_url": str(event_data["base_url"]),
         **(event_data.get("properties") or {}),
+        **(
+            {
+                "$ai_is_error": True,
+                "$ai_error": _format_ai_error(
+                    ph_client, event_data["privacy_mode"], error
+                ),
+            }
+            if error is not None
+            else {}
+        ),
     }
 
     warn_if_posthog_ai_gateway(event_data["base_url"])
@@ -772,17 +1314,23 @@ def capture_streaming_event(
     if available_tools:
         event_properties["$ai_tools"] = available_tools
 
-    # Add optional token fields
+    # Add optional token fields. The zero-defaults below only apply when the
+    # provider reported usage at all: a stream interrupted before any report
+    # has nothing to default, and a fabricated 0 would read as a report of
+    # nothing where absence means unknown.
+    usage_was_reported = input_tokens is not None or output_tokens is not None
+
     # For Anthropic, always include cache fields even if 0 (backward compatibility)
-    # For others, only include if present and non-zero
-    if event_data["provider"] == "anthropic":
+    if event_data["provider"] == "anthropic" and usage_was_reported:
         # Anthropic always includes cache fields
         cache_read = event_data["usage_stats"].get("cache_read_input_tokens", 0)
         cache_creation = event_data["usage_stats"].get("cache_creation_input_tokens", 0)
         event_properties["$ai_cache_read_input_tokens"] = cache_read
         event_properties["$ai_cache_creation_input_tokens"] = cache_creation
+        reasoning = event_data["usage_stats"].get("reasoning_tokens")
+        if isinstance(reasoning, int) and reasoning > 0:
+            event_properties["$ai_reasoning_tokens"] = reasoning
     else:
-        # Other providers only include if non-zero
         optional_token_fields = [
             "cache_read_input_tokens",
             "cache_creation_input_tokens",
@@ -791,8 +1339,31 @@ def capture_streaming_event(
 
         for field in optional_token_fields:
             value = event_data["usage_stats"].get(field)
-            if value is not None and isinstance(value, int) and value > 0:
-                event_properties[f"$ai_{field}"] = value
+            property_name = f"$ai_{field}"
+
+            # OpenAI async streams historically included these fields even when 0.
+            # Keep those defaults in the shared path so they are not mistaken for
+            # caller-supplied token passthrough properties.
+            if (
+                event_data["provider"] == "openai"
+                and usage_was_reported
+                and field
+                in {
+                    "cache_read_input_tokens",
+                    "reasoning_tokens",
+                }
+            ):
+                event_properties.setdefault(
+                    property_name, event_data["usage_stats"].get(field, 0)
+                )
+            elif value is not None and isinstance(value, int) and value > 0:
+                event_properties[property_name] = value
+
+    cache_reporting_exclusive = event_data["usage_stats"].get(
+        "cache_reporting_exclusive"
+    )
+    if cache_reporting_exclusive is not None:
+        event_properties["$ai_cache_reporting_exclusive"] = cache_reporting_exclusive
 
     # Add web search count if present (all providers)
     web_search_count = event_data["usage_stats"].get("web_search_count")
@@ -825,15 +1396,17 @@ def capture_streaming_event(
             event_data["kwargs"]["instructions"],
         )
 
-    if event_data.get("distinct_id") is None:
-        event_properties["$process_person_profile"] = False
-
     # Send event to PostHog
-    if hasattr(ph_client, "capture"):
+    if callable(getattr(ph_client, "capture_ai", None)):
+        distinct_id = _user_distinct_id(
+            event_data.get("distinct_id")
+        ) or _user_distinct_id(contexts.get_context_distinct_id())
         _capture_ai_event(
             ph_client,
             "$ai_generation",
-            distinct_id=event_data.get("distinct_id") or trace_id,
+            distinct_id=distinct_id or trace_id,
             properties=event_properties,
             groups=event_data.get("groups"),
+            personless=distinct_id is None,
+            options=event_data.get("options"),
         )

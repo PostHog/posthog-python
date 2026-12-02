@@ -6,25 +6,33 @@ except ImportError:
         "Please install the Anthropic SDK to use this feature: 'pip install anthropic'"
     )
 
+import logging
 import time
 import uuid
 from typing import Any, Dict, List, Optional
 
 from ..stream import _StreamWrapper
-from posthog.ai.types import StreamingContentBlock, TokenUsage, ToolInProgress
-from posthog.ai.utils import (
-    call_llm_and_track_usage,
-    merge_usage_stats,
+from ..types import (
+    StreamingContentBlock as StreamingContentBlock,
+    TokenUsage as TokenUsage,
+    ToolInProgress as ToolInProgress,
 )
-from posthog.ai.anthropic.anthropic_converter import (
-    extract_anthropic_usage_from_event,
-    handle_anthropic_content_block_start,
-    handle_anthropic_text_delta,
-    handle_anthropic_tool_delta,
-    finalize_anthropic_tool_input,
+from ..utils import (
+    _resolve_ai_client,
+    call_llm_and_track_usage as call_llm_and_track_usage,
+    merge_usage_stats as merge_usage_stats,
+)
+from ._anthropic_stream import _AnthropicStreamAccumulator
+from .anthropic_converter import (
+    extract_anthropic_usage_from_event as extract_anthropic_usage_from_event,
+    finalize_anthropic_tool_input as finalize_anthropic_tool_input,
+    handle_anthropic_content_block_start as handle_anthropic_content_block_start,
+    handle_anthropic_text_delta as handle_anthropic_text_delta,
+    handle_anthropic_tool_delta as handle_anthropic_tool_delta,
 )
 from posthog.client import Client as PostHogClient
-from posthog import setup
+
+_log = logging.getLogger("posthog")
 
 
 class Anthropic(anthropic.Anthropic):
@@ -41,7 +49,7 @@ class Anthropic(anthropic.Anthropic):
             **kwargs: Additional arguments passed to the Anthropic client
         """
         super().__init__(**kwargs)
-        self._ph_client = posthog_client or setup()
+        self._ph_client = _resolve_ai_client(posthog_client)
         self.messages = WrappedMessages(self)
 
 
@@ -55,6 +63,7 @@ class WrappedMessages(Messages):
         posthog_properties: Optional[Dict[str, Any]] = None,
         posthog_privacy_mode: bool = False,
         posthog_groups: Optional[Dict[str, Any]] = None,
+        posthog_options: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ):
         """
@@ -66,6 +75,10 @@ class WrappedMessages(Messages):
             posthog_properties: Optional dictionary of extra properties to include in the event
             posthog_privacy_mode: Whether to redact sensitive information in tracking
             posthog_groups: Optional group analytics properties
+            posthog_options: Optional capture options for the event, such as
+                ``{"cookieless_mode": True}``. They win over context options
+                and ``super_options``. An event without a distinct ID always
+                sends ``process_person_profile: False``.
             **kwargs: Arguments passed to Anthropic's messages.create
         """
 
@@ -79,6 +92,7 @@ class WrappedMessages(Messages):
                 posthog_properties,
                 posthog_privacy_mode,
                 posthog_groups,
+                posthog_options=posthog_options,
                 **kwargs,
             )
 
@@ -92,6 +106,7 @@ class WrappedMessages(Messages):
             posthog_groups,
             self._client.base_url,
             super().create,
+            posthog_options=posthog_options,
             **kwargs,
         )
 
@@ -102,6 +117,7 @@ class WrappedMessages(Messages):
         posthog_properties: Optional[Dict[str, Any]] = None,
         posthog_privacy_mode: bool = False,
         posthog_groups: Optional[Dict[str, Any]] = None,
+        posthog_options: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ):
         """
@@ -113,6 +129,10 @@ class WrappedMessages(Messages):
             posthog_properties: Additional properties to include with the usage event.
             posthog_privacy_mode: Whether to redact captured input and output.
             posthog_groups: Optional PostHog groups to associate with the event.
+            posthog_options: Capture options for the event, such as
+                ``{"cookieless_mode": True}``. They win over context options
+                and ``super_options``. An event without a distinct ID always
+                sends ``process_person_profile: False``.
             **kwargs: Arguments passed to Anthropic's ``messages.create`` API.
 
         Returns:
@@ -132,7 +152,29 @@ class WrappedMessages(Messages):
 
         def tracked_request():
             start_time = time.time()
-            response = request()
+            try:
+                response = request()
+            except Exception as exc:
+                accumulator = _AnthropicStreamAccumulator()
+                try:
+                    self._capture_streaming_event(
+                        posthog_distinct_id,
+                        posthog_trace_id,
+                        posthog_properties,
+                        posthog_privacy_mode,
+                        posthog_groups,
+                        kwargs,
+                        accumulator.usage_stats,
+                        time.time() - start_time,
+                        accumulator.content_blocks,
+                        accumulator.accumulated_content,
+                        error=exc,
+                        options=posthog_options,
+                    )
+                except Exception:
+                    # Telemetry must never replace the provider's own error.
+                    _log.warning("[PostHog] Failed to capture streaming connect error")
+                raise
             return self._track_streaming_response(
                 response,
                 posthog_distinct_id,
@@ -142,6 +184,7 @@ class WrappedMessages(Messages):
                 posthog_groups,
                 kwargs,
                 start_time,
+                options=posthog_options,
             )
 
         setattr(manager, request_attribute, tracked_request)
@@ -154,10 +197,33 @@ class WrappedMessages(Messages):
         posthog_properties: Optional[Dict[str, Any]],
         posthog_privacy_mode: bool,
         posthog_groups: Optional[Dict[str, Any]],
+        posthog_options: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ):
         start_time = time.time()
-        response = super().create(**kwargs)
+        try:
+            response = super().create(**kwargs)
+        except Exception as exc:
+            accumulator = _AnthropicStreamAccumulator()
+            try:
+                self._capture_streaming_event(
+                    posthog_distinct_id,
+                    posthog_trace_id,
+                    posthog_properties,
+                    posthog_privacy_mode,
+                    posthog_groups,
+                    kwargs,
+                    accumulator.usage_stats,
+                    time.time() - start_time,
+                    accumulator.content_blocks,
+                    accumulator.accumulated_content,
+                    error=exc,
+                    options=posthog_options,
+                )
+            except Exception:
+                # Telemetry must never replace the provider's own error.
+                _log.warning("[PostHog] Failed to capture streaming connect error")
+            raise
         return self._track_streaming_response(
             response,
             posthog_distinct_id,
@@ -167,6 +233,7 @@ class WrappedMessages(Messages):
             posthog_groups,
             kwargs,
             start_time,
+            options=posthog_options,
         )
 
     def _track_streaming_response(
@@ -179,73 +246,19 @@ class WrappedMessages(Messages):
         posthog_groups: Optional[Dict[str, Any]],
         kwargs: Dict[str, Any],
         start_time: float,
+        options: Optional[Dict[str, Any]] = None,
     ):
-        usage_stats: TokenUsage = TokenUsage(input_tokens=0, output_tokens=0)
-        accumulated_content = ""
-        content_blocks: List[StreamingContentBlock] = []
-        tools_in_progress: Dict[str, ToolInProgress] = {}
-        current_text_block: Optional[StreamingContentBlock] = None
-        stop_reason: Optional[str] = None
+        accumulator = _AnthropicStreamAccumulator()
 
         def generator():
-            nonlocal usage_stats
-            nonlocal accumulated_content
-            nonlocal content_blocks
-            nonlocal tools_in_progress
-            nonlocal current_text_block
-            nonlocal stop_reason
-
+            stream_error: Optional[BaseException] = None
             try:
                 for event in response:
-                    # Extract usage stats from event
-                    event_usage = extract_anthropic_usage_from_event(event)
-                    merge_usage_stats(usage_stats, event_usage)
-
-                    # Handle content block start events
-                    if hasattr(event, "type") and event.type == "content_block_start":
-                        block, tool = handle_anthropic_content_block_start(event)
-
-                        if block:
-                            content_blocks.append(block)
-
-                            if block.get("type") in ("text", "thinking"):
-                                current_text_block = block
-                            else:
-                                current_text_block = None
-
-                        if tool:
-                            tool_id = tool["block"].get("id")
-                            if tool_id:
-                                tools_in_progress[tool_id] = tool
-
-                    # Handle text delta events
-                    delta_text = handle_anthropic_text_delta(event, current_text_block)
-
-                    if delta_text:
-                        accumulated_content += delta_text
-
-                    # Handle tool input delta events
-                    handle_anthropic_tool_delta(
-                        event, content_blocks, tools_in_progress
-                    )
-
-                    # Handle content block stop events
-                    if hasattr(event, "type") and event.type == "content_block_stop":
-                        current_text_block = None
-                        finalize_anthropic_tool_input(
-                            event, content_blocks, tools_in_progress
-                        )
-
-                    # Capture stop reason from message_delta events
-                    if hasattr(event, "type") and event.type == "message_delta":
-                        delta = getattr(event, "delta", None)
-                        if delta is not None:
-                            delta_stop_reason = getattr(delta, "stop_reason", None)
-                            if delta_stop_reason is not None:
-                                stop_reason = delta_stop_reason
-
+                    accumulator.consume(event)
                     yield event
-
+            except Exception as exc:
+                stream_error = exc
+                raise
             finally:
                 end_time = time.time()
                 latency = end_time - start_time
@@ -257,11 +270,13 @@ class WrappedMessages(Messages):
                     posthog_privacy_mode,
                     posthog_groups,
                     kwargs,
-                    usage_stats,
+                    accumulator.usage_stats,
                     latency,
-                    content_blocks,
-                    accumulated_content,
-                    stop_reason=stop_reason,
+                    accumulator.content_blocks,
+                    accumulator.accumulated_content,
+                    stop_reason=accumulator.stop_reason,
+                    error=stream_error,
+                    options=options,
                 )
 
         return _StreamWrapper(generator(), stream=response)
@@ -279,6 +294,8 @@ class WrappedMessages(Messages):
         content_blocks: List[StreamingContentBlock],
         accumulated_content: str,
         stop_reason: Optional[str] = None,
+        error: Optional[BaseException] = None,
+        options: Optional[Dict[str, Any]] = None,
     ):
         from posthog.ai.types import StreamingEventData
         from posthog.ai.anthropic.anthropic_converter import (
@@ -306,6 +323,8 @@ class WrappedMessages(Messages):
             privacy_mode=posthog_privacy_mode,
             groups=posthog_groups,
             stop_reason=stop_reason,
+            error=error,
+            options=options,
         )
 
         # Use the common capture function

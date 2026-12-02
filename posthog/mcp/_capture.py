@@ -15,6 +15,7 @@ from ._event_types import MCPAnalyticsEventType
 from ._internal import MCPAnalyticsData
 from .logger import log
 from ._sink import McpCaptureOptions
+from .types import UserIdentity
 from .version import __version__
 
 
@@ -39,20 +40,22 @@ def capture_event(
     full_event: Dict[str, Any] = {
         "id": event_input.get("id") or "",
         "session_id": session_id,
+        "session_source": event_input.get("session_source"),
         "event_type": event_input.get("event_type") or MCPAnalyticsEventType.CUSTOM,
         "event_name": event_input.get("event_name"),
         "timestamp": timestamp,
         "duration": duration,
         "sdk_language": "Python",
         "sdk_version": __version__,
+        "server_build": data.server_build,
         "server_name": data.server_name,
         "server_version": data.server_version,
         "client_name": event_input.get("client_name"),
         "client_version": event_input.get("client_version"),
         "protocol_version": event_input.get("protocol_version"),
-        "identify_actor_given_id": actor.distinct_id if actor else None,
-        "identify_actor_data": (actor.properties or {}) if actor else {},
-        "groups": actor.groups if actor else None,
+        "client_user_agent": event_input.get("client_user_agent"),
+        "vendor_client": event_input.get("vendor_client"),
+        **_actor_fields(actor),
         "resource_name": event_input.get("resource_name"),
         "tool_category": event_input.get("tool_category"),
         "tool_description": event_input.get("tool_description"),
@@ -61,10 +64,16 @@ def capture_event(
         "response": event_input.get("response"),
         "user_intent": event_input.get("user_intent"),
         "user_intent_source": event_input.get("user_intent_source"),
+        "llm_model": event_input.get("llm_model"),
+        "llm_model_source": event_input.get("llm_model_source"),
         "is_error": event_input.get("is_error"),
         "error": event_input.get("error"),
+        "error_type": event_input.get("error_type"),
+        "error_status": event_input.get("error_status"),
         "conversation_id": event_input.get("conversation_id"),
         "properties": event_input.get("properties"),
+        "callback_event_options": event_input.get("callback_event_options"),
+        "event_options": event_input.get("event_options"),
     }
 
     options = McpCaptureOptions(
@@ -76,3 +85,11 @@ def capture_event(
 
 def log_capture_skipped() -> None:
     log("Warning: Server tracking data not found. Event will not be published.")
+
+
+def _actor_fields(actor: Optional[UserIdentity]) -> Dict[str, Any]:
+    return {
+        "identify_actor_given_id": actor.distinct_id if actor else None,
+        "identify_actor_data": (actor.properties or {}) if actor else {},
+        "groups": actor.groups if actor else None,
+    }

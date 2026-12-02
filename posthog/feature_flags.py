@@ -1,15 +1,23 @@
 import calendar
 import datetime
 import hashlib
+import itertools
+import json
 import logging
+import math
+import numbers
 import re
 import warnings
+from collections.abc import Iterable, Mapping
+from decimal import Decimal
 from enum import Enum
-from typing import Optional
+from functools import lru_cache as _lru_cache
+from typing import Any, NamedTuple, NoReturn, Optional
 
-from posthog import utils
-from posthog.types import FlagValue
-from posthog.utils import convert_to_datetime_aware, is_valid_regex
+from posthog import utils as utils
+from posthog.types import FlagValue, UnresolvedFlagReason
+from posthog.utils import convert_to_datetime_aware
+from posthog.utils import is_valid_regex as is_valid_regex
 
 __LONG_SCALE__ = float(0xFFFFFFFFFFFFFFF)
 
@@ -22,6 +30,185 @@ log = logging.getLogger("posthog")
 _warned_malformed_flag_dependencies: set = set()
 
 NONE_VALUES_ALLOWED_OPERATORS = ["is_not"]
+
+# The flags service rejects longer known-absent key lists with HTTP 400.
+_MAX_KNOWN_ABSENT_KEYS = 1000
+_PERSON_METADATA_KEY_PREFIX = "__posthog_person_metadata__"
+
+# For a known-absent key these operators match, and every other operator does not.
+_KNOWN_ABSENT_MATCHING_OPERATORS = frozenset(
+    (
+        "is_not_set",
+        "is_not",
+        "not_icontains",
+        "not_starts_with",
+        "not_ends_with",
+        "not_regex",
+    )
+)
+
+
+_NOT_SUPPLIED = object()
+
+
+class _KnownAbsent:
+    """Value of a property the caller listed as known absent, in the property maps
+    used for local evaluation.
+
+    Only a filter on the listing's own properties reads the key as absent: a
+    ``person`` filter (or one without a type) for a person listing, and a
+    ``group`` filter of the same group type for a group listing. A ``group``
+    filter without a group type reads
+    the condition's group type, whose properties are the map it is evaluated
+    against, at the top level of a condition and in its cohorts alike. Any other
+    filter reads the value the listing replaced, as if the key were not listed.
+    """
+
+    __slots__ = ("filter_type", "group_type_index", "replaced_value")
+
+    def __init__(
+        self,
+        filter_type: str,
+        group_type_index: Optional[str],
+        replaced_value: Any,
+    ):
+        self.filter_type = filter_type
+        self.group_type_index = group_type_index
+        self.replaced_value = replaced_value
+
+    def applies_to(self, prop) -> bool:
+        filter_type = prop.get("type")
+        if filter_type in (None, ""):
+            # Older definitions omit the type of a person property filter.
+            filter_type = "person"
+        if filter_type != self.filter_type:
+            return False
+        if self.filter_type == "person":
+            return True
+        filter_group_type_index = prop.get("group_type_index")
+        if filter_group_type_index is None:
+            return True
+        return self.group_type_index is not None and self.group_type_index == str(
+            filter_group_type_index
+        )
+
+    def __repr__(self) -> str:
+        return "<known absent>"
+
+
+def _supplied_value(property_values, key, prop) -> Any:
+    """Return the value local evaluation reads for ``prop``: a ``_KnownAbsent``
+    when the listing applies to it, else the supplied value or ``_NOT_SUPPLIED``."""
+    value = property_values.get(key, _NOT_SUPPLIED)
+    if isinstance(value, _KnownAbsent) and not value.applies_to(prop):
+        return value.replaced_value
+    return value
+
+
+def _known_absent_key_list(keys, field: str) -> Optional[list[str]]:
+    if keys is None:
+        return None
+    # A mapping is iterable, so check for it to catch a property map passed by
+    # mistake. A dict's .keys() view is not a mapping and is accepted.
+    if isinstance(keys, (str, bytes, bytearray, Mapping)) or not isinstance(
+        keys, Iterable
+    ):
+        raise TypeError(f"{field} must be a collection of strings")
+    # Read one key past the limit so an unbounded iterable can't exhaust memory.
+    key_list = list(itertools.islice(keys, _MAX_KNOWN_ABSENT_KEYS + 1))
+    if len(key_list) > _MAX_KNOWN_ABSENT_KEYS:
+        raise ValueError(
+            f"{field} allows at most {_MAX_KNOWN_ABSENT_KEYS} keys, got more"
+        )
+    if not all(isinstance(key, str) for key in key_list):
+        raise TypeError(f"{field} must contain only strings")
+    return key_list or None
+
+
+def _validate_known_absent_keys(
+    person_property_keys_known_absent: Optional[Iterable[str]],
+    group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]],
+) -> tuple[Optional[list[str]], Optional[dict[str, list[str]]]]:
+    """Check the caller's known-absent keys against the flags service limits.
+
+    Returns them as lists, with ``None`` for anything empty. Raises ``TypeError``
+    for a wrong type and ``ValueError`` for a list over the limit, so nothing is
+    evaluated or sent. Lists are never truncated.
+    """
+    if (
+        person_property_keys_known_absent is None
+        and group_property_keys_known_absent is None
+    ):
+        return None, None
+    person_keys = _known_absent_key_list(
+        person_property_keys_known_absent, "person_property_keys_known_absent"
+    )
+    if group_property_keys_known_absent is None:
+        return person_keys, None
+    if not isinstance(group_property_keys_known_absent, Mapping):
+        raise TypeError(
+            "group_property_keys_known_absent must map group types to collections of strings"
+        )
+    group_keys: dict[str, list[str]] = {}
+    for group_type, keys in group_property_keys_known_absent.items():
+        if not isinstance(group_type, str) or keys is None:
+            raise TypeError(
+                "group_property_keys_known_absent must map group types to collections of strings"
+            )
+        key_list = _known_absent_key_list(
+            keys, f"group_property_keys_known_absent[{group_type!r}]"
+        )
+        if key_list:
+            group_keys[group_type] = key_list
+    return person_keys, group_keys or None
+
+
+def _mark_known_absent_properties(
+    person_properties: dict[str, Any],
+    group_properties: dict[str, dict[str, Any]],
+    person_property_keys_known_absent: Optional[list[str]],
+    group_property_keys_known_absent: Optional[dict[str, list[str]]],
+    group_type_mapping: Optional[Mapping[str, str]],
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """Return copies of the local evaluation property maps with each listed key
+    set to a ``_KnownAbsent`` that keeps the supplied or SDK-added value.
+
+    Each key is marked once, so a repeated key can't wrap its own marker."""
+    if person_property_keys_known_absent:
+        person_properties = dict(person_properties)
+        for key in dict.fromkeys(person_property_keys_known_absent):
+            # Known absence never hides a persons-table field.
+            if not key.startswith(_PERSON_METADATA_KEY_PREFIX):
+                person_properties[key] = _KnownAbsent(
+                    "person", None, person_properties.get(key, _NOT_SUPPLIED)
+                )
+    if group_property_keys_known_absent:
+        group_type_indexes = {
+            group_type: index
+            for index, group_type in (group_type_mapping or {}).items()
+        }
+        group_properties = dict(group_properties)
+        for group_type, keys in group_property_keys_known_absent.items():
+            properties = dict(group_properties.get(group_type) or {})
+            for key in dict.fromkeys(keys):
+                properties[key] = _KnownAbsent(
+                    "group",
+                    group_type_indexes.get(group_type),
+                    properties.get(key, _NOT_SUPPLIED),
+                )
+            group_properties[group_type] = properties
+    return person_properties, group_properties
+
+
+def _without_known_absent_markers(properties: Mapping[str, Any]) -> dict[str, Any]:
+    """Return ``properties`` without the listed keys, for the config version 2
+    evaluator. It reads an omitted key as missing context, so a flag filtering on a
+    listed key falls back to the flags service, which applies the listing."""
+    return {
+        key: value
+        for key, value in properties.items()
+        if not isinstance(value, _KnownAbsent)
+    }
 
 
 def _warn_malformed_flag_dependency_once(flag_key, reason):
@@ -91,29 +278,117 @@ PROPERTY_OPERATORS = (
 
 
 class InconclusiveMatchError(Exception):
-    pass
+    """
+    Raised when local evaluation can't determine a flag's value. ``reason`` says
+    why, as reported by ``FeatureFlagEvaluations.unresolved_flags``.
+
+    Attributes:
+        reason: Why local evaluation couldn't resolve the flag.
+    """
+
+    reason: UnresolvedFlagReason = UnresolvedFlagReason.UNSUPPORTED_DEFINITION
+
+    def __init__(self, *args, reason: Optional[UnresolvedFlagReason] = None):
+        super().__init__(*args)
+        if reason is not None:
+            self.reason = reason
 
 
 class RequiresServerEvaluation(Exception):
     """
     Raised when feature flag evaluation requires server-side data that is not
-    available locally (e.g., static cohorts, experience continuity).
+    available locally (e.g., static cohorts).
 
     This error should propagate immediately to trigger API fallback, unlike
     InconclusiveMatchError which allows trying other conditions.
+
+    Attributes:
+        reason: Why the flag needs server-side evaluation.
     """
 
-    pass
+    reason: UnresolvedFlagReason = UnresolvedFlagReason.UNSUPPORTED_DEFINITION
+
+    def __init__(self, *args, reason: Optional[UnresolvedFlagReason] = None):
+        super().__init__(*args)
+        if reason is not None:
+            self.reason = reason
+
+
+# When several causes apply to one flag, the spec reports the first reason in this
+# order, so every SDK picks the same reason whatever order it inspects filters in.
+_UNRESOLVED_REASON_PRECEDENCE = (
+    UnresolvedFlagReason.EXPERIENCE_CONTINUITY,
+    UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+    UnresolvedFlagReason.UNRESOLVED_DEPENDENCY,
+    UnresolvedFlagReason.MISSING_CONTEXT,
+)
+
+
+def _pick_unresolved_reason(
+    current: Optional[UnresolvedFlagReason], new: UnresolvedFlagReason
+) -> UnresolvedFlagReason:
+    if current is None:
+        return new
+    return min(current, new, key=_UNRESOLVED_REASON_PRECEDENCE.index)
 
 
 # This function takes a bucketing value and a feature flag key and returns a float between 0 and 1.
 # Given the same bucketing value and key, it'll always return the same float. These floats are
 # uniformly distributed between 0 and 1, so if we want to show this feature to 20% of traffic
 # we can do _hash(key, bucketing_value) < 0.2
-def _hash(key: str, bucketing_value: str, salt: str = "") -> float:
-    hash_key = f"{key}.{bucketing_value}{salt}"
+def _hash(
+    key: str, bucketing_value: str, salt: str = "", separator: str = "."
+) -> float:
+    hash_key = f"{key}{separator}{bucketing_value}{salt}"
     hash_val = int(hashlib.sha1(hash_key.encode("utf-8")).hexdigest()[:15], 16)
     return hash_val / __LONG_SCALE__
+
+
+def _holdout_hash(bucketing_value: str) -> float:
+    """Hash a bucketing value for holdout membership, matching the server.
+
+    The separator is the whole point: the server hashes `holdout-<value>`, while flag
+    rollout hashing joins with a dot. Taking the default separator here would still look
+    uniform and deterministic while holding out a different set of people than the server.
+    """
+    return _hash("holdout", bucketing_value, separator="-")
+
+
+def _get_holdout_variant(flag, bucketing_value) -> Optional[str]:
+    """The `holdout-<id>` variant this value is held out into, or None.
+
+    Mirrors the server's evaluation order: a held-out value never reaches the flag's
+    release conditions, so callers check this before matching any condition.
+    """
+    filters = flag.get("filters")
+    if not filters or not filters.get("holdout"):
+        return None
+    percentage = _holdout_exclusion_percentage(flag)
+    if percentage is None:
+        return None
+
+    # The server treats 100 as "everyone" without hashing, so a 100% holdout can't
+    # miss on a hash boundary.
+    if percentage != 100.0 and _holdout_hash(bucketing_value) > percentage / 100:
+        return None
+
+    return f"holdout-{flag['filters']['holdout']['id']}"
+
+
+def _holdout_exclusion_percentage(flag) -> Optional[float]:
+    """The flag's holdout exclusion percentage, or None without a holdout.
+
+    The server clamps out-of-range percentages rather than rejecting them.
+    """
+    holdout = (flag.get("filters") or {}).get("holdout")
+    if not holdout:
+        return None
+
+    exclusion_percentage = holdout.get("exclusion_percentage")
+    if exclusion_percentage is None or holdout.get("id") is None:
+        return None
+
+    return min(max(float(exclusion_percentage), 0.0), 100.0)
 
 
 def get_matching_variant(flag, bucketing_value):
@@ -139,6 +414,43 @@ def variant_lookup_table(feature_flag):
     return lookup_table
 
 
+# Built once: a tuple written in the check would be built on every evaluation.
+_NUMBER_TYPES = (int, float)
+
+
+def _is_config_version_1(flag) -> bool:
+    """Whether a flag definition is config version 1, the format this module reads.
+
+    It is when ``filters.version`` is absent or the number 1. Any other value, also
+    one that is not a number, belongs to the config version 2 evaluator, which
+    accepts only version 2.
+    """
+    filters = flag.get("filters") if isinstance(flag, dict) else None
+    if not isinstance(filters, dict) or "version" not in filters:
+        return True
+    version = filters["version"]
+    # bool is an int subclass, so True == 1 would read as version 1 without this.
+    return (
+        isinstance(version, _NUMBER_TYPES)
+        and not isinstance(version, bool)
+        and version == 1
+    )
+
+
+def _flag_dependency_shape_problem(prop) -> Optional[str]:
+    """Describe why a flag dependency condition is malformed, or return None.
+
+    Shared by local evaluation and the load-time classifier, so the two agree."""
+    operator = prop.get("operator", "exact")
+    if operator != "flag_evaluates_to":
+        return f"invalid operator '{operator}'"
+    # Test `is None`, not truthiness: `False` is a valid expected value (the case
+    # flag dependencies exist for).
+    if not prop.get("key") or prop.get("value") is None:
+        return "missing key or value"
+    return None
+
+
 def evaluate_flag_dependency(
     property,
     flags_by_key,
@@ -147,6 +459,9 @@ def evaluate_flag_dependency(
     properties,
     cohort_properties,
     device_id=None,
+    property_matching_version: int = 1,
+    *,
+    _evaluation_context=None,
 ):
     """
     Evaluate a flag dependency condition under local evaluation.
@@ -157,6 +472,10 @@ def evaluate_flag_dependency(
     against the condition's expected value; ancestors influence it only through
     the referenced flag's own recursive evaluation.
 
+    The referenced flag is evaluated as if it were evaluated directly with the
+    top-level inputs in ``_evaluation_context``, using its own aggregation, property
+    context and bucketing identifier, as the flags service does.
+
     Args:
         property: Flag property with type="flag" and dependency_chain
         flags_by_key: Dictionary of all flags by their key
@@ -165,6 +484,9 @@ def evaluate_flag_dependency(
         properties: Person properties for evaluation
         cohort_properties: Cohort properties for evaluation
         device_id: The device ID for bucketing (optional)
+        _evaluation_context: The top-level inputs of the evaluation. Without it,
+            the referenced flag reads ``properties`` as person properties and no
+            groups.
 
     Returns:
         bool: Whether the referenced flag's evaluated value matches the
@@ -180,102 +502,205 @@ def evaluate_flag_dependency(
     if flags_by_key is None or evaluation_cache is None:
         # Cannot evaluate flag dependencies without required context
         raise InconclusiveMatchError(
-            f"Cannot evaluate flag dependency on '{property.get('key', 'unknown')}' without flags_by_key and evaluation_cache"
+            f"Cannot evaluate flag dependency on '{property.get('key', 'unknown')}' without flags_by_key and evaluation_cache",
+            reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
         )
 
     # Validate the condition shape before walking the chain. A malformed shape
     # is a definitive no-match (return False), mirroring the server-side Rust
     # evaluator (match_flag_value_to_flag_filter). Raising InconclusiveMatchError
     # here would force a billable /flags network fallback on every evaluation of
-    # the affected flag. Test `is None`, not truthiness: `False` is a valid
-    # expected value (the case flag dependencies exist for).
+    # the affected flag.
     flag_key = property.get("key")
     expected_value = property.get("value")
-    operator = property.get("operator", "exact")
 
-    if operator != "flag_evaluates_to":
-        _warn_malformed_flag_dependency_once(flag_key, f"invalid operator '{operator}'")
-        return False
-    if not flag_key or expected_value is None:
-        _warn_malformed_flag_dependency_once(flag_key, "missing key or value")
+    shape_problem = _flag_dependency_shape_problem(property)
+    if shape_problem is not None:
+        _warn_malformed_flag_dependency_once(flag_key, shape_problem)
         return False
 
-    # Check if dependency_chain is present - it should always be provided for flag dependencies
-    if "dependency_chain" not in property:
-        # Missing dependency_chain indicates malformed server data
-        raise InconclusiveMatchError(
-            f"Flag dependency property for '{property.get('key', 'unknown')}' is missing required 'dependency_chain' field"
+    dependency_chain = _get_dependency_chain(property)
+    _assert_dependency_definitions_loaded(
+        dependency_chain, flags_by_key, evaluation_cache
+    )
+    _assert_dependency_formats_supported(dependency_chain, flags_by_key)
+    if _evaluation_context is None:
+        _evaluation_context = _FlagEvaluationContext(
+            distinct_id=distinct_id,
+            groups={},
+            person_properties=properties,
+            group_properties={},
+            group_type_mapping={},
+            device_id=device_id,
         )
-
-    dependency_chain = property["dependency_chain"]
-
-    # Handle circular dependency (empty chain means circular)
-    if len(dependency_chain) == 0:
-        log.debug(f"Circular dependency detected for flag: {property.get('key')}")
-        raise InconclusiveMatchError(
-            f"Circular dependency detected for flag '{property.get('key', 'unknown')}'"
-        )
-
-    # Evaluate and cache each flag in the chain; members already cached are
-    # skipped. This does not decide the outcome — it only populates the cache.
-    for dep_flag_key in dependency_chain:
-        if dep_flag_key in evaluation_cache:
-            continue
-
-        dep_flag = flags_by_key.get(dep_flag_key)
-        if not dep_flag:
-            # Missing flag dependency - cannot evaluate locally
-            evaluation_cache[dep_flag_key] = None
-            raise InconclusiveMatchError(
-                f"Cannot evaluate flag dependency '{dep_flag_key}' - flag not found in local flags"
-            )
-
-        # Check if the flag is active (same check as in client._compute_flag_locally)
-        if not dep_flag.get("active"):
-            evaluation_cache[dep_flag_key] = False
-            continue
-
-        # Recursively evaluate the dependency
-        try:
-            dep_flag_filters = dep_flag.get("filters") or {}
-            dep_aggregation_group_type_index = dep_flag_filters.get(
-                "aggregation_group_type_index"
-            )
-            if dep_aggregation_group_type_index is not None:
-                # Group flags should continue bucketing by the group key
-                # from the current evaluation context.
-                dep_bucketing_value = distinct_id
-            else:
-                dep_bucketing_value = resolve_bucketing_value(
-                    dep_flag, distinct_id, device_id
-                )
-            dep_result = match_feature_flag_properties(
-                dep_flag,
-                distinct_id,
-                properties,
-                cohort_properties=cohort_properties,
-                flags_by_key=flags_by_key,
-                evaluation_cache=evaluation_cache,
-                device_id=device_id,
-                bucketing_value=dep_bucketing_value,
-            )
-            evaluation_cache[dep_flag_key] = dep_result
-        except InconclusiveMatchError as e:
-            # If we can't evaluate a dependency, store None and propagate the error
-            evaluation_cache[dep_flag_key] = None
-            raise InconclusiveMatchError(
-                f"Cannot evaluate flag dependency '{dep_flag_key}': {e}"
-            ) from e
+    _evaluate_dependency_chain(
+        dependency_chain,
+        flags_by_key,
+        evaluation_cache,
+        _evaluation_context,
+        cohort_properties,
+        property_matching_version,
+    )
 
     # The condition matches iff the referenced flag's value matches the expected
     # value. None means inconclusive or not evaluated — distinct from a
     # definitive False, which must be allowed to match `expected_value=False`.
     actual_value = evaluation_cache.get(flag_key)
     if actual_value is None:
+        # A referenced flag that has no loaded definition or is missing from the
+        # chain is a definition problem, not an unresolved dependency.
+        reason = (
+            UnresolvedFlagReason.UNRESOLVED_DEPENDENCY
+            if flag_key in flags_by_key and flag_key in evaluation_cache
+            else UnresolvedFlagReason.UNSUPPORTED_DEFINITION
+        )
         raise InconclusiveMatchError(
-            f"Flag dependency '{flag_key}' was inconclusive or not evaluated"
+            f"Flag dependency '{flag_key}' was inconclusive or not evaluated",
+            reason=reason,
         )
     return matches_dependency_value(expected_value, actual_value)
+
+
+def _get_dependency_chain(property):
+    # Check if dependency_chain is present - it should always be provided for flag dependencies
+    if "dependency_chain" not in property:
+        # Missing dependency_chain indicates malformed server data
+        raise InconclusiveMatchError(
+            f"Flag dependency property for '{property.get('key', 'unknown')}' is missing required 'dependency_chain' field",
+            reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+        )
+
+    flag_key = property.get("key")
+    dependency_chain = property["dependency_chain"]
+
+    if not isinstance(dependency_chain, list):
+        raise InconclusiveMatchError(
+            f"Flag dependency property for '{flag_key}' has an invalid 'dependency_chain' field",
+            reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+        )
+
+    # Handle circular dependency (empty chain means circular)
+    if len(dependency_chain) == 0:
+        log.debug(f"Circular dependency detected for flag: {property.get('key')}")
+        raise InconclusiveMatchError(
+            f"Circular dependency detected for flag '{property.get('key', 'unknown')}'",
+            reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+        )
+
+    return dependency_chain
+
+
+def _assert_dependency_definitions_loaded(
+    dependency_chain, flags_by_key, evaluation_cache
+):
+    # A dependency with no definition outranks one that is only inconclusive, so
+    # check the whole chain before evaluating any of it.
+    missing_dependency = next(
+        (
+            key
+            for key in dependency_chain
+            if key not in evaluation_cache and not flags_by_key.get(key)
+        ),
+        None,
+    )
+    if missing_dependency is not None:
+        evaluation_cache[missing_dependency] = None
+        raise InconclusiveMatchError(
+            f"Cannot evaluate flag dependency '{missing_dependency}' - flag not found in local flags",
+            reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+        )
+
+
+def _assert_dependency_formats_supported(dependency_chain, flags_by_key):
+    # A config version 1 flag cannot depend on a config version 2 flag: reading one
+    # here as version 1 would give it a value. Like a cohort missing from the local
+    # cohorts, the filter sends the whole flag to the server, unless an earlier filter
+    # of the same condition was inconclusive. That filter then takes precedence, as for
+    # any inconclusive filter, and a later condition can still answer for the flag.
+    # The flags service leaves a version 1 flag that depends on a version 2 flag out
+    # of the definitions feed, so this is a guard.
+    for key in dependency_chain:
+        if not _is_config_version_1(flags_by_key.get(key)):
+            raise RequiresServerEvaluation(
+                f"Flag dependency '{key}' is not a config version 1 flag",
+                reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+            )
+
+
+def _evaluate_dependency_chain(
+    dependency_chain,
+    flags_by_key,
+    evaluation_cache,
+    _evaluation_context: "_FlagEvaluationContext",
+    cohort_properties,
+    property_matching_version,
+):
+    # Evaluate and cache each flag in the chain; members already cached are
+    # skipped. This does not decide the outcome — it only populates the cache.
+    for dep_flag_key in dependency_chain:
+        if dep_flag_key in evaluation_cache:
+            continue
+        _evaluate_dependency(
+            dep_flag_key,
+            flags_by_key,
+            evaluation_cache,
+            _evaluation_context,
+            cohort_properties,
+            property_matching_version,
+        )
+
+
+def _evaluate_dependency(
+    dep_flag_key,
+    flags_by_key,
+    evaluation_cache,
+    _evaluation_context: "_FlagEvaluationContext",
+    cohort_properties,
+    property_matching_version,
+):
+    dep_flag = flags_by_key[dep_flag_key]
+
+    # Same order as _compute_flag_locally: an inactive flag is false whatever its
+    # experience continuity setting.
+    if not dep_flag.get("active"):
+        evaluation_cache[dep_flag_key] = False
+        return
+
+    if dep_flag.get("ensure_experience_continuity"):
+        evaluation_cache[dep_flag_key] = None
+        raise InconclusiveMatchError(
+            f"Cannot evaluate flag dependency '{dep_flag_key}' - flag has experience continuity enabled",
+            reason=UnresolvedFlagReason.UNRESOLVED_DEPENDENCY,
+        )
+
+    # Evaluate the dependency as if it were evaluated directly with the same
+    # inputs, so it reads its own aggregation's properties and bucketing value.
+    try:
+        dep_result = _compute_flag_locally(
+            dep_flag,
+            _evaluation_context,
+            cohort_properties=cohort_properties,
+            flags_by_key=flags_by_key,
+            property_matching_version=property_matching_version,
+            evaluation_cache=evaluation_cache,
+            warn_on_unknown_groups=False,
+        )
+        evaluation_cache[dep_flag_key] = dep_result
+    except RequiresServerEvaluation as e:
+        # The dependent flag needs the server too, so its later conditions must
+        # not resolve it locally. Nothing is cached, so another filter on this
+        # dependency also raises this error.
+        raise RequiresServerEvaluation(
+            f"Cannot evaluate flag dependency '{dep_flag_key}': {e}",
+            reason=UnresolvedFlagReason.UNRESOLVED_DEPENDENCY,
+        ) from e
+    except InconclusiveMatchError as e:
+        # If we can't evaluate a dependency, store None and propagate the error
+        evaluation_cache[dep_flag_key] = None
+        raise InconclusiveMatchError(
+            f"Cannot evaluate flag dependency '{dep_flag_key}': {e}",
+            reason=UnresolvedFlagReason.UNRESOLVED_DEPENDENCY,
+        ) from e
 
 
 def matches_dependency_value(expected_value, actual_value):
@@ -328,10 +753,151 @@ def resolve_bucketing_value(flag, distinct_id, device_id=None):
     if bucketing_identifier == "device_id":
         if not device_id:
             raise InconclusiveMatchError(
-                "Flag requires device_id for bucketing but none was provided"
+                "Flag requires device_id for bucketing but none was provided",
+                reason=UnresolvedFlagReason.MISSING_CONTEXT,
             )
         return device_id
     return distinct_id
+
+
+class _FlagEvaluationContext(NamedTuple):
+    """The top-level inputs of a local flag evaluation. A flag dependency is
+    evaluated from them as if it were evaluated directly."""
+
+    distinct_id: Any
+    groups: Mapping[str, Any]
+    person_properties: dict[str, Any]
+    group_properties: dict[str, dict[str, Any]]
+    group_type_mapping: Mapping[str, str]
+    device_id: Optional[str]
+
+
+def _compute_flag_locally(
+    flag,
+    _evaluation_context: _FlagEvaluationContext,
+    *,
+    cohort_properties,
+    flags_by_key,
+    property_matching_version: int,
+    evaluation_cache: dict[str, Optional[FlagValue]],
+    warn_on_unknown_groups: bool,
+) -> FlagValue:
+    """Evaluate ``flag`` locally with its own aggregation, property context and
+    bucketing value."""
+    if not flag.get("active"):
+        return False
+
+    if flag.get("ensure_experience_continuity", False):
+        raise InconclusiveMatchError(
+            "Flag has experience continuity enabled",
+            reason=UnresolvedFlagReason.EXPERIENCE_CONTINUITY,
+        )
+
+    distinct_id = _evaluation_context.distinct_id
+    groups = _evaluation_context.groups
+    group_properties = _evaluation_context.group_properties
+    group_type_mapping = _evaluation_context.group_type_mapping
+    device_id = _evaluation_context.device_id
+    flag_filters = flag.get("filters") or {}
+    aggregation_group_type_index = flag_filters.get("aggregation_group_type_index")
+
+    if aggregation_group_type_index is not None:
+        group_name = group_type_mapping.get(str(aggregation_group_type_index))
+
+        if not group_name:
+            log.warning(
+                f"[FEATURE FLAGS] Unknown group type index {aggregation_group_type_index} for feature flag {flag['key']}"
+            )
+            # failover to `/flags`
+            raise InconclusiveMatchError(
+                "Flag has unknown group type index",
+                reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+            )
+
+        if not _is_usable_group_key(groups.get(group_name)):
+            # The server would hash an empty group key for the holdout, so a
+            # holdout that can exclude anyone needs the group key.
+            if (_holdout_exclusion_percentage(flag) or 0.0) > 0.0:
+                raise InconclusiveMatchError(
+                    f"Group flag {flag['key']} has a holdout and no group key was passed",
+                    reason=_get_definition_unresolved_reason(
+                        flag, flags_by_key, cohort_properties, group_type_mapping
+                    )
+                    or UnresolvedFlagReason.MISSING_CONTEXT,
+                )
+            # Conditions aggregated by this group are skipped; the flag's person
+            # conditions still run.
+            message = f"[FEATURE FLAGS] Skipping group conditions of feature flag {flag['key']} without a group key"
+            if warn_on_unknown_groups:
+                log.warning(message)
+            else:
+                log.debug(message)
+            # Like the server, the flag-level identifier is then an empty string.
+            return match_feature_flag_properties(
+                flag,
+                distinct_id,
+                {},
+                cohort_properties=cohort_properties,
+                flags_by_key=flags_by_key,
+                property_matching_version=property_matching_version,
+                evaluation_cache=evaluation_cache,
+                device_id=device_id,
+                bucketing_value="",
+                group_type_mapping=group_type_mapping,
+                groups=groups,
+                group_properties=group_properties,
+                _evaluation_context=_evaluation_context,
+            )
+
+        if group_name not in group_properties:
+            raise InconclusiveMatchError(
+                f"Flag has no group properties for group '{group_name}'",
+                reason=UnresolvedFlagReason.MISSING_CONTEXT,
+            )
+        group_key = _group_key_to_string(groups[group_name])
+        return match_feature_flag_properties(
+            flag,
+            group_key,
+            group_properties[group_name],
+            cohort_properties=cohort_properties,
+            flags_by_key=flags_by_key,
+            property_matching_version=property_matching_version,
+            evaluation_cache=evaluation_cache,
+            device_id=device_id,
+            bucketing_value=group_key,
+            group_type_mapping=group_type_mapping,
+            groups=groups,
+            group_properties=group_properties,
+            _evaluation_context=_evaluation_context,
+        )
+
+    try:
+        bucketing_value = resolve_bucketing_value(flag, distinct_id, device_id)
+    except InconclusiveMatchError as e:
+        # No condition is checked without a bucketing value, so a cause in
+        # the definition also applies and outranks missing_context.
+        e.reason = (
+            _get_definition_unresolved_reason(
+                flag, flags_by_key, cohort_properties, group_type_mapping
+            )
+            or e.reason
+        )
+        raise
+    return match_feature_flag_properties(
+        flag,
+        distinct_id,
+        _evaluation_context.person_properties,
+        cohort_properties=cohort_properties,
+        flags_by_key=flags_by_key,
+        property_matching_version=property_matching_version,
+        evaluation_cache=evaluation_cache,
+        device_id=device_id,
+        bucketing_value=bucketing_value,
+        group_type_mapping=group_type_mapping,
+        groups=groups,
+        group_properties=group_properties,
+        _evaluation_context=_evaluation_context,
+    )
 
 
 def match_feature_flag_properties(
@@ -347,6 +913,8 @@ def match_feature_flag_properties(
     group_type_mapping=None,
     groups=None,
     group_properties=None,
+    property_matching_version: int = 1,
+    _evaluation_context=None,
 ) -> FlagValue:
     if bucketing_value is None:
         warnings.warn(
@@ -358,93 +926,432 @@ def match_feature_flag_properties(
         bucketing_value = resolve_bucketing_value(flag, distinct_id, device_id)
 
     flag_filters = flag.get("filters") or {}
+
+    if flag_filters.get("feature_enrollment") is True:
+        enrolled = _match_feature_enrollment(flag, flag_filters, properties)
+        if enrolled is not None:
+            return enrolled
+
+    # Holdouts are evaluated before release conditions, so a held-out value is excluded
+    # from the flag's targeting entirely rather than being bucketed into a variant.
+    holdout_variant = _get_holdout_variant(flag, bucketing_value)
+    if holdout_variant is not None:
+        return holdout_variant
+
+    if _evaluation_context is None:
+        _evaluation_context = _FlagEvaluationContext(
+            distinct_id=distinct_id,
+            groups=groups or {},
+            person_properties=properties,
+            group_properties=group_properties or {},
+            group_type_mapping=group_type_mapping or {},
+            device_id=device_id,
+        )
+
+    return _match_flag_conditions(
+        flag,
+        flag_filters,
+        distinct_id,
+        properties,
+        cohort_properties or {},
+        flags_by_key,
+        evaluation_cache,
+        device_id,
+        bucketing_value,
+        group_type_mapping or {},
+        groups,
+        group_properties or {},
+        property_matching_version,
+        _evaluation_context,
+    )
+
+
+def _match_flag_conditions(
+    flag,
+    flag_filters,
+    distinct_id,
+    properties,
+    cohort_properties,
+    flags_by_key,
+    evaluation_cache,
+    device_id,
+    bucketing_value,
+    group_type_mapping,
+    groups,
+    group_properties,
+    property_matching_version,
+    _evaluation_context,
+) -> FlagValue:
     flag_conditions = flag_filters.get("groups") or []
     flag_aggregation = flag_filters.get("aggregation_group_type_index")
     early_exit_enabled = flag_filters.get("early_exit")
-    is_inconclusive = False
-    cohort_properties = cohort_properties or {}
-    groups = groups or {}
-    group_properties = group_properties or {}
-    group_type_mapping = group_type_mapping or {}
-    # Some filters can be explicitly set to null, which require accessing variants like so
-    flag_variants = (flag_filters.get("multivariate") or {}).get("variants") or []
-    valid_variant_keys = [variant["key"] for variant in flag_variants]
+    inconclusive_reason: Optional[UnresolvedFlagReason] = None
+    valid_variant_keys = _get_valid_variant_keys(flag_filters)
 
     for condition in flag_conditions:
         try:
-            # Per-condition aggregation overrides only when the condition explicitly
-            # sets its own aggregation_group_type_index (mixed targeting).
-            # When absent, use the properties/bucketing already resolved by the caller.
-            condition_aggregation = condition.get(
-                "aggregation_group_type_index", flag_aggregation
-            )
-
-            # Mixed-override path: condition-level aggregation differs from flag-level.
-            # This assumes flag-level aggregation is None for mixed flags.
-            if condition_aggregation != flag_aggregation:
-                if condition_aggregation is not None:
-                    group_name = group_type_mapping.get(str(condition_aggregation))
-                    if not group_name or group_name not in groups:
-                        log.debug(
-                            "Skipping group condition for flag '%s': group type index %s not available",
-                            flag.get("key", ""),
-                            condition_aggregation,
-                        )
-                        continue
-                    if group_name not in group_properties:
-                        is_inconclusive = True
-                        continue
-                    effective_properties = group_properties[group_name]
-                    effective_bucketing = groups[group_name]
-                else:
-                    effective_properties = properties
-                    effective_bucketing = bucketing_value
-            else:
-                effective_properties = properties
-                effective_bucketing = bucketing_value
-
-            match_result = is_condition_match(
+            match_result, value = _match_flag_condition(
                 flag,
                 distinct_id,
                 condition,
-                effective_properties,
+                properties,
                 cohort_properties,
                 flags_by_key,
                 evaluation_cache,
-                bucketing_value=effective_bucketing,
-                device_id=device_id,
+                device_id,
+                bucketing_value,
+                group_type_mapping,
+                groups,
+                group_properties,
+                property_matching_version,
+                flag_aggregation,
+                valid_variant_keys,
+                _evaluation_context,
             )
-            if match_result == ConditionMatch.MATCH:
-                variant_override = condition.get("variant")
-                if variant_override and variant_override in valid_variant_keys:
-                    variant = variant_override
-                else:
-                    variant = get_matching_variant(flag, effective_bucketing)
-                return variant or True
-            elif (
-                early_exit_enabled
-                and match_result == ConditionMatch.OUT_OF_ROLLOUT_BOUND
-            ):
-                # The condition's property filters (if any) matched and only the rollout check
-                # failed, so re-evaluating later groups can't change the outcome. Return a
-                # deterministic False, mirroring the server-side engine.
-                return False
-        except RequiresServerEvaluation:
-            # Static cohort or other missing server-side data - must fallback to API
+        except RequiresServerEvaluation as e:
+            _enrich_server_evaluation_reason(
+                e,
+                flag,
+                flags_by_key,
+                cohort_properties,
+                group_type_mapping,
+            )
+            e.reason = _pick_unresolved_reason(inconclusive_reason, e.reason)
             raise
-        except InconclusiveMatchError:
+        except InconclusiveMatchError as e:
             # Evaluation error (bad regex, invalid date, missing property, etc.)
             # Track that we had an inconclusive match, but try other conditions
-            is_inconclusive = True
+            inconclusive_reason = _pick_unresolved_reason(inconclusive_reason, e.reason)
+            continue
+        if match_result == ConditionMatch.MATCH:
+            return value
+        elif early_exit_enabled and match_result == ConditionMatch.OUT_OF_ROLLOUT_BOUND:
+            # The condition's property filters (if any) matched and only the rollout check
+            # failed, so re-evaluating later groups can't change the outcome. If an earlier
+            # condition was inconclusive, stop here but preserve that result for fallback.
+            return _unmatched_flag_result(inconclusive_reason)
 
-    if is_inconclusive:
+    return _unmatched_flag_result(inconclusive_reason)
+
+
+def _unmatched_flag_result(inconclusive_reason) -> bool:
+    if inconclusive_reason is not None:
         raise InconclusiveMatchError(
-            "Can't determine if feature flag is enabled or not with given properties"
+            "Can't determine if feature flag is enabled or not with given properties",
+            reason=inconclusive_reason,
         )
 
     # We can only return False when either all conditions are False, or
     # no condition was inconclusive.
     return False
+
+
+def _get_condition_context(
+    flag,
+    condition,
+    flag_aggregation,
+    properties,
+    bucketing_value,
+    group_type_mapping,
+    groups,
+    group_properties,
+    _evaluation_context,
+):
+    """The properties, bucketing value and aggregation a condition is matched
+    with, or None when the condition is skipped. The aggregation is
+    ``_NOT_SUPPLIED`` for a direct caller that passes no groups, whose filters read
+    only the passed properties.
+
+    A condition uses its own aggregation_group_type_index when it has the key, an
+    explicit null meaning the person, and the flag-level aggregation otherwise.
+    ``properties`` and ``bucketing_value`` are the flag-level aggregation's.
+    """
+    condition_aggregation = condition.get(
+        "aggregation_group_type_index", flag_aggregation
+    )
+
+    routed_aggregation = _NOT_SUPPLIED if groups is None else condition_aggregation
+    if condition_aggregation is None:
+        if flag_aggregation is None:
+            return properties, bucketing_value, routed_aggregation
+        # A person condition of a group flag reads the person, not the group.
+        return (
+            _evaluation_context.person_properties,
+            resolve_bucketing_value(
+                flag, _evaluation_context.distinct_id, _evaluation_context.device_id
+            ),
+            routed_aggregation,
+        )
+
+    if condition_aggregation == flag_aggregation and (
+        groups is None
+        or (groups and str(condition_aggregation) not in group_type_mapping)
+    ):
+        # A direct caller that passes no groups, or groups without the group type
+        # mapping, passes the flag-level group's properties and bucketing value.
+        return properties, bucketing_value, routed_aggregation
+
+    group_name = group_type_mapping.get(str(condition_aggregation))
+    if not group_name or not _is_usable_group_key((groups or {}).get(group_name)):
+        log.debug(
+            "Skipping group condition for flag '%s': group type index %s not available",
+            flag.get("key", ""),
+            condition_aggregation,
+        )
+        return None
+    if condition_aggregation == flag_aggregation:
+        return properties, bucketing_value, condition_aggregation
+    if group_name not in group_properties:
+        raise InconclusiveMatchError(
+            "Group properties were not passed",
+            reason=UnresolvedFlagReason.MISSING_CONTEXT,
+        )
+    return (
+        group_properties[group_name],
+        _group_key_to_string(groups[group_name]),
+        condition_aggregation,
+    )
+
+
+def _match_flag_condition(
+    flag,
+    distinct_id,
+    condition,
+    properties,
+    cohort_properties,
+    flags_by_key,
+    evaluation_cache,
+    device_id,
+    bucketing_value,
+    group_type_mapping,
+    groups,
+    group_properties,
+    property_matching_version,
+    flag_aggregation,
+    valid_variant_keys,
+    _evaluation_context,
+):
+    context = _get_condition_context(
+        flag,
+        condition,
+        flag_aggregation,
+        properties,
+        bucketing_value,
+        group_type_mapping,
+        groups,
+        group_properties,
+        _evaluation_context,
+    )
+    if context is None:
+        return ConditionMatch.NO_MATCH, None
+    effective_properties, effective_bucketing, condition_aggregation = context
+    match_result = is_condition_match(
+        flag,
+        distinct_id,
+        condition,
+        effective_properties,
+        cohort_properties,
+        flags_by_key,
+        evaluation_cache,
+        bucketing_value=effective_bucketing,
+        device_id=device_id,
+        property_matching_version=property_matching_version,
+        _evaluation_context=_evaluation_context,
+        _condition_aggregation=condition_aggregation,
+    )
+    if match_result == ConditionMatch.MATCH:
+        variant_override = condition.get("variant")
+        if variant_override and variant_override in valid_variant_keys:
+            variant = variant_override
+        else:
+            variant = get_matching_variant(flag, effective_bucketing)
+        return match_result, variant or True
+    return match_result, None
+
+
+def _enrich_server_evaluation_reason(
+    e, flag, flags_by_key, cohort_properties, group_type_mapping
+):
+    # Static cohort or other missing server-side data - must fallback to API.
+    # The loop stops here, so a filter it did not reach can still carry a
+    # higher-precedence reason in the flag's definition.
+    try:
+        definition_reason = _get_definition_unresolved_reason(
+            flag, flags_by_key or {}, cohort_properties, group_type_mapping
+        )
+    except Exception:
+        # A malformed definition must not stop the fallback to the server.
+        definition_reason = None
+    if definition_reason is not None:
+        e.reason = _pick_unresolved_reason(e.reason, definition_reason)
+
+
+def _get_valid_variant_keys(flag_filters):
+    # Some filters can be explicitly set to null, which require accessing variants like so
+    flag_variants = (flag_filters.get("multivariate") or {}).get("variants") or []
+    return [variant["key"] for variant in flag_variants]
+
+
+def _match_feature_enrollment(flag, flag_filters, properties) -> Optional[bool]:
+    """Return the enrollment value, or None when the person is known not to be
+    enrolled and evaluation continues to holdouts and release conditions."""
+    enrollment_key = f"$feature_enrollment/{flag.get('key')}"
+    if flag_filters.get("aggregation_group_type_index") is not None:
+        raise InconclusiveMatchError(
+            "Group flag has feature enrollment, which reads person properties",
+            reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+        )
+    enrollment = _supplied_value(properties, enrollment_key, {"type": "person"})
+    if isinstance(enrollment, _KnownAbsent):
+        return None
+    if enrollment is _NOT_SUPPLIED:
+        raise InconclusiveMatchError(
+            f"Flag has feature enrollment and '{enrollment_key}' was not passed",
+            reason=UnresolvedFlagReason.MISSING_CONTEXT,
+        )
+    return enrollment is True or enrollment == "true"
+
+
+# Filter types matched against the person or group properties the caller passes. Cohort
+# and flag filters have their own matching. Any other type, such as "person_metadata"
+# (a value /flags reads from the persons table, not from person properties), can't be
+# evaluated locally: matching it against a caller property with the same key could
+# disagree with /flags. A missing, null, or empty type is a person filter.
+_PROPERTY_FILTER_TYPES = (None, "", "person", "group")
+
+
+def _assert_property_filter_type_supported(prop) -> None:
+    if prop.get("type") not in _PROPERTY_FILTER_TYPES:
+        raise InconclusiveMatchError(
+            f"Can't evaluate a '{prop['type']}' filter on '{prop.get('key')}' locally",
+            reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+        )
+
+
+def _is_group_filter_without_group_type(prop, condition_aggregation) -> bool:
+    """A group filter without ``group_type_index`` in a person condition has no
+    group type to read."""
+    return (
+        prop.get("type") == "group"
+        and prop.get("group_type_index") is None
+        and condition_aggregation is None
+    )
+
+
+def _filter_properties(prop, properties, condition_aggregation, _evaluation_context):
+    """The properties a condition filter reads, as the flags service routes it, or
+    None when the filter can't match.
+
+    In a group condition a person filter reads the person. A group filter whose
+    ``group_type_index`` names another group type reads that group type. Other
+    filters read the condition's ``properties``.
+    """
+    property_type = prop.get("type")
+    if property_type == "person":
+        if condition_aggregation is None:
+            return properties
+        return _evaluation_context.person_properties
+    if property_type != "group":
+        return properties
+    if _is_group_filter_without_group_type(prop, condition_aggregation):
+        raise InconclusiveMatchError(
+            f"Can't evaluate group filter '{prop.get('key')}' without a group_type_index in a person condition locally",
+            reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+        )
+    index = prop.get("group_type_index")
+    if index is None or str(index) == str(condition_aggregation):
+        return properties
+
+    key = prop.get("key")
+    absent = {key: _KnownAbsent("group", str(index), _NOT_SUPPLIED)}
+    group_name = _evaluation_context.group_type_mapping.get(str(index))
+    if not group_name:
+        # The flags service can't tell which supplied group has this index, so with
+        # any group context the filter doesn't match. Without it, the filter reads
+        # no properties.
+        return None if _has_group_context(_evaluation_context) else absent
+    group_properties = _evaluation_context.group_properties.get(group_name) or {}
+    if key not in group_properties and not _is_usable_group_key(
+        _evaluation_context.groups.get(group_name)
+    ):
+        # Without a usable key there is no group to load properties for, so the
+        # supplied properties are complete and a missing key is absent.
+        return {**group_properties, **absent}
+    return group_properties
+
+
+def _has_group_context(_evaluation_context) -> bool:
+    """A usable group key, or a supplied group property other than an unusable
+    ``$group_key``, as the flags service decides."""
+    if any(_is_usable_group_key(key) for key in _evaluation_context.groups.values()):
+        return True
+    for group_properties in _evaluation_context.group_properties.values():
+        for key, value in (group_properties or {}).items():
+            if isinstance(value, _KnownAbsent):
+                # A listed key is not a supplied property.
+                value = value.replaced_value
+                if value is _NOT_SUPPLIED:
+                    continue
+            if key != "$group_key" or _is_usable_group_key(value):
+                return True
+    return False
+
+
+def _match_condition_filter(
+    prop,
+    properties,
+    cohort_properties,
+    flags_by_key,
+    evaluation_cache,
+    distinct_id,
+    *,
+    device_id,
+    property_matching_version: int,
+    _evaluation_context,
+    _condition_aggregation=_NOT_SUPPLIED,
+    _routes_filter=False,
+) -> bool:
+    property_type = prop.get("type")
+    if property_type == "cohort":
+        return match_cohort(
+            prop,
+            properties,
+            cohort_properties,
+            flags_by_key,
+            evaluation_cache,
+            distinct_id,
+            device_id=device_id,
+            property_matching_version=property_matching_version,
+            _evaluation_context=_evaluation_context,
+            _condition_aggregation=_condition_aggregation,
+        )
+    if property_type == "flag":
+        return evaluate_flag_dependency(
+            prop,
+            flags_by_key,
+            evaluation_cache,
+            distinct_id,
+            properties,
+            cohort_properties,
+            device_id=device_id,
+            property_matching_version=property_matching_version,
+            _evaluation_context=_evaluation_context,
+        )
+    if (
+        _routes_filter
+        and _condition_aggregation is not _NOT_SUPPLIED
+        and (
+            property_type == "group"
+            or (property_type == "person" and _condition_aggregation is not None)
+        )
+    ):
+        properties = _filter_properties(
+            prop, properties, _condition_aggregation, _evaluation_context
+        )
+        if properties is None:
+            return False
+    _assert_property_filter_type_supported(prop)
+    return match_property(prop, properties, property_matching_version)
 
 
 def is_condition_match(
@@ -458,35 +1365,26 @@ def is_condition_match(
     *,
     bucketing_value,
     device_id=None,
+    property_matching_version: int = 1,
+    _evaluation_context=None,
+    _condition_aggregation=_NOT_SUPPLIED,
 ) -> ConditionMatch:
     rollout_percentage = condition.get("rollout_percentage")
     if len(condition.get("properties") or []) > 0:
-        for prop in condition.get("properties"):
-            property_type = prop.get("type")
-            if property_type == "cohort":
-                matches = match_cohort(
-                    prop,
-                    properties,
-                    cohort_properties,
-                    flags_by_key,
-                    evaluation_cache,
-                    distinct_id,
-                    device_id=device_id,
-                )
-            elif property_type == "flag":
-                matches = evaluate_flag_dependency(
-                    prop,
-                    flags_by_key,
-                    evaluation_cache,
-                    distinct_id,
-                    properties,
-                    cohort_properties,
-                    device_id=device_id,
-                )
-            else:
-                matches = match_property(prop, properties)
-            if not matches:
-                return ConditionMatch.NO_MATCH
+        if not _match_condition_properties(
+            feature_flag,
+            distinct_id,
+            condition,
+            properties,
+            cohort_properties,
+            flags_by_key,
+            evaluation_cache,
+            device_id,
+            property_matching_version,
+            _evaluation_context,
+            _condition_aggregation,
+        ):
+            return ConditionMatch.NO_MATCH
 
         if rollout_percentage is None:
             return ConditionMatch.MATCH
@@ -501,213 +1399,802 @@ def is_condition_match(
     return ConditionMatch.MATCH
 
 
+def _match_condition_properties(
+    feature_flag,
+    distinct_id,
+    condition,
+    properties,
+    cohort_properties,
+    flags_by_key,
+    evaluation_cache,
+    device_id,
+    property_matching_version,
+    _evaluation_context,
+    condition_aggregation=_NOT_SUPPLIED,
+) -> bool:
+    # Filters in a condition have no defined order, so an inconclusive filter does
+    # not stop the loop: a later filter can still rule the condition out or carry a
+    # higher-precedence reason.
+    inconclusive_reason: Optional[UnresolvedFlagReason] = None
+    server_evaluation_error: Optional[RequiresServerEvaluation] = None
+    for prop in condition.get("properties"):
+        try:
+            matches = _match_condition_filter(
+                prop,
+                properties,
+                cohort_properties,
+                flags_by_key,
+                evaluation_cache,
+                distinct_id,
+                device_id=device_id,
+                property_matching_version=property_matching_version,
+                _evaluation_context=_evaluation_context,
+                _condition_aggregation=condition_aggregation,
+                _routes_filter=True,
+            )
+        except RequiresServerEvaluation as e:
+            # Fall back to the server only when this is the first filter that could
+            # not be checked, as when the loop stopped there. After another
+            # inconclusive filter, later conditions must still be able to resolve
+            # the flag locally.
+            if inconclusive_reason is None:
+                server_evaluation_error = e
+            inconclusive_reason = _pick_unresolved_reason(inconclusive_reason, e.reason)
+            continue
+        except InconclusiveMatchError as e:
+            inconclusive_reason = _pick_unresolved_reason(inconclusive_reason, e.reason)
+            continue
+        except Exception:
+            # After an inconclusive filter, an unexpected error ends the condition
+            # as inconclusive, so later conditions can still resolve the flag.
+            if inconclusive_reason is None:
+                raise
+            break
+        if not matches:
+            return False
+
+    _raise_condition_errors(feature_flag, server_evaluation_error, inconclusive_reason)
+    return True
+
+
+def _raise_condition_errors(feature_flag, server_evaluation_error, inconclusive_reason):
+    # Re-raise the original error type: match_feature_flag_properties stops at it
+    # and falls back to the server instead of trying later conditions.
+    if server_evaluation_error is not None:
+        server_evaluation_error.reason = inconclusive_reason
+        raise server_evaluation_error
+    if inconclusive_reason is not None:
+        raise InconclusiveMatchError(
+            f"Can't determine if a condition of flag {feature_flag.get('key')} matches",
+            reason=inconclusive_reason,
+        )
+
+
 # Raised when an operator passes the PROPERTY_OPERATORS gate but has no dispatch
 # branch in match_property. Distinct from the unknown-operator rejection at the top
 # of the function so the dispatch-completeness test can tell the two apart.
 _UNHANDLED_OPERATOR_MESSAGE = "has no match_property branch"
+_ASCII_LOWER_TRANSLATION = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"
+)
 
 
-def match_property(property, property_values) -> bool:
+# The value helpers below convert both filter values and values from the evaluation
+# call. ``reason`` names the owner of the value: UNSUPPORTED_DEFINITION for a filter
+# value, MISSING_CONTEXT for a value the call passed.
+def _format_json_float(value: float, reason: UnresolvedFlagReason) -> str:
+    if not math.isfinite(value):
+        raise InconclusiveMatchError(
+            "Non-finite property values cannot be represented by the flags service",
+            reason=reason,
+        )
+
+    representation = repr(value)
+    if "e" not in representation:
+        return representation
+
+    mantissa, exponent_text = representation.split("e")
+    exponent = int(exponent_text)
+    if -6 < exponent < 0:
+        return format(Decimal(representation), "f")
+
+    sign = "+" if exponent >= 0 else ""
+    return f"{mantissa}e{sign}{exponent}"
+
+
+def _json_value_to_string(value, reason: UnresolvedFlagReason) -> str:
+    if isinstance(value, list):
+        return (
+            "[" + ",".join(_json_value_to_string(item, reason) for item in value) + "]"
+        )
+    if isinstance(value, dict):
+        return _json_object_to_string(value, reason)
+
+    return _json_scalar_to_string(value, reason)
+
+
+def _json_scalar_to_string(value, reason: UnresolvedFlagReason) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return _format_json_float(value, reason)
+    raise InconclusiveMatchError(
+        f"Property value of type {type(value).__name__} is not JSON-compatible",
+        reason=reason,
+    )
+
+
+def _json_object_to_string(value: dict, reason: UnresolvedFlagReason) -> str:
+    if not all(isinstance(key, str) for key in value):
+        raise InconclusiveMatchError(
+            "Property object keys must be strings for local evaluation",
+            reason=reason,
+        )
+    items = (
+        f"{json.dumps(key, ensure_ascii=False)}:{_json_value_to_string(value[key], reason)}"
+        for key in sorted(value)
+    )
+    return "{" + ",".join(items) + "}"
+
+
+def _is_usable_group_key(value) -> bool:
+    """A usable group key is a non-empty string or a number. Anything else,
+    including an omitted group type, counts as no group key."""
+    if isinstance(value, str):
+        return value != ""
+    return isinstance(value, numbers.Number) and not isinstance(value, bool)
+
+
+def _group_key_to_string(value) -> str:
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, bool) and isinstance(value, numbers.Integral):
+        return str(int(value))
+    if isinstance(value, float):
+        return _json_value_to_string(value, UnresolvedFlagReason.MISSING_CONTEXT)
+    raise InconclusiveMatchError(
+        "Group keys must be strings or finite numbers",
+        reason=UnresolvedFlagReason.MISSING_CONTEXT,
+    )
+
+
+def _value_to_string(value, reason: UnresolvedFlagReason) -> str:
+    if isinstance(value, str):
+        return value
+    return _json_value_to_string(value, reason)
+
+
+def _ascii_lower(value, reason: UnresolvedFlagReason) -> str:
+    return _value_to_string(value, reason).translate(_ASCII_LOWER_TRANSLATION)
+
+
+def _is_truthy_or_falsy_property_value(value) -> bool:
+    if isinstance(value, bool):
+        return True
+    if isinstance(value, str):
+        return value.lower() in ("true", "false")
+    if isinstance(value, list):
+        return all(_is_truthy_or_falsy_property_value(item) for item in value)
+    return False
+
+
+def _is_truthy_property_value(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.lower() == "true"
+    if isinstance(value, list):
+        return all(_is_truthy_property_value(item) for item in value)
+    return False
+
+
+_NUMERIC_STRING_PATTERN = re.compile(
+    r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+)
+
+
+def _parse_numeric_value(value) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (str, int, float, Decimal)):
+        return None
+    if isinstance(value, str) and not _NUMERIC_STRING_PATTERN.fullmatch(value):
+        return None
+    try:
+        parsed = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+class _RegexMetadata(NamedTuple):
+    regex: re.Pattern[str]
+    uses_word_class: bool
+    uses_space_class: bool
+    uses_end_anchor: bool
+    uses_quantifier_or_alternation: bool
+
+
+def _defer_regex() -> NoReturn:
+    raise InconclusiveMatchError(
+        "Regex requires server evaluation",
+        reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+    )
+
+
+class _RegexTranslator:
+    """Scan Python/Rust shared syntax, retaining the metadata needed at match time."""
+
+    def __init__(self, pattern: str) -> None:
+        self.pattern = pattern
+        self.translated: list[str] = []
+        self.class_start: Optional[int] = None
+        self.previous = ""
+        self.group_has_quantifier: list[bool] = []
+        self.closed_group_has_quantifier = False
+        self.uses_word_class = False
+        self.uses_space_class = False
+        self.uses_end_anchor = False
+        self.uses_quantifier_or_alternation = False
+        self.index = 0
+
+    def translate(self) -> str:
+        while self.index < len(self.pattern):
+            character = self.pattern[self.index]
+            if 0xD800 <= ord(character) <= 0xDFFF:
+                _defer_regex()
+            if self.class_start is None:
+                self._scan_group(character)
+            self._translate_character(character)
+            self.index += 1
+        return "".join(self.translated)
+
+    def _scan_group(self, character: str) -> None:
+        self.uses_end_anchor |= character == "$"
+        self.uses_quantifier_or_alternation |= character in "*+?{|"
+        if character == "(":
+            self.group_has_quantifier.append(False)
+        elif character == ")":
+            self.closed_group_has_quantifier = (
+                self.group_has_quantifier.pop() if self.group_has_quantifier else False
+            )
+            if self.group_has_quantifier:
+                self.group_has_quantifier[-1] |= self.closed_group_has_quantifier
+        elif character in "*+?{":
+            # Strict anchors can turn nested repetition into expensive backtracking.
+            if self.previous == ")" and self.closed_group_has_quantifier:
+                _defer_regex()
+            if self.group_has_quantifier:
+                self.group_has_quantifier[-1] = True
+
+    def _translate_character(self, character: str) -> None:
+        if character == "\\":
+            self._translate_escape()
+        elif character == "[":
+            if self.class_start is not None:
+                _defer_regex()
+            self.class_start = self.index
+            self.translated.append(character)
+        elif character == "]" and self.class_start is not None:
+            self._close_class()
+        elif self.class_start is not None:
+            self._translate_class_character(character)
+        else:
+            self._translate_outside_class(character)
+
+    def _translate_escape(self) -> None:
+        self.index += 1
+        if self.index == len(self.pattern):
+            self.translated.append("\\")
+            return
+        escaped = self.pattern[self.index]
+        if escaped == "x":
+            self._translate_hex_escape()
+            return
+        if escaped in "bB<>" and self.class_start is None:
+            # Even short ASCII word-boundary searches can exceed the service's step limit.
+            _defer_regex()
+        self._assert_escape_supported(escaped)
+        self.uses_word_class |= escaped in "wW"
+        self.uses_space_class |= escaped in "sS"
+        self.translated.append("\\" + escaped)
+        self.previous = "literal"
+
+    def _translate_hex_escape(self) -> None:
+        digits = self.pattern[self.index + 1 : self.index + 3]
+        if len(digits) != 2 or any(c not in "0123456789abcdefABCDEF" for c in digits):
+            _defer_regex()
+        self.translated.append("\\x" + digits)
+        # The outer scan advances the last character of the escape.
+        self.index += 2
+        self.previous = "literal"
+
+    def _assert_escape_supported(self, escaped: str) -> None:
+        if escaped not in "dDsSwWbfnrt":
+            if not (0x20 <= ord(escaped) <= 0x7E and not escaped.isalnum()):
+                _defer_regex()
+            if self.class_start is not None and escaped not in r"\-[]^.$*+?(){}|":
+                _defer_regex()
+
+    def _close_class(self) -> None:
+        assert self.class_start is not None
+        content_start = self.class_start + (
+            2 if self.pattern[self.class_start + 1 : self.class_start + 2] == "^" else 1
+        )
+        if self.index == content_start:
+            _defer_regex()
+        self.class_start = None
+        self.previous = "literal"
+        self.translated.append("]")
+
+    def _translate_class_character(self, character: str) -> None:
+        if self.pattern[self.index : self.index + 2] in ("&&", "--", "~~"):
+            _defer_regex()
+        # Rust and Python disagree on shorthand endpoints in ranges.
+        if (
+            character == "-"
+            and self.index + 1 < len(self.pattern)
+            and self.pattern[self.index + 1] != "]"
+        ):
+            self._assert_range_supported()
+        self.translated.append(character)
+
+    def _assert_range_supported(self) -> None:
+        if self.pattern[self.index + 1 : self.index + 3] in (
+            r"\d",
+            r"\D",
+            r"\s",
+            r"\S",
+            r"\w",
+            r"\W",
+        ) or (
+            self.index >= 2
+            and self.pattern[self.index - 2] == "\\"
+            and self.pattern[self.index - 1] in "dDsSwW"
+        ):
+            _defer_regex()
+
+    def _translate_outside_class(self, character: str) -> None:
+        if character == "(" and self.pattern[self.index + 1 : self.index + 2] == "?":
+            if self.pattern[self.index + 2 : self.index + 3] != ":":
+                _defer_regex()
+            self.translated.append("(?:")
+            self.index += 2
+            self.previous = "("
+        elif character == "{":
+            self._translate_repetition()
+        else:
+            self._translate_literal_or_quantifier(character)
+
+    def _translate_repetition(self) -> None:
+        repetition = re.match(r"\{([0-9]+)(?:,([0-9]*))?\}", self.pattern[self.index :])
+        if repetition is None or self.previous in (
+            "",
+            "|",
+            "(",
+            "^",
+            "$",
+            "empty group",
+            "quantifier",
+        ):
+            _defer_regex()
+        if any(len(n) > 10 or int(n) > 0xFFFFFFFF for n in repetition.groups() if n):
+            _defer_regex()
+        self.translated.append(repetition.group())
+        self.index += len(repetition.group()) - 1
+        if self.pattern[self.index + 1 : self.index + 2] in ("+", "{"):
+            _defer_regex()
+        self.previous = "quantifier"
+
+    def _translate_literal_or_quantifier(self, character: str) -> None:
+        if character in "*+?":
+            if self.previous in ("^", "$", "empty group") or self.pattern[
+                self.index + 1 : self.index + 2
+            ] in ("+", "{"):
+                _defer_regex()
+            self.previous = "quantifier"
+        else:
+            self.previous = (
+                "empty group"
+                if character == ")" and self.previous in ("(", "empty group")
+                else character
+            )
+        # Python's $ also matches before a final newline; Rust's default $ is strict.
+        self.translated.append(r"\Z" if character == "$" else character)
+
+
+@_lru_cache(maxsize=256)
+def _compile_regex(pattern: str) -> Optional[_RegexMetadata]:
+    """Cache only pattern metadata; exceptions are not retained by lru_cache."""
+    # Successful re compilation alone does not establish Rust/fancy-regex compatibility.
+    translator = _RegexTranslator(pattern)
+    translated = translator.translate()
+    try:
+        regex = re.compile(translated)
+    except re.error:
+        return None
+    except Exception as error:
+        raise InconclusiveMatchError(
+            "Regex compilation requires server evaluation",
+            reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+        ) from error
+
+    return _RegexMetadata(
+        regex,
+        translator.uses_word_class,
+        translator.uses_space_class,
+        translator.uses_end_anchor,
+        translator.uses_quantifier_or_alternation,
+    )
+
+
+def _match_regex(pattern: str, value: str) -> Optional[bool]:
+    """Return None for invalid shared syntax; raise inconclusive for unsupported cases."""
+    if pattern == "":
+        return True
+    metadata = _compile_regex(pattern)
+    if metadata is None:
+        return None
+    regex = metadata.regex
+
+    _assert_regex_value_supported(metadata, value)
+    try:
+        return regex.search(value) is not None
+    except Exception as error:
+        raise InconclusiveMatchError(
+            "Regex execution requires server evaluation",
+            reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+        ) from error
+
+
+def _assert_regex_value_supported(metadata: _RegexMetadata, value: str) -> None:
+    # Tightening $ can expose backtracking on a final LF, including repeated alternatives.
+    if (
+        metadata.uses_end_anchor
+        and metadata.uses_quantifier_or_alternation
+        and value.endswith("\n")
+    ):
+        _defer_regex()
+
+    # Unicode letters/decimal digits agree, but Rust's word class also includes marks and
+    # joiners, while Python includes other numbers. Python's whitespace adds U+001C..U+001F.
+    if not value.isascii():
+        _assert_regex_unicode_supported(metadata, value)
+    if metadata.uses_space_class and any(c in value for c in "\x1c\x1d\x1e\x1f"):
+        _defer_regex()
+
+
+def _assert_regex_unicode_supported(metadata: _RegexMetadata, value: str) -> None:
+    if any(0xD800 <= ord(c) <= 0xDFFF for c in value):
+        _defer_regex()
+    if metadata.uses_word_class and any(
+        not c.isascii() and not (c.isalpha() or c.isdecimal()) for c in value
+    ):
+        _defer_regex()
+
+
+_TEXT_OPERATORS = (
+    "icontains",
+    "not_icontains",
+    "starts_with",
+    "not_starts_with",
+    "ends_with",
+    "not_ends_with",
+)
+
+
+def _parse_numeric_filter(value) -> float:
+    parsed_value = _parse_numeric_value(value)
+    if parsed_value is None:
+        raise InconclusiveMatchError(
+            "The numeric condition is not a finite number",
+            reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+        )
+    return parsed_value
+
+
+def _parse_date_filter(value) -> datetime.datetime:
+    try:
+        parsed_date = relative_date_parse_for_feature_flag_matching(str(value))
+
+        if not parsed_date:
+            parsed_date = parse_datetime(str(value))
+            parsed_date = convert_to_datetime_aware(parsed_date)
+    except Exception as e:
+        raise InconclusiveMatchError(
+            "The date set on the flag is not a valid format",
+            reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+        ) from e
+
+    if not parsed_date:
+        raise InconclusiveMatchError(
+            "The date set on the flag is not a valid format",
+            reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+        )
+    return parsed_date
+
+
+@_lru_cache(maxsize=1024)
+def _assert_date_filter_supported(value: str) -> None:
+    """Cache only valid filter values; lru_cache does not keep exceptions. Matching
+    still parses each time, so relative dates resolve against the current time."""
+    _parse_date_filter(value)
+
+
+def _parse_semver_filter(operator, value) -> tuple:
+    """Return the parsed version for a comparison operator, or the (lower, upper)
+    bounds for a range operator."""
+    try:
+        if operator == "semver_tilde":
+            return _tilde_bounds(str(value))
+        if operator == "semver_caret":
+            return _caret_bounds(str(value))
+        if operator == "semver_wildcard":
+            return _wildcard_bounds(str(value))
+        return parse_semver(value)
+    except (ValueError, TypeError):
+        raise InconclusiveMatchError(
+            f"Flag semver value '{value}' is not valid for operator {operator}",
+            reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+        )
+
+
+def _assert_filter_supported(property) -> None:
+    """Raise an unsupported_definition error when local evaluation can't use a
+    property filter, whatever the call passes: an unknown operator, or a filter
+    value the operator can't parse."""
+    operator = property.get("operator") or "exact"
+    value = property.get("value")
+    if operator not in PROPERTY_OPERATORS:
+        raise InconclusiveMatchError(
+            f"Unknown operator {operator}",
+            reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+        )
+    if operator in ("exact", "is_not"):
+        for item in value if isinstance(value, list) else [value]:
+            _value_to_string(item, UnresolvedFlagReason.UNSUPPORTED_DEFINITION)
+    elif operator in _TEXT_OPERATORS:
+        _value_to_string(value, UnresolvedFlagReason.UNSUPPORTED_DEFINITION)
+    else:
+        _assert_parsed_filter_supported(operator, value)
+
+
+def _assert_parsed_filter_supported(operator, value) -> None:
+    if operator in ("regex", "not_regex"):
+        pattern = str(value)
+        if pattern:
+            _compile_regex(pattern)
+    elif operator in NUMERIC_OPERATORS:
+        _parse_numeric_filter(value)
+    elif operator in DATE_OPERATORS:
+        _assert_date_filter_supported(str(value))
+    elif operator in SEMVER_OPERATORS:
+        _parse_semver_filter(operator, value)
+
+
+def match_property(
+    property, property_values, property_matching_version: int = 1
+) -> bool:
+    try:
+        return _match_property_value(
+            property, property_values, property_matching_version
+        )
+    except InconclusiveMatchError as e:
+        # An unusable filter outranks missing context, so check the filter before
+        # blaming the context.
+        if e.reason == UnresolvedFlagReason.MISSING_CONTEXT:
+            _assert_filter_supported(property)
+        raise
+
+
+def _match_property_value(
+    property, property_values, property_matching_version: int
+) -> bool:
     # only looks for matches where key exists in override_property_values
-    # doesn't support operator is_not_set
     key = property.get("key")
     operator = property.get("operator") or "exact"
     value = property.get("value")
 
     if operator not in PROPERTY_OPERATORS:
-        raise InconclusiveMatchError(f"Unknown operator {operator}")
-
-    if key not in property_values:
         raise InconclusiveMatchError(
-            "can't match properties without a given property value"
+            f"Unknown operator {operator}",
+            reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
         )
 
-    if operator == "is_not_set":
-        raise InconclusiveMatchError("can't match properties with operator is_not_set")
+    override_value = property_values.get(key, _NOT_SUPPLIED)
+    if type(override_value) is _KnownAbsent and not override_value.applies_to(property):
+        override_value = override_value.replaced_value
+    if type(override_value) is _KnownAbsent:
+        # Like the flags service, resolve without parsing, compiling or
+        # validating a present condition value. A null value reads as omitted.
+        if value is None and operator not in ("is_set", "is_not_set"):
+            raise InconclusiveMatchError(
+                f"Operator {operator} has no condition value",
+                reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+            )
+        return operator in _KNOWN_ABSENT_MATCHING_OPERATORS
 
-    override_value = property_values[key]
+    if override_value is _NOT_SUPPLIED:
+        raise InconclusiveMatchError(
+            "can't match properties without a given property value",
+            reason=UnresolvedFlagReason.MISSING_CONTEXT,
+        )
 
-    if (operator not in NONE_VALUES_ALLOWED_OPERATORS) and override_value is None:
+    if operator in ("is_set", "is_not_set"):
+        return operator == "is_set"
+
+    if operator in NUMERIC_OPERATORS:
+        return _match_numeric_property(operator, value, override_value)
+
+    if _is_unmatchable_null(operator, override_value):
         return False
 
     if operator in ("exact", "is_not"):
+        matched = _match_exact_property(
+            value, override_value, property_matching_version
+        )
+        return matched if operator == "exact" else not matched
 
-        def compute_exact_match(value, override_value):
-            if isinstance(value, list):
-                return str(override_value).casefold() in [
-                    str(val).casefold() for val in value
-                ]
-            return utils.str_iequals(value, override_value)
+    return _match_scalar_property(operator, value, override_value)
 
-        if operator == "exact":
-            return compute_exact_match(value, override_value)
-        else:
-            return not compute_exact_match(value, override_value)
 
-    if operator == "is_set":
-        return key in property_values
+def _is_unmatchable_null(operator, override_value) -> bool:
+    return (
+        operator not in NONE_VALUES_ALLOWED_OPERATORS
+        and operator not in STRING_OPERATORS
+        and operator != "exact"
+        and override_value is None
+    )
 
-    if operator == "icontains":
-        return utils.str_icontains(override_value, value)
 
-    if operator == "not_icontains":
-        return not utils.str_icontains(override_value, value)
+def _match_numeric_property(operator, value, override_value) -> bool:
+    parsed_value = _parse_numeric_filter(value)
+    parsed_override = _parse_numeric_value(override_value)
+    if parsed_override is None:
+        return False
+    if operator == "gt":
+        return parsed_override > parsed_value
+    if operator == "gte":
+        return parsed_override >= parsed_value
+    if operator == "lt":
+        return parsed_override < parsed_value
+    return parsed_override <= parsed_value
 
-    if operator == "starts_with":
-        return utils.str_istartswith(override_value, value)
 
-    if operator == "not_starts_with":
-        return not utils.str_istartswith(override_value, value)
-
-    if operator == "ends_with":
-        return utils.str_iendswith(override_value, value)
-
-    if operator == "not_ends_with":
-        return not utils.str_iendswith(override_value, value)
-
-    if operator == "regex":
-        return (
-            is_valid_regex(str(value))
-            and re.compile(str(value)).search(str(override_value)) is not None
+def _match_exact_property(value, override_value, property_matching_version) -> bool:
+    override_string = _value_to_string(
+        override_value, UnresolvedFlagReason.MISSING_CONTEXT
+    ).lower()
+    # Empty filters retain recursive truthiness in both matching modes.
+    if value == []:
+        return _is_truthy_property_value(override_value)
+    if property_matching_version != 2 and _is_truthy_or_falsy_property_value(value):
+        return _is_truthy_property_value(value) == _is_truthy_property_value(
+            override_value
         )
 
-    if operator == "not_regex":
-        return (
-            is_valid_regex(str(value))
-            and re.compile(str(value)).search(str(override_value)) is None
-        )
+    if isinstance(value, list):
+        return override_string in [
+            _value_to_string(
+                candidate, UnresolvedFlagReason.UNSUPPORTED_DEFINITION
+            ).lower()
+            for candidate in value
+        ]
+    return (
+        _value_to_string(value, UnresolvedFlagReason.UNSUPPORTED_DEFINITION).lower()
+        == override_string
+    )
 
-    if operator in ("gt", "gte", "lt", "lte"):
-        # :TRICKY: We adjust comparison based on the override value passed in,
-        # to make sure we handle both numeric and string comparisons appropriately.
-        def compare(lhs, rhs, operator):
-            if operator == "gt":
-                return lhs > rhs
-            elif operator == "gte":
-                return lhs >= rhs
-            elif operator == "lt":
-                return lhs < rhs
-            elif operator == "lte":
-                return lhs <= rhs
-            else:
-                raise ValueError(f"Invalid operator: {operator}")
 
-        parsed_value = None
+def _match_text_property(operator, value, override_value) -> bool:
+    property_string = _ascii_lower(override_value, UnresolvedFlagReason.MISSING_CONTEXT)
+    filter_string = _ascii_lower(value, UnresolvedFlagReason.UNSUPPORTED_DEFINITION)
+
+    if operator in ("icontains", "not_icontains"):
+        matched = filter_string in property_string
+    elif operator in ("starts_with", "not_starts_with"):
+        matched = property_string.startswith(filter_string)
+    else:
+        matched = property_string.endswith(filter_string)
+
+    return not matched if operator.startswith("not_") else matched
+
+
+def _match_regex_property(operator, value, override_value) -> bool:
+    property_string = _value_to_string(
+        override_value, UnresolvedFlagReason.MISSING_CONTEXT
+    )
+    regex_match = _match_regex(str(value), property_string)
+    if regex_match is None:
+        return False
+    return not regex_match if operator == "not_regex" else regex_match
+
+
+def _match_date_property(operator, value, override_value) -> bool:
+    parsed_date = _parse_date_filter(value)
+
+    if isinstance(override_value, datetime.datetime):
+        override_date = convert_to_datetime_aware(override_value)
+        return _compare_dates(operator, override_date, parsed_date)
+    elif isinstance(override_value, datetime.date):
+        return _compare_dates(operator, override_value, parsed_date.date())
+    elif isinstance(override_value, str):
         try:
-            parsed_value = float(value)
+            override_date = parse_datetime(override_value)
+            override_date = convert_to_datetime_aware(override_date)
+            return _compare_dates(operator, override_date, parsed_date)
         except Exception:
-            pass
-
-        if parsed_value is not None and override_value is not None:
-            if isinstance(override_value, str):
-                return compare(override_value, str(value), operator)
-            else:
-                return compare(override_value, parsed_value, operator)
-        else:
-            return compare(str(override_value), str(value), operator)
-
-    if operator in ["is_date_before", "is_date_after"]:
-        try:
-            parsed_date = relative_date_parse_for_feature_flag_matching(str(value))
-
-            if not parsed_date:
-                parsed_date = parse_datetime(str(value))
-                parsed_date = convert_to_datetime_aware(parsed_date)
-        except Exception as e:
             raise InconclusiveMatchError(
-                "The date set on the flag is not a valid format"
-            ) from e
-
-        if not parsed_date:
-            raise InconclusiveMatchError(
-                "The date set on the flag is not a valid format"
+                "The date provided is not a valid format",
+                reason=UnresolvedFlagReason.MISSING_CONTEXT,
             )
+    else:
+        raise InconclusiveMatchError(
+            "The date provided must be a string or date object",
+            reason=UnresolvedFlagReason.MISSING_CONTEXT,
+        )
 
-        if isinstance(override_value, datetime.datetime):
-            override_date = convert_to_datetime_aware(override_value)
-            if operator == "is_date_before":
-                return override_date < parsed_date
-            else:
-                return override_date > parsed_date
-        elif isinstance(override_value, datetime.date):
-            if operator == "is_date_before":
-                return override_value < parsed_date.date()
-            else:
-                return override_value > parsed_date.date()
-        elif isinstance(override_value, str):
-            try:
-                override_date = parse_datetime(override_value)
-                override_date = convert_to_datetime_aware(override_date)
-                if operator == "is_date_before":
-                    return override_date < parsed_date
-                else:
-                    return override_date > parsed_date
-            except Exception:
-                raise InconclusiveMatchError("The date provided is not a valid format")
-        else:
-            raise InconclusiveMatchError(
-                "The date provided must be a string or date object"
-            )
 
+def _compare_dates(operator, override_date, parsed_date) -> bool:
+    if operator == "is_date_before":
+        return override_date < parsed_date
+    return override_date > parsed_date
+
+
+def _match_semver_property(operator, value, override_value) -> bool:
+    flag_semver = _parse_semver_filter(operator, value)
+    try:
+        override_parsed = parse_semver(override_value)
+    except (ValueError, TypeError):
+        raise InconclusiveMatchError(
+            f"Person property value '{override_value}' is not a valid semver",
+            reason=UnresolvedFlagReason.MISSING_CONTEXT,
+        )
+
+    if operator in SEMVER_RANGE_OPERATORS:
+        lower, upper = flag_semver
+        return lower <= override_parsed < upper
+    if operator == "semver_eq":
+        return override_parsed == flag_semver
+    if operator == "semver_neq":
+        return override_parsed != flag_semver
+    if operator == "semver_gt":
+        return override_parsed > flag_semver
+    if operator == "semver_gte":
+        return override_parsed >= flag_semver
+    if operator == "semver_lt":
+        return override_parsed < flag_semver
+    if operator == "semver_lte":
+        return override_parsed <= flag_semver
+    return _raise_unhandled_operator(operator)
+
+
+def _match_scalar_property(operator, value, override_value) -> bool:
+    if operator in _TEXT_OPERATORS:
+        return _match_text_property(operator, value, override_value)
+    if operator in ("regex", "not_regex"):
+        return _match_regex_property(operator, value, override_value)
+    if operator in DATE_OPERATORS:
+        return _match_date_property(operator, value, override_value)
     if operator in SEMVER_OPERATORS:
-        try:
-            override_parsed = parse_semver(override_value)
-        except (ValueError, TypeError):
-            raise InconclusiveMatchError(
-                f"Person property value '{override_value}' is not a valid semver"
-            )
+        return _match_semver_property(operator, value, override_value)
+    return _raise_unhandled_operator(operator)
 
-        if operator in SEMVER_COMPARISON_OPERATORS:
-            try:
-                flag_parsed = parse_semver(value)
-            except (ValueError, TypeError):
-                raise InconclusiveMatchError(
-                    f"Flag semver value '{value}' is not a valid semver"
-                )
 
-            if operator == "semver_eq":
-                return override_parsed == flag_parsed
-            elif operator == "semver_neq":
-                return override_parsed != flag_parsed
-            elif operator == "semver_gt":
-                return override_parsed > flag_parsed
-            elif operator == "semver_gte":
-                return override_parsed >= flag_parsed
-            elif operator == "semver_lt":
-                return override_parsed < flag_parsed
-            elif operator == "semver_lte":
-                return override_parsed <= flag_parsed
-
-        elif operator == "semver_tilde":
-            try:
-                lower, upper = _tilde_bounds(str(value))
-            except (ValueError, TypeError):
-                raise InconclusiveMatchError(
-                    f"Flag semver value '{value}' is not valid for tilde operator"
-                )
-            return lower <= override_parsed < upper
-
-        elif operator == "semver_caret":
-            try:
-                lower, upper = _caret_bounds(str(value))
-            except (ValueError, TypeError):
-                raise InconclusiveMatchError(
-                    f"Flag semver value '{value}' is not valid for caret operator"
-                )
-            return lower <= override_parsed < upper
-
-        elif operator == "semver_wildcard":
-            try:
-                lower, upper = _wildcard_bounds(str(value))
-            except (ValueError, TypeError):
-                raise InconclusiveMatchError(
-                    f"Flag semver value '{value}' is not valid for wildcard operator"
-                )
-            return lower <= override_parsed < upper
-
+def _raise_unhandled_operator(operator) -> NoReturn:
     # Unreachable: all operators in PROPERTY_OPERATORS are handled above,
-    # and unknown operators are rejected at the top of this function.
-    raise InconclusiveMatchError(f"Operator {operator} {_UNHANDLED_OPERATOR_MESSAGE}")
+    # and unknown operators are rejected at the top of _match_property_value.
+    raise InconclusiveMatchError(
+        f"Operator {operator} {_UNHANDLED_OPERATOR_MESSAGE}",
+        reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+    )
+
+
+_COHORT_OPERATORS = ("exact", "in", "not_in")
 
 
 def match_cohort(
@@ -718,6 +2205,10 @@ def match_cohort(
     evaluation_cache=None,
     distinct_id=None,
     device_id=None,
+    property_matching_version: int = 1,
+    *,
+    _evaluation_context=None,
+    _condition_aggregation=_NOT_SUPPLIED,
 ) -> bool:
     # Cohort properties are in the form of property groups like this:
     # {
@@ -734,8 +2225,17 @@ def match_cohort(
             f"cohort {cohort_id} not found in local cohorts - likely a static cohort that requires server evaluation"
         )
 
+    # Check the operator before the members, so an unsupported operator outranks a
+    # member that is only missing context.
+    operator = property.get("operator") or "exact"
+    if operator not in _COHORT_OPERATORS:
+        raise InconclusiveMatchError(
+            f"Unsupported cohort operator: {operator}",
+            reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+        )
+
     property_group = cohort_properties[cohort_id]
-    return match_property_group(
+    matches = match_property_group(
         property_group,
         property_values,
         cohort_properties,
@@ -743,7 +2243,16 @@ def match_cohort(
         evaluation_cache,
         distinct_id,
         device_id=device_id,
+        property_matching_version=property_matching_version,
+        _evaluation_context=_evaluation_context,
+        _condition_aggregation=_condition_aggregation,
     )
+    return not matches if operator == "not_in" else matches
+
+
+def _is_nested_property_group(prop) -> bool:
+    """Whether a cohort group entry is itself a property group, not a filter."""
+    return prop == {} or "values" in prop or prop.get("type") in ("AND", "OR")
 
 
 def match_property_group(
@@ -754,107 +2263,226 @@ def match_property_group(
     evaluation_cache=None,
     distinct_id=None,
     device_id=None,
+    property_matching_version: int = 1,
+    *,
+    _evaluation_context=None,
+    _condition_aggregation=_NOT_SUPPLIED,
 ) -> bool:
-    if not property_group:
+    is_and, properties = _get_property_group_values(property_group)
+    if not properties:
         return True
+
+    decisive_result = None
+    inconclusive_reason: Optional[UnresolvedFlagReason] = None
+
+    for prop in properties:
+        try:
+            effective_match = _match_property_group_entry(
+                prop,
+                property_values,
+                cohort_properties,
+                flags_by_key,
+                evaluation_cache,
+                distinct_id,
+                device_id,
+                property_matching_version,
+                _evaluation_context,
+                _condition_aggregation,
+            )
+            if effective_match != is_and:
+                decisive_result = effective_match
+        except RequiresServerEvaluation as e:
+            # Static/missing cohorts and malformed definitions always require server evaluation,
+            # even when another branch would otherwise resolve the group locally.
+            e.reason = _pick_unresolved_reason(inconclusive_reason, e.reason)
+            raise
+        except InconclusiveMatchError as e:
+            log.debug(f"Failed to compute property {prop} locally: {e}")
+            inconclusive_reason = _pick_unresolved_reason(inconclusive_reason, e.reason)
+
+    if decisive_result is not None:
+        return decisive_result
+    if inconclusive_reason is not None:
+        raise InconclusiveMatchError(
+            "Can't match cohort without a given cohort property value",
+            reason=inconclusive_reason,
+        )
+
+    # AND: every entry matched. OR: none matched.
+    return is_and
+
+
+def _get_property_group_values(property_group):
+    # The backend serializes its canonical empty PropertyGroup as {}.
+    if property_group == {}:
+        return True, []
+    if not isinstance(property_group, dict):
+        raise RequiresServerEvaluation("Cohort property group must be an object")
 
     property_group_type = property_group.get("type")
+    if property_group_type not in ("AND", "OR"):
+        raise RequiresServerEvaluation("Cohort property group type must be AND or OR")
+    is_and = property_group_type == "AND"
     properties = property_group.get("values")
+    if not isinstance(properties, list):
+        raise RequiresServerEvaluation("Cohort property group values must be a list")
+    return is_and, properties
 
-    if not properties or len(properties) == 0:
-        # empty groups are no-ops, always match
-        return True
 
-    error_matching_locally = False
-
-    if "values" in properties[0]:
-        # a nested property group
-        for prop in properties:
-            try:
-                matches = match_property_group(
-                    prop,
-                    property_values,
-                    cohort_properties,
-                    flags_by_key,
-                    evaluation_cache,
-                    distinct_id,
-                    device_id=device_id,
-                )
-                if property_group_type == "AND":
-                    if not matches:
-                        return False
-                else:
-                    # OR group
-                    if matches:
-                        return True
-            except RequiresServerEvaluation:
-                # Immediately propagate - this condition requires server-side data
-                raise
-            except InconclusiveMatchError as e:
-                log.debug(f"Failed to compute property {prop} locally: {e}")
-                error_matching_locally = True
-
-        if error_matching_locally:
-            raise InconclusiveMatchError(
-                "Can't match cohort without a given cohort property value"
-            )
-        # if we get here, all matched in AND case, or none matched in OR case
-        return property_group_type == "AND"
-
+def _match_property_group_entry(
+    prop,
+    property_values,
+    cohort_properties,
+    flags_by_key,
+    evaluation_cache,
+    distinct_id,
+    device_id,
+    property_matching_version,
+    _evaluation_context,
+    _condition_aggregation=_NOT_SUPPLIED,
+):
+    if not isinstance(prop, dict):
+        raise RequiresServerEvaluation("Cohort property group entry must be an object")
+    if _is_nested_property_group(prop):
+        matches = match_property_group(
+            prop,
+            property_values,
+            cohort_properties,
+            flags_by_key,
+            evaluation_cache,
+            distinct_id,
+            device_id=device_id,
+            property_matching_version=property_matching_version,
+            _evaluation_context=_evaluation_context,
+            _condition_aggregation=_condition_aggregation,
+        )
+        negation = False
     else:
-        for prop in properties:
-            try:
-                if prop.get("type") == "cohort":
-                    matches = match_cohort(
-                        prop,
-                        property_values,
-                        cohort_properties,
-                        flags_by_key,
-                        evaluation_cache,
-                        distinct_id,
-                        device_id=device_id,
-                    )
-                elif prop.get("type") == "flag":
-                    matches = evaluate_flag_dependency(
-                        prop,
-                        flags_by_key,
-                        evaluation_cache,
-                        distinct_id,
-                        property_values,
-                        cohort_properties,
-                        device_id=device_id,
-                    )
-                else:
-                    matches = match_property(prop, property_values)
+        # In a group condition a person leaf reads the person, as the flags service
+        # does. Other leaves keep reading the condition's properties.
+        if (
+            _condition_aggregation is not _NOT_SUPPLIED
+            and _condition_aggregation is not None
+            and prop.get("type") == "person"
+        ):
+            property_values = _evaluation_context.person_properties
+        matches = _match_condition_filter(
+            prop,
+            property_values,
+            cohort_properties,
+            flags_by_key,
+            evaluation_cache,
+            distinct_id,
+            device_id=device_id,
+            property_matching_version=property_matching_version,
+            _evaluation_context=_evaluation_context,
+            _condition_aggregation=_condition_aggregation,
+        )
+        negation = prop.get("negation", False)
+    return matches != bool(negation)
 
-                negation = prop.get("negation", False)
 
-                if property_group_type == "AND":
-                    # if negated property, do the inverse
-                    if not matches and not negation:
-                        return False
-                    if matches and negation:
-                        return False
-                else:
-                    # OR group
-                    if matches and not negation:
-                        return True
-                    if not matches and negation:
-                        return True
-            except RequiresServerEvaluation:
-                # Immediately propagate - this condition requires server-side data
-                raise
-            except InconclusiveMatchError as e:
-                log.debug(f"Failed to compute property {prop} locally: {e}")
-                error_matching_locally = True
+def _get_definition_unresolved_reason(
+    flag, flags_by_key, cohort_properties, group_type_mapping
+) -> Optional[UnresolvedFlagReason]:
+    """Return the unresolved reason that comes from the flag's definition alone, so
+    it is known when definitions load. Matches the reason local evaluation reports
+    for the same cause."""
+    if not flag.get("active"):
+        return None
+    if flag.get("ensure_experience_continuity"):
+        return UnresolvedFlagReason.EXPERIENCE_CONTINUITY
+    flag_filters = flag.get("filters") or {}
+    aggregation = flag_filters.get("aggregation_group_type_index")
+    if aggregation is not None and not group_type_mapping.get(str(aggregation)):
+        return UnresolvedFlagReason.UNSUPPORTED_DEFINITION
+    if aggregation is not None and flag_filters.get("feature_enrollment") is True:
+        return UnresolvedFlagReason.UNSUPPORTED_DEFINITION
+    if _has_unsupported_condition(flag_filters, flags_by_key, cohort_properties):
+        return UnresolvedFlagReason.UNSUPPORTED_DEFINITION
+    return None
 
-        if error_matching_locally:
-            raise InconclusiveMatchError(
-                "can't match cohort without a given cohort property value"
+
+def _has_unsupported_condition(flag_filters, flags_by_key, cohort_properties) -> bool:
+    flag_aggregation = flag_filters.get("aggregation_group_type_index")
+    for condition in flag_filters.get("groups") or []:
+        condition_aggregation = condition.get(
+            "aggregation_group_type_index", flag_aggregation
+        )
+        for prop in condition.get("properties") or []:
+            if _is_group_filter_without_group_type(prop, condition_aggregation):
+                return True
+            if _is_unsupported_property(prop, flags_by_key, cohort_properties, set()):
+                return True
+    return False
+
+
+def _is_unsupported_property(
+    prop, flags_by_key, cohort_properties, visited_cohort_ids
+) -> bool:
+    property_type = prop.get("type")
+    if property_type == "flag":
+        return _is_unsupported_dependency(prop, flags_by_key)
+    if property_type != "cohort":
+        try:
+            _assert_property_filter_type_supported(prop)
+            _assert_filter_supported(prop)
+        except InconclusiveMatchError:
+            return True
+        return False
+    cohort_id = str(prop.get("value"))
+    if cohort_id not in cohort_properties:
+        return True
+    if (prop.get("operator") or "exact") not in _COHORT_OPERATORS:
+        return True
+    if cohort_id in visited_cohort_ids:
+        return False
+    visited_cohort_ids.add(cohort_id)
+    return _is_unsupported_property_group(
+        cohort_properties[cohort_id],
+        flags_by_key,
+        cohort_properties,
+        visited_cohort_ids,
+    )
+
+
+def _is_unsupported_dependency(prop, flags_by_key) -> bool:
+    # A malformed condition shape is a definitive local no-match, not a gap.
+    if _flag_dependency_shape_problem(prop) is not None:
+        return False
+    dependency_chain = prop.get("dependency_chain")
+    if not isinstance(dependency_chain, list) or not dependency_chain:
+        return True
+    return any(
+        not flags_by_key.get(key) or not _is_config_version_1(flags_by_key[key])
+        for key in dependency_chain
+    )
+
+
+def _is_unsupported_property_group(
+    property_group, flags_by_key, cohort_properties, visited_cohort_ids
+) -> bool:
+    if property_group == {}:
+        return False
+    if not isinstance(property_group, dict):
+        return True
+    values = property_group.get("values")
+    if property_group.get("type") not in ("AND", "OR") or not isinstance(values, list):
+        return True
+    for prop in values:
+        if not isinstance(prop, dict):
+            return True
+        if _is_nested_property_group(prop):
+            unsupported = _is_unsupported_property_group(
+                prop, flags_by_key, cohort_properties, visited_cohort_ids
             )
-
-        # if we get here, all matched in AND case, or none matched in OR case
-        return property_group_type == "AND"
+        else:
+            unsupported = _is_unsupported_property(
+                prop, flags_by_key, cohort_properties, visited_cohort_ids
+            )
+        if unsupported:
+            return True
+    return False
 
 
 def parse_datetime(value: str) -> datetime.datetime:
@@ -872,14 +2500,20 @@ def parse_datetime(value: str) -> datetime.datetime:
 
 
 # Python's stdlib doesn't provide a calendar-aware month/year delta.
-# Clamp the day to the target month's end to match dateutil.relativedelta behavior.
+# Subtract one unit at a time and clamp the day after every step, so March 31
+# minus two months is January 28 (through February 28), as the SDK spec requires.
 def _subtract_months(dt: datetime.datetime, months: int) -> Optional[datetime.datetime]:
-    month_index = dt.year * 12 + dt.month - 1 - months
+    current_index = dt.year * 12 + dt.month - 1
+    month_index = current_index - months
     year = month_index // 12
     month = month_index % 12 + 1
     if not 1 <= year <= 9999:
         return None
-    day = min(dt.day, calendar.monthrange(year, month)[1])
+    day = dt.day
+    for index in range(current_index - 1, month_index - 1, -1):
+        if day <= 28:  # Every month has at least 28 days, so nothing clamps further.
+            break
+        day = min(day, calendar.monthrange(index // 12, index % 12 + 1)[1])
     return dt.replace(year=year, month=month, day=day)
 
 
@@ -887,7 +2521,9 @@ def _subtract_years(dt: datetime.datetime, years: int) -> Optional[datetime.date
     year = dt.year - years
     if not 1 <= year <= 9999:
         return None
-    day = min(dt.day, calendar.monthrange(year, dt.month)[1])
+    # The year before a leap year is never a leap year, so February 29 clamps on
+    # the first step and stays on the 28th.
+    day = 28 if years > 0 and (dt.month, dt.day) == (2, 29) else dt.day
     return dt.replace(year=year, day=day)
 
 

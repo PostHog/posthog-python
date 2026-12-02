@@ -2,9 +2,6 @@ import json
 import threading
 import time
 import unittest
-from datetime import datetime, timedelta, timezone
-from email.utils import format_datetime
-from typing import Any
 
 from unittest import mock
 from parameterized import parameterized
@@ -15,9 +12,9 @@ except ImportError:
     from Queue import Queue
 
 from posthog.capture_compression import CaptureCompression
-from posthog.capture_mode import CaptureMode
+from posthog.capture_send import _CAPTURE_AI_V1_PATH, _CAPTURE_V1_PATH
 from posthog.consumer import MAX_MSG_SIZE, Consumer, _DrainSignal
-from posthog.request import AI_EVENTS_ENDPOINT, EVENTS_ENDPOINT, APIError
+from posthog.test.capture_helpers import patch_capture_send, sent_batch
 from posthog.test.logging_helpers import capture_message_only_logs
 from posthog.test.test_utils import TEST_API_KEY
 
@@ -33,6 +30,141 @@ class TestConsumer(unittest.TestCase):
         q.put(1)
         next = consumer.next()
         self.assertEqual(next, [1])
+
+    def test_next_does_not_take_queued_items_after_non_draining_pause(self) -> None:
+        q = Queue()
+        consumer = Consumer(q, "", flush_at=100)
+        drain_signal = _DrainSignal(q)
+        consumer._set_drain_signal(drain_signal)
+        for item in range(10):
+            q.put(item)
+
+        consumer.pause()
+
+        self.assertEqual(consumer.next(), [])
+        self.assertEqual(q.qsize(), 10)
+        self.assertEqual(q.unfinished_tasks, 10)
+
+    def test_non_draining_pause_overrides_active_flush_signal(self) -> None:
+        q = Queue()
+        consumer = Consumer(q, "", flush_at=100)
+        drain_signal = _DrainSignal(q)
+        consumer._set_drain_signal(drain_signal)
+        q.put(_track_event())
+
+        drain_signal.request()
+        consumer.pause()
+        try:
+            self.assertEqual(consumer.next(), [])
+            self.assertEqual(q.qsize(), 1)
+            self.assertEqual(q.unfinished_tasks, 1)
+        finally:
+            drain_signal.complete()
+
+    def test_non_draining_pause_between_drain_snapshot_and_dequeue(self) -> None:
+        q = Queue()
+        consumer = Consumer(q, "", flush_at=100)
+        drain_signal = _DrainSignal(q)
+        consumer._set_drain_signal(drain_signal)
+        q.put(_track_event())
+        drain_signal.request()
+        original_get = drain_signal.get
+
+        def pause_then_get(*args, **kwargs):
+            consumer.pause()
+            return original_get(*args, **kwargs)
+
+        with mock.patch.object(drain_signal, "get", side_effect=pause_then_get):
+            self.assertEqual(consumer.next(), [])
+
+        drain_signal.complete()
+        self.assertEqual(q.qsize(), 1)
+        self.assertEqual(q.unfinished_tasks, 1)
+
+    def test_pause_publishes_stop_under_queue_dequeue_lock(self) -> None:
+        q = Queue()
+        consumer = Consumer(q, "")
+        drain_signal = _DrainSignal(q)
+        stop_started = threading.Event()
+        original_stop = drain_signal.stop
+
+        def observed_stop(target, drain):
+            stop_started.set()
+            original_stop(target, drain)
+
+        drain_signal.stop = observed_stop  # type: ignore[method-assign]
+        consumer._set_drain_signal(drain_signal)
+
+        with q.mutex:
+            pause_thread = threading.Thread(target=consumer.pause)
+            pause_thread.start()
+            self.assertTrue(stop_started.wait(1))
+            self.assertTrue(consumer.running)
+
+        pause_thread.join(1)
+        self.assertFalse(pause_thread.is_alive())
+        self.assertFalse(consumer.running)
+
+    def test_non_draining_pause_discards_buffered_partial_batch(self) -> None:
+        q = Queue()
+        consumer = Consumer(q, "", flush_at=100, flush_interval=60)
+        consumer._set_drain_signal(_DrainSignal(q))
+        request_called = threading.Event()
+        consumer.request = lambda batch: request_called.set()  # type: ignore[method-assign]
+        consumer.start()
+        q.put(_track_event())
+
+        deadline = time.monotonic() + 1
+        while not q.empty():
+            if time.monotonic() >= deadline:
+                self.fail("consumer did not buffer the queued event")
+            time.sleep(0.001)
+
+        consumer.pause()
+        consumer.join(1)
+
+        self.assertFalse(consumer.is_alive())
+        self.assertFalse(request_called.is_set())
+        self.assertEqual(q.unfinished_tasks, 0)
+
+    def test_pause_does_not_wait_for_active_request(self) -> None:
+        q = Queue()
+        consumer = Consumer(q, "", flush_at=1)
+        consumer._set_drain_signal(_DrainSignal(q))
+        request_started = threading.Event()
+        release_request = threading.Event()
+
+        def request(batch):
+            request_started.set()
+            self.assertTrue(release_request.wait(2))
+
+        consumer.request = request  # type: ignore[method-assign]
+        consumer.start()
+        q.put(_track_event())
+        self.assertTrue(request_started.wait(1))
+
+        consumer.pause()
+
+        self.assertFalse(consumer.running)
+        self.assertTrue(consumer.is_alive())
+        release_request.set()
+        consumer.join(1)
+        self.assertFalse(consumer.is_alive())
+
+    def test_next_still_takes_queued_items_when_paused_for_drain(self) -> None:
+        q = Queue()
+        consumer = Consumer(q, "", flush_at=100)
+        drain_signal = _DrainSignal(q)
+        consumer._set_drain_signal(drain_signal)
+        for item in range(10):
+            q.put(item)
+
+        drain_signal.request()
+        consumer._pause(drain=True)
+        try:
+            self.assertEqual(consumer.next(), list(range(10)))
+        finally:
+            drain_signal.complete()
 
     def test_next_limit(self) -> None:
         q = Queue()
@@ -53,6 +185,86 @@ class TestConsumer(unittest.TestCase):
         self.assertTrue(q.empty())
         self.assertEqual(q.unfinished_tasks, 0)
 
+    def _ai_event(self, **properties) -> dict:
+        return {"event": "$ai_generation", "properties": properties}
+
+    def test_oversize_ai_event_is_sent_without_content(self) -> None:
+        q = Queue()
+        consumer = Consumer(
+            q, "", endpoint=_CAPTURE_AI_V1_PATH, max_msg_size=2048, flush_interval=0.05
+        )
+        event = self._ai_event(
+            **{"$ai_model": "gpt-x", "$ai_input": "secret prompt " * 500}
+        )
+        measured = len(json.dumps(event["properties"]).encode())
+        q.put(event)
+
+        with self.assertLogs("posthog", level="WARNING") as logs:
+            batch = consumer.next()
+
+        self.assertEqual(len(batch), 1)
+        properties = batch[0]["properties"]
+        self.assertNotIn("$ai_input", properties)
+        self.assertEqual(properties["$ai_model"], "gpt-x")
+        self.assertEqual(properties["$ai_content_removal_reason"], "event_too_large")
+        self.assertEqual(properties["$ai_event_bytes_before_removal"], measured)
+        output = "\n".join(logs.output)
+        self.assertIn("$ai_generation", output)
+        self.assertIn(str(measured), output)
+        self.assertNotIn("secret prompt", output)
+        self.assertEqual(q.unfinished_tasks, 1)
+
+    def test_ai_event_still_oversize_without_content_is_dropped(self) -> None:
+        q = Queue()
+        consumer = Consumer(
+            q, "", endpoint=_CAPTURE_AI_V1_PATH, max_msg_size=2048, flush_interval=0.05
+        )
+        q.put(self._ai_event(**{"$ai_input": "x", "other": "y" * 4096}))
+
+        with self.assertLogs("posthog", level="ERROR"):
+            self.assertEqual(consumer.next(), [])
+        self.assertEqual(q.unfinished_tasks, 0)
+
+    def test_ai_event_is_sized_by_its_properties_alone(self) -> None:
+        q = Queue()
+        consumer = Consumer(
+            q, "", endpoint=_CAPTURE_AI_V1_PATH, max_msg_size=2048, flush_interval=0.05
+        )
+        event = {**self._ai_event(**{"$ai_input": "prompt"}), "distinct_id": "d" * 4096}
+        q.put(event)
+
+        self.assertEqual(consumer.next(), [event])
+
+    def test_oversize_ai_event_without_content_is_dropped_unmarked(self) -> None:
+        q = Queue()
+        consumer = Consumer(
+            q, "", endpoint=_CAPTURE_AI_V1_PATH, max_msg_size=2048, flush_interval=0.05
+        )
+        q.put(self._ai_event(other="y" * 4096))
+
+        with self.assertLogs("posthog", level="ERROR"):
+            self.assertEqual(consumer.next(), [])
+
+    def test_oversize_ai_event_on_analytics_endpoint_is_dropped(self) -> None:
+        q = Queue()
+        consumer = Consumer(q, "", max_msg_size=2048)
+        q.put(self._ai_event(**{"$ai_input": "x" * 4096}))
+
+        with self.assertLogs("posthog", level="ERROR"):
+            self.assertEqual(consumer.next(), [])
+
+    def test_next_balances_dequeued_work_if_batching_is_interrupted(self) -> None:
+        q = Queue()
+        consumer = Consumer(q, "")
+        q.put(_track_event())
+
+        with mock.patch("posthog.consumer.json.dumps", side_effect=SystemExit):
+            with self.assertRaises(SystemExit):
+                consumer.next()
+
+        self.assertTrue(q.empty())
+        self.assertEqual(q.unfinished_tasks, 0)
+
     def test_max_msg_size_param_raises_per_event_ceiling(self) -> None:
         q = Queue()
         consumer = Consumer(q, "", flush_at=1, max_msg_size=4 * MAX_MSG_SIZE)
@@ -60,12 +272,61 @@ class TestConsumer(unittest.TestCase):
         q.put(big_msg)
         self.assertEqual(consumer.next(), [big_msg])
 
+    def test_stripped_ai_event_requeued_at_batch_limit_is_warned_once(self) -> None:
+        q = Queue()
+        consumer = Consumer(
+            q, "", endpoint=_CAPTURE_AI_V1_PATH, max_msg_size=2048, flush_interval=0.05
+        )
+        with mock.patch("posthog.consumer.BATCH_SIZE_LIMIT", 600):
+            q.put({"event": "$ai_span", "properties": {"p": "a" * 500}})
+            q.put(
+                {
+                    "event": "$ai_generation",
+                    "properties": {"$ai_model": "m", "$ai_input": "x" * 4096},
+                }
+            )
+            with self.assertLogs("posthog", level="WARNING") as logs:
+                first = consumer.next()
+                second = consumer.next()
+        self.assertEqual([e["event"] for e in first], ["$ai_span"])
+        self.assertEqual(
+            second[0]["properties"]["$ai_content_removal_reason"], "event_too_large"
+        )
+        self.assertEqual(sum("without its content" in line for line in logs.output), 1)
+
+    @parameterized.expand(
+        [
+            # A small event serializes to 18 bytes, the "big" one to 81.
+            ("closes_before_overflow", 43, [0, 1, 2, 3], [[0, 1], [2, 3]]),
+            ("event_over_limit_goes_alone", 30, [0, "big", 1], [[0], ["big"], [1]]),
+        ]
+    )
+    def test_batch_byte_limit_is_checked_before_appending(
+        self, _name, limit, ids, expected
+    ) -> None:
+        q = Queue()
+        consumer = Consumer(q, "", flush_at=10, flush_interval=0.01)
+        for i in ids:
+            q.put({"m": "x" * (60 if i == "big" else 1), "i": i})
+
+        with mock.patch("posthog.consumer.BATCH_SIZE_LIMIT", limit):
+            batches = [[e["i"] for e in consumer.next()] for _ in expected]
+
+        self.assertEqual(batches, expected)
+        self.assertEqual(q.unfinished_tasks, len(ids))
+
     def test_upload(self) -> None:
         q = Queue()
-        consumer = Consumer(q, TEST_API_KEY)
-        q.put(_track_event())
-        success = consumer.upload()
+        consumer = Consumer(q, TEST_API_KEY, flush_at=1)
+        event = _track_event()
+        q.put(event)
+        with patch_capture_send("consumer") as post:
+            success = consumer.upload()
         self.assertTrue(success)
+        post.assert_called_once()
+        self.assertEqual(sent_batch(post), [event])
+        self.assertEqual(q.unfinished_tasks, 0)
+        self.assertTrue(q.empty())
 
     def test_message_only_error_logs_include_posthog_prefix(self) -> None:
         q = Queue()
@@ -82,91 +343,109 @@ class TestConsumer(unittest.TestCase):
         # other tests can log into the same stream. Assert on the line under
         # test rather than on the entire capture.
         upload_logs = [
-            line for line in logs.getvalue().splitlines() if "error uploading" in line
+            line for line in logs.getvalue().splitlines() if "not persisted" in line
         ]
-        self.assertEqual(upload_logs, ["[PostHog] error uploading: boom"])
+        expected_log = (
+            "[PostHog] 1 event(s) not persisted by /i/v1/analytics/events: Exception"
+        )
+        self.assertEqual(
+            [line for line in upload_logs if line == expected_log], [expected_log]
+        )
 
     def test_flush_interval(self) -> None:
-        # Put _n_ items in the queue, pausing a little bit more than
-        # _flush_interval_ after each one.
-        # The consumer should upload _n_ times.
         q = Queue()
         flush_interval = 0.3
         consumer = Consumer(q, TEST_API_KEY, flush_at=10, flush_interval=flush_interval)
-        with mock.patch.object(consumer, "request") as mock_request:
+        delivered = threading.Event()
+        with mock.patch.object(
+            consumer, "request", side_effect=lambda batch: delivered.set()
+        ) as mock_request:
             consumer.start()
-            for i in range(3):
-                q.put(_track_event("python event %d" % i))
-                time.sleep(flush_interval * 1.1)
-            self.assertEqual(mock_request.call_count, 3)
+            try:
+                for i in range(3):
+                    delivered.clear()
+                    event = _track_event("python event %d" % i)
+                    q.put(event)
+                    self.assertTrue(delivered.wait(5))
+                    self.assertEqual(mock_request.call_args.args[0], [event])
+                self.assertEqual(mock_request.call_count, 3)
+            finally:
+                consumer.pause()
+                consumer.join(5)
+            self.assertFalse(consumer.is_alive())
+
+    def test_partial_batch_waits_for_remaining_flush_interval(self) -> None:
+        from queue import Empty
+
+        q = Queue()
+        event = _track_event()
+        q.put(event)
+        consumer = Consumer(q, TEST_API_KEY, flush_at=10, flush_interval=0.3)
+        now = [100.0]
+        waits = []
+        original_get = q.get
+
+        def timed_get(*, block, timeout):
+            waits.append(timeout)
+            if len(waits) == 1:
+                now[0] += 0.125
+                return original_get(block=False)
+            now[0] += timeout
+            raise Empty
+
+        with (
+            mock.patch("posthog.consumer.time.monotonic", side_effect=lambda: now[0]),
+            mock.patch.object(q, "get", side_effect=timed_get),
+            mock.patch.object(consumer, "request") as request,
+        ):
+            self.assertTrue(consumer.upload())
+
+        self.assertEqual(len(waits), 2)
+        self.assertAlmostEqual(waits[0], 0.3)
+        self.assertAlmostEqual(waits[1], 0.175)
+        self.assertAlmostEqual(now[0], 100.3)
+        request.assert_called_once_with([event])
+        self.assertEqual(q.unfinished_tasks, 0)
 
     def test_multiple_uploads_per_interval(self) -> None:
-        # Put _flush_at*2_ items in the queue at once, then pause for
-        # _flush_interval_. The consumer should upload 2 times.
         q = Queue()
-        flush_interval = 0.5
+        flush_interval = 10
         flush_at = 10
         consumer = Consumer(
             q, TEST_API_KEY, flush_at=flush_at, flush_interval=flush_interval
         )
-        with mock.patch("posthog.consumer.batch_post") as mock_post:
+        delivered = threading.Event()
+        batches = []
+
+        def record_batch(api_key, host, batch, **kwargs):
+            batches.append(batch)
+            if len(batches) == 2:
+                delivered.set()
+
+        with patch_capture_send("consumer", side_effect=record_batch):
             consumer.start()
-            for i in range(flush_at * 2):
-                q.put(_track_event("python event %d" % i))
-            time.sleep(flush_interval * 1.1)
-            self.assertEqual(mock_post.call_count, 2)
-
-    def test_request(self) -> None:
-        consumer = Consumer(None, TEST_API_KEY)
-        consumer.request([_track_event()])
-
-    def _run_retry_test(
-        self, exception: Exception, exception_count: int, retries: int = 10
-    ) -> None:
-        call_count = [0]
-
-        def mock_post(*args: Any, **kwargs: Any) -> None:
-            call_count[0] += 1
-            if call_count[0] <= exception_count:
-                raise exception
-
-        consumer = Consumer(None, TEST_API_KEY, retries=retries)
-        with mock.patch(
-            "posthog.consumer.batch_post", mock.Mock(side_effect=mock_post)
-        ):
-            if exception_count <= retries:
-                consumer.request([_track_event()])
-            else:
-                with self.assertRaises(type(exception)):
-                    consumer.request([_track_event()])
-
-    @parameterized.expand(
-        [
-            ("general_errors", Exception("generic exception"), 2),
-            ("server_errors", APIError(500, "Internal Server Error"), 2),
-            ("rate_limit_errors", APIError(429, "Too Many Requests"), 2),
-        ]
-    )
-    def test_request_retries_on_retriable_errors(
-        self, _name: str, exception: Exception, exception_count: int
-    ) -> None:
-        self._run_retry_test(exception, exception_count)
-
-    def test_request_does_not_retry_client_errors(self) -> None:
-        with self.assertRaises(APIError):
-            self._run_retry_test(APIError(400, "Client Errors"), 1)
-
-    def test_request_fails_when_exceptions_exceed_retries(self) -> None:
-        self._run_retry_test(APIError(500, "Internal Server Error"), 4, retries=3)
+            try:
+                events = [
+                    _track_event("python event %d" % i) for i in range(flush_at * 2)
+                ]
+                for event in events:
+                    q.put(event)
+                self.assertTrue(delivered.wait(5))
+                self.assertEqual(batches, [events[:10], events[10:]])
+            finally:
+                consumer.pause()
+                consumer.join(15)
+            self.assertFalse(consumer.is_alive())
 
     def test_negative_retries_still_attempts_delivery_once(self) -> None:
         consumer = Consumer(None, TEST_API_KEY, retries=-1)
 
-        with mock.patch("posthog.consumer.batch_post") as mock_post:
+        with patch_capture_send("consumer") as mock_send:
             consumer.request([_track_event()])
 
         self.assertEqual(consumer.retries, 0)
-        mock_post.assert_called_once()
+        mock_send.assert_called_once()
+        self.assertEqual(mock_send.call_args.kwargs["max_retries"], 0)
 
     def test_pause(self) -> None:
         consumer = Consumer(None, TEST_API_KEY)
@@ -362,117 +641,23 @@ class TestConsumer(unittest.TestCase):
         # Let's capture 8MB of data to trigger two batches
         n_msgs = int(8_000_000 / msg_size)
 
-        def mock_send_fn(batch: list[dict[str, Any]], _path: str) -> None:
-            request_size = len(json.dumps({"batch": batch}).encode())
-            # Batches close after the first message bringing it bigger than BATCH_SIZE_LIMIT, let's add 10% of margin
-            self.assertTrue(
-                request_size < (5 * 1024 * 1024) * 1.1,
-                "batch size (%d) higher than limit" % request_size,
-            )
-
-        with mock.patch.object(
-            consumer, "_send", side_effect=mock_send_fn
-        ) as mock_send:
+        with mock.patch.object(consumer, "request") as mock_send:
             consumer.start()
-            for _ in range(0, n_msgs + 2):
-                q.put(track)
-            q.join()
-            self.assertEqual(mock_send.call_count, 2)
-
-    def test_request_sleeps_with_retry_after(self) -> None:
-        error = APIError(429, "Too Many Requests", retry_after=5.0)
-        call_count = [0]
-
-        def mock_post(*args: Any, **kwargs: Any) -> None:
-            call_count[0] += 1
-            if call_count[0] <= 1:
-                raise error
-
-        consumer = Consumer(None, TEST_API_KEY, retries=3)
-        with (
-            mock.patch("posthog.consumer.batch_post", side_effect=mock_post),
-            mock.patch("posthog.consumer.time.sleep") as mock_sleep,
-        ):
-            consumer.request([_track_event()])
-            mock_sleep.assert_called_once_with(5.0)
-
-    def test_request_uses_exponential_backoff_without_retry_after(self) -> None:
-        error = APIError(503, "Service Unavailable")
-        call_count = [0]
-
-        def mock_post(*args: Any, **kwargs: Any) -> None:
-            call_count[0] += 1
-            if call_count[0] <= 3:
-                raise error
-
-        consumer = Consumer(None, TEST_API_KEY, retries=3)
-        with (
-            mock.patch("posthog.consumer.batch_post", side_effect=mock_post),
-            mock.patch("posthog.consumer.time.sleep") as mock_sleep,
-        ):
-            consumer.request([_track_event()])
-            self.assertEqual(
-                mock_sleep.call_args_list,
-                [
-                    mock.call(1),  # 2^0
-                    mock.call(2),  # 2^1
-                    mock.call(4),  # 2^2
-                ],
-            )
-
-    @parameterized.expand(
-        [
-            ("huge_numeric", "1000000000", [30, 30]),
-            ("small_numeric", "0.25", [1, 2]),
-            ("huge_date", "Fri, 01 Jan 2100 00:00:00 GMT", [30, 30]),
-            ("small_date", None, [1, 2]),
-        ]
-    )
-    def test_request_bounds_retry_after_without_reducing_attempts(
-        self, _name: str, retry_after_header: str | None, expected_sleeps: list[int]
-    ) -> None:
-        if retry_after_header is None:
-            retry_after_header = format_datetime(
-                datetime.now(timezone.utc) + timedelta(seconds=1), usegmt=True
-            )
-
-        retry_response = mock.Mock(
-            status_code=503,
-            headers={"Retry-After": retry_after_header},
-            text="Service Unavailable",
-        )
-        retry_response.json.return_value = {"detail": "Service Unavailable"}
-        success_response = mock.Mock(status_code=200)
-        session = mock.Mock()
-        session.post.side_effect = [retry_response, retry_response, success_response]
-
-        consumer = Consumer(None, TEST_API_KEY, retries=2)
-        with (
-            mock.patch("posthog.request._get_session", return_value=session),
-            mock.patch("posthog.consumer.time.sleep") as mock_sleep,
-        ):
-            consumer.request([_track_event()])
-
-        self.assertEqual(session.post.call_count, 3)
-        self.assertEqual(
-            [call.args[0] for call in mock_sleep.call_args_list], expected_sleeps
-        )
-
-    def test_request_retries_on_408(self) -> None:
-        call_count = [0]
-
-        def mock_post(*args: Any, **kwargs: Any) -> None:
-            call_count[0] += 1
-            if call_count[0] <= 1:
-                raise APIError(408, "Request Timeout")
-
-        consumer = Consumer(None, TEST_API_KEY, retries=3)
-        with (
-            mock.patch("posthog.consumer.batch_post", side_effect=mock_post),
-            mock.patch("posthog.consumer.time.sleep"),
-        ):
-            consumer.request([_track_event()])
-            self.assertEqual(call_count[0], 2)
+            try:
+                for _ in range(0, n_msgs + 2):
+                    q.put(track)
+                q.join()
+                self.assertEqual(mock_send.call_count, 2)
+                batches = [call.args[0] for call in mock_send.call_args_list]
+                self.assertEqual(sum(map(len, batches)), n_msgs + 2)
+                for batch in batches:
+                    request_size = len(json.dumps({"batch": batch}).encode())
+                    # The event crossing the byte limit is included in the batch.
+                    self.assertLess(request_size, (5 * 1024 * 1024) * 1.1)
+            finally:
+                consumer.pause()
+                consumer.join(5)
+            self.assertFalse(consumer.is_alive())
 
     @parameterized.expand(
         [
@@ -510,48 +695,28 @@ def _ai_event(event_name: str = "$ai_generation") -> dict[str, str]:
     return {"type": "track", "event": event_name, "distinct_id": "distinct_id"}
 
 
-class TestConsumerCaptureModeRouting(unittest.TestCase):
-    """`capture_mode` selects the submitter; V0 posts to the consumer's `endpoint`."""
+class TestConsumerSubmitterRouting(unittest.TestCase):
+    """Every consumer sends through the capture v1 submitter to its `endpoint`."""
 
-    @parameterized.expand(
-        [
-            ("v0", CaptureMode.V0, False),
-            ("v1", CaptureMode.V1, True),
-        ]
-    )
-    def test_capture_mode_selects_analytics_submitter(
-        self, _name, mode, expects_v1
-    ) -> None:
-        consumer = Consumer(None, TEST_API_KEY, capture_mode=mode)
+    def test_default_posts_to_analytics_endpoint(self) -> None:
+        consumer = Consumer(None, TEST_API_KEY)
         batch = [_track_event()]
-        with (
-            mock.patch("posthog.consumer.batch_post") as mock_post,
-            mock.patch("posthog.consumer._send_v1_batch") as mock_v1,
-        ):
+        with patch_capture_send("consumer") as mock_v1:
             consumer.request(batch)
-        if expects_v1:
-            mock_post.assert_not_called()
-            mock_v1.assert_called_once()
-            self.assertEqual(mock_v1.call_args.args[2], batch)
-        else:
-            mock_v1.assert_not_called()
-            mock_post.assert_called_once()
-            self.assertEqual(mock_post.call_args.kwargs["path"], EVENTS_ENDPOINT)
+        mock_v1.assert_called_once()
+        self.assertEqual(sent_batch(mock_v1), batch)
+        self.assertEqual(mock_v1.call_args.kwargs["path"], _CAPTURE_V1_PATH)
 
-    def test_v1_forwards_consumer_config_to_submitter(self) -> None:
+    def test_forwards_consumer_config_to_submitter(self) -> None:
         consumer = Consumer(
             None,
             TEST_API_KEY,
-            capture_mode=CaptureMode.V1,
             capture_compression=CaptureCompression.DEFLATE,
             timeout=7,
             retries=4,
             historical_migration=True,
         )
-        with (
-            mock.patch("posthog.consumer.batch_post"),
-            mock.patch("posthog.consumer._send_v1_batch") as mock_v1,
-        ):
+        with patch_capture_send("consumer") as mock_v1:
             consumer.request([_track_event()])
             kwargs = mock_v1.call_args.kwargs
             self.assertEqual(kwargs["compression"], CaptureCompression.DEFLATE)
@@ -559,25 +724,11 @@ class TestConsumerCaptureModeRouting(unittest.TestCase):
             self.assertEqual(kwargs["max_retries"], 4)
             self.assertEqual(kwargs["historical_migration"], True)
 
-    def test_v0_posts_to_configured_endpoint(self) -> None:
-        consumer = Consumer(None, TEST_API_KEY, endpoint=AI_EVENTS_ENDPOINT)
+    def test_posts_to_configured_endpoint(self) -> None:
+        consumer = Consumer(None, TEST_API_KEY, endpoint=_CAPTURE_AI_V1_PATH)
         batch = [_ai_event()]
-        with mock.patch("posthog.consumer.batch_post") as mock_post:
+        with patch_capture_send("consumer") as mock_v1:
             consumer.request(batch)
-            mock_post.assert_called_once()
-            self.assertEqual(mock_post.call_args.kwargs["path"], AI_EVENTS_ENDPOINT)
-            self.assertEqual(mock_post.call_args.kwargs["batch"], batch)
-
-    def test_v1_routes_whole_batch_through_v1_submitter(self) -> None:
-        # A consumer doesn't know AI events exist: with `capture_mode` v1, the
-        # whole batch (including `$ai_*`-named events) rides the v1 submitter.
-        consumer = Consumer(None, TEST_API_KEY, capture_mode=CaptureMode.V1)
-        batch = [_ai_event(), _track_event()]
-        with (
-            mock.patch("posthog.consumer.batch_post") as mock_post,
-            mock.patch("posthog.consumer._send_v1_batch") as mock_v1,
-        ):
-            consumer.request(batch)
-            mock_v1.assert_called_once()
-            self.assertEqual(mock_v1.call_args.args[2], batch)
-            mock_post.assert_not_called()
+        mock_v1.assert_called_once()
+        self.assertEqual(mock_v1.call_args.kwargs["path"], _CAPTURE_AI_V1_PATH)
+        self.assertEqual(sent_batch(mock_v1), batch)

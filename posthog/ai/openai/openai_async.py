@@ -1,9 +1,10 @@
+import logging
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING as _TYPE_CHECKING, Any, Dict, Optional
 
 from posthog.ai.stream import AsyncStreamWrapper
-from posthog.ai.types import TokenUsage
+from posthog.ai.types import TokenUsage as TokenUsage
 
 try:
     import openai
@@ -12,29 +13,37 @@ except ImportError:
         "Please install the OpenAI SDK to use this feature: 'pip install openai'"
     )
 
-from posthog import setup
 from posthog.ai.utils import (
+    _resolve_ai_client,
     call_llm_and_track_usage_async,
-    _capture_ai_event,
-    extract_available_tool_calls,
-    finalize_ai_content,
-    get_model_params,
-    merge_usage_stats,
-    with_privacy_mode,
+    extract_available_tool_calls as extract_available_tool_calls,
+    finalize_ai_content as finalize_ai_content,
+    get_model_params as get_model_params,
+    merge_usage_stats as merge_usage_stats,
+    with_privacy_mode as with_privacy_mode,
 )
 from posthog.ai.openai.openai_converter import (
-    extract_openai_usage_from_chunk,
-    extract_openai_content_from_chunk,
-    extract_openai_tool_calls_from_chunk,
-    accumulate_openai_tool_calls,
+    accumulate_openai_tool_calls as accumulate_openai_tool_calls,
+    extract_openai_content_from_chunk as extract_openai_content_from_chunk,
+    extract_openai_tool_calls_from_chunk as extract_openai_tool_calls_from_chunk,
+    extract_openai_usage_from_chunk as extract_openai_usage_from_chunk,
     format_openai_streaming_input,
     format_openai_streaming_output,
 )
 from posthog.client import Client as PostHogClient
-from posthog.ai.openai.wrapper_utils import (
+from posthog.ai.openai._streaming import (
+    _ChatCompletionsStreamState,
+    _ResponsesStreamState,
+    _build_streaming_event_data,
+)
+from ._embeddings import _capture_embedding_event
+from .wrapper_utils import (
     _OpenAIWrapperResource,
+    _wrap_openai_resources,
     merge_provider_override,
 )
+
+_log = logging.getLogger("posthog")
 
 
 class AsyncOpenAI(openai.AsyncOpenAI):
@@ -43,6 +52,12 @@ class AsyncOpenAI(openai.AsyncOpenAI):
     """
 
     _ph_client: PostHogClient
+
+    if _TYPE_CHECKING:
+        chat: "WrappedChat"
+        embeddings: "WrappedEmbeddings"
+        beta: "WrappedBeta"
+        responses: "WrappedResponses"
 
     def __init__(self, posthog_client: Optional[PostHogClient] = None, **kwargs):
         """
@@ -54,26 +69,9 @@ class AsyncOpenAI(openai.AsyncOpenAI):
         """
 
         super().__init__(**kwargs)
-        self._ph_client = posthog_client or setup()
+        self._ph_client = _resolve_ai_client(posthog_client)
 
-        # Store original objects after parent initialization (only if they exist)
-        self._original_chat = getattr(self, "chat", None)
-        self._original_embeddings = getattr(self, "embeddings", None)
-        self._original_beta = getattr(self, "beta", None)
-        self._original_responses = getattr(self, "responses", None)
-
-        # Replace with wrapped versions (only if originals exist)
-        if self._original_chat is not None:
-            self.chat = WrappedChat(self, self._original_chat)
-
-        if self._original_embeddings is not None:
-            self.embeddings = WrappedEmbeddings(self, self._original_embeddings)
-
-        if self._original_beta is not None:
-            self.beta = WrappedBeta(self, self._original_beta)
-
-        if self._original_responses is not None:
-            self.responses = WrappedResponses(self, self._original_responses)
+        _wrap_openai_resources(self, _ASYNC_RESOURCE_WRAPPERS)
 
 
 async def _parse_and_track(
@@ -84,6 +82,7 @@ async def _parse_and_track(
     posthog_privacy_mode: bool,
     posthog_groups: Optional[Dict[str, Any]],
     posthog_provider_override: Optional[str] = None,
+    posthog_options: Optional[Dict[str, Any]] = None,
     **kwargs: Any,
 ):
     return await call_llm_and_track_usage_async(
@@ -96,6 +95,7 @@ async def _parse_and_track(
         posthog_groups,
         wrapper._client.base_url,
         wrapper._original.parse,
+        posthog_options=posthog_options,
         **kwargs,
     )
 
@@ -111,6 +111,7 @@ class WrappedResponses(_OpenAIWrapperResource):
         posthog_privacy_mode: bool = False,
         posthog_groups: Optional[Dict[str, Any]] = None,
         posthog_provider_override: Optional[str] = None,
+        posthog_options: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ):
         """
@@ -127,6 +128,10 @@ class WrappedResponses(_OpenAIWrapperResource):
                 an OpenAI-compatible endpoint (e.g. DeepSeek, Groq) via a custom
                 ``base_url``, so cost attribution matches the real provider.
                 Defaults to ``"openai"`` when omitted.
+            posthog_options: Capture options for the event, such as
+                ``{"cookieless_mode": True}``. They win over context options
+                and ``super_options``. An event without a distinct ID always
+                sends ``process_person_profile: False``.
             **kwargs: Arguments passed to OpenAI's async ``responses.create`` API.
 
         Returns:
@@ -146,6 +151,7 @@ class WrappedResponses(_OpenAIWrapperResource):
                 posthog_properties,
                 posthog_privacy_mode,
                 posthog_groups,
+                posthog_options=posthog_options,
                 **kwargs,
             )
 
@@ -159,6 +165,7 @@ class WrappedResponses(_OpenAIWrapperResource):
             posthog_groups,
             self._client.base_url,
             self._original.create,
+            posthog_options=posthog_options,
             **kwargs,
         )
 
@@ -169,59 +176,15 @@ class WrappedResponses(_OpenAIWrapperResource):
         posthog_properties: Optional[Dict[str, Any]],
         posthog_privacy_mode: bool,
         posthog_groups: Optional[Dict[str, Any]],
+        posthog_options: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ):
         start_time = time.time()
-        usage_stats: TokenUsage = TokenUsage()
-        final_content: List[Any] = []
-        model_from_response: Optional[str] = None
-        stop_reason: Optional[str] = None
-        response = await self._original.create(**kwargs)
-
-        async def async_generator():
-            nonlocal usage_stats
-            nonlocal final_content
-            nonlocal model_from_response
-            nonlocal stop_reason
-
+        state = _ResponsesStreamState()
+        try:
+            response = await self._original.create(**kwargs)
+        except Exception as exc:
             try:
-                async for chunk in response:
-                    # Extract model from response object in chunk (for stored prompts)
-                    if hasattr(chunk, "response") and chunk.response:
-                        if model_from_response is None and hasattr(
-                            chunk.response, "model"
-                        ):
-                            model_from_response = chunk.response.model
-
-                    # Extract usage stats from chunk
-                    chunk_usage = extract_openai_usage_from_chunk(chunk, "responses")
-
-                    if chunk_usage:
-                        merge_usage_stats(usage_stats, chunk_usage)
-
-                    content = extract_openai_content_from_chunk(chunk, "responses")
-
-                    if content is not None:
-                        final_content.extend(content)
-
-                    # Capture stop reason from response.completed event
-                    if (
-                        hasattr(chunk, "type")
-                        and chunk.type == "response.completed"
-                        and hasattr(chunk, "response")
-                        and chunk.response
-                    ):
-                        chunk_status = getattr(chunk.response, "status", None)
-                        if chunk_status is not None:
-                            stop_reason = chunk_status
-
-                    yield chunk
-
-            finally:
-                end_time = time.time()
-                latency = end_time - start_time
-                output = final_content
-
                 await self._capture_streaming_event(
                     posthog_distinct_id,
                     posthog_trace_id,
@@ -229,12 +192,38 @@ class WrappedResponses(_OpenAIWrapperResource):
                     posthog_privacy_mode,
                     posthog_groups,
                     kwargs,
-                    usage_stats,
-                    latency,
-                    output,
-                    extract_available_tool_calls("openai", kwargs),
-                    model_from_response,
-                    stop_reason=stop_reason,
+                    state,
+                    time.time() - start_time,
+                    error=exc,
+                    options=posthog_options,
+                )
+            except Exception:
+                # Telemetry must never replace the provider's own error, and the
+                # fixed text avoids echoing prompt or error content into logs.
+                _log.warning("[PostHog] Failed to capture streaming connect error")
+            raise
+
+        async def async_generator():
+            stream_error: Optional[BaseException] = None
+            try:
+                async for chunk in response:
+                    state.process_chunk(chunk)
+                    yield chunk
+            except Exception as exc:
+                stream_error = exc
+                raise
+            finally:
+                await self._capture_streaming_event(
+                    posthog_distinct_id,
+                    posthog_trace_id,
+                    posthog_properties,
+                    posthog_privacy_mode,
+                    posthog_groups,
+                    kwargs,
+                    state,
+                    time.time() - start_time,
+                    error=stream_error,
+                    options=posthog_options,
                 )
 
         return AsyncStreamWrapper(async_generator(), stream=response)
@@ -247,78 +236,32 @@ class WrappedResponses(_OpenAIWrapperResource):
         posthog_privacy_mode: bool,
         posthog_groups: Optional[Dict[str, Any]],
         kwargs: Dict[str, Any],
-        usage_stats: TokenUsage,
+        state: _ResponsesStreamState,
         latency: float,
-        output: Any,
-        available_tool_calls: Optional[List[Dict[str, Any]]] = None,
-        model_from_response: Optional[str] = None,
-        stop_reason: Optional[str] = None,
+        error: Optional[BaseException] = None,
+        options: Optional[Dict[str, Any]] = None,
     ):
-        if posthog_trace_id is None:
-            posthog_trace_id = str(uuid.uuid4())
+        from posthog.ai.utils import capture_streaming_event
 
-        # Use model from kwargs, fallback to model from response
-        model = kwargs.get("model") or model_from_response or "unknown"
-
-        event_properties = {
-            "$ai_provider": "openai",
-            "$ai_model": model,
-            "$ai_model_parameters": get_model_params(kwargs),
-            "$ai_input": with_privacy_mode(
-                self._client._ph_client,
-                posthog_privacy_mode,
-                finalize_ai_content(
-                    format_openai_streaming_input(kwargs, "responses"),
-                    self._client._ph_client,
-                ),
-            ),
-            "$ai_output_choices": with_privacy_mode(
-                self._client._ph_client,
-                posthog_privacy_mode,
-                finalize_ai_content(
-                    format_openai_streaming_output(output, "responses"),
-                    self._client._ph_client,
-                ),
-            ),
-            "$ai_http_status": 200,
-            "$ai_input_tokens": usage_stats.get("input_tokens", 0),
-            "$ai_output_tokens": usage_stats.get("output_tokens", 0),
-            "$ai_cache_read_input_tokens": usage_stats.get(
-                "cache_read_input_tokens", 0
-            ),
-            "$ai_reasoning_tokens": usage_stats.get("reasoning_tokens", 0),
-            "$ai_latency": latency,
-            "$ai_trace_id": posthog_trace_id,
-            "$ai_base_url": str(self._client.base_url),
-            **(posthog_properties or {}),
-        }
-
-        # Add web search count if present
-        web_search_count = usage_stats.get("web_search_count")
-        if (
-            web_search_count is not None
-            and isinstance(web_search_count, int)
-            and web_search_count > 0
-        ):
-            event_properties["$ai_web_search_count"] = web_search_count
-
-        if stop_reason is not None:
-            event_properties["$ai_stop_reason"] = stop_reason
-
-        if available_tool_calls:
-            event_properties["$ai_tools"] = available_tool_calls
-
-        if posthog_distinct_id is None:
-            event_properties["$process_person_profile"] = False
-
-        if hasattr(self._client._ph_client, "capture"):
-            _capture_ai_event(
-                self._client._ph_client,
-                "$ai_generation",
-                distinct_id=posthog_distinct_id or posthog_trace_id,
-                properties=event_properties,
-                groups=posthog_groups,
-            )
+        event_data = _build_streaming_event_data(
+            base_url=self._client.base_url,
+            kwargs=kwargs,
+            formatted_input=format_openai_streaming_input(kwargs, "responses"),
+            formatted_output=format_openai_streaming_output(state.output, "responses"),
+            usage_stats=state.usage_stats,
+            latency=latency,
+            distinct_id=posthog_distinct_id,
+            trace_id=posthog_trace_id,
+            properties=posthog_properties,
+            privacy_mode=posthog_privacy_mode,
+            groups=posthog_groups,
+            model_from_response=state.model,
+            stop_reason=state.stop_reason,
+            service_tier=state.service_tier,
+            error=error if error is not None else state.failure,
+            options=options,
+        )
+        capture_streaming_event(self._client._ph_client, event_data)
 
     async def parse(
         self,
@@ -328,6 +271,7 @@ class WrappedResponses(_OpenAIWrapperResource):
         posthog_privacy_mode: bool = False,
         posthog_groups: Optional[Dict[str, Any]] = None,
         posthog_provider_override: Optional[str] = None,
+        posthog_options: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ):
         """
@@ -344,6 +288,10 @@ class WrappedResponses(_OpenAIWrapperResource):
                 an OpenAI-compatible endpoint (e.g. DeepSeek, Groq) via a custom
                 ``base_url``, so cost attribution matches the real provider.
                 Defaults to ``"openai"`` when omitted.
+            posthog_options: Capture options for the event, such as
+                ``{"cookieless_mode": True}``. They win over context options
+                and ``super_options``. An event without a distinct ID always
+                sends ``process_person_profile: False``.
             **kwargs: Any additional parameters for the OpenAI Responses Parse API.
 
         Returns:
@@ -357,6 +305,7 @@ class WrappedResponses(_OpenAIWrapperResource):
             posthog_privacy_mode,
             posthog_groups,
             posthog_provider_override,
+            posthog_options=posthog_options,
             **kwargs,
         )
 
@@ -381,6 +330,7 @@ class WrappedCompletions(_OpenAIWrapperResource):
         posthog_privacy_mode: bool = False,
         posthog_groups: Optional[Dict[str, Any]] = None,
         posthog_provider_override: Optional[str] = None,
+        posthog_options: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ):
         """
@@ -397,6 +347,10 @@ class WrappedCompletions(_OpenAIWrapperResource):
                 an OpenAI-compatible endpoint (e.g. DeepSeek, Groq) via a custom
                 ``base_url``, so cost attribution matches the real provider.
                 Defaults to ``"openai"`` when omitted.
+            posthog_options: Capture options for the event, such as
+                ``{"cookieless_mode": True}``. They win over context options
+                and ``super_options``. An event without a distinct ID always
+                sends ``process_person_profile: False``.
             **kwargs: Arguments passed to OpenAI's async ``chat.completions.parse`` API.
 
         Returns:
@@ -410,6 +364,7 @@ class WrappedCompletions(_OpenAIWrapperResource):
             posthog_privacy_mode,
             posthog_groups,
             posthog_provider_override,
+            posthog_options=posthog_options,
             **kwargs,
         )
 
@@ -421,6 +376,7 @@ class WrappedCompletions(_OpenAIWrapperResource):
         posthog_privacy_mode: bool = False,
         posthog_groups: Optional[Dict[str, Any]] = None,
         posthog_provider_override: Optional[str] = None,
+        posthog_options: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ):
         """
@@ -437,6 +393,10 @@ class WrappedCompletions(_OpenAIWrapperResource):
                 an OpenAI-compatible endpoint (e.g. DeepSeek, Groq) via a custom
                 ``base_url``, so cost attribution matches the real provider.
                 Defaults to ``"openai"`` when omitted.
+            posthog_options: Capture options for the event, such as
+                ``{"cookieless_mode": True}``. They win over context options
+                and ``super_options``. An event without a distinct ID always
+                sends ``process_person_profile: False``.
             **kwargs: Arguments passed to OpenAI's async ``chat.completions.create`` API.
 
         Returns:
@@ -457,6 +417,7 @@ class WrappedCompletions(_OpenAIWrapperResource):
                 posthog_properties,
                 posthog_privacy_mode,
                 posthog_groups,
+                posthog_options=posthog_options,
                 **kwargs,
             )
 
@@ -470,6 +431,7 @@ class WrappedCompletions(_OpenAIWrapperResource):
             posthog_groups,
             self._client.base_url,
             self._original.create,
+            posthog_options=posthog_options,
             **kwargs,
         )
         return response
@@ -481,71 +443,22 @@ class WrappedCompletions(_OpenAIWrapperResource):
         posthog_properties: Optional[Dict[str, Any]],
         posthog_privacy_mode: bool,
         posthog_groups: Optional[Dict[str, Any]],
+        posthog_options: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ):
         start_time = time.time()
-        usage_stats: TokenUsage = TokenUsage()
-        accumulated_content: List[Any] = []
-        accumulated_tool_calls: Dict[int, Dict[str, Any]] = {}
-        model_from_response: Optional[str] = None
-        stop_reason: Optional[str] = None
+        state = _ChatCompletionsStreamState()
 
-        if "stream_options" not in kwargs:
-            kwargs["stream_options"] = {}
-        kwargs["stream_options"]["include_usage"] = True
-        response = await self._original.create(**kwargs)
-
-        async def async_generator():
-            nonlocal usage_stats
-            nonlocal accumulated_content
-            nonlocal accumulated_tool_calls
-            nonlocal model_from_response
-            nonlocal stop_reason
-
+        # The caller's dict is left alone, and None / NOT_GIVEN mean "no options"
+        stream_options = kwargs.get("stream_options")
+        kwargs["stream_options"] = {
+            **(stream_options if isinstance(stream_options, dict) else {}),
+            "include_usage": True,
+        }
+        try:
+            response = await self._original.create(**kwargs)
+        except Exception as exc:
             try:
-                async for chunk in response:
-                    # Extract model from chunk (Chat Completions chunks have model field)
-                    if model_from_response is None and hasattr(chunk, "model"):
-                        model_from_response = chunk.model
-
-                    # Extract usage stats from chunk
-                    chunk_usage = extract_openai_usage_from_chunk(chunk, "chat")
-                    if chunk_usage:
-                        merge_usage_stats(usage_stats, chunk_usage)
-
-                    # Extract content from chunk
-                    content = extract_openai_content_from_chunk(chunk, "chat")
-                    if content is not None:
-                        accumulated_content.append(content)
-
-                    # Extract and accumulate tool calls from chunk
-                    chunk_tool_calls = extract_openai_tool_calls_from_chunk(chunk)
-                    if chunk_tool_calls:
-                        accumulate_openai_tool_calls(
-                            accumulated_tool_calls, chunk_tool_calls
-                        )
-
-                    # Capture stop reason from chunk
-                    if (
-                        hasattr(chunk, "choices")
-                        and chunk.choices
-                        and getattr(chunk.choices[0], "finish_reason", None) is not None
-                    ):
-                        stop_reason = chunk.choices[0].finish_reason
-
-                    yield chunk
-
-            finally:
-                end_time = time.time()
-                latency = end_time - start_time
-
-                # Convert accumulated tool calls dict to list
-                tool_calls_list = (
-                    list(accumulated_tool_calls.values())
-                    if accumulated_tool_calls
-                    else None
-                )
-
                 await self._capture_streaming_event(
                     posthog_distinct_id,
                     posthog_trace_id,
@@ -553,13 +466,38 @@ class WrappedCompletions(_OpenAIWrapperResource):
                     posthog_privacy_mode,
                     posthog_groups,
                     kwargs,
-                    usage_stats,
-                    latency,
-                    accumulated_content,
-                    tool_calls_list,
-                    extract_available_tool_calls("openai", kwargs),
-                    model_from_response,
-                    stop_reason=stop_reason,
+                    state,
+                    time.time() - start_time,
+                    error=exc,
+                    options=posthog_options,
+                )
+            except Exception:
+                # Telemetry must never replace the provider's own error, and the
+                # fixed text avoids echoing prompt or error content into logs.
+                _log.warning("[PostHog] Failed to capture streaming connect error")
+            raise
+
+        async def async_generator():
+            stream_error: Optional[BaseException] = None
+            try:
+                async for chunk in response:
+                    state.process_chunk(chunk)
+                    yield chunk
+            except Exception as exc:
+                stream_error = exc
+                raise
+            finally:
+                await self._capture_streaming_event(
+                    posthog_distinct_id,
+                    posthog_trace_id,
+                    posthog_properties,
+                    posthog_privacy_mode,
+                    posthog_groups,
+                    kwargs,
+                    state,
+                    time.time() - start_time,
+                    error=stream_error,
+                    options=posthog_options,
                 )
 
         return AsyncStreamWrapper(async_generator(), stream=response)
@@ -572,80 +510,32 @@ class WrappedCompletions(_OpenAIWrapperResource):
         posthog_privacy_mode: bool,
         posthog_groups: Optional[Dict[str, Any]],
         kwargs: Dict[str, Any],
-        usage_stats: TokenUsage,
+        state: _ChatCompletionsStreamState,
         latency: float,
-        output: Any,
-        tool_calls: Optional[List[Dict[str, Any]]] = None,
-        available_tool_calls: Optional[List[Dict[str, Any]]] = None,
-        model_from_response: Optional[str] = None,
-        stop_reason: Optional[str] = None,
+        error: Optional[BaseException] = None,
+        options: Optional[Dict[str, Any]] = None,
     ):
-        if posthog_trace_id is None:
-            posthog_trace_id = str(uuid.uuid4())
+        from posthog.ai.utils import capture_streaming_event
 
-        # Use model from kwargs, fallback to model from response
-        model = kwargs.get("model") or model_from_response or "unknown"
-
-        event_properties = {
-            "$ai_provider": "openai",
-            "$ai_model": model,
-            "$ai_model_parameters": get_model_params(kwargs),
-            "$ai_input": with_privacy_mode(
-                self._client._ph_client,
-                posthog_privacy_mode,
-                finalize_ai_content(
-                    format_openai_streaming_input(kwargs, "chat"),
-                    self._client._ph_client,
-                ),
-            ),
-            "$ai_output_choices": with_privacy_mode(
-                self._client._ph_client,
-                posthog_privacy_mode,
-                finalize_ai_content(
-                    format_openai_streaming_output(output, "chat", tool_calls),
-                    self._client._ph_client,
-                ),
-            ),
-            "$ai_http_status": 200,
-            "$ai_input_tokens": usage_stats.get("input_tokens", 0),
-            "$ai_output_tokens": usage_stats.get("output_tokens", 0),
-            "$ai_cache_read_input_tokens": usage_stats.get(
-                "cache_read_input_tokens", 0
-            ),
-            "$ai_reasoning_tokens": usage_stats.get("reasoning_tokens", 0),
-            "$ai_latency": latency,
-            "$ai_trace_id": posthog_trace_id,
-            "$ai_base_url": str(self._client.base_url),
-            **(posthog_properties or {}),
-        }
-
-        # Add web search count if present
-        web_search_count = usage_stats.get("web_search_count")
-
-        if (
-            web_search_count is not None
-            and isinstance(web_search_count, int)
-            and web_search_count > 0
-        ):
-            event_properties["$ai_web_search_count"] = web_search_count
-
-        if stop_reason is not None:
-            event_properties["$ai_stop_reason"] = stop_reason
-
-        if available_tool_calls:
-            event_properties["$ai_tools"] = available_tool_calls
-
-        if posthog_distinct_id is None:
-            event_properties["$process_person_profile"] = False
-
-        if hasattr(self._client._ph_client, "capture"):
-            _capture_ai_event(
-                self._client._ph_client,
-                "$ai_generation",
-                distinct_id=posthog_distinct_id or posthog_trace_id,
-                properties=event_properties,
-                groups=posthog_groups,
-            )
+        event_data = _build_streaming_event_data(
+            base_url=self._client.base_url,
+            kwargs=kwargs,
+            formatted_input=format_openai_streaming_input(kwargs, "chat"),
+            formatted_output=state.formatted_output(),
+            usage_stats=state.usage_stats,
+            latency=latency,
+            distinct_id=posthog_distinct_id,
+            trace_id=posthog_trace_id,
+            properties=posthog_properties,
+            privacy_mode=posthog_privacy_mode,
+            groups=posthog_groups,
+            model_from_response=state.model,
+            stop_reason=state.stop_reason,
+            service_tier=state.service_tier,
+            error=error,
+            options=options,
+        )
+        capture_streaming_event(self._client._ph_client, event_data)
 
 
 class WrappedEmbeddings(_OpenAIWrapperResource):
@@ -659,6 +549,7 @@ class WrappedEmbeddings(_OpenAIWrapperResource):
         posthog_privacy_mode: bool = False,
         posthog_groups: Optional[Dict[str, Any]] = None,
         posthog_provider_override: Optional[str] = None,
+        posthog_options: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ):
         """
@@ -675,6 +566,10 @@ class WrappedEmbeddings(_OpenAIWrapperResource):
                 an OpenAI-compatible endpoint (e.g. DeepSeek, Groq) via a custom
                 ``base_url``, so cost attribution matches the real provider.
                 Defaults to ``"openai"`` when omitted.
+            posthog_options: Capture options for the event, such as
+                ``{"cookieless_mode": True}``. They win over context options
+                and ``super_options``. An event without a distinct ID always
+                sends ``process_person_profile: False``.
             **kwargs: Any additional parameters for the OpenAI Embeddings API.
 
         Returns:
@@ -689,50 +584,39 @@ class WrappedEmbeddings(_OpenAIWrapperResource):
         )
 
         start_time = time.time()
-        response = await self._original.create(**kwargs)
+        try:
+            response = await self._original.create(**kwargs)
+        except Exception as exc:
+            _capture_embedding_event(
+                posthog_client=self._client._ph_client,
+                base_url=self._client.base_url,
+                response=None,
+                request_kwargs=kwargs,
+                latency=time.time() - start_time,
+                distinct_id=posthog_distinct_id,
+                trace_id=posthog_trace_id,
+                properties=posthog_properties,
+                privacy_mode=posthog_privacy_mode,
+                groups=posthog_groups,
+                error=exc,
+                options=posthog_options,
+            )
+            raise
         end_time = time.time()
 
-        # Extract usage statistics if available
-        usage_stats: TokenUsage = TokenUsage()
-
-        if hasattr(response, "usage") and response.usage:
-            usage_stats = TokenUsage(
-                input_tokens=getattr(response.usage, "prompt_tokens", 0),
-                output_tokens=getattr(response.usage, "completion_tokens", 0),
-            )
-
-        latency = end_time - start_time
-
-        # Build the event properties
-        event_properties = {
-            "$ai_provider": "openai",
-            "$ai_model": kwargs.get("model"),
-            "$ai_input": with_privacy_mode(
-                self._client._ph_client,
-                posthog_privacy_mode,
-                finalize_ai_content(kwargs.get("input"), self._client._ph_client),
-            ),
-            "$ai_http_status": 200,
-            "$ai_input_tokens": usage_stats.get("input_tokens", 0),
-            "$ai_latency": latency,
-            "$ai_trace_id": posthog_trace_id,
-            "$ai_base_url": str(self._client.base_url),
-            **(posthog_properties or {}),
-        }
-
-        if posthog_distinct_id is None:
-            event_properties["$process_person_profile"] = False
-
-        # Send capture event for embeddings
-        if hasattr(self._client._ph_client, "capture"):
-            _capture_ai_event(
-                self._client._ph_client,
-                "$ai_embedding",
-                distinct_id=posthog_distinct_id or posthog_trace_id,
-                properties=event_properties,
-                groups=posthog_groups,
-            )
-
+        _capture_embedding_event(
+            posthog_client=self._client._ph_client,
+            base_url=self._client.base_url,
+            response=response,
+            request_kwargs=kwargs,
+            latency=end_time - start_time,
+            distinct_id=posthog_distinct_id,
+            trace_id=posthog_trace_id,
+            properties=posthog_properties,
+            privacy_mode=posthog_privacy_mode,
+            groups=posthog_groups,
+            options=posthog_options,
+        )
         return response
 
 
@@ -765,6 +649,7 @@ class WrappedBetaCompletions(_OpenAIWrapperResource):
         posthog_privacy_mode: bool = False,
         posthog_groups: Optional[Dict[str, Any]] = None,
         posthog_provider_override: Optional[str] = None,
+        posthog_options: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ):
         """
@@ -781,6 +666,10 @@ class WrappedBetaCompletions(_OpenAIWrapperResource):
                 an OpenAI-compatible endpoint (e.g. DeepSeek, Groq) via a custom
                 ``base_url``, so cost attribution matches the real provider.
                 Defaults to ``"openai"`` when omitted.
+            posthog_options: Capture options for the event, such as
+                ``{"cookieless_mode": True}``. They win over context options
+                and ``super_options``. An event without a distinct ID always
+                sends ``process_person_profile: False``.
             **kwargs: Arguments passed to OpenAI's async beta ``chat.completions.parse`` API.
 
         Returns:
@@ -794,5 +683,14 @@ class WrappedBetaCompletions(_OpenAIWrapperResource):
             posthog_privacy_mode,
             posthog_groups,
             posthog_provider_override,
+            posthog_options=posthog_options,
             **kwargs,
         )
+
+
+_ASYNC_RESOURCE_WRAPPERS = {
+    "chat": WrappedChat,
+    "embeddings": WrappedEmbeddings,
+    "beta": WrappedBeta,
+    "responses": WrappedResponses,
+}

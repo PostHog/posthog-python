@@ -6,6 +6,11 @@ flush logic can't drift between the FastMCP, low-level, PostHogMCP, and M4 tests
 
 import asyncio
 import concurrent.futures
+import importlib.metadata
+
+MCP_MAJOR = int(importlib.metadata.version("mcp").split(".")[0])
+"""Installed MCP SDK major. The suite runs under both 1.x and 2.x in CI; use
+this (and ``conftest.collect_ignore``) to scope tests coupled to one major."""
 
 
 class FakeClient:
@@ -13,6 +18,7 @@ class FakeClient:
 
     def __init__(self):
         self.events = []
+        self.event_counts_at_flush = []
 
     def capture(
         self,
@@ -24,9 +30,17 @@ class FakeClient:
         **kwargs,
     ):
         self.events.append(
-            {"event": event, "distinct_id": distinct_id, "properties": properties or {}}
+            {
+                "event": event,
+                "distinct_id": distinct_id,
+                "properties": properties or {},
+                "options": kwargs.get("options") or {},
+            }
         )
         return None
+
+    def flush(self, timeout_seconds=10):
+        self.event_counts_at_flush.append(len(self.events))
 
 
 async def flush_background():
@@ -52,3 +66,21 @@ def events_named(source, name):
     (reads ``.events``) or a raw list of event dicts (PostHogMCP tests)."""
     events = source.events if hasattr(source, "events") else source
     return [e for e in events if e["event"] == name]
+
+
+def structured_content(result):
+    """A ``CallToolResult``'s structured half: ``structuredContent`` on MCP SDK
+    1.x models, ``structured_content`` on 2.x (same wire field). Read the field
+    itself rather than the camelCase spelling, which 2.x only resolves once
+    standalone FastMCP 4's compatibility shim has been imported."""
+    for attr in ("structured_content", "structuredContent"):
+        if hasattr(result, attr):
+            return getattr(result, attr)
+    raise AssertionError("no structured content attribute")
+
+
+def listed_uris(response):
+    """The uris a captured ``$mcp_resources_list`` response advertises, whether it
+    listed static resources or templates."""
+    listed = response.get("resources") or response.get("resourceTemplates") or []
+    return [item.get("uri") or item.get("uriTemplate") for item in listed]

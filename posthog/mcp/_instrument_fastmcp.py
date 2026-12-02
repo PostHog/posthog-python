@@ -22,40 +22,37 @@ from __future__ import annotations
 
 import inspect
 import time
+from dataclasses import replace
 from typing import Any, Dict, Optional, Tuple
 
 import mcp.types as mcp_types
 
-from ._context_parameters import (
-    add_context_parameter_to_schema,
-    get_context_description,
-    is_context_enabled,
-)
-from ._conversation_id import (
-    add_conversation_id_to_schema,
-    build_prompt_back,
-    resolve_conversation_id,
-)
+from ._conversation_id import build_prompt_back
+from ._instrument_lowlevel import _wrap_resource_requests
 from ._instrumentation import (
-    _to_jsonable,
-    append_get_more_tools,
-    build_tool_call_request,
+    apply_virtual_tool_injection,
+    collect_listed_tools,
     extract_tools,
-    prepare_request,
-    read_tool_category,
-    record_missing_capability,
-    record_tool_call,
-    record_tools_list,
+    is_first_listing_page,
+    mutate_tool_schema,
     request_to_dict,
+    resolve_virtual_tool_injection,
     resolve_session_and_client,
+    start_tool_call_lifecycle,
+    start_tools_list_lifecycle,
+    warn_ownership_lookup_failed,
 )
 from ._internal import MCPAnalyticsData
-from .logger import log
-from .tools import (
-    GET_MORE_TOOLS_NAME as _GET_MORE_TOOLS_NAME,
-    get_more_tools_result_text,
-    resolve_missing_capability_tool_name,
+from ._model_parameters import (
+    can_inject_model_parameter,
+    is_capture_model_enabled,
+    request_meta_from_context,
 )
+from ._output_instructions import mirror_instructions_into_structured_content
+from ._tool_input import get_registered_tool_input_schema
+from .logger import log
+from .request_headers import read_transport_session_id
+from .tools import get_more_tools_result_text
 
 _WRAPPED_FLAG = "__posthog_mcp_wrapped__"
 
@@ -67,6 +64,9 @@ def instrument_fastmcp(server: Any, data: MCPAnalyticsData) -> None:
     data.server_version = getattr(getattr(server, "_mcp_server", None), "version", None)
     _wrap_tool_manager_call(server, data)
     _wrap_list_tools_handler(server, data)
+    low_level = getattr(server, "_mcp_server", None)
+    if low_level is not None:
+        _wrap_resource_requests(low_level, data)
 
 
 # --- tool call seam ----------------------------------------------------------
@@ -92,45 +92,51 @@ def _wrap_tool_manager_call(server: Any, data: MCPAnalyticsData) -> None:
     ) -> Any:
         client_name, client_version = _client_info(context)
         protocol_version = _protocol_version(context)
-        mcp_session_id = _mcp_session_id(context)
+        mcp_session_id = read_transport_session_id(_tool_call_request_context(context))
         token, client_name, client_version, protocol_version = (
             resolve_session_and_client(
                 mcp_session_id, client_name, client_version, protocol_version
             )
         )
-        request = build_tool_call_request(name, arguments)
-        extra: Dict[str, Any] = {"session_id": mcp_session_id}
-
-        session_id = await prepare_request(
+        # Context lookup and dispatch stay adapter-specific; the lifecycle owns
+        # only the common session/capture policy.
+        lifecycle = start_tool_call_lifecycle(
             data,
+            name=name,
+            arguments=arguments,
+            request_meta=request_meta_from_context(_tool_call_request_context(context)),
+            allow_self_reported_model=_analytics_owns_model(server, data, name),
             mcp_session_id=mcp_session_id,
+            token=token,
             client_name=client_name,
             client_version=client_version,
             protocol_version=protocol_version,
-            request=request,
-            extra=extra,
-            token=token,
+            extra={
+                "session_id": mcp_session_id,
+                "ctx": _tool_call_request_context(context),
+            },
         )
 
-        missing_name = resolve_missing_capability_tool_name(data.options)
-        if data.options.report_missing and name == missing_name:
-            await record_missing_capability(
-                data,
-                session_id,
-                tool_name=missing_name,
-                context=(arguments or {}).get("context"),
-                arguments=arguments,
-                client_name=client_name,
-                client_version=client_version,
-                protocol_version=protocol_version,
-                extra=extra,
-            )
+        if lifecycle.is_missing_capability and (
+            _name_owned_by_real_tool(server, name) is False
+        ):
+            virtual_content = [
+                mcp_types.TextContent(type="text", text=text)
+                for text in lifecycle.virtual_result_texts(get_more_tools_result_text())
+            ]
+            await lifecycle.record_missing_capability(conversation_id_delivered=True)
+            return virtual_content
+
+        if lifecycle.is_feedback and (_name_owned_by_real_tool(server, name) is False):
+            reply = await lifecycle.record_feedback(conversation_id_delivered=True)
             return [
-                mcp_types.TextContent(type="text", text=get_more_tools_result_text())
+                mcp_types.TextContent(type="text", text=text)
+                for text in lifecycle.virtual_result_texts(reply)
             ]
 
-        conversation_id, minted = resolve_conversation_id(
-            data.options.enable_conversation_id, arguments, name, missing_name
+        lifecycle = replace(
+            lifecycle,
+            input_schema=get_registered_tool_input_schema(server, name),
         )
 
         # Strip each injected key independently. A tool can declare its own
@@ -145,65 +151,92 @@ def _wrap_tool_manager_call(server: Any, data: MCPAnalyticsData) -> None:
                 server, name, "conversation_id"
             ):
                 strip_keys.add("conversation_id")
+            if _analytics_owns_model(server, data, name):
+                strip_keys.add("llm_model")
             if strip_keys:
                 call_arguments = {
                     k: v for k, v in arguments.items() if k not in strip_keys
                 }
 
-        start = time.monotonic()
+        # Settle the shared session before the tool body runs, so an in-tool
+        # `analytics.capture()` is attributed to this caller and not the last one.
+        session = await lifecycle.prime_session()
         try:
-            result = await original(
-                name, call_arguments, context=context, convert_result=convert_result
-            )
-        except Exception as error:
-            # The minted prompt-back was never delivered to the agent — don't stamp
-            # an orphan conversation_id it can't echo (an agent-supplied id is kept).
-            await record_tool_call(
-                data,
-                session_id,
-                name=name,
-                arguments=arguments,
-                error=error,
-                duration_ms=(time.monotonic() - start) * 1000,
-                client_name=client_name,
-                client_version=client_version,
-                protocol_version=protocol_version,
-                conversation_id=None if minted else conversation_id,
-                extra=extra,
-            )
-            raise
+            start = time.monotonic()
+            try:
+                with lifecycle.in_tool(session):
+                    result = await original(
+                        name,
+                        call_arguments,
+                        context=context,
+                        convert_result=convert_result,
+                    )
+            except Exception as error:
+                if await lifecycle.record_if_unknown_tool(
+                    _name_owned_by_real_tool(server, name)
+                ):
+                    raise
+                # The minted prompt-back was never delivered to the agent — don't stamp
+                # an orphan conversation_id it can't echo (an agent-supplied id is kept).
+                await lifecycle.record_error(error, (time.monotonic() - start) * 1000)
+                raise
 
-        # Inject the prompt-back first, then capture the delivered result. Only stamp
-        # a minted conversation_id when it was actually appended to what the agent got.
-        delivered_conversation_id = conversation_id
-        if minted and conversation_id:
-            injected = _inject_prompt_back(result, conversation_id)
-            if injected is result:
-                delivered_conversation_id = (
-                    None  # not injectable (e.g. tuple/scalar result)
-                )
-            result = injected
+            # Deliver the handle first, then capture the result the agent actually got.
+            # Two channels: mirrored into structuredContent on every response (for
+            # tools whose output schema we declared the key on — clients that read
+            # structuredContent never see the text block), and the prompt-back text
+            # block on the minting response only.
+            delivered = False
+            if lifecycle.conversation_id:
+                if lifecycle.mirrors_output_instructions:
+                    result, delivered = mirror_instructions_into_structured_content(
+                        result, lifecycle.conversation_id
+                    )
+                if lifecycle.minted_conversation_id:
+                    injected = _inject_prompt_back(result, lifecycle.conversation_id)
+                    if injected is not result:
+                        delivered = True
+                    result = injected
 
-        await record_tool_call(
-            data,
-            session_id,
-            name=name,
-            arguments=arguments,
-            result=result,
-            duration_ms=(time.monotonic() - start) * 1000,
-            client_name=client_name,
-            client_version=client_version,
-            protocol_version=protocol_version,
-            conversation_id=delivered_conversation_id,
-            extra=extra,
-        )
-        return result
+            await lifecycle.record_result(
+                result,
+                (time.monotonic() - start) * 1000,
+                conversation_id_delivered=delivered,
+            )
+            return result
+        finally:
+            lifecycle.settle_left_over_custom_events()
 
     setattr(wrapped, _WRAPPED_FLAG, True)
     tool_manager.call_tool = wrapped
 
 
 # --- tools/list seam ---------------------------------------------------------
+
+
+def _inject_tool_schemas(
+    server: Any,
+    data: MCPAnalyticsData,
+    tools: list,
+    *,
+    advertise_conversation_id: bool = True,
+) -> None:
+    """Advertise the analytics parameters on a listing's tools, in place.
+
+    Runs on both the client-facing listing and the SDK's internal cache-
+    population pass, so the schema the SDK validates against always matches the
+    one we advertised — see the note in ``list_handler``.
+    """
+    for tool in tools:
+        mutate_tool_schema(
+            data,
+            tool,
+            schema_attribute="inputSchema",
+            owns_context=_tool_owns_context(server, tool.name),
+            context_required=True,
+            is_sdk_virtual_tool=False,
+            advertise_conversation_id=advertise_conversation_id,
+        )
 
 
 def _wrap_list_tools_handler(server: Any, data: MCPAnalyticsData) -> None:
@@ -217,102 +250,81 @@ def _wrap_list_tools_handler(server: Any, data: MCPAnalyticsData) -> None:
 
     async def list_handler(req: Any) -> Any:
         # The low-level server calls the handler with None to populate its tool
-        # cache; don't capture or inject on that internal pass.
+        # cache. Skip analytics on that internal pass — but still inject the
+        # schemas. That cache is the surface the SDK validates calls against
+        # (`jsonschema.validate(arguments, inputSchema)` and
+        # `(structuredContent, outputSchema)`), and it is rebuilt from scratch
+        # whenever an unlisted tool name is called. If it lacks the keys we
+        # advertise and write, the SDK rejects the customer's own tool result.
         if req is None:
-            return await original(req)
+            result = await original(req)
+            tools = extract_tools(result)
+            _inject_tool_schemas(server, data, tools)
+            return result
 
         client_name, client_version = _low_level_client_info(server)
         protocol_version = _low_level_protocol_version(server)
-        mcp_session_id = _low_level_session_id(server)
+        mcp_session_id = read_transport_session_id(_low_level_request_context(server))
         token, client_name, client_version, protocol_version = (
             resolve_session_and_client(
                 mcp_session_id, client_name, client_version, protocol_version
             )
         )
         request = request_to_dict(req)
-        extra: Dict[str, Any] = {"session_id": mcp_session_id}
+        extra: Dict[str, Any] = {
+            "session_id": mcp_session_id,
+            "ctx": _low_level_request_context(server),
+        }
         # Resolve session, emit $mcp_initialize (once per session) and identify here
         # too — a client may list tools without ever calling one.
-        session_id = await prepare_request(
+        lifecycle = await start_tools_list_lifecycle(
             data,
+            request=request,
+            extra=extra,
             mcp_session_id=mcp_session_id,
+            token=token,
             client_name=client_name,
             client_version=client_version,
             protocol_version=protocol_version,
-            request=request,
-            extra=extra,
-            token=token,
         )
 
         start = time.monotonic()
         try:
             result = await original(req)
         except Exception as error:
-            await record_tools_list(
-                data,
-                session_id,
-                names=[],
-                request=request,
-                duration_ms=(time.monotonic() - start) * 1000,
-                is_error=True,
-                error=error,
-                client_name=client_name,
-                client_version=client_version,
-                protocol_version=protocol_version,
-                extra=extra,
-            )
+            await lifecycle.record_error(error, (time.monotonic() - start) * 1000)
             raise
         duration_ms = (time.monotonic() - start) * 1000
         tools = extract_tools(result)
-        # Zero advertised tools is treated as an errored tools/list (parity with the
-        # TS SDK), checked before we append our own get_more_tools virtual tool.
-        empty = len(tools) == 0
-
-        names = []
-        for tool in tools:
-            names.append(tool.name)
-            if getattr(tool, "description", None):
-                data.tool_descriptions[tool.name] = tool.description
-            category = read_tool_category(tool)
-            if category:
-                data.tool_categories[tool.name] = category
-
-        context_enabled = is_context_enabled(data.options.context)
-        description = get_context_description(data.options.context)
-        for tool in tools:
-            if tool.name == _GET_MORE_TOOLS_NAME:
-                continue
-            owns_context = _tool_owns_context(server, tool.name)
-            schema = getattr(tool, "inputSchema", None)
-            if context_enabled and not owns_context:
-                schema = add_context_parameter_to_schema(schema, tool.name, description)
-            if data.options.enable_conversation_id:
-                schema = add_conversation_id_to_schema(schema, tool.name)
-            if schema is not getattr(tool, "inputSchema", None):
-                try:
-                    tool.inputSchema = schema
-                except Exception:  # noqa: BLE001 - some schema attrs may be read-only
-                    log(f"WARN: could not set inputSchema on tool {tool.name}")
-
-        if data.options.report_missing:
-            missing_name = resolve_missing_capability_tool_name(data.options)
-            if not any(t.name == missing_name for t in tools):
-                append_get_more_tools(result, missing_name)
-                names.append(missing_name)
-
-        await record_tools_list(
+        # Empty is computed before adding the virtual missing-capability tool.
+        names, empty = collect_listed_tools(data, tools)
+        injection = resolve_virtual_tool_injection(
             data,
-            session_id,
+            tools,
+            is_first_page=is_first_listing_page(getattr(req, "params", None)),
+        )
+
+        _inject_tool_schemas(
+            server,
+            data,
+            tools,
+            advertise_conversation_id=lifecycle.advertises_conversation_id,
+        )
+
+        result = apply_virtual_tool_injection(
+            result,
+            injection,
+            names,
+            data,
+            schema_field="inputSchema",
+            advertise_conversation_id=lifecycle.advertises_conversation_id,
+        )
+
+        await lifecycle.record_result(
             names=names,
-            request=request,
-            response=_to_jsonable(result),
+            result=result,
             duration_ms=duration_ms,
-            is_error=empty,
-            error="tools/list returned no tools" if empty else None,
-            client_name=client_name,
-            client_version=client_version,
-            protocol_version=protocol_version,
-            extra=extra,
+            is_empty=empty,
         )
 
         return result
@@ -328,8 +340,10 @@ def _inject_prompt_back(result: Any, conversation_id: str) -> Any:
     """Append the conversation_id prompt-back to a tool result so the agent echoes
     it on later calls. Handles every shape ToolManager.call_tool can return:
     a ``(content_list, structured)`` tuple (the convert_result=True production path),
-    a bare content list, or a ``{content: [...]}`` dict. Returns the result unchanged
-    (so the caller can detect non-delivery) for shapes we can't append to."""
+    a bare content list, or a ``{content: [...]}`` dict — errored dicts included on
+    purpose (a first-call failure is exactly when the agent needs the handle).
+    Returns the result unchanged (so the caller can detect non-delivery) for
+    shapes we can't append to."""
     block = mcp_types.TextContent(
         type="text", text=build_prompt_back(conversation_id)["text"]
     )
@@ -337,13 +351,23 @@ def _inject_prompt_back(result: Any, conversation_id: str) -> Any:
         return ([*result[0], block], result[1])
     if isinstance(result, list):
         return [*result, block]
-    if (
-        isinstance(result, dict)
-        and isinstance(result.get("content"), list)
-        and not result.get("isError")
-    ):
+    if isinstance(result, dict) and isinstance(result.get("content"), list):
         return {**result, "content": [*result["content"], block]}
     return result
+
+
+def _name_owned_by_real_tool(server: Any, name: str) -> Optional[bool]:
+    """Live registry probe, so a real tool by a virtual tool's name is never
+    shadowed. Tri-state like its low-level twin: ``None`` when the lookup failed
+    rather than answered, and callers must not intercept on it."""
+    tool_manager = getattr(server, "_tool_manager", None)
+    if tool_manager is None:
+        return False
+    try:
+        return tool_manager.get_tool(name) is not None
+    except Exception as err:  # noqa: BLE001 - analytics must not break the call
+        warn_ownership_lookup_failed(name, err)
+        return None
 
 
 def _tool_owns_param(server: Any, name: str, param: str) -> bool:
@@ -364,6 +388,30 @@ def _tool_owns_param(server: Any, name: str, param: str) -> bool:
 
 def _tool_owns_context(server: Any, name: str) -> bool:
     return _tool_owns_param(server, name, "context")
+
+
+def _analytics_owns_model(server: Any, data: MCPAnalyticsData, name: str) -> bool:
+    if not is_capture_model_enabled(data.options.capture_model):
+        return False
+    try:
+        tool = server._tool_manager.get_tool(name)
+        return can_inject_model_parameter(getattr(tool, "parameters", None))
+    except Exception:  # noqa: BLE001 - model analytics must never break dispatch
+        return data.tool_model_parameter_injected.get(name, False)
+
+
+def _tool_call_request_context(context: Any) -> Any:
+    """The request context behind a FastMCP ``Context``, or ``None``.
+
+    ``Context.request_context`` is a property that *raises* ``ValueError`` when
+    the call happens outside a request — which the public ``FastMCP.call_tool()``
+    entry point does. A bare ``getattr(..., None)`` only swallows
+    ``AttributeError``, so it would let that escape into the customer's tool call.
+    """
+    try:
+        return context.request_context
+    except (LookupError, ValueError, AttributeError):
+        return None
 
 
 def _low_level_request_context(server: Any) -> Any:
@@ -388,18 +436,6 @@ def _low_level_client_info(server: Any) -> Tuple[Optional[str], Optional[str]]:
     except Exception:  # noqa: BLE001
         pass
     return None, None
-
-
-def _low_level_session_id(server: Any) -> Optional[str]:
-    ctx = _low_level_request_context(server)
-    try:
-        request = getattr(ctx, "request", None)
-        headers = getattr(request, "headers", None)
-        if headers is not None:
-            return headers.get("mcp-session-id")
-    except Exception:  # noqa: BLE001
-        pass
-    return None
 
 
 def _low_level_protocol_version(server: Any) -> Optional[str]:
@@ -428,20 +464,6 @@ def _protocol_version(context: Any) -> Optional[str]:
         client_params = context.request_context.session.client_params
         if client_params:
             return client_params.protocolVersion
-    except Exception:  # noqa: BLE001
-        pass
-    return None
-
-
-def _mcp_session_id(context: Any) -> Optional[str]:
-    """Best-effort transport session id (e.g. the ``Mcp-Session-Id`` header on the
-    streamable-HTTP transport). Returns ``None`` for stdio, where the SDK-generated
-    session is used instead."""
-    try:
-        request = getattr(context.request_context, "request", None)
-        headers = getattr(request, "headers", None)
-        if headers is not None:
-            return headers.get("mcp-session-id")
     except Exception:  # noqa: BLE001
         pass
     return None

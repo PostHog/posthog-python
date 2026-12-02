@@ -1,8 +1,9 @@
 import json
+import socket
 import unittest
-import zlib
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from unittest import mock
+from uuid import UUID
 
 import pytest
 import requests
@@ -17,7 +18,6 @@ from posthog.request import (
     KEEP_ALIVE_SOCKET_OPTIONS,
     QuotaLimitError,
     _mask_tokens_in_url,
-    batch_post,
     determine_server_host,
     disable_connection_reuse,
     enable_keep_alive,
@@ -85,6 +85,8 @@ def test_post_sends_snake_case_sent_at(key, expected_present):
 
     data = json.loads(mock_session.post.call_args.kwargs["data"])
     assert (key in data) is expected_present
+    if key == "sent_at":
+        assert datetime.fromisoformat(data[key]).utcoffset() == timedelta(0)
 
 
 def test_post_sends_project_api_key_field():
@@ -129,25 +131,6 @@ def test_message_only_debug_logs_include_posthog_prefix():
 
 
 class TestRequests(unittest.TestCase):
-    def test_valid_request(self):
-        res = batch_post(
-            TEST_API_KEY,
-            batch=[
-                {"distinct_id": "distinct_id", "event": "python event", "type": "track"}
-            ],
-        )
-        self.assertEqual(res.status_code, 200)
-
-    def test_invalid_request_error(self):
-        self.assertRaises(
-            Exception, batch_post, "testsecret", "https://t.posthog.com", False, "[{]"
-        )
-
-    def test_invalid_host(self):
-        self.assertRaises(
-            Exception, batch_post, "testsecret", "t.posthog.com/", batch=[]
-        )
-
     def test_post_without_path_preserves_type_error(self):
         mock_session = mock.MagicMock()
 
@@ -160,7 +143,7 @@ class TestRequests(unittest.TestCase):
 
         mock_session.post.assert_not_called()
 
-    def test_post_sends_string_payload_without_gzip(self):
+    def test_post_sends_string_payload(self):
         mock_response = requests.Response()
         mock_response.status_code = 200
         mock_session = mock.MagicMock()
@@ -180,51 +163,6 @@ class TestRequests(unittest.TestCase):
         self.assertEqual(url, "https://test.posthog.com/batch/")
         self.assertIsInstance(data, str)
 
-    def test_post_sends_bytes_payload_with_gzip(self):
-        mock_response = requests.Response()
-        mock_response.status_code = 200
-        mock_session = mock.MagicMock()
-        mock_session.post.return_value = mock_response
-
-        request_module.post(
-            TEST_API_KEY,
-            host="https://test.posthog.com",
-            path="/batch/",
-            gzip=True,
-            session=mock_session,
-            batch=[],
-        )
-
-        data = mock_session.post.call_args.kwargs["data"]
-        headers = mock_session.post.call_args.kwargs["headers"]
-        self.assertIsInstance(data, bytes)
-        self.assertEqual(headers["Content-Encoding"], "gzip")
-
-    def test_post_falls_back_to_uncompressed_payload_when_gzip_fails(self):
-        for compression_error in [OSError("boom"), zlib.error("boom")]:
-            with self.subTest(compression_error=type(compression_error)):
-                mock_response = requests.Response()
-                mock_response.status_code = 200
-                mock_session = mock.MagicMock()
-                mock_session.post.return_value = mock_response
-
-                with mock.patch.object(
-                    request_module, "GzipFile", side_effect=compression_error
-                ):
-                    request_module.post(
-                        TEST_API_KEY,
-                        host="https://test.posthog.com",
-                        path="/batch/",
-                        gzip=True,
-                        session=mock_session,
-                        batch=[],
-                    )
-
-                data = mock_session.post.call_args.kwargs["data"]
-                headers = mock_session.post.call_args.kwargs["headers"]
-                self.assertIsInstance(data, str)
-                self.assertNotIn("Content-Encoding", headers)
-
     def test_datetime_serialization(self):
         data = {"created": datetime(2012, 3, 4, 5, 6, 7, 891011)}
         result = json.dumps(data, cls=DatetimeSerializer)
@@ -237,29 +175,10 @@ class TestRequests(unittest.TestCase):
         expected = '{"created": "%s"}' % today.isoformat()
         self.assertEqual(result, expected)
 
-    def test_should_not_timeout(self):
-        res = batch_post(
-            TEST_API_KEY,
-            batch=[
-                {"distinct_id": "distinct_id", "event": "python event", "type": "track"}
-            ],
-            timeout=15,
-        )
-        self.assertEqual(res.status_code, 200)
-
-    def test_should_timeout(self):
-        with self.assertRaises(requests.ReadTimeout):
-            batch_post(
-                "key",
-                batch=[
-                    {
-                        "distinct_id": "distinct_id",
-                        "event": "python event",
-                        "type": "track",
-                    }
-                ],
-                timeout=0.0001,
-            )
+    def test_uuid_serialization(self):
+        data = {"id": UUID("12345678-1234-5678-1234-567812345678")}
+        result = json.dumps(data, cls=DatetimeSerializer)
+        self.assertEqual(result, '{"id": "12345678-1234-5678-1234-567812345678"}')
 
     def test_quota_limited_flags_response(self):
         mock_response = requests.Response()
@@ -506,10 +425,13 @@ def test_routing_to_custom_host(host, expected):
 def test_enable_keep_alive_sets_socket_options():
     try:
         enable_keep_alive()
-        from posthog.request import _session
-
-        adapter = _session.get_adapter("https://example.com")
-        assert adapter.socket_options == KEEP_ALIVE_SOCKET_OPTIONS
+        for session in (
+            request_module._get_session(),
+            request_module._get_flags_session(),
+            request_module._get_capture_session(),
+        ):
+            adapter = session.get_adapter("https://example.com")
+            assert adapter.socket_options == KEEP_ALIVE_SOCKET_OPTIONS
     finally:
         set_socket_options(None)
 
@@ -550,12 +472,14 @@ def test_set_socket_options_is_idempotent():
 class TestFlagsSession(unittest.TestCase):
     """Tests for flags session configuration."""
 
-    def test_flags_session_disables_adapter_retries(self):
-        """HTTP adapter retries are disabled; flags() handles bounded retries."""
-        from posthog.request import _build_flags_session
-
-        session = _build_flags_session()
-        adapter = session.get_adapter("https://test.posthog.com")
+    @parameterized.expand(
+        [
+            ("flags", request_module._get_flags_session),
+            ("capture", request_module._get_capture_session),
+        ]
+    )
+    def test_session_disables_adapter_retries(self, _name, get_session):
+        adapter = get_session().get_adapter("https://test.posthog.com")
         retry = adapter.max_retries
 
         self.assertEqual(retry.total, 0)
@@ -585,6 +509,32 @@ class TestFlagsSession(unittest.TestCase):
         self.assertEqual(result["featureFlags"]["test-flag"], True)
         mock_get_flags_session.assert_called_once()
         mock_session.post.assert_called_once()
+
+    @mock.patch("posthog.request._get_flags_session")
+    def test_flags_sends_uuid_inputs_as_strings(self, mock_get_flags_session):
+        mock_response = requests.Response()
+        mock_response.status_code = 200
+        mock_response._content = json.dumps(
+            {"flags": {}, "errorsWhileComputingFlags": False}
+        ).encode("utf-8")
+        mock_session = mock.MagicMock()
+        mock_session.post.return_value = mock_response
+        mock_get_flags_session.return_value = mock_session
+        user_id = UUID("12345678-1234-5678-1234-567812345678")
+        company_id = UUID("87654321-4321-8765-4321-876543218765")
+
+        flags(
+            "test-key",
+            "https://test.posthog.com",
+            distinct_id=user_id,
+            groups={"company": company_id},
+            person_properties={"account_id": user_id},
+        )
+
+        body = json.loads(mock_session.post.call_args.kwargs["data"])
+        self.assertEqual(body["distinct_id"], str(user_id))
+        self.assertEqual(body["groups"], {"company": str(company_id)})
+        self.assertEqual(body["person_properties"], {"account_id": str(user_id)})
 
     @mock.patch("posthog.request._get_flags_session")
     def test_flags_no_retry_on_quota_limit(self, mock_get_flags_session):
@@ -637,6 +587,60 @@ class TestFlagsRetries(unittest.TestCase):
         mock_get_flags_session.return_value = mock_session
 
         response = flags("test-key", "https://test.posthog.com", distinct_id="user123")
+
+        self.assertEqual(response["featureFlags"], {"test-flag": True})
+        self.assertEqual(mock_session.post.call_count, 2)
+        mock_sleep.assert_called_once_with(0.3)
+
+    @mock.patch("posthog.request.time.sleep")
+    def test_flags_does_not_retry_refused_connection(self, mock_sleep):
+        # Bind and close a socket so the port refuses connections.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+
+        with mock.patch("posthog.request.post", wraps=request_module.post) as mock_post:
+            with self.assertRaises(requests.exceptions.ConnectionError):
+                flags(
+                    "test-key",
+                    f"http://127.0.0.1:{port}",
+                    max_retries=2,
+                    distinct_id="user123",
+                )
+
+        self.assertEqual(mock_post.call_count, 1)
+        mock_sleep.assert_not_called()
+
+    @mock.patch("posthog.request.time.sleep")
+    @mock.patch("posthog.request._get_flags_session")
+    def test_flags_retries_when_handling_an_unrelated_refused_connection(
+        self, mock_get_flags_session, mock_sleep
+    ):
+        mock_response = requests.Response()
+        mock_response.status_code = 200
+        mock_response._content = json.dumps(
+            {
+                "featureFlags": {"test-flag": True},
+                "featureFlagPayloads": {},
+                "errorsWhileComputingFlags": False,
+            }
+        ).encode("utf-8")
+
+        mock_session = mock.MagicMock()
+        mock_session.post.side_effect = [
+            requests.exceptions.Timeout("timed out"),
+            mock_response,
+        ]
+        mock_get_flags_session.return_value = mock_session
+
+        # The application evaluates flags while handling its own refused
+        # connection, so the timeout inherits that error as its __context__.
+        try:
+            raise ConnectionRefusedError("database is down")
+        except ConnectionRefusedError:
+            response = flags(
+                "test-key", "https://test.posthog.com", distinct_id="user123"
+            )
 
         self.assertEqual(response["featureFlags"], {"test-flag": True})
         self.assertEqual(mock_session.post.call_count, 2)
@@ -748,3 +752,70 @@ class TestFlagsRetries(unittest.TestCase):
 
         self.assertEqual(cm.exception.status, status_code)
         self.assertEqual(mock_session.post.call_count, 1)
+
+
+def test_post_serializes_non_finite_floats_as_null():
+    mock_response = requests.Response()
+    mock_response.status_code = 200
+    mock_session = mock.MagicMock()
+    mock_session.post.return_value = mock_response
+
+    request_module.post(
+        TEST_API_KEY,
+        host="https://test.posthog.com",
+        path="/batch/",
+        session=mock_session,
+        batch=[
+            {
+                "event": "score_computed",
+                "distinct_id": "user-1",
+                "properties": {
+                    "score": float("inf"),
+                    "nested": [float("nan"), {"depth": float("-inf")}],
+                    "ok": 1.5,
+                },
+            }
+        ],
+    )
+
+    raw = mock_session.post.call_args.kwargs["data"]
+    # Bare Infinity/NaN tokens are not valid JSON; a strict parser must accept the body.
+    data = json.loads(
+        raw, parse_constant=lambda x: (_ for _ in ()).throw(ValueError(x))
+    )
+    props = data["batch"][0]["properties"]
+    assert props["score"] is None
+    assert props["nested"] == [None, {"depth": None}]
+    assert props["ok"] == 1.5
+
+
+@pytest.mark.parametrize("allow_nan", [False, True])
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        (
+            {"n": 1.5, "s": "x", "b": True, "none": None, "t": (1, 2.5)},
+            '{"n": 1.5, "s": "x", "b": true, "none": null, "t": [1, 2.5]}',
+        ),
+        (
+            {"n": float("nan"), "l": [float("inf"), (float("-inf"), 2.5)]},
+            '{"n": null, "l": [null, [null, 2.5]]}',
+        ),
+    ],
+)
+def test_datetime_serializer_writes_non_finite_floats_as_null(
+    body, expected, allow_nan
+):
+    assert json.dumps(body, cls=DatetimeSerializer, allow_nan=allow_nan) == expected
+
+
+def test_datetime_serializer_copies_only_events_with_non_finite_floats():
+    with mock.patch.object(
+        request_module,
+        "_replace_non_finite_floats",
+        wraps=request_module._replace_non_finite_floats,
+    ) as copy:
+        json.dumps({"n": [1.5]}, cls=DatetimeSerializer, allow_nan=False)
+        copy.assert_not_called()
+        json.dumps({"n": [float("nan")]}, cls=DatetimeSerializer, allow_nan=False)
+        copy.assert_called()

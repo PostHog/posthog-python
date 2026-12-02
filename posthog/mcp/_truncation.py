@@ -18,7 +18,10 @@ import copy
 import json
 import math
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Set
+
+from ._server_build import MAX_SERVER_BUILD_LENGTH
 
 MAX_DEPTH = 10
 MAX_BREADTH = 100
@@ -33,14 +36,19 @@ _MAX_STACK_FRAMES = 50
 _MAX_CONTENT_TEXT_LENGTH = 32_768
 
 _TRUNCATION_SUFFIX = "..."
+_REDACTED_VALUE = "[redacted]"
 
 _METADATA_FIELDS = (
     ("user_intent", _MAX_USER_INTENT_LENGTH),
+    ("llm_model", _MAX_METADATA_LENGTH),
     ("resource_name", _MAX_RESOURCE_NAME_LENGTH),
     ("server_name", _MAX_METADATA_LENGTH),
     ("server_version", _MAX_METADATA_LENGTH),
     ("client_name", _MAX_METADATA_LENGTH),
     ("client_version", _MAX_METADATA_LENGTH),
+    ("error_type", _MAX_METADATA_LENGTH),
+    ("client_user_agent", _MAX_METADATA_LENGTH),
+    ("vendor_client", _MAX_METADATA_LENGTH),
 )
 
 _NORMALIZED_FIELDS = ("parameters", "response", "identify_actor_data", "error")
@@ -54,10 +62,23 @@ def normalize(
     depth: int = MAX_DEPTH,
     max_breadth: int = MAX_BREADTH,
     max_string_length: int = MAX_STRING_LENGTH,
+    redacts_key: Optional[Callable[[str], bool]] = None,
 ) -> Any:
     """Recursively normalize a value: cap strings, coerce non-serializable
-    values, convert datetimes, detect cycles, and bound depth/breadth."""
-    return _visit(value, depth, max_breadth, max_string_length, set())
+    values, convert datetimes, detect cycles, and bound depth/breadth. A key
+    ``redacts_key`` accepts gets ``[redacted]`` without its value being read."""
+    return _visit(
+        value, depth, max_breadth, max_string_length, _Walk(redacts_key, set())
+    )
+
+
+@dataclass
+class _Walk:
+    """What one walk shares: which keys to redact unread, and the containers on
+    the current path."""
+
+    redacts_key: Optional[Callable[[str], bool]]
+    memo: Set[int]
 
 
 def _visit(
@@ -65,55 +86,24 @@ def _visit(
     remaining_depth: int,
     max_breadth: int,
     max_string_length: int,
-    memo: set,
+    walk: _Walk,
 ) -> Any:
     if value is None:
         return None
     if isinstance(value, bool):  # before int — bool is an int subclass
         return value
     if isinstance(value, (int, float)):
-        if isinstance(value, float):
-            if math.isnan(value):
-                return "[NaN]"
-            if math.isinf(value):
-                return "[Infinity]" if value > 0 else "[-Infinity]"
-        return value
+        return _normalize_number(value)
     if isinstance(value, str):
-        if len(value) > max_string_length:
-            return value[:max_string_length] + _TRUNCATION_SUFFIX
-        return value
+        return truncate_text(value, max_string_length)
     if isinstance(value, datetime):
         return value.isoformat()
     if callable(value):
         return f"[Function: {getattr(value, '__name__', '') or '<anonymous>'}]"
 
-    if isinstance(value, (list, tuple)):
-        oid = id(value)
-        if oid in memo:
-            return "[Circular ~]"
-        if remaining_depth <= 0:
-            return "[Array]"
-        memo.add(oid)
-        result: Any = _visit_array(
-            list(value), remaining_depth - 1, max_breadth, max_string_length, memo
-        )
-        memo.discard(oid)
-        return result
-
-    if isinstance(value, dict):
-        oid = id(value)
-        if oid in memo:
-            return "[Circular ~]"
-        if remaining_depth <= 0:
-            return "[Object]"
-        memo.add(oid)
-        result = _visit_object(
-            value, remaining_depth - 1, max_breadth, max_string_length, memo
-        )
-        memo.discard(oid)
-        return result
-
-    return str(value)
+    return _visit_container(
+        value, remaining_depth, max_breadth, max_string_length, walk
+    )
 
 
 def _visit_array(
@@ -121,7 +111,7 @@ def _visit_array(
     remaining_depth: int,
     max_breadth: int,
     max_string_length: int,
-    memo: set,
+    walk: _Walk,
 ) -> List[Any]:
     result: List[Any] = []
     for i, item in enumerate(arr):
@@ -129,7 +119,7 @@ def _visit_array(
             result.append("[MaxProperties ~]")
             break
         result.append(
-            _visit(item, remaining_depth, max_breadth, max_string_length, memo)
+            _visit(item, remaining_depth, max_breadth, max_string_length, walk)
         )
     return result
 
@@ -139,7 +129,7 @@ def _visit_object(
     remaining_depth: int,
     max_breadth: int,
     max_string_length: int,
-    memo: set,
+    walk: _Walk,
 ) -> Dict[Any, Any]:
     result: Dict[Any, Any] = {}
     count = 0
@@ -147,20 +137,29 @@ def _visit_object(
         if count >= max_breadth:
             result["..."] = "[MaxProperties ~]"
             break
-        result[key] = _visit(val, remaining_depth, max_breadth, max_string_length, memo)
         count += 1
+        if walk.redacts_key is not None and walk.redacts_key(str(key)):
+            result[key] = _REDACTED_VALUE
+            continue
+        result[key] = _visit(val, remaining_depth, max_breadth, max_string_length, walk)
     return result
 
 
 # --- field-level helpers -----------------------------------------------------
 
 
+def truncate_text(value: str, max_length: int) -> str:
+    """``value`` cut to at most ``max_length`` characters, the truncation marker
+    included, keeping its start."""
+    if len(value) <= max_length:
+        return value
+    return value[: max_length - len(_TRUNCATION_SUFFIX)] + _TRUNCATION_SUFFIX
+
+
 def _truncate_string(value: Optional[str], max_length: int) -> Optional[str]:
     if not isinstance(value, str):
         return value
-    if len(value) <= max_length:
-        return value
-    return value[:max_length] + _TRUNCATION_SUFFIX
+    return truncate_text(value, max_length)
 
 
 def _truncate_stack_frames(frames: Optional[List[Any]]) -> Optional[List[Any]]:
@@ -208,8 +207,7 @@ def _truncate_response_content(response: Any) -> Any:
                 new_content.append(
                     {
                         **block,
-                        "text": block["text"][:_MAX_CONTENT_TEXT_LENGTH]
-                        + _TRUNCATION_SUFFIX,
+                        "text": truncate_text(block["text"], _MAX_CONTENT_TEXT_LENGTH),
                     }
                 )
             else:
@@ -246,6 +244,8 @@ def _collect_string_paths(
         return
     if isinstance(obj, dict):
         for key, value in obj.items():
+            if _is_preserved_build(current_path, key, value):
+                continue
             _collect_string_paths(value, current_path + [str(key)], results)
 
 
@@ -357,3 +357,57 @@ def truncate_event(event: Dict[str, Any]) -> Dict[str, Any]:
 
     # Layer 3: size-targeted normalization
     return _truncate_to_size(result)
+
+
+def _visit_container(
+    value: Any,
+    remaining_depth: int,
+    max_breadth: int,
+    max_string_length: int,
+    walk: _Walk,
+) -> Any:
+    if isinstance(value, (list, tuple)):
+        oid = id(value)
+        if oid in walk.memo:
+            return "[Circular ~]"
+        if remaining_depth <= 0:
+            return "[Array]"
+        walk.memo.add(oid)
+        result: Any = _visit_array(
+            list(value), remaining_depth - 1, max_breadth, max_string_length, walk
+        )
+        walk.memo.discard(oid)
+        return result
+
+    if isinstance(value, dict):
+        oid = id(value)
+        if oid in walk.memo:
+            return "[Circular ~]"
+        if remaining_depth <= 0:
+            return "[Object]"
+        walk.memo.add(oid)
+        result = _visit_object(
+            value, remaining_depth - 1, max_breadth, max_string_length, walk
+        )
+        walk.memo.discard(oid)
+        return result
+
+    return str(value)
+
+
+def _normalize_number(value: Any) -> Any:
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "[NaN]"
+        if math.isinf(value):
+            return "[Infinity]" if value > 0 else "[-Infinity]"
+    return value
+
+
+def _is_preserved_build(current_path: List[str], key: Any, value: Any) -> bool:
+    return (
+        not current_path
+        and key == "server_build"
+        and isinstance(value, str)
+        and len(value) <= MAX_SERVER_BUILD_LENGTH
+    )

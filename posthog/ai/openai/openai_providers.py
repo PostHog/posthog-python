@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING as _TYPE_CHECKING, Optional
+
 try:
     import openai
 except ImportError:
@@ -5,20 +7,24 @@ except ImportError:
         "Please install the Open AI SDK to use this feature: 'pip install openai'"
     )
 
-from posthog.ai.openai.openai import (
-    WrappedBeta,
-    WrappedChat,
-    WrappedEmbeddings,
-    WrappedResponses,
+from .openai import (
+    WrappedBeta as WrappedBeta,
+    WrappedChat as WrappedChat,
+    WrappedEmbeddings as WrappedEmbeddings,
+    WrappedResponses as WrappedResponses,
+    _SYNC_RESOURCE_WRAPPERS,
 )
-from posthog.ai.openai.openai_async import WrappedBeta as AsyncWrappedBeta
-from posthog.ai.openai.openai_async import WrappedChat as AsyncWrappedChat
-from posthog.ai.openai.openai_async import WrappedEmbeddings as AsyncWrappedEmbeddings
-from posthog.ai.openai.openai_async import WrappedResponses as AsyncWrappedResponses
-from typing import Optional
+from .openai_async import (
+    WrappedBeta as AsyncWrappedBeta,
+    WrappedChat as AsyncWrappedChat,
+    WrappedEmbeddings as AsyncWrappedEmbeddings,
+    WrappedResponses as AsyncWrappedResponses,
+    _ASYNC_RESOURCE_WRAPPERS,
+)
+from .wrapper_utils import _wrap_openai_resources
 
+from posthog.ai.utils import _resolve_ai_client
 from posthog.client import Client as PostHogClient
-from posthog import setup
 
 
 class AzureOpenAI(openai.AzureOpenAI):
@@ -27,6 +33,12 @@ class AzureOpenAI(openai.AzureOpenAI):
     """
 
     _ph_client: PostHogClient
+
+    if _TYPE_CHECKING:
+        chat: "WrappedChat"
+        embeddings: "WrappedEmbeddings"
+        beta: "WrappedBeta"
+        responses: "WrappedResponses"
 
     def __init__(self, posthog_client: Optional[PostHogClient] = None, **kwargs):
         """
@@ -37,26 +49,9 @@ class AzureOpenAI(openai.AzureOpenAI):
                 ``api_key``, ``azure_endpoint``, or ``api_version``.
         """
         super().__init__(**kwargs)
-        self._ph_client = posthog_client or setup()
+        self._ph_client = _resolve_ai_client(posthog_client)
 
-        # Store original objects after parent initialization (only if they exist)
-        self._original_chat = getattr(self, "chat", None)
-        self._original_embeddings = getattr(self, "embeddings", None)
-        self._original_beta = getattr(self, "beta", None)
-        self._original_responses = getattr(self, "responses", None)
-
-        # Replace with wrapped versions (only if originals exist)
-        if self._original_chat is not None:
-            self.chat = WrappedChat(self, self._original_chat)
-
-        if self._original_embeddings is not None:
-            self.embeddings = WrappedEmbeddings(self, self._original_embeddings)
-
-        if self._original_beta is not None:
-            self.beta = WrappedBeta(self, self._original_beta)
-
-        if self._original_responses is not None:
-            self.responses = WrappedResponses(self, self._original_responses)
+        _wrap_openai_resources(self, _SYNC_RESOURCE_WRAPPERS)
 
 
 class AsyncAzureOpenAI(openai.AsyncAzureOpenAI):
@@ -65,6 +60,12 @@ class AsyncAzureOpenAI(openai.AsyncAzureOpenAI):
     """
 
     _ph_client: PostHogClient
+
+    if _TYPE_CHECKING:
+        chat: "AsyncWrappedChat"
+        embeddings: "AsyncWrappedEmbeddings"
+        beta: "AsyncWrappedBeta"
+        responses: "AsyncWrappedResponses"
 
     def __init__(self, posthog_client: Optional[PostHogClient] = None, **kwargs):
         """
@@ -75,24 +76,6 @@ class AsyncAzureOpenAI(openai.AsyncAzureOpenAI):
                 ``api_key``, ``azure_endpoint``, or ``api_version``.
         """
         super().__init__(**kwargs)
-        self._ph_client = posthog_client or setup()
+        self._ph_client = _resolve_ai_client(posthog_client)
 
-        # Store original objects after parent initialization (only if they exist)
-        self._original_chat = getattr(self, "chat", None)
-        self._original_embeddings = getattr(self, "embeddings", None)
-        self._original_beta = getattr(self, "beta", None)
-        self._original_responses = getattr(self, "responses", None)
-
-        # Replace with wrapped versions (only if originals exist)
-        if self._original_chat is not None:
-            self.chat = AsyncWrappedChat(self, self._original_chat)
-
-        if self._original_embeddings is not None:
-            self.embeddings = AsyncWrappedEmbeddings(self, self._original_embeddings)
-
-        if self._original_beta is not None:
-            self.beta = AsyncWrappedBeta(self, self._original_beta)
-
-        # Only add responses if available (newer OpenAI versions)
-        if self._original_responses is not None:
-            self.responses = AsyncWrappedResponses(self, self._original_responses)
+        _wrap_openai_resources(self, _ASYNC_RESOURCE_WRAPPERS)

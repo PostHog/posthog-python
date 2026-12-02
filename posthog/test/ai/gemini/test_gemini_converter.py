@@ -10,7 +10,9 @@ except ImportError:
     GEMINI_AVAILABLE = False
 
 from posthog.ai.gemini.gemini_converter import (
+    extract_gemini_usage_from_chunk,
     extract_gemini_content_from_chunk,
+    extract_gemini_usage_from_response,
     format_gemini_input,
     format_gemini_response,
     format_gemini_streaming_output,
@@ -249,3 +251,174 @@ class TestGeminiResponse:
         assert types_seen == ["text", "image"]
         assert content[0] == {"type": "text", "text": "here: "}
         assert content[1]["inline_data"]["data"] == base64.b64encode(PNG).decode()
+
+
+class TestGeminiThoughtParts:
+    def test_response_thought_part_becomes_thinking_block(self):
+        resp = types.GenerateContentResponse(
+            candidates=[
+                types.Candidate(
+                    content=types.Content(
+                        role="model",
+                        parts=[
+                            types.Part(text="Weighing the options...", thought=True),
+                            types.Part(text='{"verdict": "yes"}'),
+                        ],
+                    ),
+                )
+            ]
+        )
+        out = format_gemini_response(resp)
+        assert out[0]["content"] == [
+            {"type": "thinking", "thinking": "Weighing the options..."},
+            {"type": "text", "text": '{"verdict": "yes"}'},
+        ]
+
+    def test_input_thought_part_becomes_thinking_block(self):
+        # Multi-turn callers append the model's prior content (thoughts included)
+        # back into the conversation, so thought parts also arrive as input.
+        contents = [
+            types.Content(
+                role="model",
+                parts=[
+                    types.Part(text="Considering...", thought=True),
+                    types.Part(text="answer"),
+                ],
+            )
+        ]
+        out = format_gemini_input(contents)
+        assert out[0]["content"] == [
+            {"type": "thinking", "thinking": "Considering..."},
+            {"type": "text", "text": "answer"},
+        ]
+
+    def test_streaming_chunk_thought_part_becomes_thinking_block(self):
+        chunk = types.GenerateContentResponse(
+            candidates=[
+                types.Candidate(
+                    content=types.Content(
+                        role="model",
+                        parts=[types.Part(text="Hmm, ", thought=True)],
+                    )
+                )
+            ]
+        )
+        blocks = extract_gemini_content_from_chunk(chunk)
+        assert blocks == [{"type": "thinking", "thinking": "Hmm, "}]
+
+        out = format_gemini_streaming_output(
+            blocks + [{"type": "text", "text": "done"}]
+        )
+        assert out[0]["content"] == [
+            {"type": "thinking", "thinking": "Hmm, "},
+            {"type": "text", "text": "done"},
+        ]
+
+
+class TestGeminiUsage:
+    @staticmethod
+    def _response(**candidate_kwargs):
+        return types.GenerateContentResponse(
+            candidates=[types.Candidate(**candidate_kwargs)],
+            usage_metadata=types.GenerateContentResponseUsageMetadata(
+                prompt_token_count=20,
+                tool_use_prompt_token_count=300,
+                candidates_token_count=10,
+                total_token_count=330,
+            ),
+        )
+
+    def test_url_context_tool_use_tokens_count_as_input(self):
+        # URL context content is billed as input.
+        resp = self._response(url_context_metadata=types.UrlContextMetadata())
+        for extract in (
+            extract_gemini_usage_from_response,
+            extract_gemini_usage_from_chunk,
+        ):
+            usage = extract(resp)
+            assert usage["input_tokens"] == 320
+            assert usage["output_tokens"] == 10
+
+    def test_search_retrieval_tokens_are_not_billed_as_input(self):
+        # Google Search retrieval is reported in tool_use_prompt_token_count but
+        # is not charged as input.
+        resp = self._response(
+            grounding_metadata=types.GroundingMetadata(web_search_queries=["q"])
+        )
+        for extract in (
+            extract_gemini_usage_from_response,
+            extract_gemini_usage_from_chunk,
+        ):
+            assert extract(resp)["input_tokens"] == 20
+
+    def test_input_tokens_without_tool_use(self):
+        resp = types.GenerateContentResponse(
+            usage_metadata=types.GenerateContentResponseUsageMetadata(
+                prompt_token_count=20,
+                candidates_token_count=10,
+                total_token_count=30,
+            )
+        )
+        usage = extract_gemini_usage_from_response(resp)
+        assert usage["input_tokens"] == 20
+
+
+@pytest.mark.parametrize(
+    "message, expected",
+    [
+        ({"role": "model", "content": 42}, {"role": "model", "content": "42"}),
+        ({"content": None}, {"role": "user", "content": "None"}),
+        ({"content": ""}, {"role": "user", "content": ""}),
+        (
+            {"role": "model", "content": [{"text": "answer"}]},
+            {"role": "model", "content": [{"type": "text", "text": "answer"}]},
+        ),
+        (
+            {"role": "model", "parts": [], "content": "ignored"},
+            {"role": "model", "content": []},
+        ),
+        (
+            {"text": "bare part"},
+            {"role": "user", "content": [{"type": "text", "text": "bare part"}]},
+        ),
+        ({"role": "model", "text": "answer"}, {"role": "model", "content": "answer"}),
+        ({"unknown": 1}, {"role": "user", "content": "{'unknown': 1}"}),
+        (
+            {"parts": "not a list"},
+            {"role": "user", "content": "{'parts': 'not a list'}"},
+        ),
+    ],
+)
+def test_input_dictionary_field_precedence_and_content_coercion(message, expected):
+    assert format_gemini_input(message) == [expected]
+
+
+@pytest.mark.parametrize(
+    "attributes, expected",
+    [
+        (
+            {"role": 7, "parts": ("first", {"text": "second"})},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "first"},
+                    {"type": "text", "text": "second"},
+                ],
+            },
+        ),
+        (
+            {"role": None, "text": 0, "content": "ignored"},
+            {"role": "user", "content": 0},
+        ),
+        (
+            {"role": "model", "content": [{"text": "answer"}]},
+            {"role": "model", "content": [{"type": "text", "text": "answer"}]},
+        ),
+        ({"role": "model", "content": 42}, {"role": "model", "content": "42"}),
+        ({"role": "model", "content": ""}, {"role": "model", "content": ""}),
+    ],
+)
+def test_input_object_field_precedence_and_role_validation(attributes, expected):
+    from types import SimpleNamespace
+
+    assert format_gemini_input(SimpleNamespace(**attributes)) == [expected]

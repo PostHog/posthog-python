@@ -2,7 +2,7 @@
   "id": "posthog-python",
   "hogRef": "0.3",
   "info": {
-    "version": "7.38.0",
+    "version": "7.86.6",
     "id": "posthog-python",
     "title": "PostHog Python SDK",
     "description": "Integrate PostHog into any python application.",
@@ -83,7 +83,7 @@
       "properties": [
         {
           "name": "id",
-          "type": "int",
+          "type": "Optional[int]",
           "description": "Field: id"
         },
         {
@@ -93,7 +93,7 @@
         },
         {
           "name": "version",
-          "type": "int",
+          "type": "Optional[int]",
           "description": "Field: version"
         },
         {
@@ -399,7 +399,7 @@
             },
             {
               "name": "on_error",
-              "description": "Optional callback invoked by background consumers when an         upload fails.",
+              "description": "Optional callback invoked by background consumers when an         upload fails. Keep it short and non-blocking. Calling lifecycle         methods directly is safe and deferred, but do not start another         thread or task that calls ``flush()``, ``join()``, or         ``shutdown()`` and then wait for it from the callback.",
               "isOptional": false,
               "type": "any"
             },
@@ -429,7 +429,7 @@
             },
             {
               "name": "sync_mode",
-              "description": "If True, send each event synchronously instead of using         background worker threads.",
+              "description": "If True, send each event synchronously instead of using         background worker threads. This blocks the calling thread; in         asyncio applications such as FastAPI, use ``AsyncPosthog``         instead.",
               "isOptional": false,
               "type": "bool"
             },
@@ -437,7 +437,7 @@
               "name": "timeout",
               "description": "HTTP request timeout in seconds for event uploads.",
               "isOptional": false,
-              "type": "int"
+              "type": "float"
             },
             {
               "name": "thread",
@@ -485,7 +485,7 @@
               "name": "feature_flags_request_timeout_seconds",
               "description": "Timeout in seconds for feature         flag and remote config requests.",
               "isOptional": false,
-              "type": "int"
+              "type": "float"
             },
             {
               "name": "feature_flags_request_max_retries",
@@ -632,6 +632,18 @@
               "type": "dict"
             },
             {
+              "name": "enable_full_ai_capture",
+              "description": "Route PostHog AI wrapper events through         the dedicated AI capture endpoint and capture full AI content:         skips string truncation and passes media (base64/data URIs)         through unredacted. ``privacy_mode`` always wins. Defaults to         False.",
+              "isOptional": false,
+              "type": "bool"
+            },
+            {
+              "name": "capture_trace_context",
+              "description": "When OpenTelemetry is installed and a valid span is         active at capture time, add its trace and span IDs as ``$trace_id`` and         ``$span_id`` properties to events captured with ``capture()`` and         ``capture_ai()``, so they can be correlated with backend traces. Explicit         ``$trace_id``/``$span_id`` values passed in ``properties`` win. Exception         events (``capture_exception``) always attach these IDs regardless of this         setting. Defaults to False.",
+              "isOptional": false,
+              "type": "bool"
+            },
+            {
               "name": "_use_ai_lane",
               "description": "",
               "isOptional": false,
@@ -642,6 +654,36 @@
               "description": "",
               "isOptional": false,
               "type": "bool"
+            },
+            {
+              "name": "traces",
+              "description": "Config dict for distributed tracing: ``service_name``,         ``service_version``, ``environment``, ``resource_attributes``,         ``flush_interval`` (5 s), ``max_queue_size`` (2048),         ``max_export_batch_size`` (512), ``max_live_spans`` (10000),         ``max_span_age`` (3600 s), ``max_attributes_per_span`` (128),         ``max_events_per_span`` (128), ``max_attribute_value_length``         (8192). ``before_span_send`` is a callable, or a         list run in order, that receives each finished span as a dict         (``trace_id``, ``span_id`` and ``parent_span_id`` are read-only)         and returns it, edited, or ``None`` to drop it; a hook that         raises drops the span. Tracing is off until this is provided.         Spans export on a background timer even with ``sync_mode``;         serverless handlers should call ``flush()`` before returning.         Defaults to None.",
+              "isOptional": true,
+              "type": "dict"
+            },
+            {
+              "name": "app_host",
+              "description": "Your PostHog app host, such as ``https://posthog.example.com``.         ``emails`` sends there. Needed only when ``host`` is not PostHog         Cloud, for example a reverse proxy, which must not receive the         secret key.",
+              "isOptional": true,
+              "type": "str"
+            },
+            {
+              "name": "email_request_timeout_seconds",
+              "description": "Timeout in seconds for each email send         request. Defaults to 15.",
+              "isOptional": false,
+              "type": "float"
+            },
+            {
+              "name": "email_request_max_retries",
+              "description": "Number of retries for an email send after a         network error, a rate limit, or an unavailable service. Defaults to 2.         Set to 0 when a job runner already retries the send.",
+              "isOptional": false,
+              "type": "int"
+            },
+            {
+              "name": "migrated_from",
+              "description": "The email provider you moved from, such as         ``\"resend\"``. ``emails`` sends it with every request.",
+              "isOptional": true,
+              "type": "str"
             }
           ],
           "showDocs": true,
@@ -679,7 +721,7 @@
             },
             {
               "name": "timestamp",
-              "description": "The timestamp of the event.",
+              "description": "The timestamp of the event. UTC is preferred; non-UTC         datetimes and parseable ISO timestamp strings are converted to UTC.",
               "isOptional": false,
               "type": "datetime"
             },
@@ -760,6 +802,33 @@
           ]
         },
         {
+          "id": "capture_ai",
+          "title": "capture_ai",
+          "description": "Capture an AI event on the dedicated AI capture endpoint.  Beta: the signature is stable; operational limits (per-event size cap, batching, endpoint) may change without notice.  Takes the same arguments and returns the same value as `capture()`: the event UUID, or None when the event was not admitted (disabled client, or dropped by `before_send`). The event is queued on an isolated AI lane with its own consumer pool and a higher per-event size cap, posting to the dedicated AI ingestion endpoint. The payload is sent as given \u2014 no redaction or truncation is applied here.",
+          "details": "",
+          "category": "Capture",
+          "params": [
+            {
+              "name": "event",
+              "description": "",
+              "isOptional": true,
+              "type": "str"
+            },
+            {
+              "name": "kwargs",
+              "description": "",
+              "isOptional": true,
+              "type": "Unpack[OptionalCaptureArgs]"
+            }
+          ],
+          "showDocs": true,
+          "releaseTag": "public",
+          "returnType": {
+            "id": "return_type",
+            "name": "Optional[str]"
+          }
+        },
+        {
           "id": "capture_exception",
           "title": "capture_exception",
           "description": "Capture an exception for error tracking.  When OpenTelemetry is installed and a valid span is active, its trace and span IDs are added as ``$trace_id`` and ``$span_id`` event properties.",
@@ -826,7 +895,7 @@
             },
             {
               "name": "only_evaluate_locally",
-              "description": "If True, never fall back to remote evaluation \u2014         flags that can't be evaluated locally are simply omitted from the snapshot.",
+              "description": "If True, never fall back to remote evaluation \u2014         flags that can't be evaluated locally are omitted from the snapshot and         listed with a reason in its ``unresolved_flags``.",
               "isOptional": false,
               "type": "bool"
             },
@@ -838,7 +907,7 @@
             },
             {
               "name": "flag_keys",
-              "description": "Optional list of flag keys to scope the underlying ``/flags``         request to a subset.",
+              "description": "Optional list that scopes local evaluation, the underlying         ``/flags`` request, and the returned snapshot. When omitted or ``None``, all         flags are evaluated. An empty list returns an empty snapshot without evaluating         flags. A requested key absent from loaded local definitions is included in one         remote fallback per ``evaluate_flags`` call unless ``only_evaluate_locally`` is         True. If the server also does not know the key, it is omitted from the snapshot.",
               "isOptional": true,
               "type": "list[str]"
             },
@@ -956,13 +1025,13 @@
         {
           "id": "flush",
           "title": "flush",
-          "description": "Force a flush from the internal queue to the server. Do not use directly, call `shutdown()` instead.",
+          "description": "Attempt immediate delivery of queued events, ended spans and autocaptured metrics, keeping the client reusable.  For a client shared across requests or serverless invocations (including the module-level client), call ``flush()`` before a short-lived invocation returns. Use ``shutdown()`` instead only for final process cleanup or when disposing of a client that will not be reused. Flush does not stop the background workers or feature flag poller, and does not end open spans.  Returning does not guarantee server receipt: pending work can remain after a timeout or span export failure, and failed events may be dropped by the consumers. Calls made directly from SDK callbacks such as ``on_error`` are deferred rather than blocking the worker that invoked the callback.",
           "details": "",
           "category": null,
           "params": [
             {
               "name": "timeout_seconds",
-              "description": "Maximum seconds to wait for the queue to flush.         Defaults to 10 seconds. Pass ``None`` to wait indefinitely.",
+              "description": "Seconds to wait for event queues to drain, shared         across event lanes. Defaults to 10 seconds. Pass ``None`` to wait         without a time limit; this does not guarantee successful delivery.         Queued spans flush concurrently. The span exporter waits up to         this many seconds for an in-flight flush, then uses a fresh drain         budget once it acquires the lock. If the lock wait times out, the         in-flight flush is left to finish. At least one span request is         attempted after acquiring the lock, even with no budget left;         retriable failures are retried after backoff while budget remains,         with one last attempt at the deadline. Each span request is         bounded by the client's ``timeout`` in         seconds, and the last request is not cut short. This is therefore         not a strict wall-clock limit for the whole call. With ``None``,         a retriable span failure is left for a later flush rather than         retried within this call.",
               "isOptional": true,
               "type": "float"
             }
@@ -977,7 +1046,28 @@
             {
               "id": "example_1",
               "name": "Example 1",
-              "code": "posthog.capture('event_name')\nposthog.flush()  # Ensures the event is sent immediately"
+              "code": "posthog.capture('event_name', distinct_id='user_id')\n# Before a serverless invocation returns; keep the shared client open.\nposthog.flush(timeout_seconds=10)"
+            }
+          ]
+        },
+        {
+          "id": "get_active_span",
+          "title": "get_active_span",
+          "description": "The span that is active in the current context, or ``None``. Alpha.  Only entering a span (``with posthog.start_span(...) as span:``) makes it active; a span started manually is not. Use it to propagate the trace to the next service: ``span.traceparent()`` is the header value.",
+          "details": "",
+          "category": "Tracing",
+          "params": [],
+          "showDocs": true,
+          "releaseTag": "public",
+          "returnType": {
+            "id": "return_type",
+            "name": "Optional[Span]"
+          },
+          "examples": [
+            {
+              "id": "example_1",
+              "name": "Example 1",
+              "code": "span = posthog.get_active_span()\nif span is not None:\n    headers[\"traceparent\"] = span.traceparent()"
             }
           ]
         },
@@ -1194,6 +1284,62 @@
               "id": "example_1",
               "name": "Example 1",
               "code": "enabled_variant = posthog.get_feature_flag('flag-key', 'distinct_id_of_your_user')\nif enabled_variant == 'variant-key': # replace 'variant-key' with the key of your variant\n    # Do something differently for this user\n    # Optional: fetch the payload\n    matched_flag_payload = posthog.get_feature_flag_payload('flag-key', 'distinct_id_of_your_user')"
+            }
+          ]
+        },
+        {
+          "id": "get_feature_flag_evaluation_runtime",
+          "title": "get_feature_flag_evaluation_runtime",
+          "description": "Return where a locally loaded feature flag is meant to be evaluated.",
+          "details": "",
+          "category": "Feature flags",
+          "params": [
+            {
+              "name": "key",
+              "description": "The feature flag key.",
+              "isOptional": true,
+              "type": "str"
+            }
+          ],
+          "showDocs": true,
+          "releaseTag": "public",
+          "returnType": {
+            "id": "return_type",
+            "name": "Optional[FeatureFlagEvaluationRuntime]"
+          },
+          "examples": [
+            {
+              "id": "example_1",
+              "name": "Example 1",
+              "code": "from posthog import FeatureFlagEvaluationRuntime\n\nruntime = posthog.get_feature_flag_evaluation_runtime(\"my-flag\")\nif runtime is FeatureFlagEvaluationRuntime.SERVER:\n    ..."
+            }
+          ]
+        },
+        {
+          "id": "get_feature_flag_keys_by_evaluation_runtime",
+          "title": "get_feature_flag_keys_by_evaluation_runtime",
+          "description": "Return the keys of locally loaded flags that a runtime can evaluate.  A flag set to ``FeatureFlagEvaluationRuntime.ALL`` suits either runtime, so it is returned for ``CLIENT`` and for ``SERVER``, and asking for ``ALL`` returns every loaded flag. Use this to decide which flags to hand to a browser when a backend serves flags to its own frontend.",
+          "details": "",
+          "category": "Feature flags",
+          "params": [
+            {
+              "name": "evaluation_runtime",
+              "description": "The runtime to match, as a         ``FeatureFlagEvaluationRuntime`` or its string value.",
+              "isOptional": true,
+              "type": "FeatureFlagEvaluationRuntime"
+            }
+          ],
+          "showDocs": true,
+          "releaseTag": "public",
+          "returnType": {
+            "id": "return_type",
+            "name": "list[str]"
+          },
+          "examples": [
+            {
+              "id": "example_1",
+              "name": "Example 1",
+              "code": "from posthog import FeatureFlagEvaluationRuntime\n\nclient_keys = posthog.get_feature_flag_keys_by_evaluation_runtime(\n    FeatureFlagEvaluationRuntime.CLIENT\n)"
             }
           ]
         },
@@ -1422,7 +1568,7 @@
         {
           "id": "get_feature_payloads",
           "title": "get_feature_payloads",
-          "description": "Get feature flag payloads for a user.",
+          "description": "Get feature flag payloads for a user, preserving valid serialized JSON.",
           "details": "",
           "category": "Feature flags",
           "params": [
@@ -1473,7 +1619,7 @@
           "releaseTag": "public",
           "returnType": {
             "id": "return_type",
-            "name": "dict[str, str]"
+            "name": "dict[str, Optional[str]]"
           },
           "examples": [
             {
@@ -1648,13 +1794,13 @@
           "params": [
             {
               "name": "group_type",
-              "description": "The type of group (e.g., 'company', 'team').",
+              "description": "The type of group (e.g., 'company', 'team'). Required -         the call is dropped with a warning if it is missing or empty.",
               "isOptional": true,
               "type": "str"
             },
             {
               "name": "group_key",
-              "description": "The unique identifier for the group.",
+              "description": "The unique identifier for the group. Required - the call         is dropped with a warning if it is missing or empty.",
               "isOptional": true,
               "type": "str"
             },
@@ -1666,7 +1812,7 @@
             },
             {
               "name": "timestamp",
-              "description": "The timestamp of the event.",
+              "description": "The timestamp of the event. UTC is preferred; non-UTC         datetimes and parseable ISO timestamp strings are converted to UTC.",
               "isOptional": false,
               "type": "datetime"
             },
@@ -1727,7 +1873,7 @@
         {
           "id": "join",
           "title": "join",
-          "description": "End the consumer thread once the queue is empty. Do not use directly, call `shutdown()` instead.",
+          "description": "Attempt to process queued events and end the consumer threads. Do not use directly, call `shutdown()` instead.  Failed or undrainable events may be dropped and reported through logging or ``on_error``; returning does not guarantee server receipt. Lifecycle cleanup is attempted once, and cleanup failures are logged without retry.",
           "details": "",
           "category": null,
           "params": [],
@@ -1928,7 +2074,7 @@
         {
           "id": "shutdown",
           "title": "shutdown",
-          "description": "Flush all messages and cleanly shutdown the client. Call this before the process ends in serverless environments to avoid data loss.",
+          "description": "Attempt final delivery and permanently shut down the client.  Call this for final process cleanup or when disposing of a client that will not be reused. It closes capture lanes, stops background workers and the feature flag poller, and tears down integrations. Do not call it at the end of each request or serverless invocation when the client is shared; call ``flush()`` before returning instead. A shut-down client cannot be reused; create a new client if needed.  Normally this method blocks until queued events have been attempted and cleanup finishes. Failed or undrainable events may be dropped and reported through logging or ``on_error``; returning does not guarantee server receipt. Event draining has no timeout. Queued spans get one final flush with up to 30 seconds waiting for an in-flight flush, then a fresh 30-second drain budget; the last HTTP request is not cut short. Any spans it cannot send are discarded with a warning, as are spans still open. Lifecycle cleanup is attempted once, and cleanup failures are logged without retry. When called directly from an SDK callback such as ``on_error``, shutdown is deferred to avoid blocking the worker that invoked the callback. If the callback must coordinate a blocking shutdown, have it signal an application-owned thread and return before that thread calls shutdown. Do not wait inside the callback for another thread or task that calls a lifecycle method.",
           "details": "",
           "category": null,
           "params": [],
@@ -1943,6 +2089,64 @@
               "id": "example_1",
               "name": "Example 1",
               "code": "posthog.shutdown()"
+            }
+          ]
+        },
+        {
+          "id": "start_span",
+          "title": "start_span",
+          "description": "Start a span for distributed tracing. Alpha.  Returns a span handle. Use it as a context manager to make it the active span for the block and end it on exit (recording a raised exception on the way out); or call ``end()`` yourself for a span that cannot wrap a block. Spans started inside the block nest under it automatically. Always returns a usable handle, even when tracing is off, so calling code never branches.",
+          "details": "",
+          "category": "Tracing",
+          "params": [
+            {
+              "name": "name",
+              "description": "A low-cardinality operation name, e.g. ``GET /users/:id``.         Variable values belong in attributes, not the name.",
+              "isOptional": true,
+              "type": "str"
+            },
+            {
+              "name": "kind",
+              "description": "``internal`` (default), ``server``, ``client``, ``producer``         or ``consumer``.",
+              "isOptional": true,
+              "type": "str"
+            },
+            {
+              "name": "attributes",
+              "description": "Initial attributes.",
+              "isOptional": true,
+              "type": "Mapping[str, Any]"
+            },
+            {
+              "name": "parent",
+              "description": "A span handle, or an inbound W3C ``traceparent`` header         value to continue a remote trace. Defaults to the active span.         A forked child starts with no active span; pass the parent         span to continue a trace across a fork.",
+              "isOptional": false,
+              "type": "Span"
+            },
+            {
+              "name": "tracestate",
+              "description": "The inbound ``tracestate`` header accompanying a         ``traceparent`` string ``parent``; preserved and propagated.",
+              "isOptional": true,
+              "type": "str"
+            },
+            {
+              "name": "start_time",
+              "description": "A ``datetime`` or epoch seconds, to backdate the span.",
+              "isOptional": false,
+              "type": "datetime"
+            }
+          ],
+          "showDocs": true,
+          "releaseTag": "public",
+          "returnType": {
+            "id": "return_type",
+            "name": "Span"
+          },
+          "examples": [
+            {
+              "id": "example_1",
+              "name": "Example 1",
+              "code": "posthog = Posthog(\"<ph_project_api_key>\", traces={\"service_name\": \"checkout-api\"})\n\nwith posthog.start_span(\"POST /checkout\", parent=request.headers.get(\"traceparent\")) as span:\n    span.set_attribute(\"plan\", user.plan)\n    with posthog.start_span(\"db.query\", kind=\"client\"):\n        ...\n    outgoing_headers = {\"traceparent\": span.traceparent()}"
             }
           ]
         },
@@ -2001,8 +2205,8 @@
             },
             {
               "name": "timestamp",
-              "description": "Optional timestamp for the event",
-              "isOptional": true,
+              "description": "Optional timestamp for the event. UTC is preferred; non-UTC         datetimes and parseable ISO timestamp strings are converted to UTC.",
+              "isOptional": false,
               "type": "datetime"
             },
             {
@@ -2072,6 +2276,40 @@
           ]
         },
         {
+          "id": "capture_ai",
+          "title": "capture_ai",
+          "description": "Capture an AI event on the dedicated AI capture endpoint.  Beta: the signature is stable; operational limits (per-event size cap, batching, endpoint) may change without notice.  Takes the same arguments and returns the same value as `capture()`: the event UUID, or None when the event was not admitted (disabled client, or dropped by `before_send`). The event is delivered on an isolated queue with its own consumer pool and a higher per-event size cap, posting to the dedicated AI ingestion endpoint. The payload is sent as given \u2014 no redaction or truncation is applied here.",
+          "details": "",
+          "category": "Events",
+          "params": [
+            {
+              "name": "event",
+              "description": "The event name, normally one of the `$ai_*` event names.     **kwargs: Same optional arguments as `capture()`.",
+              "isOptional": true,
+              "type": "str"
+            },
+            {
+              "name": "kwargs",
+              "description": "",
+              "isOptional": true,
+              "type": "Unpack[OptionalCaptureArgs]"
+            }
+          ],
+          "showDocs": true,
+          "releaseTag": "public",
+          "returnType": {
+            "id": "return_type",
+            "name": "Optional[str]"
+          },
+          "examples": [
+            {
+              "id": "example_1",
+              "name": "Example 1",
+              "code": "from posthog import capture_ai\n\nuuid = capture_ai(\n    \"$ai_generation\",\n    distinct_id=\"user_123\",\n    properties={\"$ai_model\": \"gpt-5\"},\n)"
+            }
+          ]
+        },
+        {
           "id": "capture_exception",
           "title": "capture_exception",
           "description": "Capture exceptions that happen in your code.",
@@ -2080,7 +2318,7 @@
           "params": [
             {
               "name": "exception",
-              "description": "The exception to capture. If not provided, the current exception is captured via `sys.exc_info()`     **kwargs: Optional capture arguments including distinct_id, properties,         timestamp, uuid, groups, flags, send_feature_flags, and disable_geoip.",
+              "description": "The exception to capture. If not provided, the current exception is captured via `sys.exc_info()`     **kwargs: Optional capture arguments including distinct_id, properties,         timestamp, uuid, groups, flags, send_feature_flags, and disable_geoip.         Overriding reserved exception properties through ``properties`` is         deprecated and will stop working in the next major version.",
               "isOptional": false,
               "type": "BaseException"
             },
@@ -2138,7 +2376,7 @@
             },
             {
               "name": "only_evaluate_locally",
-              "description": "If ``True``, never fall back to remote evaluation.",
+              "description": "If ``True``, never fall back to remote evaluation and         omit flags that cannot be evaluated locally. The snapshot's         ``unresolved_flags`` lists them with a reason.",
               "isOptional": false,
               "type": "bool"
             },
@@ -2150,7 +2388,7 @@
             },
             {
               "name": "flag_keys",
-              "description": "Optional list of flag keys. When provided, only these flags are         evaluated \u2014 the underlying ``/flags`` request asks the server for just         this subset, which makes the response smaller and the request cheaper.         Use this when you only need a handful of flags out of many.",
+              "description": "Optional list that scopes local evaluation, the underlying ``/flags``         request, and the returned snapshot. When omitted or ``None``, all flags are evaluated.         An empty list returns an empty snapshot without evaluating flags. A requested key         absent from loaded local definitions is included in one remote fallback per         ``evaluate_flags`` call unless ``only_evaluate_locally`` is ``True``. If the server         also does not know the key, it is omitted from the snapshot.",
               "isOptional": true,
               "type": "list[str]"
             },
@@ -2275,13 +2513,13 @@
         {
           "id": "flush",
           "title": "flush",
-          "description": "Tell the client to flush all queued events.",
+          "description": "Attempt immediate delivery of queued events and ended spans, keeping the global client reusable.  Call ``flush()`` before a short-lived request or serverless invocation returns when using the shared module-level client. Use ``shutdown()`` only for final process cleanup or a client that will not be reused. Flush does not stop the background workers or feature flag poller, and does not end open spans.  Returning does not guarantee server receipt: pending work can remain after a timeout or span export failure, and failed events may be dropped by consumers. Calls made directly from SDK callbacks such as ``on_error`` are deferred rather than blocking the worker that invoked the callback.",
           "details": "",
           "category": "Client management",
           "params": [
             {
               "name": "timeout_seconds",
-              "description": "Maximum seconds to wait for the queue to flush.         Defaults to 10 seconds. Pass ``None`` to wait indefinitely.",
+              "description": "Seconds to wait for event queues to drain, shared across         event lanes. Defaults to 10 seconds. Pass ``None`` to wait without a         time limit; this does not guarantee successful delivery. Queued spans         flush concurrently, waiting up to this many seconds for an in-flight         flush before starting a fresh drain budget. A lock wait timeout leaves         the in-flight flush to finish. At least one span request is attempted         after acquiring the lock, even with no budget left; retriable failures         are retried after backoff while budget remains, with one last attempt         at the deadline. The last span request is not cut short and is bounded         by the client's ``timeout`` in seconds,         so this is not a strict wall-clock limit for the whole call. With         ``None``, a retriable span failure is left for a later flush rather than         retried within this call.",
               "isOptional": true,
               "type": "float"
             }
@@ -2296,7 +2534,28 @@
             {
               "id": "example_1",
               "name": "Example 1",
-              "code": "from posthog import flush\nflush()"
+              "code": "import posthog\nposthog.capture('event_name', distinct_id='user_id')\n# Before a serverless invocation returns; keep the global client open.\nposthog.flush(timeout_seconds=10)"
+            }
+          ]
+        },
+        {
+          "id": "get_active_span",
+          "title": "get_active_span",
+          "description": "The span that is active in the current context, or ``None``. Alpha.  Only entering a span (``with posthog.start_span(...) as span:``) makes it active; a span started manually is not. Use it to propagate the trace to the next service: ``span.traceparent()`` is the header value.",
+          "details": "",
+          "category": "Tracing",
+          "params": [],
+          "showDocs": true,
+          "releaseTag": "public",
+          "returnType": {
+            "id": "return_type",
+            "name": "Optional[Span]"
+          },
+          "examples": [
+            {
+              "id": "example_1",
+              "name": "Example 1",
+              "code": "span = posthog.get_active_span()\nif span is not None:\n    headers[\"traceparent\"] = span.traceparent()"
             }
           ]
         },
@@ -2510,6 +2769,62 @@
           ]
         },
         {
+          "id": "get_feature_flag_evaluation_runtime",
+          "title": "get_feature_flag_evaluation_runtime",
+          "description": "Return where a locally loaded feature flag is meant to be evaluated.",
+          "details": "Reads the `evaluation_runtime` each flag definition carries, so no extra     request is made. Returns `None` when local evaluation has not loaded a     definition for this key. A definition that carries no runtime reports     `FeatureFlagEvaluationRuntime.ALL`, the default PostHog applies.",
+          "category": "Feature flags",
+          "params": [
+            {
+              "name": "key",
+              "description": "",
+              "isOptional": true,
+              "type": "str"
+            }
+          ],
+          "showDocs": true,
+          "releaseTag": "public",
+          "returnType": {
+            "id": "return_type",
+            "name": "Optional[FeatureFlagEvaluationRuntime]"
+          },
+          "examples": [
+            {
+              "id": "example_1",
+              "name": "Example 1",
+              "code": "from posthog import FeatureFlagEvaluationRuntime, get_feature_flag_evaluation_runtime\nruntime = get_feature_flag_evaluation_runtime(\"my-flag\")"
+            }
+          ]
+        },
+        {
+          "id": "get_feature_flag_keys_by_evaluation_runtime",
+          "title": "get_feature_flag_keys_by_evaluation_runtime",
+          "description": "Return the keys of locally loaded flags that a runtime can evaluate.",
+          "details": "A flag set to `FeatureFlagEvaluationRuntime.ALL` suits either runtime, so     it is returned for `CLIENT` and for `SERVER`. Use this to decide which     flags to hand to a browser when a backend serves flags to its own     frontend.",
+          "category": "Feature flags",
+          "params": [
+            {
+              "name": "evaluation_runtime",
+              "description": "",
+              "isOptional": true,
+              "type": "FeatureFlagEvaluationRuntime"
+            }
+          ],
+          "showDocs": true,
+          "releaseTag": "public",
+          "returnType": {
+            "id": "return_type",
+            "name": "list[str]"
+          },
+          "examples": [
+            {
+              "id": "example_1",
+              "name": "Example 1",
+              "code": "from posthog import FeatureFlagEvaluationRuntime, get_feature_flag_keys_by_evaluation_runtime\nclient_keys = get_feature_flag_keys_by_evaluation_runtime(FeatureFlagEvaluationRuntime.CLIENT)"
+            }
+          ]
+        },
+        {
           "id": "get_feature_flag_payload",
           "title": "get_feature_flag_payload",
           "description": "Get the payload associated with a feature flag value.  Deprecated for new code. Prefer ``evaluate_flags()`` and ``flags.get_flag_payload(key)`` so flag evaluation happens once per request.",
@@ -2697,13 +3012,13 @@
           "params": [
             {
               "name": "group_type",
-              "description": "Type of your group",
+              "description": "Type of your group. Required - the call is dropped with a         warning if it is missing or empty.",
               "isOptional": true,
               "type": "str"
             },
             {
               "name": "group_key",
-              "description": "Unique identifier of the group",
+              "description": "Unique identifier of the group. Required - the call is         dropped with a warning if it is missing or empty.",
               "isOptional": true,
               "type": "str"
             },
@@ -2715,8 +3030,8 @@
             },
             {
               "name": "timestamp",
-              "description": "Optional timestamp for the event",
-              "isOptional": true,
+              "description": "Optional timestamp for the event. UTC is preferred; non-UTC         datetimes and parseable ISO timestamp strings are converted to UTC.",
+              "isOptional": false,
               "type": "datetime"
             },
             {
@@ -2783,7 +3098,7 @@
         {
           "id": "join",
           "title": "join",
-          "description": "Block program until the client clears the queue. Used during program shutdown. You should use `shutdown()` directly in most cases.",
+          "description": "Attempt to process queued events and stop the client's background workers. Use `shutdown()` directly in most cases.  Failed or undrainable events may be dropped and reported through logging or ``on_error``; returning does not guarantee server receipt. Lifecycle cleanup is attempted once, and cleanup failures are logged without retry.",
           "details": "",
           "category": "Client management",
           "params": [],
@@ -3130,7 +3445,7 @@
         {
           "id": "shutdown",
           "title": "shutdown",
-          "description": "Flush all messages and cleanly shutdown the client.",
+          "description": "Attempt final delivery and permanently shut down the global client.  Call this for final process cleanup, not at the end of each request or serverless invocation that shares the module-level client. Use ``flush()`` before returning from those invocations instead. Shutdown closes capture lanes, stops background workers and the feature flag poller, and tears down integrations. The global client is not recreated automatically after shutdown.  This normally blocks until queued events have been attempted and cleanup finishes. Failed or undrainable events may be dropped and reported through logging or ``on_error``; returning does not guarantee server receipt. Event draining has no timeout. Queued spans get a final flush with up to 30 seconds waiting for an in-flight flush, then a fresh 30-second drain budget; the last HTTP request is not cut short. Unsent queued spans and still-open spans are discarded with a warning. Lifecycle cleanup is attempted once, and cleanup failures are logged without retry. Calls made directly from SDK callbacks such as ``on_error`` are deferred to avoid deadlocking the worker. If blocking completion is required, signal an application-owned thread, return from the callback, and call ``shutdown()`` from that thread. Do not wait inside a callback for another thread or task calling a lifecycle method.",
           "details": "",
           "category": "Client management",
           "params": [],
@@ -3145,6 +3460,64 @@
               "id": "example_1",
               "name": "Example 1",
               "code": "from posthog import shutdown\nshutdown()"
+            }
+          ]
+        },
+        {
+          "id": "start_span",
+          "title": "start_span",
+          "description": "Start a span for distributed tracing. Alpha.  Returns a span handle. Use it as a context manager to make it the active span for the block and end it on exit (recording a raised exception on the way out); or call ``end()`` yourself for a span that cannot wrap a block. Spans started inside the block nest under it automatically. Always returns a usable handle, even when tracing is off, so calling code never branches.",
+          "details": "",
+          "category": "Tracing",
+          "params": [
+            {
+              "name": "name",
+              "description": "A low-cardinality operation name, e.g. ``GET /users/:id``.         Variable values belong in attributes, not the name.",
+              "isOptional": true,
+              "type": "str"
+            },
+            {
+              "name": "kind",
+              "description": "``internal`` (default), ``server``, ``client``, ``producer`` or         ``consumer``.",
+              "isOptional": true,
+              "type": "str"
+            },
+            {
+              "name": "attributes",
+              "description": "Initial attributes.",
+              "isOptional": true,
+              "type": "Mapping[str, Any]"
+            },
+            {
+              "name": "parent",
+              "description": "A span handle, or an inbound W3C ``traceparent`` header value         to continue a remote trace. Defaults to the active span.",
+              "isOptional": false,
+              "type": "Span"
+            },
+            {
+              "name": "tracestate",
+              "description": "The inbound ``tracestate`` header accompanying a         ``traceparent`` string ``parent``; preserved and propagated.",
+              "isOptional": true,
+              "type": "str"
+            },
+            {
+              "name": "start_time",
+              "description": "A ``datetime`` or epoch seconds, to backdate the span.",
+              "isOptional": false,
+              "type": "datetime"
+            }
+          ],
+          "showDocs": true,
+          "releaseTag": "public",
+          "returnType": {
+            "id": "return_type",
+            "name": "Span"
+          },
+          "examples": [
+            {
+              "id": "example_1",
+              "name": "Example 1",
+              "code": "import posthog\nposthog.traces = {\"service_name\": \"checkout-api\"}\n\nwith posthog.start_span(\"POST /checkout\", parent=request.headers.get(\"traceparent\")) as span:\n    span.set_attribute(\"plan\", user.plan)\n    with posthog.start_span(\"db.query\", kind=\"client\"):\n        ...\n    outgoing_headers = {\"traceparent\": span.traceparent()}"
             }
           ]
         },
@@ -3191,6 +3564,7 @@
     "Capture",
     "Error Tracking",
     "Feature flags",
+    "Tracing",
     "Contexts",
     "Events",
     "Client management"

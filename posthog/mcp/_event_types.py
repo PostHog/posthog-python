@@ -13,8 +13,8 @@ sent to PostHog directly.
 class MCPAnalyticsEventType:
     """Protocol-shaped event types observed by the SDK (internal dispatch keys)."""
 
-    IDENTIFY = "posthog:identify"
     CUSTOM = "posthog:custom"
+    MCP_FEEDBACK = "mcp:feedback"
     MCP_MISSING_CAPABILITY = "mcp:missing_capability"
     MCP_INITIALIZE = "mcp:initialize"
     MCP_PROMPTS_GET = "mcp:prompts/get"
@@ -23,3 +23,4 @@ class MCPAnalyticsEventType:
     MCP_RESOURCES_READ = "mcp:resources/read"
     MCP_TOOLS_CALL = "mcp:tools/call"
     MCP_TOOLS_LIST = "mcp:tools/list"
+    MCP_UNKNOWN_TOOL = "mcp:unknown_tool"

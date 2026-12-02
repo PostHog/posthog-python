@@ -13,12 +13,14 @@ from unittest import mock
 
 from parameterized import parameterized
 
-from posthog.capture_v1 import _to_v1_event
+from posthog.capture_event import _to_v1_event
 from posthog.client import _MINIMAL_FLAG_CALLED_EVENT_PROPERTIES, Client
-from posthog.contexts import new_context, tag
+from posthog.contexts import new_context, set_context_option, tag
 from posthog.request import GetResponse
+from posthog.test.capture_helpers import record_sync_capture_sends
 from posthog.test.test_utils import FAKE_TEST_API_KEY
 from posthog.utils import system_context
+from posthog.version import VERSION
 
 
 def _flags_response(has_experiment, gate):
@@ -66,21 +68,15 @@ def _local_flag_definition(has_experiment):
 
 
 class _CapturedEventsMixin:
-    """Builds a non-sending client whose fully-enriched events are captured via
-    ``before_send``, so tests assert the exact wire shape after every enrichment
-    step (system context, super properties, $lib, ...)."""
+    """Builds a sync client whose fully-enriched events are recorded at upload,
+    so tests assert the exact wire shape after every enrichment step (system
+    context, super properties, $lib, ...)."""
 
     def _make_client(self, **kwargs):
-        captured = []
-
-        def before_send(msg):
-            captured.append(msg)
-            return msg
-
+        captured = record_sync_capture_sends(self)
         client = Client(
             FAKE_TEST_API_KEY,
-            send=False,
-            before_send=before_send,
+            sync_mode=True,
             super_properties={"app_version": "1.2.3"},
             **kwargs,
         )
@@ -93,6 +89,12 @@ class _CapturedEventsMixin:
 
     def _flag_called_properties(self, captured, index=0):
         return self._flag_called_event(captured, index)["properties"]
+
+    def _assert_wire_sdk_library(self, captured):
+        events = [m for m in captured if m["event"] == "$feature_flag_called"]
+        properties = _to_v1_event(events[0])["properties"]
+        self.assertEqual(properties["$lib"], "posthog-python")
+        self.assertEqual(properties["$lib_version"], VERSION)
 
 
 class TestMinimizationViaFlagsResponse(_CapturedEventsMixin, unittest.TestCase):
@@ -130,6 +132,7 @@ class TestMinimizationViaFlagsResponse(_CapturedEventsMixin, unittest.TestCase):
             | set(system_context()),
         )
         self.assertLessEqual(set(properties), _MINIMAL_FLAG_CALLED_EVENT_PROPERTIES)
+        self._assert_wire_sdk_library(captured)
         self.assertIs(properties["$is_server"], True)
         self.assertEqual(properties["$feature_flag"], "person-flag")
         self.assertEqual(properties["$feature_flag_response"], True)
@@ -157,6 +160,34 @@ class TestMinimizationViaFlagsResponse(_CapturedEventsMixin, unittest.TestCase):
         properties = self._flag_called_properties(captured)
         self.assertEqual(properties["$groups"], {"organization": "org-1"})
         self.assertLessEqual(set(properties), _MINIMAL_FLAG_CALLED_EVENT_PROPERTIES)
+
+    @mock.patch("posthog.client.flags")
+    def test_gated_event_keeps_option_sources(self, patch_flags):
+        patch_flags.return_value = _flags_response(has_experiment=False, gate=True)
+        client, captured = self._make_client()
+        client.super_properties = {
+            "$cookieless_mode": True,
+            "$ignore_sent_at": True,
+            "$product_tour_id": "tour-1",
+            "$window_id": "w-1",
+            "app_version": "1.2.3",
+        }
+
+        client.get_feature_flag_result("person-flag", "some-distinct-id")
+
+        event = _to_v1_event(
+            next(m for m in captured if m["event"] == "$feature_flag_called")
+        )
+        self.assertEqual(
+            event["options"],
+            {
+                "cookieless_mode": True,
+                "disable_skew_correction": True,
+                "product_tour_id": "tour-1",
+            },
+        )
+        self.assertEqual(event["window_id"], "w-1")
+        self.assertNotIn("app_version", event["properties"])
 
     @mock.patch("posthog.client.flags")
     def test_remote_evaluation_uses_this_responses_gate_not_a_concurrent_update(
@@ -302,6 +333,7 @@ class TestMinimizationViaLocalEvaluationPayload(
             {
                 "$feature_flag",
                 "$feature_flag_response",
+                "$feature_flag_id",
                 "$feature_flag_has_experiment",
                 "locally_evaluated",
                 "$lib",
@@ -312,6 +344,7 @@ class TestMinimizationViaLocalEvaluationPayload(
             | set(system_context()),
         )
         self.assertLessEqual(set(properties), _MINIMAL_FLAG_CALLED_EVENT_PROPERTIES)
+        self._assert_wire_sdk_library(captured)
         self.assertEqual(properties["$feature_flag_response"], True)
         self.assertIs(properties["locally_evaluated"], True)
 
@@ -396,6 +429,92 @@ class TestMinimizationViaEvaluateFlagsSnapshot(_CapturedEventsMixin, unittest.Te
             response["minimalFlagCalledEvents"] = gate
         return response
 
+    @parameterized.expand([("api",), ("cache",)])
+    @mock.patch("posthog.client.flags")
+    @mock.patch("posthog.client.get")
+    def test_lazy_local_snapshot_retains_loaded_minimal_gate(
+        self, source, patch_get, patch_flags
+    ):
+        definitions = {
+            "flags": [_local_flag_definition(False)],
+            "group_type_mapping": {},
+            "cohorts": {},
+            "minimal_flag_called_events": True,
+        }
+        patch_get.return_value = GetResponse(data=definitions, etag='"etag-1"')
+        provider = None
+        if source == "cache":
+            provider = mock.Mock()
+            provider.should_fetch_flag_definitions.return_value = False
+            provider.get_flag_definitions.return_value = definitions
+            provider.shutdown.return_value = None
+        client, captured = self._make_client(
+            secret_key="personal-key",
+            enable_local_evaluation=False,
+            flag_definition_cache_provider=provider,
+        )
+        self.addCleanup(client.shutdown)
+
+        snapshot = client.evaluate_flags("user-1")
+        self.assertTrue(snapshot.get_flag("person-flag"))
+
+        properties = self._flag_called_properties(captured)
+        self.assertLessEqual(set(properties), _MINIMAL_FLAG_CALLED_EVENT_PROPERTIES)
+        self.assertNotIn("app_version", properties)
+        self.assertIs(properties["locally_evaluated"], True)
+        patch_flags.assert_not_called()
+        if source == "cache":
+            patch_get.assert_not_called()
+        else:
+            patch_get.assert_called_once()
+
+    @parameterized.expand([("gate_on", True), ("gate_off", False)])
+    @mock.patch("posthog.client.flags")
+    @mock.patch("posthog.client.get")
+    def test_local_snapshot_retains_metadata_when_definitions_refresh_during_evaluation(
+        self, _name, gate, patch_get, patch_flags
+    ):
+        definitions = {
+            "flags": [_local_flag_definition(False)],
+            "group_type_mapping": {},
+            "cohorts": {},
+            "minimal_flag_called_events": gate,
+        }
+        patch_get.return_value = GetResponse(data=definitions, etag='"etag-1"')
+        client, captured = self._make_client(
+            secret_key="personal-key", enable_local_evaluation=False
+        )
+        self.addCleanup(client.shutdown)
+        original_compute = client._compute_flag_locally
+
+        def evaluate_then_refresh(*args, **kwargs):
+            value = original_compute(*args, **kwargs)
+            # A poll publishes new tracking metadata while this evaluation is
+            # still using the previous definition snapshot.
+            client._update_flag_state(
+                {
+                    **definitions,
+                    "flags": [_local_flag_definition(True)],
+                    "minimal_flag_called_events": not gate,
+                }
+            )
+            return value
+
+        with mock.patch.object(
+            client, "_compute_flag_locally", side_effect=evaluate_then_refresh
+        ):
+            snapshot = client.evaluate_flags("user-1")
+        self.assertTrue(snapshot.get_flag("person-flag"))
+
+        properties = self._flag_called_properties(captured)
+        self.assertIs(properties["$feature_flag_has_experiment"], False)
+        if gate:
+            self.assertLessEqual(set(properties), _MINIMAL_FLAG_CALLED_EVENT_PROPERTIES)
+            self.assertNotIn("app_version", properties)
+        else:
+            self.assertEqual(properties["app_version"], "1.2.3")
+        patch_flags.assert_not_called()
+
     @mock.patch("posthog.client.flags")
     def test_gated_non_experiment_flag_sends_exactly_the_allowlist(self, patch_flags):
         patch_flags.return_value = self._snapshot_response(
@@ -427,6 +546,7 @@ class TestMinimizationViaEvaluateFlagsSnapshot(_CapturedEventsMixin, unittest.Te
             | set(system_context()),
         )
         self.assertLessEqual(set(properties), _MINIMAL_FLAG_CALLED_EVENT_PROPERTIES)
+        self._assert_wire_sdk_library(captured)
         self.assertEqual(properties["$feature_flag_response"], "variant-value")
         self.assertIs(properties["$feature_flag_has_experiment"], False)
 
@@ -558,12 +678,16 @@ class TestMinimalEventIngestionInputs(_CapturedEventsMixin, unittest.TestCase):
         "email": "user@example.com",
     }
 
-    def _minimal_flag_call_with_tags(self, patch_flags, tags):
+    def _minimal_flag_call_with_tags(
+        self, patch_flags, tags, context_options=None, **client_kwargs
+    ):
         patch_flags.return_value = _flags_response(has_experiment=False, gate=True)
-        client, captured = self._make_client()
+        client, captured = self._make_client(**client_kwargs)
         with new_context(fresh=True, capture_exceptions=False):
             for key, value in tags.items():
                 tag(key, value)
+            for key, value in (context_options or {}).items():
+                set_context_option(key, value)
             client.get_feature_flag_result("person-flag", "some-distinct-id")
         return captured
 
@@ -585,17 +709,23 @@ class TestMinimalEventIngestionInputs(_CapturedEventsMixin, unittest.TestCase):
         for key, value in system_context().items():
             self.assertEqual(properties.get(key), value, key)
 
+    @parameterized.expand(
+        [
+            ("super_option", {"super_options": {"cookieless_mode": True}}),
+            ("context_option", {"context_options": {"cookieless_mode": True}}),
+            ("legacy_property", {"extra_tags": {"$cookieless_mode": True}}),
+        ]
+    )
     @mock.patch("posthog.client.flags")
-    def test_keeps_ingestion_inputs_when_cookieless_mode_is_an_option(
-        self, patch_flags
+    def test_keeps_ingestion_inputs_in_cookieless_mode(
+        self, _name, cookieless_source, patch_flags
     ):
+        cookieless_source = dict(cookieless_source)
+        extra_tags = cookieless_source.pop("extra_tags", {})
         captured = self._minimal_flag_call_with_tags(
             patch_flags,
-            {
-                "$cookieless_mode": True,
-                **self.INGESTION_INPUTS,
-                **self.REQUEST_ONLY_PROPERTIES,
-            },
+            {**extra_tags, **self.INGESTION_INPUTS, **self.REQUEST_ONLY_PROPERTIES},
+            **cookieless_source,
         )
 
         wire_event = _to_v1_event(self._flag_called_event(captured))

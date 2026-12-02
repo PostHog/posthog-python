@@ -13,7 +13,7 @@ from posthog.ai.types import (
     FormattedMessage,
     TokenUsage,
 )
-from posthog.ai.utils import serialize_raw_usage
+from posthog.ai.utils import _redact_mcp_tool_credentials, serialize_raw_usage
 
 _MEDIA_KINDS = {"image": "image", "video": "video", "audio": "audio"}
 _BARE_PART_KEYS = {
@@ -40,6 +40,18 @@ def _format_media_payload(payload: Any) -> Dict[str, Any]:
     return payload
 
 
+def _function_call_block(name: Any, arguments: Any, call_id: Any) -> Dict[str, Any]:
+    block: Dict[str, Any] = {
+        "type": "function",
+        "function": {"name": name, "arguments": arguments},
+    }
+    # Only a real string ID: Gemini omits it for some calls, and mocked parts
+    # answer any attribute.
+    if isinstance(call_id, str):
+        block["id"] = call_id
+    return block
+
+
 def _format_part(part: Any) -> Optional[FormattedContentItem]:
     if isinstance(part, str):
         return {"type": "text", "text": part}
@@ -47,6 +59,10 @@ def _format_part(part: Any) -> Optional[FormattedContentItem]:
     if not isinstance(plain, dict):
         return {"type": "unknown", "part": str(plain)}
     plain = normalize_part_keys(plain)
+    if plain.get("thought") is True and isinstance(plain.get("text"), str):
+        # Thought summaries (thinking_config.include_thoughts) become thinking
+        # blocks, matching the Anthropic shape the PostHog UI renders as reasoning.
+        return {"type": "thinking", "thinking": plain["text"]}
     if "text" in plain:
         return {"type": "text", "text": plain["text"]}
     if "inline_data" in plain:
@@ -55,30 +71,7 @@ def _format_part(part: Any) -> Optional[FormattedContentItem]:
     if "file_data" in plain:
         media = _format_media_payload(plain["file_data"])
         return {"type": _kind_from_mime(media.get("mime_type")), "file_data": media}
-    # Gemini-native function_call/function_response parts are normalized to the
-    # provider-agnostic tool-call/tool-result blocks. Emitting the raw Gemini
-    # shape leaves them unrenderable and invisible to evals.
-    if "function_call" in plain:
-        call = to_plain(plain["function_call"]) or {}
-        return {
-            "type": "function",
-            "function": {
-                "name": call.get("name"),
-                "arguments": call.get("args"),
-            },
-        }
-    if "function_response" in plain:
-        response = to_plain(plain["function_response"]) or {}
-        return {
-            "type": "function",
-            "tool_name": response.get("name") or "",
-            "content": response.get("response"),
-        }
-    if not plain:
-        return None
-    key = next(iter(plain))
-    fallback: Dict[str, Any] = {"type": key, key: to_plain(plain[key])}
-    return cast(FormattedContentItem, fallback)
+    return _format_gemini_tool_part(plain)
 
 
 class GeminiPart(TypedDict, total=False):
@@ -135,23 +128,15 @@ def _format_dict_message(item: Dict[str, Any]) -> FormattedMessage:
 
     # Handle dict with content field
     if "content" in item:
-        content = item["content"]
-
-        if isinstance(content, list):
-            # If content is a list, format it as content blocks
-            content_blocks = _format_parts_as_content_blocks(content)
-            return {"role": item.get("role", "user"), "content": content_blocks}
-
-        elif not isinstance(content, str):
-            content = str(content)
-
-        return {"role": item.get("role", "user"), "content": content}
+        # Lists become content blocks; other non-string content is stringified.
+        return {
+            "role": item.get("role", "user"),
+            "content": _format_message_content(item["content"]),
+        }
 
     if "role" not in item:
         plain = to_plain(item)
-        if isinstance(plain, dict) and _BARE_PART_KEYS.intersection(
-            normalize_part_keys(plain)
-        ):
+        if _is_bare_part(plain):
             return {"role": "user", "content": _format_parts_as_content_blocks([item])}
 
     # Handle dict with text field
@@ -176,11 +161,7 @@ def _format_object_message(item: Any) -> FormattedMessage:
     # Handle object with parts attribute
     if hasattr(item, "parts") and hasattr(item.parts, "__iter__"):
         content_blocks = _format_parts_as_content_blocks(list(item.parts))
-        role = getattr(item, "role", "user") if hasattr(item, "role") else "user"
-
-        # Ensure role is a string
-        if not isinstance(role, str):
-            role = "user"
+        role = _object_message_role(item)
 
         return {"role": role, "content": content_blocks}
 
@@ -188,38 +169,20 @@ def _format_object_message(item: Any) -> FormattedMessage:
     # be caught before the "text" branch below, which would otherwise treat an
     # unset `.text` as empty content and drop any other part kind it carries
     plain = to_plain(item)
-    if isinstance(plain, dict) and _BARE_PART_KEYS.intersection(
-        normalize_part_keys(plain)
-    ):
+    if _is_bare_part(plain):
         return {"role": "user", "content": _format_parts_as_content_blocks([item])}
 
     # Handle object with text attribute
     if hasattr(item, "text"):
-        role = getattr(item, "role", "user") if hasattr(item, "role") else "user"
-
-        # Ensure role is a string
-        if not isinstance(role, str):
-            role = "user"
+        role = _object_message_role(item)
 
         return {"role": role, "content": item.text}
 
     # Handle object with content attribute
     if hasattr(item, "content"):
-        role = getattr(item, "role", "user") if hasattr(item, "role") else "user"
+        role = _object_message_role(item)
 
-        # Ensure role is a string
-        if not isinstance(role, str):
-            role = "user"
-
-        content = item.content
-
-        if isinstance(content, list):
-            content_blocks = _format_parts_as_content_blocks(content)
-            return {"role": role, "content": content_blocks}
-
-        elif not isinstance(content, str):
-            content = str(content)
-        return {"role": role, "content": content}
+        return {"role": role, "content": _format_message_content(item.content)}
 
     # Fallback to string representation
     return {"role": "user", "content": str(item)}
@@ -243,52 +206,9 @@ def format_gemini_response(response: Any) -> List[FormattedMessage]:
 
     if hasattr(response, "candidates") and response.candidates:
         for candidate in response.candidates:
-            if hasattr(candidate, "content") and candidate.content:
-                content: List[FormattedContentItem] = []
-
-                if hasattr(candidate.content, "parts") and candidate.content.parts:
-                    for part in candidate.content.parts:
-                        # Checked ahead of _format_part so loosely-specced MagicMock
-                        # fixtures (which report a truthy .text but aren't real Part
-                        # objects) still resolve to a text block — must stay ahead of
-                        # the _format_part delegation below.
-                        text = getattr(part, "text", None)
-                        if isinstance(text, str) and text:
-                            content.append({"type": "text", "text": text})
-                            continue
-
-                        if hasattr(part, "function_call") and part.function_call:
-                            function_call = part.function_call
-                            content.append(
-                                {
-                                    "type": "function",
-                                    "function": {
-                                        "name": function_call.name,
-                                        "arguments": function_call.args,
-                                    },
-                                }
-                            )
-                            continue
-
-                        block = _format_part(part)
-                        if block is not None:
-                            content.append(block)
-
-                if content:
-                    output.append(
-                        {
-                            "role": "assistant",
-                            "content": content,
-                        }
-                    )
-
-            elif hasattr(candidate, "text") and candidate.text:
-                output.append(
-                    {
-                        "role": "assistant",
-                        "content": [{"type": "text", "text": candidate.text}],
-                    }
-                )
+            message = _format_response_candidate(candidate)
+            if message is not None:
+                output.append(message)
 
     elif hasattr(response, "text") and response.text:
         output.append(
@@ -355,7 +275,7 @@ def extract_gemini_tools(kwargs: Dict[str, Any]) -> Optional[Any]:
     """
 
     if "config" in kwargs and hasattr(kwargs["config"], "tools"):
-        return kwargs["config"].tools
+        return _redact_mcp_tool_credentials(kwargs["config"].tools)
 
     return None
 
@@ -454,71 +374,54 @@ def extract_gemini_web_search_count(response: Any) -> int:
     # Check for grounding_metadata in candidates
     if hasattr(response, "candidates") and response.candidates:
         for candidate in response.candidates:
-            if (
-                hasattr(candidate, "grounding_metadata")
-                and candidate.grounding_metadata
-            ):
-                grounding_metadata = candidate.grounding_metadata
-
-                # Check if web_search_queries exists and is non-empty
-                if hasattr(grounding_metadata, "web_search_queries"):
-                    queries = grounding_metadata.web_search_queries
-
-                    if queries is not None and len(queries) > 0:
-                        return 1
-
-                # Check if grounding_chunks exists and is non-empty
-                if hasattr(grounding_metadata, "grounding_chunks"):
-                    chunks = grounding_metadata.grounding_chunks
-
-                    if chunks is not None and len(chunks) > 0:
-                        return 1
-
-            # Also check for google_search or grounding in function call names
-            if hasattr(candidate, "content") and candidate.content:
-                if hasattr(candidate.content, "parts") and candidate.content.parts:
-                    for part in candidate.content.parts:
-                        if hasattr(part, "function_call") and part.function_call:
-                            function_name = getattr(
-                                part.function_call, "name", ""
-                            ).lower()
-
-                            if (
-                                "google_search" in function_name
-                                or "grounding" in function_name
-                            ):
-                                return 1
+            if _has_grounding_metadata(candidate):
+                return 1
+            if _has_search_function(candidate):
+                return 1
 
     return 0
 
 
-def _extract_usage_from_metadata(metadata: Any) -> TokenUsage:
+def has_gemini_url_context(response: Any) -> bool:
+    """Whether a response or chunk carries URL context retrieval metadata."""
+    candidates = getattr(response, "candidates", None)
+    if not isinstance(candidates, (list, tuple)):
+        return False
+    return any(getattr(c, "url_context_metadata", None) for c in candidates)
+
+
+def _extract_usage_from_metadata(
+    metadata: Any, bill_tool_use_tokens: bool = False
+) -> TokenUsage:
     """
     Common logic to extract usage from Gemini metadata.
     Used by both streaming and non-streaming paths.
 
     Args:
         metadata: usage_metadata from Gemini response or chunk
+        bill_tool_use_tokens: whether tool_use_prompt_token_count is billed as
+            input (URL context). Google Search retrieval is not billed as input.
 
     Returns:
         TokenUsage with standardized usage
     """
+    input_tokens = getattr(metadata, "prompt_token_count", 0)
+
+    # Built-in tools report the retrieved content separately from
+    # prompt_token_count. URL context content is billed as input; Google Search
+    # retrieval is not, so only add it when the response used URL context.
+    # (A response that used both tools cannot be split from these counts.)
+    if bill_tool_use_tokens:
+        tool_use_tokens = getattr(metadata, "tool_use_prompt_token_count", 0)
+        if isinstance(tool_use_tokens, int) and tool_use_tokens > 0:
+            input_tokens += tool_use_tokens
+
     usage = TokenUsage(
-        input_tokens=getattr(metadata, "prompt_token_count", 0),
+        input_tokens=input_tokens,
         output_tokens=getattr(metadata, "candidates_token_count", 0),
     )
 
-    # Add cache tokens if present (don't add if 0)
-    if hasattr(metadata, "cached_content_token_count"):
-        cache_tokens = metadata.cached_content_token_count
-        if cache_tokens and cache_tokens > 0:
-            usage["cache_read_input_tokens"] = cache_tokens
-
-    # Add reasoning tokens if present (don't add if 0)
-    if hasattr(metadata, "thoughts_token_count"):
-        reasoning_tokens = metadata.thoughts_token_count
-        if reasoning_tokens and reasoning_tokens > 0:
-            usage["reasoning_tokens"] = reasoning_tokens
+    _add_gemini_detail_usage(usage, metadata)
 
     # Capture raw usage metadata for backend processing
     # Serialize to dict here in the converter (not in utils)
@@ -540,9 +443,11 @@ def extract_gemini_usage_from_response(response: Any) -> TokenUsage:
         TokenUsage with standardized usage statistics
     """
     if not hasattr(response, "usage_metadata") or not response.usage_metadata:
-        return TokenUsage(input_tokens=0, output_tokens=0)
+        return TokenUsage()
 
-    usage = _extract_usage_from_metadata(response.usage_metadata)
+    usage = _extract_usage_from_metadata(
+        response.usage_metadata, bill_tool_use_tokens=has_gemini_url_context(response)
+    )
 
     # Add web search count if present
     web_search_count = extract_gemini_web_search_count(response)
@@ -552,12 +457,17 @@ def extract_gemini_usage_from_response(response: Any) -> TokenUsage:
     return usage
 
 
-def extract_gemini_usage_from_chunk(chunk: Any) -> TokenUsage:
+def extract_gemini_usage_from_chunk(
+    chunk: Any, url_context_seen: bool = False
+) -> TokenUsage:
     """
     Extract usage statistics from a Gemini streaming chunk.
 
     Args:
         chunk: Streaming chunk from Gemini API
+        url_context_seen: whether an earlier chunk of the same stream carried
+            URL context metadata. Tool indicators can arrive on a different
+            chunk than the final usage_metadata, so callers carry this flag.
 
     Returns:
         TokenUsage with standardized usage statistics
@@ -574,7 +484,10 @@ def extract_gemini_usage_from_chunk(chunk: Any) -> TokenUsage:
     if not hasattr(chunk, "usage_metadata") or not chunk.usage_metadata:
         return usage
 
-    usage_from_metadata = _extract_usage_from_metadata(chunk.usage_metadata)
+    usage_from_metadata = _extract_usage_from_metadata(
+        chunk.usage_metadata,
+        bill_tool_use_tokens=url_context_seen or has_gemini_url_context(chunk),
+    )
 
     # Merge the usage from metadata with any web search count we found
     usage.update(usage_from_metadata)
@@ -601,25 +514,7 @@ def extract_gemini_content_from_chunk(
 
     if hasattr(chunk, "candidates") and chunk.candidates:
         for candidate in chunk.candidates:
-            if hasattr(candidate, "content") and candidate.content:
-                if hasattr(candidate.content, "parts") and candidate.content.parts:
-                    for part in candidate.content.parts:
-                        if hasattr(part, "function_call") and part.function_call:
-                            function_call = part.function_call
-                            blocks.append(
-                                {
-                                    "type": "function",
-                                    "function": {
-                                        "name": function_call.name,
-                                        "arguments": function_call.args,
-                                    },
-                                }
-                            )
-                            continue
-
-                        block = _format_part(part)
-                        if block is not None:
-                            blocks.append(block)
+            blocks.extend(_format_candidate_parts(candidate, streaming=True))
 
     if not blocks and hasattr(chunk, "text") and chunk.text:
         blocks.append({"type": "text", "text": chunk.text})
@@ -649,59 +544,8 @@ def format_gemini_streaming_output(
             }
         ]
 
-    # Handle list input
     if isinstance(accumulated_content, list):
-        content: List[FormattedContentItem] = []
-        text_parts = []
-
-        for item in accumulated_content:
-            if isinstance(item, str):
-                # Legacy support: accumulate strings
-                text_parts.append(item)
-            elif isinstance(item, dict):
-                # New format: content blocks
-                if item.get("type") == "text":
-                    text_parts.append(item.get("text", ""))
-                elif item.get("type") == "function":
-                    # If we have accumulated text, add it first
-                    if text_parts:
-                        content.append(
-                            {
-                                "type": "text",
-                                "text": "".join(text_parts),
-                            }
-                        )
-                        text_parts = []
-
-                    # Add the function call
-                    content.append(
-                        {
-                            "type": "function",
-                            "function": item.get("function", {}),
-                        }
-                    )
-                else:
-                    if text_parts:
-                        content.append(
-                            {
-                                "type": "text",
-                                "text": "".join(text_parts),
-                            }
-                        )
-                        text_parts = []
-
-                    content.append(item)
-
-        # Add any remaining text
-        if text_parts:
-            content.append(
-                {
-                    "type": "text",
-                    "text": "".join(text_parts),
-                }
-            )
-
-        # If we have content, return it
+        content = _merge_streaming_blocks(accumulated_content)
         if content:
             return [{"role": "assistant", "content": content}]
 
@@ -709,17 +553,251 @@ def format_gemini_streaming_output(
     return [{"role": "assistant", "content": [{"type": "text", "text": ""}]}]
 
 
-def extract_gemini_embedding_token_count(response) -> int:
+def extract_gemini_embedding_token_count(response) -> Optional[int]:
     """
     Extract total token count from a Gemini embed_content response.
     Token counts are only available per-embedding via Vertex AI's statistics.token_count.
-    Returns 0 if no token counts are available.
+    Returns None when no embedding carried a token count.
     """
     total = 0
+    reported = False
     if hasattr(response, "embeddings") and response.embeddings:
         for embedding in response.embeddings:
             if hasattr(embedding, "statistics") and embedding.statistics:
                 token_count = getattr(embedding.statistics, "token_count", None)
                 if token_count is not None:
                     total += int(token_count)
-    return total
+                    reported = True
+    return total if reported else None
+
+
+def _format_gemini_tool_part(plain: Dict[str, Any]) -> Optional[FormattedContentItem]:
+    # Gemini-native function_call/function_response parts are normalized to the
+    # provider-agnostic tool-call/tool-result blocks. Emitting the raw Gemini
+    # shape leaves them unrenderable and invisible to evals.
+    if "function_call" in plain:
+        call = to_plain(plain["function_call"]) or {}
+        block: Dict[str, Any] = {
+            "type": "function",
+            "function": {
+                "name": call.get("name"),
+                "arguments": call.get("args"),
+            },
+        }
+        if isinstance(call.get("id"), str):
+            block["id"] = call["id"]
+        return block
+    if "function_response" in plain:
+        response = to_plain(plain["function_response"]) or {}
+        response_block: Dict[str, Any] = {
+            "type": "function",
+            "tool_name": response.get("name") or "",
+            "content": response.get("response"),
+        }
+        if isinstance(response.get("id"), str):
+            response_block["tool_use_id"] = response["id"]
+        return response_block
+    if not plain:
+        return None
+    key = next(iter(plain))
+    fallback: Dict[str, Any] = {"type": key, key: to_plain(plain[key])}
+    return cast(FormattedContentItem, fallback)
+
+
+def _format_message_content(content: Any) -> Any:
+    if isinstance(content, list):
+        return _format_parts_as_content_blocks(content)
+    if not isinstance(content, str):
+        return str(content)
+    return content
+
+
+def _is_bare_part(plain: Any) -> bool:
+    return isinstance(plain, dict) and bool(
+        _BARE_PART_KEYS.intersection(normalize_part_keys(plain))
+    )
+
+
+def _object_message_role(item: Any) -> str:
+    role = getattr(item, "role", "user") if hasattr(item, "role") else "user"
+    # Ensure role is a string
+    return role if isinstance(role, str) else "user"
+
+
+def _format_response_part(part: Any) -> Optional[FormattedContentItem]:
+    # Checked ahead of _format_part so loosely-specced MagicMock
+    # fixtures (which report a truthy .text but aren't real Part
+    # objects) still resolve to a text block — must stay ahead of
+    # the _format_part delegation below.
+    text = getattr(part, "text", None)
+    if isinstance(text, str) and text:
+        # `is True` so loosely-specced mocks (whose .thought is a
+        # truthy Mock) still land on the text branch below.
+        if getattr(part, "thought", None) is True:
+            return {"type": "thinking", "thinking": text}
+        else:
+            return {"type": "text", "text": text}
+
+    return _format_streaming_part(part)
+
+
+def _format_response_candidate(candidate: Any) -> Optional[FormattedMessage]:
+    if hasattr(candidate, "content") and candidate.content:
+        content = _format_candidate_parts(candidate, streaming=False)
+
+        if content:
+            return {
+                "role": "assistant",
+                "content": content,
+            }
+
+    elif hasattr(candidate, "text") and candidate.text:
+        return {
+            "role": "assistant",
+            "content": [{"type": "text", "text": candidate.text}],
+        }
+
+    return None
+
+
+def _has_grounding_metadata(candidate: Any) -> bool:
+    if hasattr(candidate, "grounding_metadata") and candidate.grounding_metadata:
+        grounding_metadata = candidate.grounding_metadata
+
+        # Check if web_search_queries exists and is non-empty
+        if hasattr(grounding_metadata, "web_search_queries"):
+            queries = grounding_metadata.web_search_queries
+
+            if queries is not None and len(queries) > 0:
+                return True
+
+        # Check if grounding_chunks exists and is non-empty
+        if hasattr(grounding_metadata, "grounding_chunks"):
+            chunks = grounding_metadata.grounding_chunks
+
+            if chunks is not None and len(chunks) > 0:
+                return True
+
+    return False
+
+
+def _has_search_function(candidate: Any) -> bool:
+    # Also check for google_search or grounding in function call names
+    if hasattr(candidate, "content") and candidate.content:
+        if hasattr(candidate.content, "parts") and candidate.content.parts:
+            for part in candidate.content.parts:
+                if _is_search_function_part(part):
+                    return True
+    return False
+
+
+def _add_gemini_detail_usage(usage: TokenUsage, metadata: Any) -> None:
+    # Add cache tokens if present (don't add if 0)
+    if hasattr(metadata, "cached_content_token_count"):
+        cache_tokens = metadata.cached_content_token_count
+        if cache_tokens and cache_tokens > 0:
+            usage["cache_read_input_tokens"] = cache_tokens
+            # Gemini counts cached_content_token_count inside prompt_token_count, so
+            # declare the accounting model rather than leaving ingestion to infer it.
+            # Under explicit context caching the two counts come from separate
+            # measurements and can disagree by a few percent, which makes inference
+            # from the token counts alone unreliable.
+            usage["cache_reporting_exclusive"] = False
+
+    # Add reasoning tokens if present (don't add if 0)
+    if hasattr(metadata, "thoughts_token_count"):
+        reasoning_tokens = metadata.thoughts_token_count
+        if reasoning_tokens and reasoning_tokens > 0:
+            usage["reasoning_tokens"] = reasoning_tokens
+
+
+def _format_streaming_part(part: Any) -> Optional[FormattedContentItem]:
+    if hasattr(part, "function_call") and part.function_call:
+        function_call = part.function_call
+        return _function_call_block(
+            function_call.name,
+            function_call.args,
+            getattr(function_call, "id", None),
+        )
+
+    return _format_part(part)
+
+
+def _merge_streaming_blocks(
+    accumulated_content: List[Any],
+) -> List[FormattedContentItem]:
+    content: List[FormattedContentItem] = []
+    text_parts = []
+
+    for item in accumulated_content:
+        if isinstance(item, str):
+            # Legacy support: accumulate strings
+            text_parts.append(item)
+        elif isinstance(item, dict):
+            # New format: content blocks
+            if item.get("type") == "text":
+                text_parts.append(item.get("text", ""))
+            else:
+                # If we have accumulated text, add it first
+                if text_parts:
+                    content.append(
+                        {
+                            "type": "text",
+                            "text": "".join(text_parts),
+                        }
+                    )
+                    text_parts = []
+
+                if item.get("type") == "function":
+                    content.append(_format_streaming_function(item))
+                else:
+                    content.append(item)
+
+    # Add any remaining text
+    if text_parts:
+        content.append(
+            {
+                "type": "text",
+                "text": "".join(text_parts),
+            }
+        )
+
+    return content
+
+
+def _format_streaming_function(item: Dict[str, Any]) -> FormattedContentItem:
+    # Add the function call
+    function_block: Dict[str, Any] = {
+        "type": "function",
+        "function": item.get("function", {}),
+    }
+    if isinstance(item.get("id"), str):
+        function_block["id"] = item["id"]
+    return function_block
+
+
+def _format_candidate_parts(
+    candidate: Any, streaming: bool
+) -> List[FormattedContentItem]:
+    content: List[FormattedContentItem] = []
+    if not (hasattr(candidate, "content") and candidate.content):
+        return content
+    if hasattr(candidate.content, "parts") and candidate.content.parts:
+        for part in candidate.content.parts:
+            block = (
+                _format_streaming_part(part)
+                if streaming
+                else _format_response_part(part)
+            )
+            if block is not None:
+                content.append(block)
+    return content
+
+
+def _is_search_function_part(part: Any) -> bool:
+    if hasattr(part, "function_call") and part.function_call:
+        function_name = getattr(part.function_call, "name", "").lower()
+
+        if "google_search" in function_name or "grounding" in function_name:
+            return True
+    return False

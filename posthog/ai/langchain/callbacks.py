@@ -8,7 +8,7 @@ except ImportError:
 import json
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import (
     Any,
     Dict,
@@ -41,13 +41,20 @@ from langchain_core.messages import (
 from langchain_core.outputs import ChatGeneration, LLMResult
 from pydantic import BaseModel
 
-from posthog import setup
 from posthog.ai.gateway import warn_if_posthog_ai_gateway
 from posthog.ai.utils import (
+    _ai_event_options,
     _capture_ai_event,
     _extract_cache_creation_ttl_breakdown,
+    _resolve_ai_client,
+    _user_distinct_id,
     finalize_ai_content,
+    _format_ai_error,
     get_model_params,
+    _privacy_mode_enabled,
+    _redact_mcp_tool_credentials,
+    _responses_stop_reason,
+    _stream_error_event_status,
     with_privacy_mode,
 )
 from posthog.client import Client
@@ -65,6 +72,8 @@ class SpanMetadata:
     """End time of the run."""
     input: Optional[Any]
     """Input of the run: messages, prompt variables, etc."""
+    span_type: Optional[str] = field(default=None, kw_only=True)
+    """`$ai_span_type` of the run, e.g. "tool" for tool runs."""
 
     @property
     def latency(self) -> float:
@@ -87,6 +96,8 @@ class GenerationMetadata(SpanMetadata):
     """Tools provided to the model."""
     posthog_properties: Optional[Dict[str, Any]] = None
     """PostHog properties of the run."""
+    posthog_options: Optional[Dict[str, Any]] = None
+    """PostHog capture options of the run."""
 
 
 RunMetadata = Union[SpanMetadata, GenerationMetadata]
@@ -116,6 +127,9 @@ class CallbackHandler(BaseCallbackHandler):
     _properties: Optional[Dict[str, Any]]
     """Global properties to be sent with every event."""
 
+    _options: Dict[str, Any]
+    """Global capture options to be sent with every event."""
+
     _runs: RunMetadataStorage
     """Mapping of run IDs to run metadata as run metadata is only available on the start of generation."""
 
@@ -134,6 +148,7 @@ class CallbackHandler(BaseCallbackHandler):
         properties: Optional[Dict[str, Any]] = None,
         privacy_mode: bool = False,
         groups: Optional[Dict[str, Any]] = None,
+        options: Optional[Dict[str, Any]] = None,
     ):
         """
         Args:
@@ -143,13 +158,19 @@ class CallbackHandler(BaseCallbackHandler):
             properties: Optional additional metadata to use for the trace.
             privacy_mode: Whether to redact the input and output of the trace.
             groups: Optional additional PostHog groups to use for the trace.
+            options: Optional capture options for every event of the trace, such
+                as ``{"cookieless_mode": True}``. They win over a run's
+                ``posthog_options`` metadata, context options and
+                ``super_options``. An event without a distinct ID always sends
+                ``process_person_profile: False``.
         """
-        self._ph_client = client or setup()
+        self._ph_client = _resolve_ai_client(client)
         self._distinct_id = distinct_id
         self._trace_id = trace_id
         self._properties = properties or {}
         self._privacy_mode = privacy_mode
         self._groups = groups or {}
+        self._options = _ai_event_options(options)
         self._runs = {}
         self._parent_tree = {}
 
@@ -284,7 +305,7 @@ class CallbackHandler(BaseCallbackHandler):
         )
         self._set_parent_of_run(run_id, parent_run_id)
         self._set_trace_or_span_metadata(
-            serialized, input_str, run_id, parent_run_id, **kwargs
+            serialized, input_str, run_id, parent_run_id, span_type="tool", **kwargs
         )
 
     def on_tool_end(
@@ -442,12 +463,17 @@ class CallbackHandler(BaseCallbackHandler):
         input: Any,
         run_id: UUID,
         parent_run_id: Optional[UUID] = None,
+        span_type: Optional[str] = None,
         **kwargs,
     ):
         default_name = "trace" if parent_run_id is None else "span"
         run_name = _get_langchain_run_name(serialized, **kwargs) or default_name
         self._runs[run_id] = SpanMetadata(
-            name=run_name, input=input, start_time=time.time(), end_time=None
+            name=run_name,
+            input=input,
+            start_time=time.time(),
+            end_time=None,
+            span_type=span_type,
         )
 
     def _set_llm_metadata(
@@ -474,6 +500,7 @@ class CallbackHandler(BaseCallbackHandler):
                 generation.provider = provider
 
             generation.posthog_properties = metadata.get("posthog_properties")
+            generation.posthog_options = metadata.get("posthog_options")
         try:
             base_url = serialized["kwargs"]["openai_api_base"]
             if base_url is not None:
@@ -536,8 +563,11 @@ class CallbackHandler(BaseCallbackHandler):
         run: SpanMetadata,
         outputs: Any,
         parent_run_id: Optional[UUID],
+        event_name_override: Optional[str] = None,
     ):
-        event_name = "$ai_trace" if parent_run_id is None else "$ai_span"
+        event_name = event_name_override or (
+            "$ai_trace" if parent_run_id is None else "$ai_span"
+        )
         event_properties = {
             "$ai_trace_id": trace_id,
             "$ai_input_state": with_privacy_mode(
@@ -552,18 +582,18 @@ class CallbackHandler(BaseCallbackHandler):
         }
         if parent_run_id is not None:
             event_properties["$ai_parent_id"] = parent_run_id
+        if run.span_type is not None and event_name == "$ai_span":
+            event_properties["$ai_span_type"] = run.span_type
         if self._properties:
             event_properties.update(self._properties)
 
         if isinstance(outputs, BaseException):
-            event_properties["$ai_error"] = _stringify_exception(outputs)
+            event_properties["$ai_error"] = _format_ai_error(
+                self._ph_client, self._privacy_mode, outputs, _stringify_exception
+            )
             event_properties["$ai_is_error"] = True
-            event_properties = _capture_exception_and_update_properties(
-                self._ph_client,
-                outputs,
-                self._distinct_id,
-                self._groups,
-                event_properties,
+            event_properties = self._capture_exception_and_update_properties(
+                outputs, event_properties, self._options
             )
 
         elif outputs is not None:
@@ -572,17 +602,57 @@ class CallbackHandler(BaseCallbackHandler):
                 self._privacy_mode,
                 finalize_ai_content(outputs, self._ph_client),
             )
-
-        if self._distinct_id is None:
-            event_properties["$process_person_profile"] = False
+            if (
+                run.span_type == "tool"
+                and isinstance(outputs, ToolMessage)
+                and outputs.status == "error"
+            ):
+                # A tool error handled by `handle_tool_error` ends the run
+                # normally, with the error as a ToolMessage. Only the tool's own
+                # span is the error, not a chain that returns the message.
+                event_properties["$ai_is_error"] = True
+                event_properties["$ai_error"] = with_privacy_mode(
+                    self._ph_client,
+                    self._privacy_mode,
+                    _tool_message_text(outputs),
+                )
 
         _capture_ai_event(
             self._ph_client,
             event_name,
-            distinct_id=self._distinct_id or run_id,
+            distinct_id=_user_distinct_id(self._distinct_id) or run_id,
             properties=event_properties,
             groups=self._groups,
+            personless=_user_distinct_id(self._distinct_id) is None,
+            options=self._options,
         )
+
+    def _capture_exception_and_update_properties(
+        self,
+        exception: BaseException,
+        event_properties: Dict[str, Any],
+        options: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        # An `$exception` event carries the message and stack, which echo prompts and output.
+        if not getattr(
+            self._ph_client, "enable_exception_autocapture", False
+        ) or _privacy_mode_enabled(self._ph_client, self._privacy_mode):
+            return event_properties
+
+        exception_options = dict(options)
+        if _user_distinct_id(self._distinct_id) is None:
+            # Matches the AI event: without a user, person processing stays off.
+            exception_options["process_person_profile"] = False
+        exception_id = self._ph_client.capture_exception(
+            exception,
+            distinct_id=self._distinct_id,
+            groups=self._groups,
+            properties=event_properties,
+            options=exception_options or None,
+        )
+        if exception_id:
+            event_properties["$exception_event_id"] = exception_id
+        return event_properties
 
     def _pop_run_and_capture_generation(
         self,
@@ -615,15 +685,25 @@ class CallbackHandler(BaseCallbackHandler):
         run: GenerationMetadata,
         output: Union[LLMResult, BaseException],
         parent_run_id: Optional[UUID] = None,
+        include_parent_id: bool = True,
     ):
+        # The served tier comes from the response, because a requested tier can be refused.
+        model_params = run.model_params
+        served_tier = None
+        if isinstance(output, LLMResult) and isinstance(output.llm_output, dict):
+            served_tier = output.llm_output.get("service_tier")
+            if served_tier is not None:
+                model_params = {**(model_params or {}), "service_tier": served_tier}
+
         event_properties = {
             "$ai_trace_id": trace_id,
             "$ai_span_id": run_id,
             "$ai_span_name": run.name,
-            "$ai_parent_id": parent_run_id,
             "$ai_provider": run.provider,
             "$ai_model": run.model,
-            "$ai_model_parameters": run.model_params,
+            "$ai_model_parameters": model_params,
+            # The explicit served-tier signal cost processing prices from.
+            **({"$ai_service_tier": served_tier} if served_tier is not None else {}),
             "$ai_input": with_privacy_mode(
                 self._ph_client,
                 self._privacy_mode,
@@ -634,6 +714,8 @@ class CallbackHandler(BaseCallbackHandler):
             "$ai_base_url": run.base_url,
             "$ai_framework": "langchain",
         }
+        if include_parent_id:
+            event_properties["$ai_parent_id"] = parent_run_id
 
         warn_if_posthog_ai_gateway(run.base_url)
 
@@ -641,34 +723,37 @@ class CallbackHandler(BaseCallbackHandler):
             event_properties.update(run.posthog_properties)
 
         if run.tools:
-            event_properties["$ai_tools"] = run.tools
+            event_properties["$ai_tools"] = _redact_mcp_tool_credentials(run.tools)
 
         if self._properties:
             event_properties.update(self._properties)
 
-        if self._distinct_id is None:
-            event_properties["$process_person_profile"] = False
-
         if isinstance(output, BaseException):
             event_properties["$ai_http_status"] = _get_http_status(output)
-            event_properties["$ai_error"] = _stringify_exception(output)
+            event_properties["$ai_error"] = _format_ai_error(
+                self._ph_client, self._privacy_mode, output, _stringify_exception
+            )
             event_properties["$ai_is_error"] = True
 
-            event_properties = _capture_exception_and_update_properties(
-                self._ph_client,
+            event_properties = self._capture_exception_and_update_properties(
                 output,
-                self._distinct_id,
-                self._groups,
                 event_properties,
+                # The handler's options win over the run's, like its properties.
+                {**_ai_event_options(run.posthog_options), **self._options},
             )
         else:
             # Add usage
             usage = _parse_usage(output, run.provider, run.model)
-            event_properties["$ai_input_tokens"] = usage.input_tokens
-            event_properties["$ai_output_tokens"] = usage.output_tokens
-            event_properties["$ai_cache_creation_input_tokens"] = (
-                usage.cache_write_tokens
-            )
+            # Omitted when the provider never reported a count: absent means
+            # unknown, 0 is a report of nothing.
+            if usage.input_tokens is not None:
+                event_properties["$ai_input_tokens"] = usage.input_tokens
+            if usage.output_tokens is not None:
+                event_properties["$ai_output_tokens"] = usage.output_tokens
+            if usage.cache_write_tokens is not None:
+                event_properties["$ai_cache_creation_input_tokens"] = (
+                    usage.cache_write_tokens
+                )
             if (
                 usage.cache_write_5m_tokens is not None
                 and usage.cache_write_1h_tokens is not None
@@ -679,8 +764,14 @@ class CallbackHandler(BaseCallbackHandler):
                 event_properties["$ai_cache_creation_1h_input_tokens"] = (
                     usage.cache_write_1h_tokens
                 )
-            event_properties["$ai_cache_read_input_tokens"] = usage.cache_read_tokens
-            event_properties["$ai_reasoning_tokens"] = usage.reasoning_tokens
+            if usage.cache_read_tokens is not None:
+                event_properties["$ai_cache_read_input_tokens"] = (
+                    usage.cache_read_tokens
+                )
+            if usage.reasoning_tokens is not None:
+                event_properties["$ai_reasoning_tokens"] = usage.reasoning_tokens
+            if usage.web_search_count is not None and usage.web_search_count > 0:
+                event_properties["$ai_web_search_count"] = usage.web_search_count
 
             # Generation results
             generation_result = output.generations[-1]
@@ -700,21 +791,21 @@ class CallbackHandler(BaseCallbackHandler):
                 finalize_ai_content(completions, self._ph_client),
             )
 
-            # Extract stop reason from generation info
+            # Extract the stop reason from the generation and its metadata
             if output.generations and output.generations[-1]:
-                last_gen = output.generations[-1][-1]
-                gen_info = getattr(last_gen, "generation_info", None)
-                if isinstance(gen_info, dict):
-                    finish_reason = gen_info.get("finish_reason")
-                    if finish_reason is not None:
-                        event_properties["$ai_stop_reason"] = finish_reason
+                stop_reason = _extract_stop_reason(output.generations[-1][-1])
+                if stop_reason is not None:
+                    event_properties["$ai_stop_reason"] = stop_reason
 
         _capture_ai_event(
             self._ph_client,
             "$ai_generation",
-            distinct_id=self._distinct_id or trace_id,
+            distinct_id=_user_distinct_id(self._distinct_id) or trace_id,
             properties=event_properties,
             groups=self._groups,
+            personless=_user_distinct_id(self._distinct_id) is None,
+            # The handler's options win over the run's, like its properties.
+            options={**_ai_event_options(run.posthog_options), **self._options},
         )
 
     def _log_debug_event(
@@ -727,6 +818,24 @@ class CallbackHandler(BaseCallbackHandler):
         log.debug(
             f"Event: {event_name}, run_id: {str(run_id)[:5]}, parent_run_id: {str(parent_run_id)[:5]}, kwargs: {kwargs}"
         )
+
+
+def _extract_stop_reason(generation: Any) -> Optional[str]:
+    """
+    Providers report the stop reason on the message's `response_metadata` or in
+    `generation_info`, under either spelling. The Responses API reports no
+    finish reason at all, so a terminal status stands in for one.
+    """
+    metadata = getattr(getattr(generation, "message", None), "response_metadata", None)
+    info = getattr(generation, "generation_info", None)
+
+    for source in (metadata, info):
+        for key in ("finish_reason", "stop_reason"):
+            value = source.get(key) if isinstance(source, dict) else None
+            if value is not None:
+                return str(value)
+
+    return _responses_stop_reason(metadata)
 
 
 def _extract_raw_response(last_response):
@@ -761,6 +870,19 @@ def _convert_lc_tool_calls_to_oai(
         return tool_calls
 
 
+def _tool_message_text(message: ToolMessage) -> str:
+    """The text of a ToolMessage, for `$ai_error`."""
+    content = message.content
+    if isinstance(content, str):
+        return content
+    texts = [
+        item if isinstance(item, str) else item.get("text", "")
+        for item in content
+        if isinstance(item, str) or isinstance(item, dict)
+    ]
+    return "\n".join(text for text in texts if text)
+
+
 def _convert_message_to_dict(message: BaseMessage) -> dict[str, Any]:
     # assistant message
     if isinstance(message, HumanMessage):
@@ -774,7 +896,15 @@ def _convert_message_to_dict(message: BaseMessage) -> dict[str, Any]:
     elif isinstance(message, SystemMessage):
         message_dict = {"role": "system", "content": message.content}
     elif isinstance(message, ToolMessage):
-        message_dict = {"role": "tool", "content": message.content}
+        message_dict = {
+            "role": "tool",
+            "content": message.content,
+            "tool_call_id": message.tool_call_id,
+        }
+        if message.name:
+            message_dict["name"] = message.name
+        if message.status == "error":
+            message_dict["status"] = message.status
     elif isinstance(message, FunctionMessage):
         message_dict = {"role": "function", "content": message.content}
     else:
@@ -798,6 +928,23 @@ class ModelUsage:
     reasoning_tokens: Optional[int]
     cache_write_5m_tokens: Optional[int] = None
     cache_write_1h_tokens: Optional[int] = None
+    web_search_count: Optional[int] = None
+
+
+def _extract_web_search_requests(usage: Union[BaseModel, dict]) -> Optional[int]:
+    if isinstance(usage, BaseModel):
+        usage = usage.__dict__
+    server_tool_use = usage.get("server_tool_use")
+    web_search_requests = (
+        server_tool_use.get("web_search_requests")
+        if isinstance(server_tool_use, dict)
+        else getattr(server_tool_use, "web_search_requests", None)
+    )
+    if isinstance(web_search_requests, int) and not isinstance(
+        web_search_requests, bool
+    ):
+        return web_search_requests
+    return None
 
 
 def _parse_usage_model(
@@ -866,6 +1013,11 @@ def _parse_usage_model(
     ):
         parsed_usage["reasoning"] = usage["output_token_details"].get("reasoning")
 
+    # Anthropic reports the exact number of web searches of a response
+    web_search_requests = _extract_web_search_requests(usage)
+    if web_search_requests is not None:
+        parsed_usage["web_search"] = web_search_requests
+
     field_mapping = {
         "input": "input_tokens",
         "output": "output_tokens",
@@ -875,22 +1027,24 @@ def _parse_usage_model(
     }
     normalized_usage = ModelUsage(
         **{
-            dataclass_key: parsed_usage.get(mapped_key) or 0
+            dataclass_key: parsed_usage.get(mapped_key)
             for mapped_key, dataclass_key in field_mapping.items()
         },
         cache_write_5m_tokens=parsed_usage.get("cache_write_5m"),
         cache_write_1h_tokens=parsed_usage.get("cache_write_1h"),
+        web_search_count=parsed_usage.get("web_search"),
     )
     # For Anthropic providers, LangChain reports input_tokens as the sum of all input tokens.
     # Our cost calculation expects them to be separate for Anthropic, so we subtract cache tokens.
     # Both cache_read and cache_write tokens should be subtracted since Anthropic's raw API
     # reports input_tokens as tokens NOT read from or used to create a cache.
     # For other providers (OpenAI, etc.), input_tokens already excludes cache tokens as expected.
-    # Match logic consistent with plugin-server: exact match on provider OR substring match on model
+    # Match logic consistent with plugin-server: exact match on provider, substring
+    # match on model, or a Claude model under another provider (e.g. Vertex AI)
     is_anthropic = False
     if provider and provider.lower() == "anthropic":
         is_anthropic = True
-    elif model and "anthropic" in model.lower():
+    elif model and ("anthropic" in model.lower() or model.lower().startswith("claude")):
         is_anthropic = True
 
     if is_anthropic and normalized_usage.input_tokens:
@@ -901,6 +1055,31 @@ def _parse_usage_model(
             normalized_usage.input_tokens = max(
                 normalized_usage.input_tokens - cache_tokens, 0
             )
+
+    # PostHog prices Gemini reasoning on top of the output count, as the Gemini
+    # wrapper reports it. langchain-google-genai folds thoughts_token_count into
+    # output_tokens, so take it back out. Other integrations (ChatVertexAI, older
+    # langchain-google-genai) report candidates only, which the totals show:
+    # input and output only reach total_tokens when reasoning is in the output.
+    is_gemini = bool(model and "gemini" in model.lower())
+    total_tokens = usage.get("total_tokens")
+    reasoning_in_output = (
+        isinstance(total_tokens, int)
+        and total_tokens > 0
+        and isinstance(normalized_usage.input_tokens, int)
+        and isinstance(normalized_usage.output_tokens, int)
+        and normalized_usage.input_tokens + normalized_usage.output_tokens
+        >= total_tokens
+    )
+    if (
+        is_gemini
+        and reasoning_in_output
+        and normalized_usage.output_tokens
+        and normalized_usage.reasoning_tokens
+    ):
+        normalized_usage.output_tokens = max(
+            normalized_usage.output_tokens - normalized_usage.reasoning_tokens, 0
+        )
     return normalized_usage
 
 
@@ -917,11 +1096,18 @@ def _parse_usage(
         reasoning_tokens=None,
     )
 
+    # The generations loop below can replace the llm_output usage, which is the
+    # only place langchain-anthropic reports server_tool_use, so read it here.
+    web_search_count: Optional[int] = None
+
     if response.llm_output is not None:
         for key in llm_usage_keys:
             if response.llm_output.get(key):
                 llm_usage = _parse_usage_model(
                     response.llm_output[key], provider, model
+                )
+                web_search_count = _extract_web_search_requests(
+                    response.llm_output[key]
                 )
                 break
 
@@ -957,47 +1143,38 @@ def _parse_usage(
                     if isinstance(response_metadata, dict)
                     else None
                 )
-                ollama_usage = getattr(
-                    message_chunk, "usage_metadata", None
-                )  # for Ollama
+                # LangChain's standard usage, which also covers Ollama
+                usage_metadata = getattr(message_chunk, "usage_metadata", None)
 
+                # Prefer the standard usage: its input_tokens include cache reads
+                # and writes, as the Anthropic subtraction in _parse_usage_model
+                # expects. ChatAnthropic also copies the raw API usage, whose
+                # input_tokens already exclude the cache, into response_metadata.
                 chunk_usage = (
-                    bedrock_anthropic_usage or bedrock_titan_usage or ollama_usage
+                    usage_metadata or bedrock_anthropic_usage or bedrock_titan_usage
                 )
                 if chunk_usage:
                     llm_usage = _parse_usage_model(chunk_usage, provider, model)
                     break
 
+    if llm_usage.web_search_count is None:
+        llm_usage.web_search_count = web_search_count
+
     return llm_usage
-
-
-def _capture_exception_and_update_properties(
-    client: Client,
-    exception: BaseException,
-    distinct_id: Optional[Union[str, int, UUID]],
-    groups: Optional[Dict[str, Any]],
-    event_properties: Dict[str, Any],
-):
-    if client.enable_exception_autocapture:
-        exception_id = client.capture_exception(
-            exception,
-            distinct_id=distinct_id,
-            groups=groups,
-            properties=event_properties,
-        )
-
-        if exception_id:
-            event_properties["$exception_event_id"] = exception_id
-
-    return event_properties
 
 
 def _get_http_status(error: BaseException) -> int:
     # OpenAI: https://github.com/openai/openai-python/blob/main/src/openai/_exceptions.py
     # Anthropic: https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/_exceptions.py
     # Google: https://github.com/googleapis/python-api-core/blob/main/google/api_core/exceptions.py
-    status_code = getattr(error, "status_code", getattr(error, "code", 0))
-    return status_code
+    # `code` is a string on some errors (OpenAI's "rate_limit_exceeded"), so only ints count
+    for attribute in ("status_code", "code"):
+        value = getattr(error, attribute, None)
+        if isinstance(value, int) and not isinstance(value, bool):
+            if attribute == "status_code":
+                return _stream_error_event_status(error, value)
+            return value
+    return 0
 
 
 def _get_langchain_run_name(

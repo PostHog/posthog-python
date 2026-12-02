@@ -12,12 +12,11 @@ the server object, so state is isolated per server and garbage-collected with it
 from __future__ import annotations
 
 import asyncio
-import json
 import weakref
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from datetime import datetime
+from typing import Any, Awaitable, Callable, Dict, FrozenSet, Optional, Set, Tuple
 
 from .logger import log
 from ._sink import McpEventSink
@@ -61,16 +60,64 @@ class MCPAnalyticsData:
     sink: Optional[McpEventSink] = None
     session_id: str = ""
     session_source: str = "generated"  # "generated" | "mcp" | "token"
-    last_mcp_session_id: Optional[str] = None
-    last_activity: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    # Set once we've warned that an HTTP request resolved with no session id — the
+    # signature of a stateless server whose mint middleware never attached. Warned
+    # a single time per server so the log isn't flooded on every request.
+    warned_no_stateless_session: bool = False
+    # True once the SDK has told the host that its tools/list handler was
+    # replaced after instrument(), so ownership can no longer be determined and
+    # the virtual tools are advertised but never intercepted. Warned a single
+    # time per server so the log isn't flooded on every call.
+    warned_foreign_list_handler: bool = False
+    # ``(kind, name, variant)`` collision warnings already emitted, so a client
+    # that re-lists tools on every turn logs each misconfiguration once.
+    warned_virtual_tool_collisions: Set[Tuple[str, str, str]] = field(
+        default_factory=set
+    )
+    # Adapter-supplied probe returning the names the host's own (original,
+    # un-instrumented) tools/list handler advertises on its first page, or None
+    # when it can't be determined. Registered by the adapters with no tool
+    # registry to query — raw low-level servers. Takes the adapter's request
+    # context, which the 1.x handler shape ignores.
+    raw_tool_names_probe: Optional[Callable[[Any], Awaitable[Optional[Set[str]]]]] = (
+        None
+    )
+    last_activity: Optional[datetime] = None
     identified_sessions: IdentityCache = field(default_factory=IdentityCache)
     tool_categories: Dict[str, str] = field(default_factory=dict)
     tool_descriptions: Dict[str, str] = field(default_factory=dict)
+    # True only when PostHog added llm_model to this tool's advertised schema.
+    # Missing/False fails closed so an application-owned field is never read or stripped.
+    tool_model_parameter_injected: Dict[str, bool] = field(default_factory=dict)
+    # Ownership learned from tools/list on this instance has priority over the
+    # low-level resolver callback.
+    tool_analytics_parameter_ownership: Dict[str, FrozenSet[str]] = field(
+        default_factory=dict
+    )
+    # Original schemas used to resolve ownership. They also identify safe input
+    # names without recording argument values.
+    tool_input_schemas: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    # Which tools got `_mcp_instructions` declared on their advertised output
+    # schema at tools/list. Only those may be mirrored into on a call — writing
+    # an undeclared key fails the customer's whole result under
+    # `additionalProperties: false`. Absent means "never served a listing for
+    # this tool", which fails closed.
+    tool_output_instructions: Dict[str, bool] = field(default_factory=dict)
     # Bounded FIFO of sessions we've emitted $mcp_initialize for, so a long-lived
     # server can't accumulate one entry per session forever.
     initialized_sessions: "OrderedDict[str, None]" = field(default_factory=OrderedDict)
+    # True once mcp 2.x `Server.middleware` observes this server's real
+    # `initialize`, on every transport. On mcp 1.x an ASGI middleware bound to
+    # this server observes it over HTTP and marks each request it passes on;
+    # whatever neither covers falls back to the first request of the session.
+    handshake_observed_in_process: bool = False
     server_name: Optional[str] = None
+    # Validated once during setup. Keep it separate from the caller-owned
+    # options object so later option changes cannot alter event attribution.
+    server_build: Optional[str] = None
     server_version: Optional[str] = None
+    # A strong wrapper reference would retain the low-level WeakKeyDictionary key.
+    standalone_fastmcp: Optional["weakref.ReferenceType[Any]"] = None
     session_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def mark_session_initialized(self, session_id: str) -> None:
@@ -87,31 +134,24 @@ _server_tracking: "weakref.WeakKeyDictionary[Any, MCPAnalyticsData]" = (
 )
 
 
+def tracking_key(server: Any) -> Any:
+    """The underlying low-level server for high-level wrappers (SDK 1.x FastMCP and
+    jlowin's fastmcp expose ``_mcp_server``; SDK 2.x MCPServer renamed it
+    ``_lowlevel_server``), else the server itself. Used as the tracking key so
+    instrumenting a wrapper and its underlying server resolve to one state instead
+    of two divergent ones (matching the TS SDK)."""
+    low_level = getattr(server, "_mcp_server", None) or getattr(
+        server, "_lowlevel_server", None
+    )
+    return low_level if low_level is not None else server
+
+
 def get_server_tracking_data(server: Any) -> Optional[MCPAnalyticsData]:
     return _server_tracking.get(server)
 
 
 def set_server_tracking_data(server: Any, data: MCPAnalyticsData) -> None:
     _server_tracking[server] = data
-
-
-def are_identities_equal(a: UserIdentity, b: UserIdentity) -> bool:
-    if a.distinct_id != b.distinct_id:
-        return False
-    if json.dumps(a.groups or {}, sort_keys=True) != json.dumps(
-        b.groups or {}, sort_keys=True
-    ):
-        return False
-    a_props = a.properties or {}
-    b_props = b.properties or {}
-    if set(a_props.keys()) != set(b_props.keys()):
-        return False
-    for key in a_props:
-        if json.dumps(a_props[key], sort_keys=True, default=str) != json.dumps(
-            b_props[key], sort_keys=True, default=str
-        ):
-            return False
-    return True
 
 
 def merge_identities(
@@ -137,12 +177,13 @@ async def handle_identify(
     session_id: str,
     request: Dict[str, Any],
     extra: Optional[Dict[str, Any]] = None,
-) -> Optional[Dict[str, Any]]:
-    """Resolve the optional ``identify`` callback, dedupe against the identity
-    cache, and return an ``$identify`` event to emit only when the identity has
-    materially changed (otherwise ``None``)."""
+) -> None:
+    """Resolve the optional ``identify`` callback and merge the result into the
+    session's cached identity. Every event of the session then carries it as
+    ``distinct_id``/``$set``, so no standalone ``$identify`` is sent: without an
+    ``$anon_distinct_id`` it would merge no person in ingestion."""
     if not data.options.identify:
-        return None
+        return
 
     try:
         identify = data.options.identify
@@ -155,29 +196,16 @@ async def handle_identify(
             log(
                 f"Warning: Supplied identify function returned null for session {session_id}"
             )
-            return None
+            return
 
         previous = data.identified_sessions.get(session_id)
-        merged = merge_identities(previous, identity_result)
-        has_changed = not (previous and are_identities_equal(previous, merged))
-        data.identified_sessions.set(session_id, merged)
-
-        if has_changed:
-            from ._event_types import MCPAnalyticsEventType
-
-            log(f"Identified session {session_id}")
-            return {
-                "session_id": session_id,
-                "resource_name": _get_request_resource_name(request),
-                "event_type": MCPAnalyticsEventType.IDENTIFY,
-                "parameters": {"request": request, "extra": extra},
-                "timestamp": datetime.now(timezone.utc),
-            }
+        data.identified_sessions.set(
+            session_id, merge_identities(previous, identity_result)
+        )
     except Exception as error:  # noqa: BLE001
         log(
             f"Error: identify function threw while identifying session {session_id} - {error}"
         )
-    return None
 
 
 async def resolve_event_properties(
@@ -194,11 +222,17 @@ async def resolve_event_properties(
         return None
 
 
-def _get_request_resource_name(request: Any) -> str:
-    if not isinstance(request, dict):
-        return "Unknown"
-    params = request.get("params")
-    if not isinstance(params, dict):
-        return "Unknown"
-    name = params.get("name")
-    return name if isinstance(name, str) else "Unknown"
+async def resolve_event_options(
+    data: MCPAnalyticsData,
+    request: Dict[str, Any],
+    extra: Optional[Dict[str, Any]] = None,
+) -> Any:
+    """Return the ``event_options`` callback's result as given. The event
+    builder checks that it is a dict, as it does for per-call options."""
+    if not data.options.event_options:
+        return None
+    try:
+        return await _maybe_await(data.options.event_options(request, extra))
+    except Exception as e:  # noqa: BLE001
+        log(f"event_options callback error: {e}")
+        return None

@@ -1,18 +1,18 @@
 import json
 import logging
+import math
 import re
 import socket
 import time
-import zlib
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
-from gzip import GzipFile
-from io import BytesIO
 from typing import Any, List, Optional, Tuple, Union, cast
+from uuid import UUID
 
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.connection import HTTPConnection
+from urllib3.exceptions import NewConnectionError
 from urllib3.util.retry import Retry
 
 from posthog._logging import _configure_posthog_logging
@@ -75,7 +75,7 @@ class HTTPAdapterWithSocketOptions(HTTPAdapter):
 
 
 def _build_session(socket_options: Optional[SocketOptions] = None) -> requests.Session:
-    """Build a session for general requests (batch, remote config, etc.)."""
+    """Build a session for general requests (remote config, flag definitions, etc.)."""
     adapter = HTTPAdapterWithSocketOptions(
         max_retries=Retry(
             total=2,
@@ -89,13 +89,13 @@ def _build_session(socket_options: Optional[SocketOptions] = None) -> requests.S
     return session
 
 
-def _build_flags_session(
+def _build_no_retry_session(
     socket_options: Optional[SocketOptions] = None,
 ) -> requests.Session:
-    """Build a session for feature flag requests.
+    """Build a session whose adapter never retries; ``flags()`` and capture own retries.
 
-    /flags retries are handled explicitly in ``flags()`` so that only
-    transport failures and contract-defined transient HTTP responses are retried.
+    Capture needs a fresh ``PostHog-Request-Timestamp`` on every physical attempt,
+    because capture uses it to correct clock skew.
     """
     adapter = HTTPAdapterWithSocketOptions(
         max_retries=Retry(total=0, connect=0, read=0, status=0),
@@ -107,7 +107,8 @@ def _build_flags_session(
 
 
 _session = _build_session()
-_flags_session = _build_flags_session()
+_flags_session = _build_no_retry_session()
+_capture_session = _build_no_retry_session()
 _socket_options: Optional[SocketOptions] = None
 _pooling_enabled = True
 
@@ -121,7 +122,13 @@ def _get_session() -> requests.Session:
 def _get_flags_session() -> requests.Session:
     if _pooling_enabled:
         return _flags_session
-    return _build_flags_session(_socket_options)
+    return _build_no_retry_session(_socket_options)
+
+
+def _get_capture_session() -> requests.Session:
+    if _pooling_enabled:
+        return _capture_session
+    return _build_no_retry_session(_socket_options)
 
 
 def reset_sessions() -> None:
@@ -129,13 +136,16 @@ def reset_sessions() -> None:
     Reset the global sessions. This should be called after a fork to ensure
     that the child process does not use the parent's connection pool.
     """
-    global _session, _flags_session
+    global _session, _flags_session, _capture_session
     if _session:
         _session.close()
     if _flags_session:
         _flags_session.close()
+    if _capture_session:
+        _capture_session.close()
     _session = _build_session(_socket_options)
-    _flags_session = _build_flags_session(_socket_options)
+    _flags_session = _build_no_retry_session(_socket_options)
+    _capture_session = _build_no_retry_session(_socket_options)
 
 
 def set_socket_options(socket_options: Optional[SocketOptions]) -> None:
@@ -149,16 +159,21 @@ def set_socket_options(socket_options: Optional[SocketOptions]) -> None:
         socket_options: A list of ``(level, option, value)`` tuples accepted by
             urllib3/``socket.setsockopt()``, or ``None`` to reset defaults.
 
-    Example:
+    Examples:
+        ```python
+        import socket
         from posthog import set_socket_options
+
         set_socket_options([(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)])
+        ```
     """
-    global _session, _flags_session, _socket_options
+    global _session, _flags_session, _capture_session, _socket_options
     if socket_options == _socket_options:
         return
     _socket_options = socket_options
     _session = _build_session(socket_options)
-    _flags_session = _build_flags_session(socket_options)
+    _flags_session = _build_no_retry_session(socket_options)
+    _capture_session = _build_no_retry_session(socket_options)
 
 
 def enable_keep_alive() -> None:
@@ -167,6 +182,9 @@ def enable_keep_alive() -> None:
 
     This helps prevent idle pooled connections from being dropped by network
     infrastructure. Call during initialization, before making API requests.
+    Where the platform supports the corresponding socket options, it uses
+    a 60 second idle time, a 60 second probe interval and 3 probes before
+    timeout. Unsupported settings keep their system defaults.
     """
     set_socket_options(KEEP_ALIVE_SOCKET_OPTIONS)
 
@@ -185,6 +203,8 @@ def disable_connection_reuse() -> None:
 
 US_INGESTION_ENDPOINT = "https://us.i.posthog.com"
 EU_INGESTION_ENDPOINT = "https://eu.i.posthog.com"
+US_APP_ENDPOINT = "https://us.posthog.com"
+EU_APP_ENDPOINT = "https://eu.posthog.com"
 DEFAULT_HOST = US_INGESTION_ENDPOINT
 USER_AGENT = "posthog-python/" + VERSION
 
@@ -212,12 +232,23 @@ def determine_server_host(host: Optional[str]) -> str:
         return host_or_default
 
 
+def determine_app_host(host: Optional[str]) -> str:
+    """Determines the host for app API calls. PostHog Cloud ingestion hosts don't serve them."""
+    trimmed_host = remove_trailing_slash(normalize_host(host))
+    if trimmed_host in (US_INGESTION_ENDPOINT, "https://app.posthog.com"):
+        return US_APP_ENDPOINT
+    elif trimmed_host == EU_INGESTION_ENDPOINT:
+        return EU_APP_ENDPOINT
+    else:
+        return trimmed_host
+
+
 def post(
     api_key: str,
     host: Optional[str] = None,
     path: Optional[str] = None,
-    gzip: bool = False,
-    timeout: int = 15,
+    *,
+    timeout: float = 15,
     session: Optional[requests.Session] = None,
     **kwargs,
 ) -> requests.Response:
@@ -228,7 +259,7 @@ def post(
     trimmed_host = remove_trailing_slash(normalize_host(host))
     url = trimmed_host + cast(str, path)
     body["api_key"] = api_key
-    data: str | bytes = json.dumps(body, cls=DatetimeSerializer)
+    data = json.dumps(body, cls=DatetimeSerializer)
     if log.isEnabledFor(logging.DEBUG):
         log.debug(
             "making request: %s to url: %s",
@@ -236,17 +267,6 @@ def post(
             url,
         )
     headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT}
-    if gzip:
-        try:
-            buf = BytesIO()
-            with GzipFile(fileobj=buf, mode="w") as gz:
-                # 'data' was produced by json.dumps(),
-                # whose default encoding is utf-8.
-                gz.write(cast(str, data).encode("utf-8"))
-            data = buf.getvalue()
-            headers["Content-Encoding"] = "gzip"
-        except (OSError, zlib.error) as exc:
-            log.warning("failed to gzip request body, sending uncompressed: %s", exc)
 
     res = (session or _get_session()).post(
         url, data=data, headers=headers, timeout=timeout
@@ -279,24 +299,7 @@ def _process_response(
             )
             raise QuotaLimitError(res.status_code, "Feature flags quota limited")
         return response
-    retry_after = None
-    retry_after_header = res.headers.get("Retry-After")
-    if retry_after_header:
-        try:
-            retry_after = float(retry_after_header)
-        except (ValueError, TypeError):
-            try:
-                from email.utils import parsedate_to_datetime
-
-                retry_after = max(
-                    0.0,
-                    (
-                        parsedate_to_datetime(retry_after_header)
-                        - datetime.now(timezone.utc)
-                    ).total_seconds(),
-                )
-            except (ValueError, TypeError):
-                pass
+    retry_after = _response_retry_after(res)
 
     try:
         payload = res.json()
@@ -306,6 +309,29 @@ def _process_response(
         raise APIError(res.status_code, res.text, retry_after=retry_after)
 
 
+def _is_connection_refused(exc: BaseException) -> bool:
+    """Return True when a requests transport error wraps a refused connection."""
+    pending: List[Any] = [exc]
+    seen = set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, ConnectionRefusedError):
+            return True
+        if isinstance(current, BaseException):
+            pending.extend(current.args)
+            pending.append(current.__cause__)
+            # __context__ records whatever exception was being handled, which may
+            # have nothing to do with this request. urllib3 1.x only links the
+            # socket error to NewConnectionError that way, so follow it just there.
+            if isinstance(current, NewConnectionError):
+                pending.append(current.__context__)
+        pending.append(getattr(current, "reason", None))
+    return False
+
+
 def _feature_flags_retry_delay(failed_attempt: int) -> float:
     return _FEATURE_FLAGS_RETRY_BACKOFF_SECONDS * (2**failed_attempt)
 
@@ -313,8 +339,8 @@ def _feature_flags_retry_delay(failed_attempt: int) -> float:
 def flags(
     api_key: str,
     host: Optional[str] = None,
-    gzip: bool = False,
-    timeout: int = 15,
+    *,
+    timeout: float = 15,
     max_retries: int = 1,
     **kwargs,
 ) -> Any:
@@ -327,17 +353,20 @@ def flags(
             res = post(
                 api_key,
                 host,
-                "/flags/?v=2",
-                gzip,
-                timeout,
+                "/flags/?v=4",
+                timeout=timeout,
                 session=_get_flags_session(),
                 **kwargs,
             )
             return _process_response(
                 res, success_message="Feature flags evaluated successfully"
             )
-        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
-            if failed_attempt >= retries:
+        except (
+            requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout,
+        ) as exc:
+            # A refused connection is not transient, so it is not retried.
+            if failed_attempt >= retries or _is_connection_refused(exc):
                 raise
         except APIError as exc:
             if (
@@ -354,7 +383,7 @@ def remote_config(
     project_api_key: str,
     host: Optional[str] = None,
     key: str = "",
-    timeout: int = 15,
+    timeout: float = 15,
 ) -> Any:
     """Get remote config flag value from remote_config API endpoint"""
     response = get(
@@ -366,30 +395,11 @@ def remote_config(
     return response.data
 
 
-EVENTS_ENDPOINT = "/batch/"
-AI_EVENTS_ENDPOINT = "/i/v0/ai/batch/"
-
-
-def batch_post(
-    api_key: str,
-    host: Optional[str] = None,
-    gzip: bool = False,
-    timeout: int = 15,
-    path: str = EVENTS_ENDPOINT,
-    **kwargs,
-) -> requests.Response:
-    """Post the `kwargs` to the batch API endpoint for events"""
-    res = post(api_key, host, path, gzip, timeout, **kwargs)
-    return _process_response(
-        res, success_message="data uploaded successfully", return_json=False
-    )
-
-
 def get(
     api_key: str,
     url: str,
     host: Optional[str] = None,
-    timeout: Optional[int] = None,
+    timeout: Optional[float] = None,
     etag: Optional[str] = None,
 ) -> GetResponse:
     """
@@ -448,9 +458,60 @@ RequestsTimeout = requests.exceptions.Timeout
 RequestsConnectionError = requests.exceptions.ConnectionError
 
 
+def _replace_non_finite_floats(value: Any) -> Any:
+    """Recursively replace inf/nan floats with None.
+
+    json.dumps with the default allow_nan=True emits bare Infinity/NaN tokens,
+    which are not valid JSON and get rejected by strict-parsing ingestion (and
+    intermediaries). posthog-js avoids this because JSON.stringify converts
+    non-finite numbers to null; this mirrors that behavior.
+    """
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {key: _replace_non_finite_floats(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_replace_non_finite_floats(item) for item in value]
+    return value
+
+
 class DatetimeSerializer(json.JSONEncoder):
     def default(self, obj: Any):
         if isinstance(obj, (date, datetime)):
             return obj.isoformat()
+        if isinstance(obj, UUID):
+            return str(obj)
 
         return json.JSONEncoder.default(self, obj)
+
+    def encode(self, o: Any) -> str:
+        # A strict encode fails only on a non-finite float, so finite events skip the copy.
+        if not self.allow_nan:
+            try:
+                return super().encode(o)
+            except ValueError:
+                pass
+        return super().encode(_replace_non_finite_floats(o))
+
+
+def _response_retry_after(res: requests.Response) -> Optional[float]:
+    retry_after = None
+    retry_after_header = res.headers.get("Retry-After")
+    if retry_after_header:
+        try:
+            retry_after = float(retry_after_header)
+        except (ValueError, TypeError):
+            try:
+                from email.utils import parsedate_to_datetime
+
+                retry_after = max(
+                    0.0,
+                    (
+                        parsedate_to_datetime(retry_after_header)
+                        - datetime.now(timezone.utc)
+                    ).total_seconds(),
+                )
+            except (ValueError, TypeError):
+                pass
+
+    return retry_after

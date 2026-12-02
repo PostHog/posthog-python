@@ -1,8 +1,11 @@
 import base64
 import logging
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+
+from posthog.test.ai.utils import POSTHOG_OPTIONS_CASES, assert_captured_options
 
 try:
     from agents.tracing.span_data import (
@@ -108,7 +111,7 @@ class TestPostHogTracingProcessor:
         """Test that on_trace_start stores metadata but does not capture an event."""
         processor.on_trace_start(mock_trace)
 
-        mock_client.capture.assert_not_called()
+        mock_client.capture_ai.assert_not_called()
         assert mock_trace.trace_id in processor._trace_metadata
 
     def test_on_trace_end_captures_ai_trace(self, processor, mock_client, mock_trace):
@@ -116,8 +119,8 @@ class TestPostHogTracingProcessor:
         processor.on_trace_start(mock_trace)
         processor.on_trace_end(mock_trace)
 
-        mock_client.capture.assert_called_once()
-        call_kwargs = mock_client.capture.call_args[1]
+        mock_client.capture_ai.assert_called_once()
+        call_kwargs = mock_client.capture_ai.call_args[1]
 
         assert call_kwargs["event"] == "$ai_trace"
         assert call_kwargs["distinct_id"] == "test-user"
@@ -136,27 +139,33 @@ class TestPostHogTracingProcessor:
         mock_span.span_data = GenerationSpanData(model="gpt-4o")
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
-        span_kwargs = mock_client.capture.call_args[1]
+        span_kwargs = mock_client.capture_ai.call_args[1]
 
         processor.on_trace_end(mock_trace)
-        trace_kwargs = mock_client.capture.call_args[1]
+        trace_kwargs = mock_client.capture_ai.call_args[1]
 
         assert span_kwargs["properties"]["$ai_session_id"] == "group_123"
         assert span_kwargs["properties"]["$ai_group_id"] == "group_123"
         assert trace_kwargs["properties"]["$ai_session_id"] == "group_123"
         assert trace_kwargs["properties"]["$ai_group_id"] == "group_123"
 
-    def test_personless_mode_when_no_distinct_id(self, mock_client, mock_trace):
+    @pytest.mark.parametrize(
+        "distinct_id", [None, "", "  "], ids=["missing", "empty", "blank"]
+    )
+    def test_personless_mode_when_no_distinct_id(
+        self, mock_client, mock_trace, distinct_id
+    ):
         """Test that trace events use personless mode when no distinct_id is provided."""
         processor = PostHogTracingProcessor(
             client=mock_client,
+            distinct_id=distinct_id,
         )
 
         processor.on_trace_start(mock_trace)
         processor.on_trace_end(mock_trace)
 
-        call_kwargs = mock_client.capture.call_args[1]
-        assert call_kwargs["properties"]["$process_person_profile"] is False
+        call_kwargs = mock_client.capture_ai.call_args[1]
+        assert call_kwargs["options"] == {"process_person_profile": False}
         # Should fallback to trace_id as the distinct_id
         assert call_kwargs["distinct_id"] == mock_trace.trace_id
 
@@ -169,7 +178,7 @@ class TestPostHogTracingProcessor:
         )
 
         processor.on_trace_start(mock_trace)
-        mock_client.capture.reset_mock()
+        mock_client.capture_ai.reset_mock()
 
         span_data = GenerationSpanData(model="gpt-4o")
         mock_span.span_data = span_data
@@ -177,8 +186,8 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client.capture.call_args[1]
-        assert call_kwargs["properties"]["$process_person_profile"] is False
+        call_kwargs = mock_client.capture_ai.call_args[1]
+        assert call_kwargs["options"] == {"process_person_profile": False}
         assert call_kwargs["distinct_id"] == mock_span.trace_id
 
     def test_personless_mode_when_callable_returns_none(
@@ -195,7 +204,7 @@ class TestPostHogTracingProcessor:
         )
 
         processor.on_trace_start(mock_trace)
-        mock_client.capture.reset_mock()
+        mock_client.capture_ai.reset_mock()
 
         span_data = GenerationSpanData(model="gpt-4o")
         mock_span.span_data = span_data
@@ -203,8 +212,8 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client.capture.call_args[1]
-        assert call_kwargs["properties"]["$process_person_profile"] is False
+        call_kwargs = mock_client.capture_ai.call_args[1]
+        assert call_kwargs["options"] == {"process_person_profile": False}
         assert call_kwargs["distinct_id"] == mock_span.trace_id
 
     def test_person_profile_when_distinct_id_provided(self, mock_client, mock_trace):
@@ -217,8 +226,8 @@ class TestPostHogTracingProcessor:
         processor.on_trace_start(mock_trace)
         processor.on_trace_end(mock_trace)
 
-        call_kwargs = mock_client.capture.call_args[1]
-        assert "$process_person_profile" not in call_kwargs["properties"]
+        call_kwargs = mock_client.capture_ai.call_args[1]
+        assert "options" not in call_kwargs
 
     def test_on_trace_end_clears_metadata(self, processor, mock_client, mock_trace):
         """Test that on_trace_end clears stored trace metadata."""
@@ -228,7 +237,7 @@ class TestPostHogTracingProcessor:
         processor.on_trace_end(mock_trace)
         assert mock_trace.trace_id not in processor._trace_metadata
         # Also verify it captured the event
-        mock_client.capture.assert_called_once()
+        mock_client.capture_ai.assert_called_once()
 
     def test_on_span_start_tracks_time(self, processor, mock_span):
         """Test that on_span_start records start time."""
@@ -249,8 +258,8 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        mock_client.capture.assert_called_once()
-        call_kwargs = mock_client.capture.call_args[1]
+        mock_client.capture_ai.assert_called_once()
+        call_kwargs = mock_client.capture_ai.call_args[1]
 
         assert call_kwargs["event"] == "$ai_generation"
         assert call_kwargs["properties"]["$ai_trace_id"] == "trace_123456789"
@@ -284,8 +293,195 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client.capture.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
         assert call_kwargs["properties"]["$ai_reasoning_tokens"] == 400
+
+    def test_generation_span_reads_nested_cache_tokens(
+        self, processor, mock_client, mock_span
+    ):
+        """The Agents SDK nests cached and reasoning tokens under the usage
+        details fields of generation span usage."""
+        from agents.usage import Usage, model_usage_to_span_usage
+        from openai.types.responses.response_usage import (
+            InputTokensDetails,
+            OutputTokensDetails,
+        )
+
+        usage = Usage(
+            requests=1,
+            input_tokens=100,
+            output_tokens=50,
+            total_tokens=150,
+            input_tokens_details=InputTokensDetails(
+                cached_tokens=60, cache_write_tokens=0
+            ),
+            output_tokens_details=OutputTokensDetails(reasoning_tokens=40),
+        )
+        mock_span.span_data = GenerationSpanData(
+            model="gpt-5-mini", usage=model_usage_to_span_usage(usage)
+        )
+
+        processor.on_span_start(mock_span)
+        processor.on_span_end(mock_span)
+
+        props = mock_client.capture_ai.call_args[1]["properties"]
+        assert props["$ai_input_tokens"] == 100
+        assert props["$ai_cache_read_input_tokens"] == 60
+        assert props["$ai_output_tokens"] == 50
+        # Inclusive in output_tokens; forwarding it would be counted twice.
+        assert "$ai_reasoning_tokens" not in props
+        assert props["$ai_cache_reporting_exclusive"] is False
+
+    def test_response_span_reads_cache_tokens(self, processor, mock_client, mock_span):
+        """Response spans carry the OpenAI Responses usage object, with cached
+        and reasoning tokens in its details fields."""
+        from openai.types.responses import Response
+
+        response = Response.model_validate(
+            {
+                "id": "resp_123",
+                "object": "response",
+                "created_at": 0,
+                "model": "gpt-5-mini",
+                "status": "completed",
+                "parallel_tool_calls": True,
+                "tool_choice": "auto",
+                "tools": [],
+                "output": [],
+                "usage": {
+                    "input_tokens": 100,
+                    "output_tokens": 50,
+                    "total_tokens": 150,
+                    "input_tokens_details": {
+                        "cached_tokens": 60,
+                        "cache_write_tokens": 0,
+                    },
+                    "output_tokens_details": {"reasoning_tokens": 40},
+                },
+            }
+        )
+        mock_span.span_data = ResponseSpanData(response=response, input="Hi")
+
+        processor.on_span_start(mock_span)
+        processor.on_span_end(mock_span)
+
+        props = mock_client.capture_ai.call_args[1]["properties"]
+        assert props["$ai_input_tokens"] == 100
+        assert props["$ai_cache_read_input_tokens"] == 60
+        assert props["$ai_output_tokens"] == 50
+        # Inclusive in output_tokens; forwarding it would be counted twice.
+        assert "$ai_reasoning_tokens" not in props
+        assert props["$ai_cache_reporting_exclusive"] is False
+
+    def test_response_span_reads_span_usage_without_response(
+        self, processor, mock_client, mock_span
+    ):
+        """With trace_include_sensitive_data=False the Agents SDK leaves
+        span_data.response unset but still records the token usage on
+        span_data.usage."""
+        mock_span.span_data = ResponseSpanData(
+            usage={
+                "requests": 1,
+                "input_tokens": 100,
+                "output_tokens": 50,
+                "total_tokens": 150,
+                "input_tokens_details": {
+                    "cached_tokens": 60,
+                    "cache_write_tokens": 0,
+                },
+                "output_tokens_details": {"reasoning_tokens": 40},
+            }
+        )
+
+        processor.on_span_start(mock_span)
+        processor.on_span_end(mock_span)
+
+        props = mock_client.capture_ai.call_args[1]["properties"]
+        assert props["$ai_input_tokens"] == 100
+        assert props["$ai_output_tokens"] == 50
+        assert props["$ai_total_tokens"] == 150
+        assert props["$ai_cache_read_input_tokens"] == 60
+        assert props["$ai_cache_reporting_exclusive"] is False
+
+    def test_cached_compatible_claude_usage_is_declared_inclusive(self):
+        """A Claude model behind an OpenAI-compatible endpoint reports inclusive
+        cached tokens. Without an explicit convention, the cost backend infers
+        exclusive reporting from the model name and overcounts input cost."""
+        from agents import set_trace_processors
+        from agents.tracing import generation_span, trace
+
+        client = MagicMock(privacy_mode=False, enable_full_ai_capture=False)
+        set_trace_processors([])
+        processor = instrument(client, distinct_id="review-user")
+        try:
+            with trace("compatible-model"):
+                with generation_span(
+                    model="anthropic/claude-sonnet-4.6",
+                    usage={
+                        "input_tokens": 10339,
+                        "output_tokens": 60,
+                        "input_tokens_details": {"cached_tokens": 10318},
+                    },
+                ):
+                    pass
+            properties = next(
+                call.kwargs["properties"]
+                for call in client.capture_ai.call_args_list
+                if call.kwargs["event"] == "$ai_generation"
+            )
+            assert properties["$ai_cache_read_input_tokens"] == 10318
+            assert properties.get("$ai_cache_reporting_exclusive") is False
+        finally:
+            set_trace_processors([])
+            processor.shutdown()
+
+    def test_flat_cache_keys_keep_their_own_convention(
+        self, processor, mock_client, mock_span
+    ):
+        """Flat cache keys come from custom models with their own convention, so
+        no inclusive/exclusive flag is declared for them."""
+        mock_span.span_data = GenerationSpanData(
+            model="custom-model",
+            usage={
+                "input_tokens": 100,
+                "output_tokens": 50,
+                "cache_read_input_tokens": 60,
+            },
+        )
+
+        processor.on_span_start(mock_span)
+        processor.on_span_end(mock_span)
+
+        props = mock_client.capture_ai.call_args[1]["properties"]
+        assert props["$ai_cache_read_input_tokens"] == 60
+        assert "$ai_cache_reporting_exclusive" not in props
+
+    def test_caller_cache_reporting_convention_takes_precedence(
+        self, mock_client, mock_span
+    ):
+        """A processor-wide $ai_cache_reporting_exclusive overrides the default
+        declared for nested OpenAI-shaped usage."""
+        processor = PostHogTracingProcessor(
+            client=mock_client,
+            distinct_id="test-user",
+            privacy_mode=False,
+            properties={"$ai_cache_reporting_exclusive": True},
+        )
+        mock_span.span_data = GenerationSpanData(
+            model="gpt-5-mini",
+            usage={
+                "input_tokens": 100,
+                "output_tokens": 50,
+                "input_tokens_details": {"cached_tokens": 60},
+            },
+        )
+
+        processor.on_span_start(mock_span)
+        processor.on_span_end(mock_span)
+
+        props = mock_client.capture_ai.call_args[1]["properties"]
+        assert props["$ai_cache_read_input_tokens"] == 60
+        assert props["$ai_cache_reporting_exclusive"] is True
 
     def test_function_span_mapping(self, processor, mock_client, mock_span):
         """Test FunctionSpanData maps to $ai_span event with type=tool."""
@@ -299,7 +495,7 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client.capture.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
 
         assert call_kwargs["event"] == "$ai_span"
         assert call_kwargs["properties"]["$ai_span_name"] == "get_weather"
@@ -322,7 +518,7 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client.capture.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
 
         assert call_kwargs["event"] == "$ai_span"
         assert call_kwargs["properties"]["$ai_span_name"] == "CustomerServiceAgent"
@@ -344,7 +540,7 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client.capture.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
 
         assert call_kwargs["event"] == "$ai_span"
         assert call_kwargs["properties"]["$ai_span_type"] == "handoff"
@@ -366,7 +562,7 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client.capture.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
 
         assert call_kwargs["event"] == "$ai_span"
         assert call_kwargs["properties"]["$ai_span_name"] == "ContentFilter"
@@ -384,7 +580,7 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client.capture.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
 
         assert call_kwargs["event"] == "$ai_span"
         assert call_kwargs["properties"]["$ai_span_name"] == "database_query"
@@ -413,7 +609,7 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client.capture.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
 
         # Content should be redacted
         assert call_kwargs["properties"]["$ai_input"] is None
@@ -421,6 +617,38 @@ class TestPostHogTracingProcessor:
         # Token counts should still be present
         assert call_kwargs["properties"]["$ai_input_tokens"] == 10
         assert call_kwargs["properties"]["$ai_output_tokens"] == 20
+
+    def test_client_privacy_mode_redacts_content(self, mock_client, mock_span):
+        mock_client.privacy_mode = True
+        processor = PostHogTracingProcessor(client=mock_client)
+        mock_span.span_data = GenerationSpanData(
+            input=[{"role": "user", "content": "Secret message"}],
+            output=[{"role": "assistant", "content": "Secret response"}],
+            model="gpt-4o",
+        )
+
+        processor.on_span_start(mock_span)
+        processor.on_span_end(mock_span)
+
+        properties = mock_client.capture_ai.call_args.kwargs["properties"]
+        assert properties["$ai_input"] is None
+        assert properties["$ai_output_choices"] is None
+
+    def test_client_without_privacy_mode_captures_content(self, mock_span):
+        client = SimpleNamespace(capture_ai=MagicMock())
+        processor = PostHogTracingProcessor(client=client)
+        mock_span.span_data = GenerationSpanData(
+            input=[{"role": "user", "content": "Visible message"}],
+            model="gpt-4o",
+        )
+
+        processor.on_span_start(mock_span)
+        processor.on_span_end(mock_span)
+
+        properties = client.capture_ai.call_args.kwargs["properties"]
+        assert properties["$ai_input"] == [
+            {"role": "user", "content": "Visible message"}
+        ]
 
     def test_generation_span_image_input_is_redacted(
         self, processor, mock_client, mock_span
@@ -447,7 +675,7 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client.capture.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
         captured_input = call_kwargs["properties"]["$ai_input"]
         assert captured_input[0]["content"][0]["image_url"] == "[base64 image redacted]"
 
@@ -455,7 +683,7 @@ class TestPostHogTracingProcessor:
         self, processor, mock_client, mock_span
     ):
         """Test that raw bytes content becomes a base64 string under multimodal passthrough."""
-        mock_client._enable_multimodal_capture = True
+        mock_client.enable_full_ai_capture = True
         raw = b"\x00\x01\x02\x03"
         span_data = GenerationSpanData(
             input=[{"role": "user", "content": raw}],
@@ -467,7 +695,7 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client._capture_ai.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
         captured_input = call_kwargs["properties"]["$ai_input"]
         assert captured_input[0]["content"] == base64.b64encode(raw).decode()
 
@@ -501,7 +729,7 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client.capture.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
         captured_output = call_kwargs["properties"]["$ai_output_choices"]
         assert (
             captured_output[0]["content"][0]["image_url"] == "[base64 image redacted]"
@@ -516,7 +744,7 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client.capture.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
 
         assert call_kwargs["properties"]["$ai_is_error"] is True
         assert call_kwargs["properties"]["$ai_error"] == "Rate limit exceeded"
@@ -534,7 +762,7 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client.capture.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
         assert call_kwargs["properties"]["$ai_total_tokens"] == 150
 
     def test_error_type_categorization_model_behavior(
@@ -551,7 +779,7 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client.capture.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
         assert call_kwargs["properties"]["$ai_error_type"] == "model_behavior_error"
 
     def test_error_type_categorization_user_error(
@@ -565,7 +793,7 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client.capture.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
         assert call_kwargs["properties"]["$ai_error_type"] == "user_error"
 
     def test_error_type_categorization_input_guardrail(
@@ -581,7 +809,7 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client.capture.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
         assert (
             call_kwargs["properties"]["$ai_error_type"] == "input_guardrail_triggered"
         )
@@ -599,7 +827,7 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client.capture.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
         assert (
             call_kwargs["properties"]["$ai_error_type"] == "output_guardrail_triggered"
         )
@@ -615,7 +843,7 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client.capture.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
         assert call_kwargs["properties"]["$ai_error_type"] == "max_turns_exceeded"
 
     def test_error_type_categorization_unknown(self, processor, mock_client, mock_span):
@@ -627,7 +855,7 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client.capture.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
         assert call_kwargs["properties"]["$ai_error_type"] == "unknown"
 
     def test_response_span_with_output_and_total_tokens(
@@ -653,7 +881,7 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client.capture.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
 
         assert call_kwargs["event"] == "$ai_generation"
         assert call_kwargs["properties"]["$ai_total_tokens"] == 35
@@ -682,7 +910,7 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client.capture.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
         assert call_kwargs["properties"]["$ai_total_cost_usd"] == total_cost_usd
 
     def test_speech_span_with_pass_through_properties(
@@ -702,7 +930,7 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client.capture.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
 
         assert call_kwargs["event"] == "$ai_span"
         assert call_kwargs["properties"]["$ai_span_type"] == "speech"
@@ -735,7 +963,7 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client.capture.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
 
         assert call_kwargs["event"] == "$ai_span"
         assert call_kwargs["properties"]["$ai_span_type"] == "transcription"
@@ -766,14 +994,14 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client.capture.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
         assert call_kwargs["properties"]["$ai_input"] == "[base64 audio redacted]"
 
     def test_transcription_span_audio_input_passthrough(
         self, processor, mock_client, mock_span
     ):
         """Under multimodal passthrough the raw audio is kept intact."""
-        mock_client._enable_multimodal_capture = True
+        mock_client.enable_full_ai_capture = True
         b64 = base64.b64encode(b"\x00" * 1000).decode()
         span_data = TranscriptionSpanData(
             input=b64,
@@ -786,7 +1014,7 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client._capture_ai.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
         assert call_kwargs["properties"]["$ai_input"] == b64
 
     def test_latency_calculation(self, processor, mock_client, mock_span):
@@ -801,7 +1029,7 @@ class TestPostHogTracingProcessor:
             mock_time.return_value = 1001.5  # 1.5 seconds later
             processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client.capture.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
         assert call_kwargs["properties"]["$ai_latency"] == pytest.approx(1.5, rel=0.01)
 
     def test_groups_included_in_events(self, mock_client, mock_trace, mock_span):
@@ -815,7 +1043,7 @@ class TestPostHogTracingProcessor:
         processor.on_trace_start(mock_trace)
         processor.on_trace_end(mock_trace)
 
-        call_kwargs = mock_client.capture.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
         assert call_kwargs["groups"] == {"company": "acme", "team": "engineering"}
 
     def test_additional_properties_included(self, mock_client, mock_trace):
@@ -829,7 +1057,7 @@ class TestPostHogTracingProcessor:
         processor.on_trace_start(mock_trace)
         processor.on_trace_end(mock_trace)
 
-        call_kwargs = mock_client.capture.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
         assert call_kwargs["properties"]["environment"] == "production"
         assert call_kwargs["properties"]["version"] == "1.0"
 
@@ -849,17 +1077,17 @@ class TestPostHogTracingProcessor:
         mock_client.flush.assert_called_once()
 
     def test_generation_span_with_no_usage(self, processor, mock_client, mock_span):
-        """Test GenerationSpanData with no usage data defaults to zero tokens."""
+        """Test GenerationSpanData with no usage data omits the token counts."""
         span_data = GenerationSpanData(model="gpt-4o")
         mock_span.span_data = span_data
 
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client.capture.call_args[1]
-        assert call_kwargs["properties"]["$ai_input_tokens"] == 0
-        assert call_kwargs["properties"]["$ai_output_tokens"] == 0
-        assert call_kwargs["properties"]["$ai_total_tokens"] == 0
+        call_kwargs = mock_client.capture_ai.call_args[1]
+        assert "$ai_input_tokens" not in call_kwargs["properties"]
+        assert "$ai_output_tokens" not in call_kwargs["properties"]
+        assert "$ai_total_tokens" not in call_kwargs["properties"]
 
     def test_generation_span_with_partial_usage(
         self, processor, mock_client, mock_span
@@ -874,9 +1102,11 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client.capture.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
         assert call_kwargs["properties"]["$ai_input_tokens"] == 42
-        assert call_kwargs["properties"]["$ai_output_tokens"] == 0
+        # The output side was never reported, so it is omitted rather than 0;
+        # the total is the sum of the reported sides.
+        assert "$ai_output_tokens" not in call_kwargs["properties"]
         assert call_kwargs["properties"]["$ai_total_tokens"] == 42
 
     def test_error_type_categorization_by_type_field_only(
@@ -893,7 +1123,7 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client.capture.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
         assert call_kwargs["properties"]["$ai_error_type"] == "model_behavior_error"
 
     def test_distinct_id_resolved_from_trace_for_spans(
@@ -911,7 +1141,7 @@ class TestPostHogTracingProcessor:
 
         # Start trace - this resolves and stores distinct_id
         processor.on_trace_start(mock_trace)
-        mock_client.capture.reset_mock()
+        mock_client.capture_ai.reset_mock()
 
         # End a span - should use the stored distinct_id from trace
         span_data = GenerationSpanData(model="gpt-4o")
@@ -920,7 +1150,7 @@ class TestPostHogTracingProcessor:
         processor.on_span_start(mock_span)
         processor.on_span_end(mock_span)
 
-        call_kwargs = mock_client.capture.call_args[1]
+        call_kwargs = mock_client.capture_ai.call_args[1]
         assert call_kwargs["distinct_id"] == "user-Test Workflow"
 
     def test_eviction_of_stale_entries(self, mock_client):
@@ -999,13 +1229,52 @@ class TestInstrumentHelper:
             assert processor._groups == {"company": "acme"}
             assert processor._properties == {"env": "test"}
 
+    @pytest.mark.parametrize(
+        "case",
+        POSTHOG_OPTIONS_CASES,
+        ids=[case[0] for case in POSTHOG_OPTIONS_CASES],
+    )
+    def test_instrument_options_reach_trace_and_span_events(
+        self, mock_client, mock_trace, mock_span, caplog, case
+    ):
+        _, distinct_id, options, expected, warns = case
 
-def test_ai_lane_client_routes_through_capture_ai(mock_client, mock_trace):
-    mock_client._use_ai_lane = True
-    processor = PostHogTracingProcessor(client=mock_client, distinct_id="test-user")
-    processor.on_trace_start(mock_trace)
-    processor.on_trace_end(mock_trace)
+        with caplog.at_level(logging.WARNING, logger="posthog"):
+            with patch("agents.tracing.add_trace_processor"):
+                processor = instrument(
+                    client=mock_client, distinct_id=distinct_id, options=options
+                )
+            processor.on_trace_start(mock_trace)
+            mock_span.span_data = GenerationSpanData(model="gpt-4o")
+            processor.on_span_start(mock_span)
+            processor.on_span_end(mock_span)
+            processor.on_trace_end(mock_trace)
 
-    mock_client.capture.assert_not_called()
-    mock_client._capture_ai.assert_called_once()
-    assert mock_client._capture_ai.call_args[1]["event"] == "$ai_trace"
+        calls = mock_client.capture_ai.call_args_list
+        assert [call.kwargs["event"] for call in calls] == [
+            "$ai_generation",
+            "$ai_trace",
+        ]
+        for call in calls:
+            assert_captured_options(call.kwargs, expected, warns, caplog)
+
+
+class TestCapturePolicy:
+    def test_processor_groups_are_forwarded(self, mock_client):
+        processor = PostHogTracingProcessor(
+            client=mock_client,
+            groups={"company": "acme"},
+        )
+
+        processor._capture_event("$ai_trace", {})
+
+        assert mock_client.capture_ai.call_args.kwargs["groups"] == {"company": "acme"}
+
+    def test_capture_errors_are_logged_and_suppressed(self, mock_client, caplog):
+        mock_client.capture_ai.side_effect = RuntimeError("capture failed")
+        processor = PostHogTracingProcessor(client=mock_client)
+
+        with caplog.at_level(logging.DEBUG, logger="posthog"):
+            processor._capture_event("$ai_trace", {})
+
+        assert "Failed to capture PostHog event: capture failed" in caplog.text

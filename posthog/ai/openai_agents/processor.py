@@ -19,13 +19,23 @@ from agents.tracing.span_data import (
     TranscriptionSpanData,
 )
 
-from posthog import setup
 from posthog.ai.media import ensure_serializable as _ensure_serializable
-from posthog.ai.sanitization import _multimodal_capture_enabled, _placeholder
-from posthog.ai.utils import _capture_ai_event, finalize_ai_content
+from posthog.ai.sanitization import _full_ai_capture_enabled, _placeholder
+from posthog.ai.utils import (
+    _ai_event_options,
+    _user_distinct_id,
+    _capture_processor_event,
+    _resolve_ai_client,
+    finalize_ai_content,
+    _format_error_summary,
+    _privacy_mode_enabled,
+    with_privacy_mode as _with_privacy_mode,
+)
 from posthog.client import Client
 
 log = logging.getLogger("posthog")
+
+_AUDIO_MODEL_CONFIG_CONTENT_KEYS = frozenset({"prompt", "instructions"})
 
 
 def _parse_iso_timestamp(iso_str: Optional[str]) -> Optional[float]:
@@ -37,6 +47,34 @@ def _parse_iso_timestamp(iso_str: Optional[str]) -> Optional[float]:
         return dt.timestamp()
     except (ValueError, AttributeError):
         return None
+
+
+def _usage_count(usage: Any, key: str) -> Optional[int]:
+    """Read a top-level token count from a usage dict or usage object."""
+    if isinstance(usage, dict):
+        return usage.get(key)
+    return getattr(usage, key, None) if usage else None
+
+
+def _usage_detail(usage: Any, details_keys: tuple, key: str) -> Optional[int]:
+    """Read a token count nested under a usage details field.
+
+    Agents span usage is a dict (generation spans) or an OpenAI usage object
+    (response spans), with details under ``input_tokens_details``/
+    ``output_tokens_details`` (Responses) or ``prompt_tokens_details``/
+    ``completion_tokens_details`` (Chat Completions).
+    """
+
+    def get(container: Any, name: str) -> Any:
+        if isinstance(container, dict):
+            return container.get(name)
+        return getattr(container, name, None)
+
+    for details_key in details_keys:
+        value = get(get(usage, details_key), key)
+        if isinstance(value, int):
+            return value
+    return None
 
 
 class PostHogTracingProcessor(TracingProcessor):
@@ -72,6 +110,7 @@ class PostHogTracingProcessor(TracingProcessor):
         privacy_mode: bool = False,
         groups: Optional[Dict[str, Any]] = None,
         properties: Optional[Dict[str, Any]] = None,
+        options: Optional[Dict[str, Any]] = None,
     ):
         """
         Initialize the PostHog tracing processor.
@@ -83,12 +122,17 @@ class PostHogTracingProcessor(TracingProcessor):
             privacy_mode: If True, redacts input/output content from events.
             groups: Optional PostHog groups to associate with all events.
             properties: Optional additional properties to include with all events.
+            options: Optional capture options for all events, such as
+                ``{"cookieless_mode": True}``. They win over context options and
+                ``super_options``. An event without a distinct ID always sends
+                ``process_person_profile: False``.
         """
-        self._client = client or setup()
+        self._client = _resolve_ai_client(client)
         self._distinct_id = distinct_id
         self._privacy_mode = privacy_mode
         self._groups = groups or {}
         self._properties = properties or {}
+        self._options = _ai_event_options(options)
 
         # Track span start times for latency calculation
         self._span_start_times: Dict[str, float] = {}
@@ -119,11 +163,16 @@ class PostHogTracingProcessor(TracingProcessor):
 
     def _with_privacy_mode(self, value: Any) -> Any:
         """Apply privacy mode redaction if enabled."""
-        if self._privacy_mode or (
-            hasattr(self._client, "privacy_mode") and self._client.privacy_mode
-        ):
-            return None
-        return value
+        return _with_privacy_mode(self._client, self._privacy_mode, value)
+
+    def _privacy_enabled(self) -> bool:
+        return _privacy_mode_enabled(self._client, self._privacy_mode)
+
+    @staticmethod
+    def _summarize_span_error(error_info: Any) -> str:
+        # Agents SDK span errors are plain dicts, not exceptions: only a type name is structured.
+        error_type = error_info.get("type") if isinstance(error_info, dict) else None
+        return _format_error_summary(error_type)
 
     def _evict_stale_entries(self) -> None:
         """Evict oldest entries if dicts exceed max size to prevent unbounded growth."""
@@ -159,34 +208,21 @@ class PostHogTracingProcessor(TracingProcessor):
         properties: Dict[str, Any],
         distinct_id: Optional[str] = None,
     ) -> None:
-        """Capture an event to PostHog with error handling.
+        """Capture an event without allowing telemetry failures to escape.
 
-        Args:
-            distinct_id: The resolved distinct ID. When the user didn't provide
-                one, callers should pass ``user_distinct_id or fallback_id``
-                (matching the langchain/openai pattern) and separately set
-                ``$process_person_profile`` in properties.
+        Without a distinct ID, the event is personless and uses its trace ID.
         """
-        try:
-            if not hasattr(self._client, "capture") or not callable(
-                self._client.capture
-            ):
-                return
-
-            final_properties = {
-                **properties,
-                **self._properties,
-            }
-
-            _capture_ai_event(
-                self._client,
-                event,
-                distinct_id=distinct_id or "unknown",
-                properties=final_properties,
-                groups=self._groups,
-            )
-        except Exception as e:
-            log.debug(f"Failed to capture PostHog event: {e}")
+        _capture_processor_event(
+            self._client,
+            event,
+            properties,
+            default_properties=self._properties,
+            distinct_id=_user_distinct_id(distinct_id)
+            or properties.get("$ai_trace_id"),
+            groups=self._groups,
+            personless=_user_distinct_id(distinct_id) is None,
+            default_options=self._options,
+        )
 
     def on_trace_start(self, trace: Trace) -> None:
         """Called when a new trace begins. Stores metadata for spans; the $ai_trace event is emitted in on_trace_end."""
@@ -245,14 +281,13 @@ class PostHogTracingProcessor(TracingProcessor):
 
             # Include trace metadata if present
             if metadata:
-                properties["$ai_trace_metadata"] = _ensure_serializable(metadata)
-
-            if distinct_id is None:
-                properties["$process_person_profile"] = False
+                properties["$ai_trace_metadata"] = self._with_privacy_mode(
+                    _ensure_serializable(metadata)
+                )
 
             self._capture_event(
                 event="$ai_trace",
-                distinct_id=distinct_id or trace_id,
+                distinct_id=distinct_id,
                 properties=properties,
             )
         except Exception as e:
@@ -286,8 +321,8 @@ class PostHogTracingProcessor(TracingProcessor):
                 latency = (ended - started) if (started and ended) else 0
 
             # Get user-provided distinct ID from trace metadata (resolved at trace start).
-            # None means no user-provided ID — use trace_id as fallback in personless mode,
-            # matching the langchain/openai pattern: `distinct_id or trace_id`.
+            # None means no user-provided ID: _capture_event falls back to the
+            # trace ID and makes the event personless.
             trace_info = self._trace_metadata.get(trace_id, {})
             distinct_id = trace_info.get("distinct_id") or self._get_distinct_id(None)
 
@@ -332,14 +367,13 @@ class PostHogTracingProcessor(TracingProcessor):
 
                 error_properties = {
                     "$ai_is_error": True,
-                    "$ai_error": error_message,
+                    "$ai_error": (
+                        self._summarize_span_error(error_info)
+                        if self._privacy_enabled()
+                        else error_message
+                    ),
                     "$ai_error_type": error_type,
                 }
-
-            # Personless mode: no user-provided distinct_id, fallback to trace_id
-            if distinct_id is None:
-                error_properties["$process_person_profile"] = False
-                distinct_id = trace_id
 
             # Dispatch based on span data type
             if isinstance(span_data, GenerationSpanData):
@@ -490,17 +524,21 @@ class PostHogTracingProcessor(TracingProcessor):
         span_id: str,
         parent_id: Optional[str],
         latency: float,
-        distinct_id: str,
+        distinct_id: Optional[str],
         group_id: Optional[str],
         error_properties: Dict[str, Any],
     ) -> None:
         """Handle LLM generation spans - maps to $ai_generation event."""
         # Extract token usage
         usage = span_data.usage or {}
-        input_tokens = usage.get("input_tokens") or usage.get("prompt_tokens") or 0
-        output_tokens = (
-            usage.get("output_tokens") or usage.get("completion_tokens") or 0
-        )
+        # None when the span never reported a count: absent means unknown,
+        # 0 is a report of nothing.
+        input_tokens = usage.get("input_tokens")
+        if input_tokens is None:
+            input_tokens = usage.get("prompt_tokens")
+        output_tokens = usage.get("output_tokens")
+        if output_tokens is None:
+            output_tokens = usage.get("completion_tokens")
 
         # Extract model config parameters
         model_config = span_data.model_config or {}
@@ -529,16 +567,41 @@ class PostHogTracingProcessor(TracingProcessor):
                     _ensure_serializable(span_data.output), self._client
                 )
             ),
-            "$ai_input_tokens": input_tokens,
-            "$ai_output_tokens": output_tokens,
-            "$ai_total_tokens": (input_tokens or 0) + (output_tokens or 0),
+            **({"$ai_input_tokens": input_tokens} if input_tokens is not None else {}),
+            **(
+                {"$ai_output_tokens": output_tokens}
+                if output_tokens is not None
+                else {}
+            ),
+            # Sum of the reported sides; omitted when neither side was reported.
+            **(
+                {"$ai_total_tokens": (input_tokens or 0) + (output_tokens or 0)}
+                if input_tokens is not None or output_tokens is not None
+                else {}
+            ),
         }
 
-        # Add optional token fields if present
+        # Add optional token fields if present. The Agents SDK nests cached
+        # tokens under the usage details fields; flat keys are kept for custom
+        # models. Nested reasoning is not forwarded: compatible providers count
+        # it inside the output total, and the cost backend would add it again.
         if usage.get("reasoning_tokens"):
             properties["$ai_reasoning_tokens"] = usage["reasoning_tokens"]
-        if usage.get("cache_read_input_tokens"):
-            properties["$ai_cache_read_input_tokens"] = usage["cache_read_input_tokens"]
+        cache_read_tokens = usage.get("cache_read_input_tokens")
+        if not cache_read_tokens:
+            cache_read_tokens = _usage_detail(
+                usage,
+                ("input_tokens_details", "prompt_tokens_details"),
+                "cached_tokens",
+            )
+            if cache_read_tokens:
+                # OpenAI-shaped usage counts cached tokens inside input_tokens.
+                # Say so explicitly: the cost backend otherwise infers exclusive
+                # reporting from Claude model names served through compatible
+                # endpoints. A caller-supplied value still takes precedence.
+                properties["$ai_cache_reporting_exclusive"] = False
+        if cache_read_tokens:
+            properties["$ai_cache_read_input_tokens"] = cache_read_tokens
         if usage.get("cache_creation_input_tokens"):
             properties["$ai_cache_creation_input_tokens"] = usage[
                 "cache_creation_input_tokens"
@@ -560,7 +623,7 @@ class PostHogTracingProcessor(TracingProcessor):
         span_id: str,
         parent_id: Optional[str],
         latency: float,
-        distinct_id: str,
+        distinct_id: Optional[str],
         group_id: Optional[str],
         error_properties: Dict[str, Any],
     ) -> None:
@@ -593,7 +656,7 @@ class PostHogTracingProcessor(TracingProcessor):
         span_id: str,
         parent_id: Optional[str],
         latency: float,
-        distinct_id: str,
+        distinct_id: Optional[str],
         group_id: Optional[str],
         error_properties: Dict[str, Any],
     ) -> None:
@@ -622,7 +685,7 @@ class PostHogTracingProcessor(TracingProcessor):
         span_id: str,
         parent_id: Optional[str],
         latency: float,
-        distinct_id: str,
+        distinct_id: Optional[str],
         group_id: Optional[str],
         error_properties: Dict[str, Any],
     ) -> None:
@@ -646,7 +709,7 @@ class PostHogTracingProcessor(TracingProcessor):
         span_id: str,
         parent_id: Optional[str],
         latency: float,
-        distinct_id: str,
+        distinct_id: Optional[str],
         group_id: Optional[str],
         error_properties: Dict[str, Any],
     ) -> None:
@@ -669,7 +732,7 @@ class PostHogTracingProcessor(TracingProcessor):
         span_id: str,
         parent_id: Optional[str],
         latency: float,
-        distinct_id: str,
+        distinct_id: Optional[str],
         group_id: Optional[str],
         error_properties: Dict[str, Any],
     ) -> None:
@@ -677,14 +740,17 @@ class PostHogTracingProcessor(TracingProcessor):
         response = span_data.response
         response_id = response.id if response else None
 
-        # Try to extract usage from response
+        # Try to extract usage from response. With trace_include_sensitive_data
+        # off the SDK leaves the response unset but still records usage on the
+        # span, as a dict of the same shape.
         usage = getattr(response, "usage", None) if response else None
+        if usage is None:
+            usage = getattr(span_data, "usage", None)
         total_cost_usd = getattr(usage, "cost", None) if usage else None
-        input_tokens = 0
-        output_tokens = 0
-        if usage:
-            input_tokens = getattr(usage, "input_tokens", 0) or 0
-            output_tokens = getattr(usage, "output_tokens", 0) or 0
+        # None when the response never reported a count: absent means unknown,
+        # 0 is a report of nothing.
+        input_tokens = _usage_count(usage, "input_tokens")
+        output_tokens = _usage_count(usage, "output_tokens")
 
         # Try to extract model from response
         model = getattr(response, "model", None) if response else None
@@ -698,13 +764,31 @@ class PostHogTracingProcessor(TracingProcessor):
             "$ai_input": self._with_privacy_mode(
                 finalize_ai_content(_ensure_serializable(span_data.input), self._client)
             ),
-            "$ai_input_tokens": input_tokens,
-            "$ai_output_tokens": output_tokens,
-            "$ai_total_tokens": input_tokens + output_tokens,
+            **({"$ai_input_tokens": input_tokens} if input_tokens is not None else {}),
+            **(
+                {"$ai_output_tokens": output_tokens}
+                if output_tokens is not None
+                else {}
+            ),
+            # Sum of the reported sides; omitted when neither side was reported.
+            **(
+                {"$ai_total_tokens": (input_tokens or 0) + (output_tokens or 0)}
+                if input_tokens is not None or output_tokens is not None
+                else {}
+            ),
         }
 
         if total_cost_usd is not None:
             properties["$ai_total_cost_usd"] = total_cost_usd
+
+        if usage:
+            cache_read_tokens = _usage_detail(
+                usage, ("input_tokens_details",), "cached_tokens"
+            )
+            if cache_read_tokens:
+                properties["$ai_cache_read_input_tokens"] = cache_read_tokens
+                # Responses input_tokens include cached tokens.
+                properties["$ai_cache_reporting_exclusive"] = False
 
         # Extract output content from response
         if response:
@@ -730,7 +814,7 @@ class PostHogTracingProcessor(TracingProcessor):
         span_id: str,
         parent_id: Optional[str],
         latency: float,
-        distinct_id: str,
+        distinct_id: Optional[str],
         group_id: Optional[str],
         error_properties: Dict[str, Any],
     ) -> None:
@@ -755,7 +839,7 @@ class PostHogTracingProcessor(TracingProcessor):
         span_id: str,
         parent_id: Optional[str],
         latency: float,
-        distinct_id: str,
+        distinct_id: Optional[str],
         group_id: Optional[str],
         error_properties: Dict[str, Any],
     ) -> None:
@@ -776,7 +860,9 @@ class PostHogTracingProcessor(TracingProcessor):
 
         # Add model config if available (pass-through property)
         if hasattr(span_data, "model_config") and span_data.model_config:
-            properties["model_config"] = _ensure_serializable(span_data.model_config)
+            properties["model_config"] = self._redact_audio_model_config(
+                _ensure_serializable(span_data.model_config)
+            )
 
         # Add time to first audio byte for speech spans (pass-through property)
         if hasattr(span_data, "first_content_at") and span_data.first_content_at:
@@ -801,7 +887,7 @@ class PostHogTracingProcessor(TracingProcessor):
             if span_type == "transcription":
                 audio_input: Any = (
                     span_data.input
-                    if _multimodal_capture_enabled(self._client)
+                    if _full_ai_capture_enabled(self._client)
                     else _placeholder(
                         getattr(span_data, "input_format", None) or "audio"
                     )
@@ -823,6 +909,15 @@ class PostHogTracingProcessor(TracingProcessor):
 
         self._capture_event("$ai_span", properties, distinct_id)
 
+    def _redact_audio_model_config(self, model_config: Any) -> Any:
+        # The STT prompt and TTS instructions are user-authored text.
+        if not isinstance(model_config, dict) or not self._privacy_enabled():
+            return model_config
+        return {
+            key: (None if key in _AUDIO_MODEL_CONFIG_CONTENT_KEYS else value)
+            for key, value in model_config.items()
+        }
+
     def _handle_mcp_span(
         self,
         span_data: MCPListToolsSpanData,
@@ -830,7 +925,7 @@ class PostHogTracingProcessor(TracingProcessor):
         span_id: str,
         parent_id: Optional[str],
         latency: float,
-        distinct_id: str,
+        distinct_id: Optional[str],
         group_id: Optional[str],
         error_properties: Dict[str, Any],
     ) -> None:
@@ -854,7 +949,7 @@ class PostHogTracingProcessor(TracingProcessor):
         span_id: str,
         parent_id: Optional[str],
         latency: float,
-        distinct_id: str,
+        distinct_id: Optional[str],
         group_id: Optional[str],
         error_properties: Dict[str, Any],
     ) -> None:

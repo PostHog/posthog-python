@@ -20,7 +20,7 @@ from posthog.mcp._truncation import (
 
 def test_normalize_caps_long_strings():
     out = normalize("x" * (MAX_STRING_LENGTH + 100))
-    assert out.endswith("...") and len(out) == MAX_STRING_LENGTH + 3
+    assert out.endswith("...") and len(out) == MAX_STRING_LENGTH
 
 
 def test_normalize_keeps_bool_distinct_from_int():
@@ -95,9 +95,16 @@ def test_normalize_coerces_unknown_objects_to_str():
 
 
 def test_truncate_event_caps_metadata_fields():
-    out = truncate_event({"user_intent": "i" * 5000, "resource_name": "r" * 500})
-    assert len(out["user_intent"]) == 2048 + 3
-    assert len(out["resource_name"]) == 256 + 3
+    out = truncate_event(
+        {
+            "user_intent": "i" * 5000,
+            "resource_name": "r" * 500,
+            "llm_model": "m" * 500,
+        }
+    )
+    assert len(out["user_intent"]) == 2048
+    assert len(out["resource_name"]) == 256
+    assert len(out["llm_model"]) == 256
 
 
 def test_truncate_event_caps_exception_value_and_frames():
@@ -112,15 +119,15 @@ def test_truncate_event_caps_exception_value_and_frames():
         }
     )
     exc = out["error"]["$exception_list"][0]
-    assert len(exc["value"]) == 2048 + 3
-    assert len(exc["stacktrace"]["frames"]) == 50  # head + tail
+    assert len(exc["value"]) == 2048
+    assert exc["stacktrace"]["frames"] == frames[:25] + frames[-25:]
 
 
 def test_truncate_event_caps_response_text_block():
     out = truncate_event(
         {"response": {"content": [{"type": "text", "text": "t" * 40000}]}}
     )
-    assert len(out["response"]["content"][0]["text"]) == 32_768 + 3
+    assert len(out["response"]["content"][0]["text"]) == 32_768
 
 
 # --- size-targeted budget ----------------------------------------------------
@@ -136,6 +143,20 @@ def test_truncate_event_enforces_byte_budget_with_many_strings():
     assert _json_byte_size(event) > MAX_EVENT_BYTES
     out = truncate_event(event)
     assert _json_byte_size(out) <= MAX_EVENT_BYTES
+
+
+def test_truncate_event_preserves_valid_server_build():
+    server_build = "b" * 256
+    event = {
+        "event_type": "$mcp_tool_call",
+        "server_build": server_build,
+        "parameters": {f"field_{i}": "z" * 5000 for i in range(60)},
+    }
+
+    out = truncate_event(event)
+
+    assert _json_byte_size(out) <= MAX_EVENT_BYTES
+    assert out["server_build"] == server_build
 
 
 def test_truncate_event_caps_single_huge_string_under_budget():

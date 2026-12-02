@@ -1,13 +1,15 @@
 import json
+import os
 import sys
 import time
 import unittest
-from contextlib import ExitStack
+from collections import deque
+from contextlib import ExitStack, contextmanager
 from unittest import mock
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from decimal import Decimal
-from typing import Optional
+from typing import Iterator, Optional
 from uuid import UUID
 
 from parameterized import parameterized
@@ -19,6 +21,21 @@ from posthog.types import FeatureFlagResult
 
 TEST_API_KEY = "kOOlRy2QlMY9jHZQv0bKz0FZyazBUoY8Arj0lFVNjs4"
 FAKE_TEST_API_KEY = "random_key"
+
+
+@contextmanager
+def local_timezone(tz: str) -> Iterator[None]:
+    original_tz = os.environ.get("TZ")
+    os.environ["TZ"] = tz
+    time.tzset()
+    try:
+        yield
+    finally:
+        if original_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = original_tz
+        time.tzset()
 
 
 class FakeRedis:
@@ -65,6 +82,27 @@ class FakeRedis:
             return 1, keys[:midpoint]
         return 0, keys[midpoint:] if cursor == 1 else keys
 
+    def scan_iter(self, match=None, count=None):
+        cursor = 0
+        while True:
+            cursor, keys = self.scan(cursor, match=match, count=count)
+            yield from keys
+            if cursor == 0:
+                return
+
+    def eval(self, script, numkeys, key, expected):
+        # Model the single-key compare-and-delete script; Lua itself is checked
+        # separately against a Redis-compatible interpreter.
+        assert numkeys == 1
+        assert script == (
+            "if redis.call('get', KEYS[1]) == ARGV[1] then "
+            "return redis.call('del', KEYS[1]) end return 0"
+        )
+        if self.get(key) == expected:
+            self.delete(key)
+            return 1
+        return 0
+
     def delete(self, *keys):
         if self.fail:
             raise RuntimeError("redis unavailable")
@@ -100,6 +138,80 @@ class TestUtils(unittest.TestCase):
         old_naive = datetime(2000, 1, 1)
         fixed_old = utils.guess_timezone(old_naive)
         assert fixed_old == old_naive.replace(tzinfo=timezone.utc)
+
+    @unittest.skipUnless(hasattr(time, "tzset"), "requires time.tzset")
+    def test_guess_timezone_preserves_recent_naive_local_instant_as_utc(self):
+        with local_timezone("EST5EDT"):
+            local_now = datetime(2026, 1, 15, 7, 30, 45, 123456)
+            utc_now = datetime(2026, 1, 15, 12, 30, 45, 123456, tzinfo=timezone.utc)
+
+            with mock.patch("posthog.utils.datetime", wraps=datetime) as mock_datetime:
+                mock_datetime.now.side_effect = lambda tz=None: (
+                    local_now if tz is None else utc_now.astimezone(tz)
+                )
+                normalized = utils.guess_timezone(local_now)
+
+            assert normalized == utc_now
+            assert normalized.isoformat() == "2026-01-15T12:30:45.123456+00:00"
+
+    @unittest.skipUnless(hasattr(time, "tzset"), "requires time.tzset")
+    def test_normalize_timestamp_treats_future_naive_string_as_utc(self):
+        with local_timezone("EST5EDT"):
+            now = datetime(2026, 1, 15, 12, 30, tzinfo=timezone.utc)
+
+            with mock.patch("posthog.utils.datetime", wraps=datetime) as mock_datetime:
+                mock_datetime.now.return_value = now.replace(tzinfo=None)
+                normalized = utils._normalize_timestamp("2030-01-01T12:00:00")
+
+            assert normalized == "2030-01-01T12:00:00.000000+00:00"
+
+    def test_normalize_timestamp_converts_datetime_to_utc(self):
+        timestamp = datetime(
+            2026, 1, 15, 7, 30, 45, 123456, tzinfo=timezone(timedelta(hours=-5))
+        )
+
+        assert (
+            utils._normalize_timestamp(timestamp) == "2026-01-15T12:30:45.123456+00:00"
+        )
+
+    @parameterized.expand(
+        [
+            (
+                "whole_second_keeps_zero_fraction",
+                datetime(2026, 1, 15, 12, 0, 0, tzinfo=timezone.utc),
+                "2026-01-15T12:00:00.000000+00:00",
+            ),
+            (
+                "microseconds_kept",
+                datetime(2026, 1, 15, 12, 0, 0, 120000, tzinfo=timezone.utc),
+                "2026-01-15T12:00:00.120000+00:00",
+            ),
+            (
+                "offset_converted_to_utc",
+                datetime(2026, 1, 15, 7, 30, 0, tzinfo=timezone(timedelta(hours=-5))),
+                "2026-01-15T12:30:00.000000+00:00",
+            ),
+        ]
+    )
+    @unittest.skipUnless(hasattr(time, "tzset"), "requires time.tzset")
+    def test_rfc3339_timestamp_always_writes_the_fraction_in_utc(
+        self, _name: str, value: datetime, expected: str
+    ):
+        # A non-UTC local zone tells UTC conversion apart from local conversion.
+        with local_timezone("EST5EDT"):
+            assert utils._rfc3339_timestamp(value) == expected
+
+    def test_normalize_timestamp_converts_compact_offset_to_utc(self):
+        with mock.patch("posthog.utils.datetime", wraps=datetime) as mock_datetime:
+            normalized = utils._normalize_timestamp("2026-06-27T12:00:00+0530")
+
+        mock_datetime.fromisoformat.assert_called_once_with("2026-06-27T12:00:00+05:30")
+        assert normalized == "2026-06-27T06:30:00.000000+00:00"
+
+    @parameterized.expand(["2026-06-27", "20260627", "not-Z-an-iso-timestamp"])
+    def test_normalize_timestamp_rejects_invalid_string(self, timestamp):
+        with self.assertRaisesRegex(ValueError, "Expected an ISO 8601 datetime string"):
+            utils._normalize_timestamp(timestamp)
 
     def test_total_seconds(self):
         delta = timedelta(days=2, seconds=3, microseconds=4)
@@ -174,6 +286,32 @@ class TestUtils(unittest.TestCase):
     def test_remove_slash(self, input_url, expected_url):
         assert expected_url == utils.remove_trailing_slash(input_url)
 
+    @parameterized.expand(
+        [
+            ("random_ones", b"\xff" * 10, "01234567-89ab-7fff-bfff-ffffffffffff"),
+            ("random_zeros", b"\x00" * 10, "01234567-89ab-7000-8000-000000000000"),
+            (
+                "random_mixed",
+                bytes(range(0x10, 0x1A)),
+                "01234567-89ab-7011-9213-141516171819",
+            ),
+        ]
+    )
+    def test_uuid7_layout(self, _name, random_bytes, expected):
+        # Bit 48 of the millisecond clock is set to check that it is masked off.
+        time_ns = ((1 << 48) + 0x0123456789AB) * 1_000_000 + 999_999
+        with (
+            mock.patch.object(utils.time, "time_ns", return_value=time_ns),
+            mock.patch.object(
+                utils.os,
+                "urandom",
+                side_effect=lambda n: (random_bytes + b"\xaa" * n)[:n],
+            ),
+        ):
+            value = utils._uuid7()
+        self.assertEqual(str(value), expected)
+        self.assertEqual(value.version, 7)
+
     def test_clean_pydantic(self):
         class ModelV2(BaseModel):
             foo: str
@@ -228,6 +366,16 @@ class TestUtils(unittest.TestCase):
             "12345678-1234-5678-1234-567812345678",
         ]
 
+        assert utils.clean(
+            {
+                "frozenset": frozenset([Decimal("1.5")]),
+                "deque": deque([UUID("12345678123456781234567812345678")]),
+            }
+        ) == {
+            "frozenset": [1.5],
+            "deque": ["12345678-1234-5678-1234-567812345678"],
+        }
+
         bad_value = object()
 
         def clean_or_raise(value):
@@ -241,11 +389,125 @@ class TestUtils(unittest.TestCase):
         ):
             assert utils._clean_dict({"ok": 1, "bad": bad_value}) == {"ok": 1}
 
-        warning.assert_called_once()
-        assert warning.call_args.args[0] == (
-            'Dictionary values must be serializeable to JSON "%s" value %s of type %s is unsupported.'
+        warning.assert_called_once_with(
+            'Dictionary value for key "%s" of type %s is not JSON serializable, dropping it.',
+            "bad",
+            type(bad_value),
         )
-        assert warning.call_args.args[1:] == ("bad", bad_value, type(bad_value))
+
+    @parameterized.expand(
+        [
+            ("missing", None, "missing"),
+            ("non_string", 123, "non-string"),
+            ("bytes", b"event", "non-string"),
+            ("empty", "", "empty"),
+            ("valid", "signed_up", None),
+            ("whitespace_is_a_name", " ", None),
+        ]
+    )
+    def test_invalid_event_name_reason(self, _, event, expected):
+        assert utils._invalid_event_name_reason(event) == expected
+
+    def test_drop_invalid_event_name_logs_each_reason_once(self):
+        logger = mock.Mock()
+        with mock.patch.object(utils, "_warned_reasons", set()):
+            dropped = [
+                utils._drop_invalid_event_name(logger, msg)
+                for msg in ({"event": None}, {}, {"event": ""}, {"event": "ok"})
+            ]
+
+        assert dropped == [True, True, True, False]
+        message = (
+            "Dropping an event with a %s name: event names must be non-empty strings. "
+            "Later events dropped for the same reason are not logged."
+        )
+        assert logger.warning.call_args_list == [
+            mock.call(message, "missing"),
+            mock.call(message, "empty"),
+        ]
+
+    def test_before_send_logs_name_the_event_and_never_the_exception_message(self):
+        logger = mock.Mock()
+        error = ValueError("secret@example.com")
+
+        utils._log_before_send_error(logger, "signup", error)
+        utils._log_before_send_bad_return(logger, "signup", ["not", "a", "dict"])
+
+        assert logger.method_calls == [
+            mock.call.error(
+                "Error in before_send callback for event %s (%s), dropping the event",
+                "signup",
+                "ValueError",
+            ),
+            mock.call.debug("before_send callback traceback", exc_info=error),
+            mock.call.error(
+                "before_send must return a dict or None, not %s, dropping event %s",
+                "list",
+                "signup",
+            ),
+        ]
+
+    def test_drop_invalid_distinct_id_logs_each_reason_once(self):
+        logger = mock.Mock()
+        with mock.patch.object(utils, "_warned_reasons", set()):
+            dropped = [
+                utils._drop_invalid_distinct_id(logger, msg)
+                for msg in (
+                    {"distinct_id": None},
+                    {},
+                    {"distinct_id": 123},
+                    {"distinct_id": ["a"]},
+                    {"distinct_id": "user"},
+                    {"distinct_id": ""},
+                )
+            ]
+
+        assert dropped == [True, True, True, True, False, False]
+        message = (
+            "Dropping an event with a %s distinct_id: distinct IDs must be strings. "
+            "Later events dropped for the same reason are not logged."
+        )
+        assert logger.warning.call_args_list == [
+            mock.call(message, "missing"),
+            mock.call(message, "non-string"),
+        ]
+
+    def test_warn_once_logs_each_reason_once(self):
+        logger = mock.Mock()
+        with mock.patch.object(utils, "_warned_reasons", set()):
+            utils._warn_once(logger, "a", "first %s", 1)
+            utils._warn_once(logger, "a", "again %s", 2)
+            utils._warn_once(logger, "b", "second")
+
+        assert logger.warning.call_args_list == [
+            mock.call("first %s", 1),
+            mock.call("second"),
+        ]
+
+    @parameterized.expand(
+        [
+            ("personal", "phx_abc", True),
+            ("project", "phc_abc", False),
+            ("prefix_elsewhere", "abc_phx_", False),
+            ("empty", "", False),
+        ]
+    )
+    def test_is_personal_api_key(self, _, api_key, expected):
+        assert utils._is_personal_api_key(api_key) is expected
+
+    def test_clean_drops_only_keys_json_cannot_write(self):
+        cleaned = utils.clean(
+            {
+                ("t",): "tuple",
+                "s": 1,
+                2: "int",
+                1.5: "float",
+                True: "bool",
+                None: "none",
+            }
+        )
+        assert cleaned == {"s": 1, 2: "int", 1.5: "float", True: "bool", None: "none"}
+        json.dumps(cleaned)
 
     def test_coerce_unicode(self):
         assert utils._coerce_unicode("already unicode") == "already unicode"
@@ -520,6 +782,9 @@ class TestFlagCache(unittest.TestCase):
             self.flag_result, flag_definition_version=1, timestamp=100
         )
 
+        # Standalone entries have no definition snapshot provenance.
+        assert entry._snapshot_fingerprint is None
+        assert entry._is_remote is False
         assert entry.is_valid(current_time=109, ttl=10, current_flag_version=1) is True
         assert entry.is_valid(current_time=110, ttl=10, current_flag_version=1) is False
         assert entry.is_valid(current_time=111, ttl=10, current_flag_version=1) is False
@@ -545,6 +810,34 @@ class TestFlagCache(unittest.TestCase):
         result = self.cache.get_cached_flag(distinct_id, flag_key, flag_version)
         assert result is not None
         assert result.get_value()
+
+    def test_remote_result_uses_memory_generation_fence(self):
+        self.cache._advance_generation(7)
+        self.cache._set_cached_remote_flag("user", "beta", self.flag_result, 7)
+        assert self.cache.get_cached_flag("user", "beta", 7) is self.flag_result
+        self.cache._advance_generation(8)
+        self.cache._set_cached_remote_flag("user", "beta", False, 7)
+        assert self.cache.get_stale_cached_flag("user", "beta") is None
+
+    def test_generation_fences_reads_and_writes_and_prunes_reused_users(self):
+        self.cache.set_cached_flag("user", "old", False, 1)
+        self.cache.set_cached_flag("user", "current", "variant", 2)
+        self.cache._advance_generation(2)
+
+        assert self.cache.get_cached_flag("user", "old", 1) is None
+        assert self.cache.get_stale_cached_flag("user", "old") is None
+        assert self.cache.get_cached_flag("user", "current", 2) == "variant"
+        assert self.cache.get_stale_cached_flag("user", "current") == "variant"
+        access_times = self.cache.access_times.copy()
+        self.cache.set_cached_flag("missing-user", "late", True, 1)
+        self.cache.set_cached_flag("user", "current", False, 1)
+        assert "missing-user" not in self.cache.cache
+        assert self.cache.access_times == access_times
+        assert self.cache.get_cached_flag("user", "current", 2) == "variant"
+
+        self.cache.set_cached_flag("user", "future", True, 3)
+        assert set(self.cache.cache["user"]) == {"current", "future"}
+        assert self.cache.get_cached_flag("user", "future", 3) is True
 
     def test_cache_ttl_expiration(self):
         distinct_id = "user123"
@@ -639,6 +932,8 @@ class TestFlagCache(unittest.TestCase):
     def test_stale_cache_passes_current_time_and_max_age(self):
         class StrictEntry:
             flag_result = "stale-result"
+            flag_definition_version = 1
+            _listing_digest = None
 
             def is_stale_but_usable(self, current_time, max_stale_age=3600):
                 assert current_time == 1234
@@ -741,6 +1036,63 @@ class TestRedisFlagCache(unittest.TestCase):
         assert default_cache.stale_ttl == 3600
         assert default_cache.key_prefix == "posthog:flags:"
         assert default_cache.version_key == "posthog:flags:version"
+
+    def test_listed_cache_key_stays_inside_the_key_prefix(self):
+        for key_prefix in ("test:flags:", "_flags:", "x", ""):
+            cache = utils.RedisFlagCache(self.redis, key_prefix=key_prefix)
+            listed_key = cache._get_cache_key("user", "beta", "digest")
+            assert listed_key.startswith(key_prefix)
+            assert listed_key != cache._get_cache_key("user", "beta")
+            assert cache._key_patterns() == [f"{key_prefix}*"]
+
+    def test_listed_entry_round_trips_with_an_empty_key_prefix(self):
+        cache = utils.RedisFlagCache(self.redis, key_prefix="")
+        cache._set_cached_flag("user", "beta", True, 1, listing_digest="digest")
+        assert (
+            cache._get_stale_cached_flag("user", "beta", listing_digest="digest")
+            is True
+        )
+
+    def test_clearing_one_prefix_keeps_listed_entries_of_another(self):
+        flags = utils.RedisFlagCache(self.redis, key_prefix="flags:")
+        underscored = utils.RedisFlagCache(self.redis, key_prefix="_flags:")
+        flags._set_cached_flag("user", "beta", True, 1, listing_digest="digest")
+        underscored.clear()
+        underscored.invalidate_version(1)
+        assert (
+            flags._get_stale_cached_flag("user", "beta", listing_digest="digest")
+            is True
+        )
+
+    def test_listed_entry_reads_as_a_miss_where_only_unlisted_results_are_read(self):
+        # Released SDKs read entry["flag_result"] and treat a KeyError as a miss,
+        # and a listed key can equal an unlisted one for a crafted distinct_id.
+        self.cache._set_cached_flag("user", "beta", True, 1, listing_digest="digest")
+        [listed_key] = [k for k in self.redis.store if k != self.cache.version_key]
+        entry = json.loads(self.redis.store[listed_key])
+        assert "flag_result" not in entry
+        assert entry["flag_version"] == 1
+        colliding_id = listed_key[len(self.cache.key_prefix) :].rsplit(":", 1)[0]
+        assert self.cache._get_cache_key(colliding_id, "beta") == listed_key
+        assert self.cache.get_cached_flag(colliding_id, "beta", 1) is None
+        assert self.cache.get_stale_cached_flag(colliding_id, "beta") is None
+
+    def test_listed_entries_stay_within_their_own_key_prefix(self):
+        caches = [
+            utils.RedisFlagCache(self.redis, key_prefix=key_prefix)
+            for key_prefix in ("project-1", "project-2", utils.CACHE_KEY_PREFIX)
+        ]
+        for writer in caches:
+            writer._set_cached_flag("user", "beta", True, 1, listing_digest="digest")
+            for reader in caches:
+                expected = True if reader is writer else None
+                assert (
+                    reader._get_stale_cached_flag(
+                        "user", "beta", listing_digest="digest"
+                    )
+                    is expected
+                )
+            writer.clear()
 
     def test_cache_key_and_serialization(self):
         assert self.cache._get_cache_key("user123", "beta") == "test:flags:user123:beta"
@@ -853,6 +1205,7 @@ class TestRedisFlagCache(unittest.TestCase):
         assert self.cache.get_cached_flag("user123", "beta", 8) is None
         assert self.redis.store["test:flags:version"] == 7
         assert self.redis.setex_calls[0][1] == 60
+        assert "snapshot_fingerprint" not in json.loads(self.redis.setex_calls[0][2])
 
         stale_key = self.cache._get_cache_key("user123", "old-beta")
         self.redis.store[stale_key] = self.cache._serialize_entry(
@@ -879,6 +1232,246 @@ class TestRedisFlagCache(unittest.TestCase):
             True, 7, timestamp=time.time() - 3600.5
         )
         assert self.cache.get_stale_cached_flag("user123", "boundary-stale") is None
+
+    def test_local_and_remote_writes_preserve_standalone_metadata(self):
+        for write in (self.cache.set_cached_flag, self.cache._set_cached_remote_flag):
+            write("user", "beta", False, 7)
+            data = json.loads(
+                self.redis.store[self.cache._get_cache_key("user", "beta")]
+            )
+            assert data["flag_result"] is False
+            assert data["flag_version"] == 7
+            assert "snapshot_fingerprint" not in data
+            assert self.redis.store[self.cache.version_key] == 7
+            if write == self.cache.set_cached_flag:
+                assert "evaluation_source" not in data
+            else:
+                assert data["evaluation_source"] == "remote"
+
+    @parameterized.expand([(6, "snapshot-a"), (8, "snapshot-a"), (7, "")])
+    def test_remote_writes_reject_wrong_generation_or_reset(self, version, fingerprint):
+        self.cache._advance_generation(7, fingerprint)
+        self.cache._set_cached_remote_flag("user", "beta", True, version)
+        assert self.redis.store == {}
+        assert self.redis.setex_calls == []
+
+    def test_remote_result_round_trip_and_cold_worker_provenance(self):
+        self.cache._advance_generation(7, "snapshot-a")
+        with mock.patch("posthog.utils.time.time", return_value=100):
+            self.cache._set_cached_remote_flag("user", "beta", False, 7)
+        key, ttl, data = self.redis.setex_calls[-1]
+        assert key == "test:flags:user:beta"
+        assert ttl == 60
+        assert json.loads(data) == {
+            "flag_result": False,
+            "flag_version": 7,
+            "timestamp": 100,
+            "snapshot_fingerprint": "snapshot-a",
+            "evaluation_source": "remote",
+        }
+        entry = self.cache._deserialize_entry(data)
+        assert entry._is_remote is True
+        assert entry._snapshot_fingerprint == "snapshot-a"
+        reader = utils.RedisFlagCache(self.redis, key_prefix="test:flags:")
+        with mock.patch("posthog.utils.time.time", return_value=101):
+            reader._advance_generation(2, "remote-only:cold-worker")
+            assert reader.get_cached_flag("user", "beta", 2) is False
+            assert reader.get_stale_cached_flag("user", "beta") is False
+            for fingerprint in ("snapshot-b", "", "not-remote-only:cold-worker"):
+                reader._advance_generation(3, fingerprint)
+                assert reader.get_stale_cached_flag("user", "beta") is None
+            reader._advance_generation(4, "snapshot-a")
+            assert reader.get_stale_cached_flag("user", "beta") is False
+
+    @parameterized.expand([(None,), ("local",), ("REMOTE",)])
+    def test_cold_worker_rejects_entries_not_explicitly_remote(self, source):
+        data = json.loads(
+            self.cache._serialize_entry(True, 7, fingerprint="snapshot-a")
+        )
+        if source is not None:
+            data["evaluation_source"] = source
+        entry = self.cache._deserialize_entry(json.dumps(data))
+        assert entry._is_remote is False
+        self.cache._advance_generation(2, "remote-only:cold-worker")
+        self.redis.store[self.cache._get_cache_key("user", "beta")] = json.dumps(data)
+        assert self.cache.get_stale_cached_flag("user", "beta") is None
+
+    def test_snapshot_round_trip_reuses_matching_worker_with_different_generation(self):
+        self.cache._advance_generation(7, "snapshot-a")
+        with mock.patch("posthog.utils.time.time", return_value=100):
+            self.cache.set_cached_flag("user", "beta", False, 7)
+        key, ttl, data = self.redis.setex_calls[-1]
+        assert key == "test:flags:user:beta"
+        assert ttl == 60
+        assert json.loads(data) == {
+            "flag_result": False,
+            "flag_version": 7,
+            "timestamp": 100,
+            "snapshot_fingerprint": "snapshot-a",
+        }
+        assert self.redis.store[self.cache.version_key] == 7
+        reader = utils.RedisFlagCache(
+            self.redis, default_ttl=10, stale_ttl=60, key_prefix="test:flags:"
+        )
+        reader._advance_generation(2, "snapshot-a")
+        with mock.patch("posthog.utils.time.time", return_value=109):
+            assert reader.get_cached_flag("user", "beta", 2) is False
+            assert reader.get_cached_flag("user", "beta", 7) is None
+            assert reader.get_stale_cached_flag("user", "beta") is False
+        with mock.patch("posthog.utils.time.time", return_value=110):
+            assert reader.get_cached_flag("user", "beta", 2) is None
+            assert reader.get_stale_cached_flag("user", "beta") is False
+        with mock.patch("posthog.utils.time.time", return_value=160):
+            assert reader.get_stale_cached_flag("user", "beta") is None
+
+    @parameterized.expand([(None,), ("snapshot-old",), ("",)])
+    def test_snapshot_reads_reject_missing_or_mismatched_fingerprints(
+        self, fingerprint
+    ):
+        self.cache._advance_generation(7, "snapshot-current")
+        key = self.cache._get_cache_key("user", "beta")
+        self.redis.store[key] = self.cache._serialize_entry(
+            True, 7, fingerprint=fingerprint
+        )
+        assert self.cache.get_cached_flag("user", "beta", 7) is None
+        assert self.cache.get_stale_cached_flag("user", "beta") is None
+
+    @parameterized.expand([(6, "snapshot-a"), (8, "snapshot-a"), (7, "")])
+    def test_snapshot_writes_reject_wrong_generation_or_disabled_snapshot(
+        self, version, fingerprint
+    ):
+        self.cache._advance_generation(7, fingerprint)
+        self.cache.set_cached_flag("user", "beta", True, version)
+        assert self.redis.store == {}
+        assert self.redis.setex_calls == []
+
+    def test_disabled_snapshot_rejects_matching_empty_fingerprint(self):
+        self.cache._advance_generation(7, "")
+        key = self.cache._get_cache_key("user", "beta")
+        self.redis.store[key] = self.cache._serialize_entry(True, 7, fingerprint="")
+        assert self.cache.get_cached_flag("user", "beta", 7) is None
+        assert self.cache.get_stale_cached_flag("user", "beta") is None
+
+    def test_generation_without_snapshot_fences_standalone_cache(self):
+        self.cache.set_cached_flag("user", "old", True, 1)
+        self.cache._advance_generation(2)
+        assert self.cache.get_cached_flag("user", "old", 1) is None
+        assert self.cache.get_stale_cached_flag("user", "old") is None
+        before = self.redis.store.copy()
+        self.cache.set_cached_flag("user", "old", False, 1)
+        assert self.redis.store == before
+        for version in (2, 3):
+            self.cache.set_cached_flag("user", "current", "variant", version)
+            assert self.cache.get_cached_flag("user", "current", version) == "variant"
+            assert self.cache.get_stale_cached_flag("user", "current") == "variant"
+
+    def test_generation_advance_during_serialization_discards_late_write(self):
+        self.cache._advance_generation(7, "snapshot-a")
+        serialize = self.cache._serialize_entry
+
+        def refresh_then_serialize(*args, **kwargs):
+            self.cache._advance_generation(8, "snapshot-b")
+            return serialize(*args, **kwargs)
+
+        with mock.patch.object(
+            self.cache, "_serialize_entry", side_effect=refresh_then_serialize
+        ):
+            self.cache.set_cached_flag("user", "beta", True, 7)
+        assert self.redis.store == {}
+        assert self.redis.setex_calls == []
+
+    def test_generation_advance_without_fingerprint_preserves_snapshot_binding(self):
+        self.cache._advance_generation(7, "snapshot-a")
+        self.cache._advance_generation(8)
+        assert self.cache._snapshot == (7, "snapshot-a")
+        assert not self.cache._is_version_current(7)
+        assert self.cache._is_version_current(8)
+
+    @parameterized.expand([(None,), ("not json",)])
+    def test_missing_or_corrupt_entry_is_a_cache_miss(self, data):
+        if data is not None:
+            self.redis.store[self.cache._get_cache_key("user", "beta")] = data
+        assert self.cache.get_cached_flag("user", "beta", 7) is None
+        assert self.cache.get_stale_cached_flag("user", "beta") is None
+
+    @parameterized.expand([(None,), ("",), ("remote-only:worker",)])
+    def test_snapshot_cleanup_skips_unbound_identity(self, fingerprint):
+        with mock.patch.object(self.redis, "scan") as scan:
+            self.cache._invalidate_snapshot(fingerprint)
+        scan.assert_not_called()
+
+    def test_snapshot_cleanup_only_deletes_matching_observed_entries(self):
+        self.redis.store[self.cache.version_key] = 7
+        for key, fingerprint in (
+            ("old", "snapshot-a"),
+            ("new", "snapshot-b"),
+            ("legacy", None),
+        ):
+            self.redis.store[self.cache._get_cache_key("user", key)] = (
+                self.cache._serialize_entry(True, 7, fingerprint=fingerprint)
+            )
+        self.redis.store[self.cache._get_cache_key("user", "corrupt")] = "not json"
+        self.redis.store["other:old"] = self.cache._serialize_entry(
+            True, 7, fingerprint="snapshot-a"
+        )
+        last_key = self.cache._get_cache_key("zzzz-user", "old")
+        self.redis.store[last_key] = self.cache._serialize_entry(
+            True, 7, fingerprint="snapshot-a"
+        )
+        original_scan = self.redis.scan
+
+        def scan_page(cursor, match=None, count=None):
+            unlisted_scans = [
+                call for call in self.redis.scan_calls if call[1] == "test:flags:*"
+            ]
+            assert match != "test:flags:*" or len(unlisted_scans) < 2, (
+                "scan restarted after final page"
+            )
+            return original_scan(cursor, match=match, count=count)
+
+        with (
+            mock.patch.object(self.redis, "get", wraps=self.redis.get) as get,
+            mock.patch.object(self.redis, "scan", side_effect=scan_page) as scan,
+        ):
+            self.cache._invalidate_snapshot("snapshot-a")
+        assert scan.call_count == 2
+        assert last_key not in self.redis.store
+        assert self.redis.scan_calls == [
+            (0, "test:flags:*", 100),
+            (1, "test:flags:*", 100),
+        ]
+        assert self.cache._get_cache_key("user", "old") not in self.redis.store
+        assert len(self.redis.store) == 5
+        assert mock.call(self.cache.version_key.encode()) not in get.call_args_list
+
+    def test_snapshot_cleanup_preserves_concurrent_replacement(self):
+        key = self.cache._get_cache_key("user", "beta")
+        old = self.cache._serialize_entry(True, 7, fingerprint="snapshot-a")
+        new = self.cache._serialize_entry(False, 8, fingerprint="snapshot-b")
+        self.redis.store[key] = old
+        original = self.redis.eval
+
+        def replace(*args):
+            self.redis.store[key] = new
+            return original(*args)
+
+        with mock.patch.object(self.redis, "eval", side_effect=replace) as delete:
+            self.cache._invalidate_snapshot("snapshot-a")
+        delete.assert_called_once()
+        assert delete.call_args.args[1:] == (1, key.encode(), old)
+        assert self.redis.store[key] == new
+
+    @parameterized.expand([("scan",), ("get",), ("eval",)])
+    def test_snapshot_cleanup_redis_errors_are_best_effort(self, operation):
+        self.cache._advance_generation(7, "snapshot-a")
+        self.cache.set_cached_flag("user", "beta", True, 7)
+        before = self.redis.store.copy()
+        with mock.patch.object(
+            self.redis, operation, side_effect=RuntimeError("offline")
+        ) as failed:
+            self.cache._invalidate_snapshot("snapshot-a")
+        assert failed.called
+        assert self.redis.store == before
 
     def test_redis_errors_fall_back_to_miss(self):
         failing_cache = utils.RedisFlagCache(FakeRedis(fail=True))

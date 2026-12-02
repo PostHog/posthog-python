@@ -1,10 +1,15 @@
+import contextlib
 import logging
 import asyncio
+import subprocess
+import sys
+import textwrap
 import threading
 import time
 import unittest
 import warnings
-from datetime import datetime
+from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 from uuid import UUID, uuid4
 
@@ -13,18 +18,36 @@ from parameterized import parameterized
 import pytest
 
 from posthog.capture_compression import CaptureCompression
+from posthog.capture_send import _CAPTURE_AI_V1_PATH, _CAPTURE_V1_PATH
 from posthog.client import Client
-from posthog.contexts import get_context_session_id, new_context, set_context_session
+from posthog.contexts import (
+    get_context_session_id,
+    identify_context,
+    new_context,
+    set_context_option,
+    set_context_session,
+)
 from posthog.request import APIError, GetResponse
 from posthog.test.logging_helpers import capture_message_only_logs
 from posthog.test.test_utils import FAKE_TEST_API_KEY
 from posthog.types import FeatureFlag, FeatureFlagResult, LegacyFlagMetadata
+from posthog.utils import RedisFlagCache
 from posthog.version import VERSION
 from posthog.contexts import tag
+from posthog.test.capture_helpers import patch_capture_send, sent_batch, sent_events
 
 
 # Legacy single-flag behavior remains covered here; warning emission itself is
 # asserted in test_evaluate_flags.py.
+def _wait_until(predicate, timeout=3):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
 pytestmark = [
     pytest.mark.filterwarnings(
         r"ignore:`(feature_enabled|get_feature_flag|get_feature_flag_payload)` is deprecated:DeprecationWarning"
@@ -39,8 +62,8 @@ class TestClient(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         # This ensures no real HTTP POST requests are made
-        cls.client_post_patcher = mock.patch("posthog.client.batch_post")
-        cls.consumer_post_patcher = mock.patch("posthog.consumer.batch_post")
+        cls.client_post_patcher = patch_capture_send("client")
+        cls.consumer_post_patcher = patch_capture_send("consumer")
         cls.client_post_patcher.start()
         cls.consumer_post_patcher.start()
 
@@ -63,23 +86,32 @@ class TestClient(unittest.TestCase):
 
     @parameterized.expand(
         [
-            ("valid_key", " \nphc_validkey\t ", "phc_validkey", False, False),
-            ("whitespace_only", " \n\t ", "", True, True),
-            ("empty_string", "", "", True, True),
+            ("valid_key", " \nphc_validkey\t ", "phc_validkey", False, None),
+            ("whitespace_only", " \n\t ", "", True, "api_key is empty"),
+            ("empty_string", "", "", True, "api_key is empty"),
+            (
+                "personal_api_key",
+                " phx_secret ",
+                "phx_secret",
+                True,
+                "personal API key",
+            ),
         ]
     )
     def test_trims_api_key_whitespace(
-        self, _, raw_api_key, expected_api_key, expected_disabled, expect_error_log
+        self, _, raw_api_key, expected_api_key, expected_disabled, expected_error
     ):
         with mock.patch.object(Client.log, "error") as mock_error:
             client = Client(raw_api_key, send=False)
 
         self.assertEqual(client.api_key, expected_api_key)
         self.assertEqual(client.disabled, expected_disabled)
-        if expect_error_log:
-            mock_error.assert_called_once_with(
-                "api_key is empty after trimming whitespace; check your project API key"
-            )
+        if expected_error:
+            mock_error.assert_called_once()
+            message = " ".join(str(arg) for arg in mock_error.call_args.args)
+            self.assertIn(expected_error, message)
+            self.assertNotIn("secret", message)
+            self.assertIsNone(client.capture("event", distinct_id="user"))
         else:
             mock_error.assert_not_called()
 
@@ -198,7 +230,7 @@ class TestClient(unittest.TestCase):
 
     def test_message_only_info_logs_include_posthog_prefix(self):
         self.client.flag_cache = mock.Mock()
-        self.client.flag_cache.get_stale_cached_flag.return_value = FeatureFlagResult(
+        self.client.flag_cache._get_stale_cached_flag.return_value = FeatureFlagResult(
             key="flag-key", enabled=True, variant=None, payload=None, reason=None
         )
 
@@ -278,7 +310,7 @@ class TestClient(unittest.TestCase):
         self.client.flush()
 
     def test_empty_flush_does_not_drain_a_later_event(self):
-        with mock.patch("posthog.consumer.batch_post") as mock_post:
+        with patch_capture_send("consumer") as mock_post:
             client = Client(FAKE_TEST_API_KEY, flush_at=100, flush_interval=0.5)
 
             client.flush()
@@ -307,7 +339,7 @@ class TestClient(unittest.TestCase):
     def test_flush_does_not_wait_for_flush_interval(self):
         # flush() must attempt delivery now rather than letting the consumer sit
         # on a below-flush_at batch until flush_interval elapses.
-        with mock.patch("posthog.consumer.batch_post") as mock_post:
+        with patch_capture_send("consumer") as mock_post:
             client = Client(FAKE_TEST_API_KEY, flush_interval=30)
             client.capture("event", distinct_id="distinct_id")
 
@@ -321,7 +353,7 @@ class TestClient(unittest.TestCase):
     def test_flush_delivers_when_flush_interval_exceeds_the_flush_timeout(self):
         # Waiting out flush_interval meant a flush_interval longer than the
         # flush timeout delivered nothing at all.
-        with mock.patch("posthog.consumer.batch_post") as mock_post:
+        with patch_capture_send("consumer") as mock_post:
             client = Client(FAKE_TEST_API_KEY, flush_interval=30)
             client.capture("event", distinct_id="distinct_id")
 
@@ -332,7 +364,7 @@ class TestClient(unittest.TestCase):
 
     def test_flush_keeps_batches_whole(self):
         # Draining early must not turn a full queue into one request per event.
-        with mock.patch("posthog.consumer.batch_post") as mock_post:
+        with patch_capture_send("consumer") as mock_post:
             client = Client(FAKE_TEST_API_KEY, flush_at=10, flush_interval=30)
             for _ in range(30):
                 client.capture("event", distinct_id="distinct_id")
@@ -341,7 +373,8 @@ class TestClient(unittest.TestCase):
 
             self.assertTrue(client.queue.empty())
             batch_sizes = [
-                len(call.kwargs["batch"]) for call in mock_post.call_args_list
+                len(sent_batch(mock_post, index))
+                for index in range(mock_post.call_count)
             ]
             self.assertEqual(sum(batch_sizes), 30)
             self.assertLessEqual(len(batch_sizes), 5)
@@ -364,7 +397,7 @@ class TestClient(unittest.TestCase):
         client.queue.task_done()
 
     def test_basic_capture(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
             msg_uuid = client.capture("python test event", distinct_id="distinct_id")
             self.assertIsNotNone(msg_uuid)
@@ -372,7 +405,7 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["event"], "python test event")
@@ -389,7 +422,7 @@ class TestClient(unittest.TestCase):
             assert msg["properties"]["$os_version"] == mock.ANY
 
     def test_capture_omits_is_server_when_disabled(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(
                 FAKE_TEST_API_KEY,
                 on_error=self.set_fail,
@@ -399,26 +432,12 @@ class TestClient(unittest.TestCase):
             client.capture("python test event", distinct_id="distinct_id")
             self.assertFalse(self.failed)
 
-            msg = mock_post.call_args[1]["batch"][0]
+            msg = sent_batch(mock_post)[0]
             self.assertEqual(msg["properties"]["$lib"], "posthog-python")
             self.assertNotIn("$is_server", msg["properties"])
 
-    def test_is_server_not_overridden_by_super_properties(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
-            client = Client(
-                FAKE_TEST_API_KEY,
-                on_error=self.set_fail,
-                sync_mode=True,
-                super_properties={"$is_server": False},
-            )
-            client.capture("python test event", distinct_id="distinct_id")
-            self.assertFalse(self.failed)
-
-            msg = mock_post.call_args[1]["batch"][0]
-            self.assertEqual(msg["properties"]["$is_server"], True)
-
     def test_basic_capture_with_uuid(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
             uuid = str(uuid4())
             msg_uuid = client.capture(
@@ -429,7 +448,7 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["event"], "python test event")
@@ -440,7 +459,7 @@ class TestClient(unittest.TestCase):
             self.assertEqual(msg["properties"]["$lib_version"], VERSION)
 
     def test_basic_capture_with_uuid_object(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
             uuid = UUID("00000000-0000-4000-8000-000000000002")
             msg_uuid = client.capture(
@@ -450,54 +469,77 @@ class TestClient(unittest.TestCase):
             self.assertFalse(self.failed)
 
             mock_post.assert_called_once()
-            msg = mock_post.call_args[1]["batch"][0]
+            msg = sent_batch(mock_post)[0]
             self.assertEqual(msg["uuid"], str(uuid))
 
     @parameterized.expand(
         [
-            ("empty string", ""),
-            ("invalid string", "not-a-uuid"),
+            ("uppercase", "0190A3B4-C5D6-7E8F-9A0B-1C2D3E4F5A6B"),
+            ("no hyphens", "0190a3b4c5d67e8f9a0b1c2d3e4f5a6b"),
+            ("braced", "{0190a3b4-c5d6-7e8f-9a0b-1c2d3e4f5a6b}"),
+        ]
+    )
+    def test_capture_sends_and_returns_canonical_uuid(self, _name, supplied):
+        with patch_capture_send("client") as mock_post:
+            client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
+            msg_uuid = client.capture(
+                "python test event", distinct_id="distinct_id", uuid=supplied
+            )
+
+        canonical = "0190a3b4-c5d6-7e8f-9a0b-1c2d3e4f5a6b"
+        self.assertEqual(msg_uuid, canonical)
+        self.assertEqual(sent_batch(mock_post)[0]["uuid"], canonical)
+
+    @parameterized.expand(
+        [
+            ("invalid string", "not-a-uuid-secret-1"),
             ("short string", "1234"),
             ("integer", 123),
         ]
     )
-    def test_capture_with_invalid_uuid_logs_and_falls_back_to_generated_uuid(
+    def test_capture_with_invalid_uuid_warns_and_falls_back_to_generated_uuid(
         self, _name, invalid_uuid
     ):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
-            with self.assertLogs("posthog", level="ERROR") as logs:
+            with self.assertLogs("posthog", level="WARNING") as logs:
                 msg_uuid = client.capture(
                     "python test event", distinct_id="distinct_id", uuid=invalid_uuid
                 )
 
             self.assertIsNotNone(msg_uuid)
-            UUID(msg_uuid)
+            self.assertEqual(UUID(msg_uuid).version, 7)
             mock_post.assert_called_once()
-            msg = mock_post.call_args[1]["batch"][0]
+            msg = sent_batch(mock_post)[0]
             self.assertEqual(msg["uuid"], msg_uuid)
             self.assertNotEqual(msg["uuid"], str(invalid_uuid))
-            self.assertTrue(
-                any(
-                    f"Invalid event uuid {invalid_uuid!r}" in message
-                    and "Expected a valid UUID string or uuid.UUID instance" in message
-                    and "Falling back to a generated UUID" in message
-                    for message in logs.output
+            uuid_warnings = [r for r in logs.records if "Event uuid" in r.getMessage()]
+            self.assertEqual(len(uuid_warnings), 1)
+            self.assertEqual(uuid_warnings[0].levelname, "WARNING")
+            self.assertNotIn(str(invalid_uuid), uuid_warnings[0].getMessage())
+
+    def test_capture_with_empty_uuid_generates_one_without_logging(self):
+        with patch_capture_send("client") as mock_post:
+            client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
+            with self.assertNoLogs("posthog", level="WARNING"):
+                msg_uuid = client.capture(
+                    "python test event", distinct_id="distinct_id", uuid=""
                 )
-            )
+
+            self.assertEqual(UUID(msg_uuid).version, 7)
+            self.assertEqual(sent_batch(mock_post)[0]["uuid"], msg_uuid)
 
     @parameterized.expand(
         [
-            ("empty string", ""),
             ("invalid string", "not-a-uuid"),
             ("short string", "1234"),
             ("integer", 123),
         ]
     )
     def test_capture_with_invalid_uuid_falls_back_in_debug(self, _name, invalid_uuid):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, debug=True, sync_mode=True)
-            with self.assertLogs("posthog", level="ERROR"):
+            with self.assertLogs("posthog", level="WARNING"):
                 msg_uuid = client.capture(
                     "python test event", distinct_id="distinct_id", uuid=invalid_uuid
                 )
@@ -507,7 +549,7 @@ class TestClient(unittest.TestCase):
             mock_post.assert_called_once()
 
     def test_basic_capture_with_project_api_key(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(
                 project_api_key=FAKE_TEST_API_KEY,
                 on_error=self.set_fail,
@@ -520,7 +562,7 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["event"], "python test event")
@@ -530,7 +572,7 @@ class TestClient(unittest.TestCase):
             self.assertEqual(msg["properties"]["$lib_version"], VERSION)
 
     def test_basic_super_properties(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(
                 FAKE_TEST_API_KEY,
                 super_properties={"source": "repo-name"},
@@ -542,7 +584,7 @@ class TestClient(unittest.TestCase):
 
             # Check the enqueued message
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["event"], "python test event")
@@ -558,6 +600,48 @@ class TestClient(unittest.TestCase):
             capture_call = patch_capture.call_args
             self.assertEqual(capture_call[0][0], "$exception")
             self.assertEqual(capture_call[1]["distinct_id"], "distinct_id")
+
+    def test_capture_exception_ignores_reserved_properties(self):
+        properties = {
+            "$exception_list": [{"type": "CustomError", "value": "custom"}],
+            "$exception_level": "warning",
+            "$exception_source": "custom.source",
+            "$exception_issue_id": "custom-issue-id",
+            "plan": "pro",
+        }
+
+        with mock.patch.object(Client, "capture", return_value=None) as patch_capture:
+            self.client.capture_exception(
+                Exception("test exception"), properties=properties
+            )
+
+        captured_properties = patch_capture.call_args.kwargs["properties"]
+        self.assertEqual(captured_properties["$exception_list"][0]["type"], "Exception")
+        self.assertEqual(captured_properties["$exception_level"], "error")
+        self.assertNotIn("$exception_source", captured_properties)
+        self.assertNotIn("$exception_issue_id", captured_properties)
+        self.assertEqual(captured_properties["plan"], "pro")
+
+    @parameterized.expand(
+        [
+            ("default", None, None, "error"),
+            ("caller_level", None, "warning", "warning"),
+            ("alias", None, "WARN", "warning"),
+            ("unknown_level", None, "loud", "error"),
+            ("integration_level_wins", "fatal", "warning", "fatal"),
+        ]
+    )
+    def test_capture_exception_level(self, _name, integration_level, level, expected):
+        capture_metadata = {"level": integration_level} if integration_level else {}
+        with mock.patch.object(Client, "capture", return_value=None) as patch_capture:
+            self.client.capture_exception(
+                Exception("test exception"),
+                level=level,
+                _capture_metadata=capture_metadata,
+            )
+
+        captured_properties = patch_capture.call_args.kwargs["properties"]
+        self.assertEqual(captured_properties["$exception_level"], expected)
 
     @parameterized.expand(
         [
@@ -597,19 +681,187 @@ class TestClient(unittest.TestCase):
         )
 
         with (
-            mock.patch("posthog.client.batch_post") as mock_post,
+            patch_capture_send("client") as mock_post,
             use_span(NonRecordingSpan(span_context)),
         ):
             client = Client(FAKE_TEST_API_KEY, sync_mode=True)
             client.capture_exception(Exception("test exception"), properties=properties)
 
-        event = mock_post.call_args.kwargs["batch"][0]
+        event = sent_batch(mock_post)[0]
         if expected_trace_id is None:
             self.assertNotIn("$trace_id", event["properties"])
             self.assertNotIn("$span_id", event["properties"])
         else:
             self.assertEqual(event["properties"]["$trace_id"], expected_trace_id)
             self.assertEqual(event["properties"]["$span_id"], expected_span_id)
+
+    @parameterized.expand(
+        [
+            (
+                "capture_active_context",
+                "capture",
+                0x123,
+                0x456,
+                {},
+                "00000000000000000000000000000123",
+                "0000000000000456",
+            ),
+            (
+                "capture_explicit_properties_win",
+                "capture",
+                0x123,
+                0x456,
+                {"$trace_id": "custom-trace", "$span_id": "custom-span"},
+                "custom-trace",
+                "custom-span",
+            ),
+            ("capture_invalid_context", "capture", 0, 0, {}, None, None),
+            (
+                "capture_ai_active_context",
+                "capture_ai",
+                0x123,
+                0x456,
+                {},
+                "00000000000000000000000000000123",
+                "0000000000000456",
+            ),
+            (
+                "capture_ai_explicit_properties_win",
+                "capture_ai",
+                0x123,
+                0x456,
+                {"$trace_id": "custom-trace", "$span_id": "custom-span"},
+                "custom-trace",
+                "custom-span",
+            ),
+            ("capture_ai_invalid_context", "capture_ai", 0, 0, {}, None, None),
+        ]
+    )
+    def test_capture_uses_current_otel_span_context_when_enabled(
+        self,
+        _,
+        entrypoint,
+        context_trace_id,
+        context_span_id,
+        properties,
+        expected_trace_id,
+        expected_span_id,
+    ):
+        span_context = SpanContext(
+            trace_id=context_trace_id,
+            span_id=context_span_id,
+            is_remote=False,
+            trace_flags=TraceFlags.SAMPLED,
+        )
+
+        with (
+            patch_capture_send("client") as mock_post,
+            use_span(NonRecordingSpan(span_context)),
+        ):
+            client = Client(
+                FAKE_TEST_API_KEY, sync_mode=True, capture_trace_context=True
+            )
+            capture = getattr(client, entrypoint)
+            capture("$ai_event", distinct_id="distinct_id", properties=properties)
+
+        event = sent_batch(mock_post)[0]
+        if expected_trace_id is None:
+            self.assertNotIn("$trace_id", event["properties"])
+            self.assertNotIn("$span_id", event["properties"])
+        else:
+            self.assertEqual(event["properties"]["$trace_id"], expected_trace_id)
+            self.assertEqual(event["properties"]["$span_id"], expected_span_id)
+
+    @parameterized.expand(
+        [
+            ("sampled", TraceFlags.SAMPLED, True),
+            ("not_sampled", TraceFlags.DEFAULT, False),
+        ]
+    )
+    def test_capture_exception_marks_whether_the_trace_was_sampled(
+        self, _, trace_flags, expected_sampled
+    ):
+        span_context = SpanContext(
+            trace_id=0x123,
+            span_id=0x456,
+            is_remote=False,
+            trace_flags=TraceFlags(trace_flags),
+        )
+
+        with (
+            patch_capture_send("client") as mock_post,
+            use_span(NonRecordingSpan(span_context)),
+        ):
+            client = Client(FAKE_TEST_API_KEY, sync_mode=True)
+            client.capture_exception(Exception("test exception"))
+
+        properties = sent_batch(mock_post)[0]["properties"]
+        self.assertEqual(properties["$trace_id"], "00000000000000000000000000000123")
+        self.assertIs(properties["$trace_sampled"], expected_sampled)
+
+    def test_capture_exception_explicit_trace_id_skips_trace_sampled(self):
+        span_context = SpanContext(
+            trace_id=0x123,
+            span_id=0x456,
+            is_remote=False,
+            trace_flags=TraceFlags.SAMPLED,
+        )
+
+        with (
+            patch_capture_send("client") as mock_post,
+            use_span(NonRecordingSpan(span_context)),
+        ):
+            client = Client(FAKE_TEST_API_KEY, sync_mode=True)
+            client.capture_exception(
+                Exception("test exception"), properties={"$trace_id": "custom-trace"}
+            )
+
+        properties = sent_batch(mock_post)[0]["properties"]
+        self.assertEqual(properties["$trace_id"], "custom-trace")
+        self.assertNotIn("$trace_sampled", properties)
+
+    def test_capture_exception_caller_trace_sampled_keeps_automatic_ids(self):
+        span_context = SpanContext(
+            trace_id=0x123,
+            span_id=0x456,
+            is_remote=False,
+            trace_flags=TraceFlags.SAMPLED,
+        )
+
+        with (
+            patch_capture_send("client") as mock_post,
+            use_span(NonRecordingSpan(span_context)),
+        ):
+            client = Client(FAKE_TEST_API_KEY, sync_mode=True)
+            client.capture_exception(
+                Exception("test exception"), properties={"$trace_sampled": False}
+            )
+
+        properties = sent_batch(mock_post)[0]["properties"]
+        self.assertEqual(properties["$trace_id"], "00000000000000000000000000000123")
+        self.assertEqual(properties["$span_id"], "0000000000000456")
+        self.assertIs(properties["$trace_sampled"], False)
+
+    @parameterized.expand([("capture",), ("capture_ai",)])
+    def test_capture_does_not_attach_otel_span_context_by_default(self, entrypoint):
+        span_context = SpanContext(
+            trace_id=0x123,
+            span_id=0x456,
+            is_remote=False,
+            trace_flags=TraceFlags.SAMPLED,
+        )
+
+        with (
+            patch_capture_send("client") as mock_post,
+            use_span(NonRecordingSpan(span_context)),
+        ):
+            client = Client(FAKE_TEST_API_KEY, sync_mode=True)
+            capture = getattr(client, entrypoint)
+            capture("$ai_event", distinct_id="distinct_id")
+
+        event = sent_batch(mock_post)[0]
+        self.assertNotIn("$trace_id", event["properties"])
+        self.assertNotIn("$span_id", event["properties"])
 
     def test_basic_capture_exception_with_distinct_id(self):
         with mock.patch.object(Client, "capture", return_value=None) as patch_capture:
@@ -744,7 +996,7 @@ class TestClient(unittest.TestCase):
     def test_basic_capture_with_feature_flags(self, patch_flags):
         patch_flags.return_value = {"featureFlags": {"beta-feature": "random-variant"}}
 
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(
                 FAKE_TEST_API_KEY,
                 on_error=self.set_fail,
@@ -759,7 +1011,7 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["event"], "python test event")
@@ -867,7 +1119,7 @@ class TestClient(unittest.TestCase):
             },
         }
 
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(
                 FAKE_TEST_API_KEY,
                 on_error=self.set_fail,
@@ -884,7 +1136,7 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["event"], "python test event")
@@ -905,7 +1157,7 @@ class TestClient(unittest.TestCase):
             self.assertEqual(patch_flags.call_count, 0)
 
         # test that flags are not evaluated without local evaluation
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(
                 FAKE_TEST_API_KEY,
                 on_error=self.set_fail,
@@ -919,7 +1171,7 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             assert "$feature/beta-feature" not in msg["properties"]
@@ -1037,7 +1289,7 @@ class TestClient(unittest.TestCase):
             },
         }
 
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(
                 FAKE_TEST_API_KEY,
                 on_error=self.set_fail,
@@ -1057,7 +1309,7 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["event"], "python test event")
@@ -1087,7 +1339,7 @@ class TestClient(unittest.TestCase):
             }
         }
 
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(
                 FAKE_TEST_API_KEY,
                 on_error=self.set_fail,
@@ -1102,7 +1354,7 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["event"], "python test event")
@@ -1171,7 +1423,7 @@ class TestClient(unittest.TestCase):
             }
         }
 
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(
                 FAKE_TEST_API_KEY,
                 host="https://app.posthog.com",
@@ -1192,13 +1444,13 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["event"], "python test event")
             self.assertTrue(isinstance(msg["timestamp"], str))
             self.assertIsNotNone(msg.get("uuid"))
-            self.assertTrue("$geoip_disable" not in msg["properties"])
+            self.assertIs(msg["properties"]["$geoip_disable"], False)
             self.assertEqual(msg["distinct_id"], "distinct_id")
             self.assertEqual(msg["properties"]["$lib"], "posthog-python")
             self.assertEqual(msg["properties"]["$lib_version"], VERSION)
@@ -1231,7 +1483,7 @@ class TestClient(unittest.TestCase):
     ):
         patch_flags.return_value = {"featureFlags": {"beta-feature": "random-variant"}}
 
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(
                 FAKE_TEST_API_KEY,
                 on_error=self.set_fail,
@@ -1246,7 +1498,7 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["event"], "python test event")
@@ -1309,7 +1561,7 @@ class TestClient(unittest.TestCase):
             },
         }
 
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(
                 FAKE_TEST_API_KEY,
                 on_error=self.set_fail,
@@ -1328,7 +1580,7 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["event"], "python test event")
@@ -1391,7 +1643,7 @@ class TestClient(unittest.TestCase):
             },
         }
 
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(
                 FAKE_TEST_API_KEY,
                 on_error=self.set_fail,
@@ -1410,7 +1662,7 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["event"], "python test event")
@@ -1437,7 +1689,7 @@ class TestClient(unittest.TestCase):
         self, patch_flags
     ):
         """Test that SendFeatureFlagsOptions with only_evaluate_locally=True uses local evaluation"""
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(
                 FAKE_TEST_API_KEY,
                 on_error=self.set_fail,
@@ -1479,7 +1731,7 @@ class TestClient(unittest.TestCase):
 
             # Check the message includes the local flag
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["properties"]["$feature/local-flag"], True)
@@ -1492,7 +1744,7 @@ class TestClient(unittest.TestCase):
         """Test that SendFeatureFlagsOptions with only_evaluate_locally=False forces remote evaluation"""
         patch_flags.return_value = {"featureFlags": {"remote-flag": "remote-value"}}
 
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(
                 FAKE_TEST_API_KEY,
                 on_error=self.set_fail,
@@ -1526,7 +1778,7 @@ class TestClient(unittest.TestCase):
 
             # Check the message includes the remote flag
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["properties"]["$feature/remote-flag"], "remote-value")
@@ -1538,7 +1790,7 @@ class TestClient(unittest.TestCase):
         """Test that SendFeatureFlagsOptions without only_evaluate_locally defaults to remote evaluation"""
         patch_flags.return_value = {"featureFlags": {"default-flag": "default-value"}}
 
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(
                 FAKE_TEST_API_KEY,
                 on_error=self.set_fail,
@@ -1564,7 +1816,7 @@ class TestClient(unittest.TestCase):
 
             # Check the message includes the flag
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(
@@ -1576,7 +1828,7 @@ class TestClient(unittest.TestCase):
         """Test that capture_exception also supports SendFeatureFlagsOptions"""
         patch_flags.return_value = {"featureFlags": {"exception-flag": True}}
 
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(
                 FAKE_TEST_API_KEY,
                 on_error=self.set_fail,
@@ -1606,7 +1858,7 @@ class TestClient(unittest.TestCase):
 
             # Check the message includes the flag
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["event"], "$exception")
@@ -1615,7 +1867,7 @@ class TestClient(unittest.TestCase):
     def test_stringifies_distinct_id(self):
         # A large number that loses precision in node:
         # node -e "console.log(157963456373623802 + 1)" > 157963456373623800
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
             msg_uuid = client.capture(
                 "python test event", distinct_id=157963456373623802
@@ -1625,13 +1877,13 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["distinct_id"], "157963456373623802")
 
     def test_advanced_capture(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
             msg_uuid = client.capture(
                 "python test event",
@@ -1645,10 +1897,10 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
-            self.assertEqual(msg["timestamp"], "2014-09-03T00:00:00+00:00")
+            self.assertEqual(msg["timestamp"], "2014-09-03T00:00:00.000000+00:00")
             self.assertEqual(msg["properties"]["property"], "value")
             self.assertEqual(msg["event"], "python test event")
             self.assertEqual(msg["properties"]["$lib"], "posthog-python")
@@ -1657,8 +1909,145 @@ class TestClient(unittest.TestCase):
             self.assertEqual(msg["distinct_id"], "distinct_id")
             self.assertTrue("$groups" not in msg["properties"])
 
+    def test_capture_converts_aware_timestamp_to_utc_without_changing_instant(self):
+        with patch_capture_send("client") as mock_post:
+            client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
+            client.capture(
+                "python test event",
+                distinct_id="distinct_id",
+                timestamp=datetime(
+                    2014, 9, 3, 5, 30, tzinfo=timezone(timedelta(hours=5, minutes=30))
+                ),
+            )
+
+            msg = sent_batch(mock_post)[0]
+            self.assertEqual(msg["timestamp"], "2014-09-03T00:00:00.000000+00:00")
+
+    def test_capture_converts_parseable_timestamp_string_to_utc(self):
+        with patch_capture_send("client") as mock_post:
+            client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
+            client.capture(
+                "python test event",
+                distinct_id="distinct_id",
+                timestamp="2014-09-03T05:30:00+05:30",
+            )
+
+            msg = sent_batch(mock_post)[0]
+            self.assertEqual(msg["timestamp"], "2014-09-03T00:00:00.000000+00:00")
+
+    @parameterized.expand(["2026-06-27", "not-an-iso-timestamp"])
+    def test_capture_replaces_invalid_timestamp_with_current_utc_time(self, timestamp):
+        now = datetime(2026, 6, 27, 12, 30, tzinfo=timezone.utc)
+        with (
+            patch_capture_send("client") as mock_post,
+            mock.patch("posthog.client.datetime", wraps=datetime) as mock_datetime,
+            mock.patch.object(Client.log, "warning") as mock_warning,
+        ):
+            mock_datetime.now.return_value = now
+            client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
+            result = client.capture(
+                "python test event",
+                distinct_id="distinct_id",
+                timestamp=timestamp,
+            )
+
+        self.assertIsNotNone(result)
+        msg = sent_batch(mock_post)[0]
+        self.assertEqual(msg["timestamp"], "2026-06-27T12:30:00.000000+00:00")
+        mock_warning.assert_called_once()
+        self.assertNotIn(timestamp, repr(mock_warning.call_args))
+
+    @parameterized.expand(
+        [
+            (f"{name}_{method}", event, hook_event, method)
+            for name, event, hook_event in [
+                ("missing", None, None),
+                ("non_string", 123, None),
+                ("empty", "", None),
+                ("set_by_before_send", "valid", 123),
+            ]
+            for method in ["capture", "capture_ai"]
+        ]
+    )
+    def test_capture_drops_an_invalid_event_name_and_logs_once(
+        self, _, event, hook_event, method
+    ):
+        def before_send(msg):
+            if hook_event is not None:
+                msg["event"] = hook_event
+            return msg
+
+        with (
+            patch_capture_send("client") as mock_post,
+            mock.patch("posthog.utils._warned_reasons", set()),
+            mock.patch.object(Client.log, "warning") as mock_warning,
+            mock.patch.object(Client.log, "exception") as mock_exception,
+        ):
+            client = Client(FAKE_TEST_API_KEY, sync_mode=True, before_send=before_send)
+            capture = getattr(client, method)
+            results = [capture(event, distinct_id="user") for _ in range(2)]
+
+        self.assertEqual(results, [None, None])
+        mock_post.assert_not_called()
+        mock_warning.assert_called_once()
+        mock_exception.assert_not_called()
+
+    @parameterized.expand(
+        [
+            ("int", 123),
+            ("float", 1.5),
+            ("none", None),
+            ("list", ["user"]),
+            ("dict", {"id": "user"}),
+        ]
+    )
+    def test_capture_drops_an_event_whose_before_send_distinct_id_is_not_a_string(
+        self, _, bad_id
+    ):
+        def before_send(msg):
+            if msg["event"] == "bad":
+                msg["distinct_id"] = bad_id
+            return msg
+
+        with (
+            patch_capture_send("client") as mock_post,
+            mock.patch("posthog.utils._warned_reasons", set()),
+            mock.patch.object(Client.log, "warning") as mock_warning,
+        ):
+            client = Client(FAKE_TEST_API_KEY, sync_mode=True, before_send=before_send)
+            results = [
+                client.capture(event, distinct_id="user")
+                for event in ("bad", "good", "bad")
+            ]
+
+        self.assertIsNone(results[0])
+        self.assertIsNotNone(results[1])
+        self.assertIsNone(results[2])
+        self.assertEqual(
+            [(m["event"], m["distinct_id"]) for m in sent_batch(mock_post)],
+            [("good", "user")],
+        )
+        mock_warning.assert_called_once()
+        self.assertIn("distinct IDs must be strings", mock_warning.call_args[0][0])
+        self.assertNotIn(repr(bad_id), repr(mock_warning.call_args))
+
+    def test_capture_does_not_normalize_datetime_properties(self):
+        property_value = datetime(
+            2014, 9, 3, 5, 30, tzinfo=timezone(timedelta(hours=5, minutes=30))
+        )
+        with patch_capture_send("client") as mock_post:
+            client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
+            client.capture(
+                "python test event",
+                distinct_id="distinct_id",
+                properties={"caller_datetime": property_value},
+            )
+
+            msg = sent_batch(mock_post)[0]
+            self.assertIs(msg["properties"]["caller_datetime"], property_value)
+
     def test_groups_capture(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
             msg_uuid = client.capture(
                 "test_event",
@@ -1670,7 +2059,7 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(
@@ -1679,7 +2068,7 @@ class TestClient(unittest.TestCase):
             )
 
     def test_basic_set(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
             msg_uuid = client.set(
                 distinct_id="distinct_id", properties={"trait": "value"}
@@ -1689,7 +2078,7 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["$set"]["trait"], "value")
@@ -1698,7 +2087,7 @@ class TestClient(unittest.TestCase):
             self.assertEqual(msg["distinct_id"], "distinct_id")
 
     def test_advanced_set(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
             msg_uuid = client.set(
                 distinct_id="distinct_id",
@@ -1711,10 +2100,10 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
-            self.assertEqual(msg["timestamp"], "2014-09-03T00:00:00+00:00")
+            self.assertEqual(msg["timestamp"], "2014-09-03T00:00:00.000000+00:00")
             self.assertEqual(msg["$set"]["trait"], "value")
             self.assertEqual(msg["properties"]["$lib"], "posthog-python")
             self.assertEqual(msg["properties"]["$lib_version"], VERSION)
@@ -1723,7 +2112,7 @@ class TestClient(unittest.TestCase):
             self.assertEqual(msg["distinct_id"], "distinct_id")
 
     def test_basic_set_once(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
             msg_uuid = client.set_once(
                 distinct_id="distinct_id", properties={"trait": "value"}
@@ -1733,7 +2122,7 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["$set_once"]["trait"], "value")
@@ -1742,7 +2131,7 @@ class TestClient(unittest.TestCase):
             self.assertEqual(msg["distinct_id"], "distinct_id")
 
     def test_advanced_set_once(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
             msg_uuid = client.set_once(
                 distinct_id="distinct_id",
@@ -1755,10 +2144,10 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
-            self.assertEqual(msg["timestamp"], "2014-09-03T00:00:00+00:00")
+            self.assertEqual(msg["timestamp"], "2014-09-03T00:00:00.000000+00:00")
             self.assertEqual(msg["$set_once"]["trait"], "value")
             self.assertEqual(msg["properties"]["$lib"], "posthog-python")
             self.assertEqual(msg["properties"]["$lib_version"], VERSION)
@@ -1766,8 +2155,32 @@ class TestClient(unittest.TestCase):
             self.assertEqual(msg["uuid"], "00000000-0000-4000-8000-000000000001")
             self.assertEqual(msg["distinct_id"], "distinct_id")
 
+    @parameterized.expand([("set", "$set"), ("set_once", "$set_once")])
+    def test_set_in_context_leaves_caller_properties_unchanged(self, method, key):
+        properties = {"trait": "value"}
+        with patch_capture_send("client") as mock_post:
+            client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
+            with new_context(fresh=True):
+                tag("context_tag", "tag_value")
+                set_context_session("context-session")
+                getattr(client, method)(
+                    distinct_id="distinct_id", properties=properties
+                )
+            msg = sent_batch(mock_post)[0]
+
+        self.assertEqual(properties, {"trait": "value"})
+        self.assertEqual(
+            msg[key],
+            {
+                "context_tag": "tag_value",
+                "trait": "value",
+                "$context_tags": ["context_tag"],
+                "$session_id": "context-session",
+            },
+        )
+
     def test_basic_group_identify(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
             msg_uuid = client.group_identify("organization", "id:5")
 
@@ -1775,7 +2188,7 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["event"], "$groupidentify")
@@ -1795,7 +2208,7 @@ class TestClient(unittest.TestCase):
             self.assertIsNotNone(msg.get("uuid"))
 
     def test_basic_group_identify_with_distinct_id(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
             msg_uuid = client.group_identify(
                 "organization", "id:5", distinct_id="distinct_id"
@@ -1804,7 +2217,7 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["event"], "$groupidentify")
@@ -1825,7 +2238,7 @@ class TestClient(unittest.TestCase):
             self.assertIsNotNone(msg.get("uuid"))
 
     def test_advanced_group_identify(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
             msg_uuid = client.group_identify(
                 "organization",
@@ -1839,7 +2252,7 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["event"], "$groupidentify")
@@ -1855,10 +2268,10 @@ class TestClient(unittest.TestCase):
                     "$is_server": True,
                 },
             )
-            self.assertEqual(msg["timestamp"], "2014-09-03T00:00:00+00:00")
+            self.assertEqual(msg["timestamp"], "2014-09-03T00:00:00.000000+00:00")
 
     def test_advanced_group_identify_with_distinct_id(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
             msg_uuid = client.group_identify(
                 "organization",
@@ -1873,7 +2286,7 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["event"], "$groupidentify")
@@ -1891,10 +2304,53 @@ class TestClient(unittest.TestCase):
                     "$is_server": True,
                 },
             )
-            self.assertEqual(msg["timestamp"], "2014-09-03T00:00:00+00:00")
+            self.assertEqual(msg["timestamp"], "2014-09-03T00:00:00.000000+00:00")
+
+    @parameterized.expand(
+        [
+            ("none", None),
+            ("empty_string", ""),
+        ]
+    )
+    def test_group_identify_without_group_type_is_dropped(self, _name, group_type):
+        with patch_capture_send("client") as mock_post:
+            client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
+            with self.assertLogs("posthog", level="WARNING") as logs:
+                msg_uuid = client.group_identify(group_type, "id:5")
+
+            self.assertIsNone(msg_uuid)
+            mock_post.assert_not_called()
+            self.assertIn("group_type", logs.output[0])
+
+    @parameterized.expand(
+        [
+            ("none", None),
+            ("empty_string", ""),
+        ]
+    )
+    def test_group_identify_without_group_key_is_dropped(self, _name, group_key):
+        with patch_capture_send("client") as mock_post:
+            client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
+            with self.assertLogs("posthog", level="WARNING") as logs:
+                msg_uuid = client.group_identify("organization", group_key)
+
+            self.assertIsNone(msg_uuid)
+            mock_post.assert_not_called()
+            self.assertIn("group_key", logs.output[0])
+
+    def test_group_identify_accepts_falsy_non_string_group_key(self):
+        with patch_capture_send("client") as mock_post:
+            client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
+            msg_uuid = client.group_identify("organization", 0)
+            self.assertIsNotNone(msg_uuid)
+
+            mock_post.assert_called_once()
+            msg = sent_batch(mock_post)[0]
+            # The group key is validated, not normalized - it goes out as passed.
+            self.assertEqual(msg["properties"]["$group_key"], 0)
 
     def test_basic_alias(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
             msg_uuid = client.alias("previousId", "distinct_id")
             self.assertIsNotNone(msg_uuid)
@@ -1902,7 +2358,7 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
             self.assertEqual(msg["properties"]["distinct_id"], "previousId")
             self.assertEqual(msg["properties"]["alias"], "distinct_id")
@@ -1914,7 +2370,7 @@ class TestClient(unittest.TestCase):
         ]
     )
     def test_alias_without_previous_id_is_dropped(self, _name, previous_id):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
             with self.assertLogs("posthog", level="WARNING") as logs:
                 msg_uuid = client.alias(previous_id, "distinct_id")
@@ -1924,18 +2380,95 @@ class TestClient(unittest.TestCase):
             self.assertIn("previous_id", logs.output[0])
 
     def test_alias_accepts_non_string_previous_id(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
             msg_uuid = client.alias(0, "distinct_id")
             self.assertIsNotNone(msg_uuid)
 
             mock_post.assert_called_once()
-            msg = mock_post.call_args[1]["batch"][0]
+            msg = sent_batch(mock_post)[0]
             self.assertEqual(msg["distinct_id"], "0")
             self.assertEqual(msg["properties"]["distinct_id"], "0")
 
+    def _capture_in_request_context(self, call):
+        with patch_capture_send("client") as mock_post:
+            client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
+            with new_context(fresh=True):
+                identify_context("context-user")
+                set_context_session("context-session")
+                tag("tenant", "acme")
+                set_context_option("product_tour_id", "tour-1")
+                result = call(client)
+        return result, (sent_batch(mock_post)[0] if mock_post.called else None)
+
+    @parameterized.expand(
+        [
+            ("caller_id", "caller-user", "caller-user"),
+            ("whitespace_caller_id", "  ", "context-user"),
+        ]
+    )
+    def test_group_identify_takes_context_values_but_not_its_session(
+        self, _, distinct_id, expected_distinct_id
+    ):
+        _, msg = self._capture_in_request_context(
+            lambda client: client.group_identify(
+                "company", "acme-1", distinct_id=distinct_id
+            )
+        )
+
+        self.assertEqual(msg["distinct_id"], expected_distinct_id)
+        self.assertNotIn("$session_id", msg["properties"])
+        self.assertEqual(msg["properties"]["tenant"], "acme")
+        self.assertEqual(msg["options"]["product_tour_id"], "tour-1")
+
+    def test_group_identify_without_any_distinct_id_uses_the_group_id(self):
+        with patch_capture_send("client") as mock_post:
+            client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
+            client.group_identify("company", "acme-1")
+            client.group_identify("company", "acme-1")
+
+        self.assertEqual(
+            [msg["distinct_id"] for msg in sent_events(mock_post)],
+            ["$company_acme-1", "$company_acme-1"],
+        )
+
+    @parameterized.expand(
+        [
+            ("caller_target", "user-1", "user-1"),
+            ("context_only_target", None, None),
+            ("whitespace_target", "  ", None),
+        ]
+    )
+    def test_alias_takes_its_target_only_from_the_caller(
+        self, _, distinct_id, expected_alias
+    ):
+        result, msg = self._capture_in_request_context(
+            lambda client: client.alias("anon-1", distinct_id)
+        )
+
+        if expected_alias is None:
+            self.assertIsNone(result)
+            self.assertIsNone(msg)
+            return
+        self.assertEqual(msg["properties"]["alias"], expected_alias)
+        self.assertEqual(msg["properties"]["$session_id"], "context-session")
+        self.assertEqual(msg["properties"]["tenant"], "acme")
+        self.assertEqual(msg["options"]["product_tour_id"], "tour-1")
+
+    @parameterized.expand([("none", None), ("empty", ""), ("whitespace", " \t ")])
+    def test_capture_without_a_distinct_id_sends_a_personless_v7_id(
+        self, _, distinct_id
+    ):
+        with patch_capture_send("client") as mock_post:
+            client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
+            client.capture("event", distinct_id=distinct_id)
+
+        msg = sent_batch(mock_post)[0]
+        self.assertEqual(UUID(msg["distinct_id"]).version, 7)
+        self.assertEqual(msg["options"]["process_person_profile"], False)
+
     def test_alias_without_distinct_id_is_dropped(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
             with self.assertLogs("posthog", level="WARNING") as logs:
                 msg_uuid = client.alias("previousId", None)
@@ -1971,7 +2504,7 @@ class TestClient(unittest.TestCase):
     def test_capture_with_session_id_variations(
         self, test_name, session_id, additional_properties, expected_properties
     ):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
 
             properties = {"$session_id": session_id, **additional_properties}
@@ -1984,7 +2517,7 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["event"], "python test event")
@@ -1998,7 +2531,7 @@ class TestClient(unittest.TestCase):
                 self.assertEqual(msg["properties"][key], value)
 
     def test_session_id_preserved_with_groups(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
             session_id = "group-session-101"
 
@@ -2013,7 +2546,7 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["properties"]["$session_id"], session_id)
@@ -2023,7 +2556,7 @@ class TestClient(unittest.TestCase):
             )
 
     def test_session_id_with_anonymous_event(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
             session_id = "anonymous-session-202"
 
@@ -2040,7 +2573,7 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["properties"]["$session_id"], session_id)
@@ -2120,7 +2653,7 @@ class TestClient(unittest.TestCase):
         additional_properties,
         expected_additional_properties,
     ):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
 
             properties = {"$session_id": session_id, **additional_properties}
@@ -2132,7 +2665,7 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["event"], event_name)
@@ -2150,10 +2683,10 @@ class TestClient(unittest.TestCase):
         [
             # test_name, super_properties, event_session_id, expected_session_id, expected_super_props
             (
-                "super_properties_override_session_id",
+                "event_session_id_overrides_super_properties",
                 {"$session_id": "super-session", "source": "test"},
                 "event-session-808",
-                "super-session",
+                "event-session-808",
                 {"source": "test"},
             ),
             (
@@ -2187,7 +2720,7 @@ class TestClient(unittest.TestCase):
         expected_session_id,
         expected_super_props,
     ):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(
                 FAKE_TEST_API_KEY, super_properties=super_properties, sync_mode=True
             )
@@ -2202,7 +2735,7 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["properties"]["$session_id"], expected_session_id)
@@ -2239,6 +2772,90 @@ class TestClient(unittest.TestCase):
         for consumer in client.consumers:
             self.assertFalse(consumer.is_alive())
 
+    def test_atexit_registers_bounded_worker_cleanup(self):
+        with mock.patch("posthog.client.atexit.register") as register:
+            client = Client(FAKE_TEST_API_KEY)
+
+        register.assert_called_once_with(client._atexit)
+        self.addCleanup(client.shutdown)
+
+    def test_atexit_bounds_flush_and_stops_consumers_without_joining(self):
+        client = Client(FAKE_TEST_API_KEY, send=False)
+        lanes = [mock.Mock(), mock.Mock()]
+        for lane in lanes:
+            lane.consumers = [mock.Mock(), mock.Mock()]
+        client._lanes = lanes
+
+        client._atexit()
+
+        for lane in lanes:
+            lane.close.assert_called_once_with()
+            lane.flush.assert_called_once()
+            timeout = lane.flush.call_args.args[0]
+            self.assertGreaterEqual(timeout, 0)
+            self.assertLessEqual(timeout, 1)
+            lane.wait_for_sync_sends.assert_not_called()
+            lane.join.assert_not_called()
+            for consumer in lane.consumers:
+                consumer.pause.assert_called_once_with()
+
+    def test_atexit_subprocess_does_not_drain_queued_backlog(self):
+        script = textwrap.dedent(
+            """
+            import threading
+            import time
+            from unittest import mock
+
+            from posthog.client import Client
+            from posthog.consumer import Consumer
+
+            with mock.patch.object(Consumer, "start"):
+                clients = [
+                    Client(f"test-key-{index}", flush_at=100, flush_interval=60)
+                    for index in range(3)
+                ]
+
+            for client in clients:
+                consumer = client.consumers[0]
+                consumer.request = lambda batch: time.sleep(10)
+                consumer.start()
+            time.sleep(0.1)
+
+            queues = [client.queue for client in clients]
+            for queue in queues:
+                for index in range(10):
+                    queue.put({"event": str(index), "distinct_id": "test"})
+
+            deadline = time.monotonic() + 1
+            while any(not queue.empty() for queue in queues):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("consumer did not buffer the queued backlog")
+                time.sleep(0.001)
+            """
+        )
+
+        subprocess.run(
+            [sys.executable, "-c", script],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+
+    def test_atexit_does_not_wait_for_active_lifecycle_owner(self):
+        client = Client(FAKE_TEST_API_KEY, send=False)
+        owner = mock.Mock()
+        client._lifecycle_owner = owner
+
+        lane = mock.Mock()
+        client._lanes = [lane]
+
+        client._atexit()
+
+        lane.close.assert_not_called()
+        lane.flush.assert_not_called()
+        self.assertIs(client._lifecycle_owner, owner)
+
     def test_shutdown_clears_feature_flag_called_dedupe_cache(self):
         client = Client(FAKE_TEST_API_KEY, send=False, thread=0)
         client.distinct_ids_feature_flags_reported["user"] = {("flag", True, ())}
@@ -2247,13 +2864,896 @@ class TestClient(unittest.TestCase):
 
         self.assertEqual(len(client.distinct_ids_feature_flags_reported), 0)
 
-    def test_shutdown_flushes_without_timeout(self):
-        client = Client(FAKE_TEST_API_KEY, send=False, thread=0)
+    @parameterized.expand(
+        [
+            ("redis://localhost:6379/0/?ttl=120", "redis://localhost:6379/0/"),
+            (
+                "rediss://user:secret@cache.example.com:6380/1?ttl=120",
+                "rediss://user:secret@cache.example.com:6380/1",
+            ),
+            ("redis://[::1]:6379/0?ttl=120", "redis://[::1]:6379/0"),
+            (
+                "rediss://[2001:db8::1]:6380/1?ttl=120",
+                "rediss://[2001:db8::1]:6380/1",
+            ),
+            (
+                "redis://user:p%40ss@[::1]:6379/0?ttl=120",
+                "redis://user:p%40ss@[::1]:6379/0",
+            ),
+        ]
+    )
+    def test_flag_fallback_cache_url_accepts_redis_schemes(
+        self, cache_url, expected_redis_url
+    ):
+        fake_redis = mock.Mock()
+        with mock.patch.dict(sys.modules, {"redis": fake_redis}):
+            client = Client(
+                FAKE_TEST_API_KEY,
+                send=False,
+                thread=0,
+                flag_fallback_cache_url=cache_url,
+            )
 
-        with mock.patch.object(client, "flush") as mock_flush:
+        fake_redis.from_url.assert_called_once_with(expected_redis_url)
+        self.assertIsInstance(client.flag_cache, RedisFlagCache)
+        self.assertEqual(client.flag_cache.default_ttl, 120)
+        client.shutdown()
+
+    def test_shutdown_flushes_without_timeout(self):
+        client = Client(FAKE_TEST_API_KEY, flush_interval=0.01)
+
+        with mock.patch.object(client._analytics_lane, "flush") as mock_flush:
             client.shutdown()
 
         mock_flush.assert_called_once_with(timeout_seconds=None)
+
+    def test_callback_shutdown_escalates_pending_deferred_join(self):
+        client = Client(FAKE_TEST_API_KEY)
+        first_run_started = threading.Event()
+        release_first_run = threading.Event()
+        shutdown_run_complete = threading.Event()
+        require_shutdown_calls = []
+
+        def run_lifecycle(require_shutdown=False):
+            require_shutdown_calls.append(require_shutdown)
+            if len(require_shutdown_calls) == 1:
+                first_run_started.set()
+                self.assertTrue(release_first_run.wait(2))
+            else:
+                shutdown_run_complete.set()
+
+        with (
+            mock.patch.object(
+                client, "_is_lifecycle_callback_thread", return_value=True
+            ),
+            mock.patch.object(client, "_run_lifecycle", side_effect=run_lifecycle),
+            mock.patch.object(
+                client,
+                "_start_lifecycle_thread",
+                wraps=client._start_lifecycle_thread,
+            ) as start_thread,
+        ):
+            client.join()
+            self.assertTrue(first_run_started.wait(1))
+            client.shutdown()
+            release_first_run.set()
+            self.assertTrue(shutdown_run_complete.wait(1))
+
+        start_thread.assert_called_once()
+        self.assertEqual(start_thread.call_args.args[1], "lifecycle")
+        self.assertEqual(require_shutdown_calls, [False, True])
+        self.assertTrue(
+            _wait_until(lambda: not client._deferred_lifecycle_thread_pending)
+        )
+        self.assertFalse(client._deferred_lifecycle_dirty)
+
+    def test_callback_shutdown_escalates_failed_deferred_join(self):
+        client = Client(FAKE_TEST_API_KEY)
+        first_run_started = threading.Event()
+        release_first_run = threading.Event()
+        shutdown_run_complete = threading.Event()
+        require_shutdown_calls = []
+
+        def run_lifecycle(require_shutdown=False):
+            require_shutdown_calls.append(require_shutdown)
+            if len(require_shutdown_calls) == 1:
+                first_run_started.set()
+                self.assertTrue(release_first_run.wait(2))
+                raise Exception("join cleanup failed")
+            shutdown_run_complete.set()
+
+        with (
+            mock.patch.object(
+                client, "_is_lifecycle_callback_thread", return_value=True
+            ),
+            mock.patch.object(client, "_run_lifecycle", side_effect=run_lifecycle),
+            mock.patch.object(
+                client,
+                "_start_lifecycle_thread",
+                wraps=client._start_lifecycle_thread,
+            ) as start_thread,
+        ):
+            client.join()
+            self.assertTrue(first_run_started.wait(1))
+            client.shutdown()
+            release_first_run.set()
+            self.assertTrue(shutdown_run_complete.wait(1))
+
+        start_thread.assert_called_once()
+        self.assertEqual(require_shutdown_calls, [False, True])
+        self.assertTrue(
+            _wait_until(lambda: not client._deferred_lifecycle_thread_pending)
+        )
+        self.assertFalse(client._deferred_lifecycle_dirty)
+
+    def test_deferred_lifecycle_worker_is_daemon(self):
+        client = Client(FAKE_TEST_API_KEY)
+        target = mock.Mock()
+
+        with mock.patch("posthog.client.threading.Thread") as thread:
+            client._start_lifecycle_thread(target, "lifecycle")
+
+        thread.assert_called_once_with(
+            target=target,
+            args=(),
+            name="posthog-lifecycle",
+            daemon=True,
+        )
+        thread.return_value.start.assert_called_once_with()
+
+    def test_deferred_lifecycle_logs_selected_operation(self):
+        client = Client(FAKE_TEST_API_KEY)
+
+        with (
+            mock.patch.object(
+                client, "_is_lifecycle_callback_thread", return_value=True
+            ),
+            mock.patch.object(
+                client,
+                "_run_lifecycle",
+                side_effect=Exception("cleanup failed"),
+            ) as run_lifecycle,
+            mock.patch.object(client.log, "exception") as log_exception,
+        ):
+            client.shutdown()
+            self.assertTrue(
+                _wait_until(lambda: not client._deferred_lifecycle_thread_pending)
+            )
+
+        run_lifecycle.assert_called_once_with(require_shutdown=True)
+        log_exception.assert_called_once_with("Deferred %s failed", "shutdown")
+
+    def test_callback_flushes_are_coalesced_with_strongest_followup(self):
+        client = Client(FAKE_TEST_API_KEY)
+        first_flush_started = threading.Event()
+        release_first_flush = threading.Event()
+        followup_complete = threading.Event()
+        timeouts = []
+
+        def flush(timeout_seconds):
+            timeouts.append(timeout_seconds)
+            if len(timeouts) == 1:
+                first_flush_started.set()
+                self.assertTrue(release_first_flush.wait(2))
+            else:
+                followup_complete.set()
+
+        with (
+            mock.patch.object(
+                client, "_is_lifecycle_callback_thread", return_value=True
+            ),
+            mock.patch.object(client, "flush", side_effect=flush),
+        ):
+            self.assertTrue(client._defer_flush_from_callback(0))
+            self.assertTrue(first_flush_started.wait(1))
+            self.assertTrue(client._defer_flush_from_callback(1))
+            self.assertTrue(client._defer_flush_from_callback(None))
+            release_first_flush.set()
+            self.assertTrue(followup_complete.wait(1))
+
+        self.assertEqual(timeouts, [0, None])
+
+    def test_sync_send_failure_invokes_on_error_after_releasing_send_slot(self):
+        error = Exception("upload failed")
+        active_sends_in_callback = []
+        client: Client
+
+        def on_error(err, batch):
+            active_sends_in_callback.append(client._analytics_lane._active_sync_sends)
+            self.assertIs(err, error)
+            self.assertEqual([event["event"] for event in batch], ["event"])
+            client.shutdown()
+
+        client = Client(FAKE_TEST_API_KEY, sync_mode=True, on_error=on_error)
+
+        with patch_capture_send("client", side_effect=error):
+            result = client.capture("event", distinct_id="distinct_id")
+
+        self.assertIsNone(result)
+        self.assertEqual(active_sends_in_callback, [0])
+
+    def test_sync_send_failure_inside_on_error_logs_instead_of_recursing(self):
+        calls = []
+        client: Client
+
+        def on_error(err, batch):
+            calls.append(batch[0]["event"])
+            client.capture("from_callback", distinct_id="distinct_id")
+
+        client = Client(FAKE_TEST_API_KEY, sync_mode=True, on_error=on_error)
+
+        with patch_capture_send("client", side_effect=Exception("upload failed")):
+            with self.assertLogs("posthog", level="ERROR") as logs:
+                client.capture("event", distinct_id="distinct_id")
+
+        self.assertEqual(calls, ["event"])
+        self.assertIn(
+            "1 event(s) not persisted by /i/v1/analytics/events: Exception",
+            "\n".join(logs.output),
+        )
+
+    @parameterized.expand([("capture",), ("capture_ai",)])
+    def test_sync_send_failure_in_debug_reports_once_then_raises(self, method_name):
+        errors = []
+        client = Client(
+            FAKE_TEST_API_KEY,
+            sync_mode=True,
+            debug=True,
+            on_error=lambda err, batch: errors.append(err),
+        )
+        failure = APIError(503, "unavailable")
+
+        with patch_capture_send("client", side_effect=failure):
+            with self.assertRaises(APIError) as raised:
+                getattr(client, method_name)("event", distinct_id="distinct_id")
+
+        self.assertIs(raised.exception, failure)
+        self.assertEqual(errors, [failure])
+
+    @parameterized.expand(
+        [
+            ("analytics", "capture", _CAPTURE_V1_PATH),
+            ("ai", "capture_ai", _CAPTURE_AI_V1_PATH),
+        ]
+    )
+    def test_sync_send_failure_without_on_error_logs_aggregate_line(
+        self, _name, method_name, path
+    ):
+        client = Client(FAKE_TEST_API_KEY, sync_mode=True)
+
+        with patch_capture_send(
+            "client", side_effect=APIError(400, "password=server-secret")
+        ):
+            with self.assertLogs("posthog", level="ERROR") as logs:
+                result = getattr(client, method_name)(
+                    "$ai_generation", distinct_id="distinct_id"
+                )
+
+        self.assertIsNone(result)
+        output = "\n".join(logs.output)
+        loss_lines = [
+            r.getMessage()
+            for r in logs.records
+            if "event(s) not persisted by" in r.getMessage()
+        ]
+        self.assertEqual(
+            loss_lines,
+            [f"[PostHog] 1 event(s) not persisted by {path}: APIError (status=400)"],
+        )
+        self.assertNotIn("server-secret", output)
+
+    def test_on_error_can_request_shutdown_with_pending_work(self):
+        first_send_started = threading.Event()
+        release_first_send = threading.Event()
+        callback_returned = threading.Event()
+        sent_events = []
+        client: Client
+
+        def request(batch):
+            event = batch[0]["event"]
+            sent_events.append(event)
+            if event == "first":
+                first_send_started.set()
+                self.assertTrue(release_first_send.wait(2))
+                raise Exception("upload failed")
+
+        def on_error(error, batch):
+            client.shutdown()
+            client.join()
+            callback_returned.set()
+
+        client = Client(
+            FAKE_TEST_API_KEY,
+            on_error=on_error,
+            flush_at=1,
+            flush_interval=0.01,
+            max_retries=0,
+        )
+        exception_capture = mock.Mock()
+        exception_capture.close.side_effect = Exception("cleanup failed")
+        client.exception_capture = exception_capture
+        with mock.patch.object(client.consumers[0], "request", side_effect=request):
+            client.capture("first", distinct_id="distinct_id")
+            self.assertTrue(first_send_started.wait(1))
+            client.capture("second", distinct_id="distinct_id")
+            release_first_send.set()
+
+            self.assertTrue(callback_returned.wait(1))
+            self.assertTrue(_wait_until(lambda: client._shutdown_complete))
+
+        self.assertEqual(sent_events, ["first", "second"])
+        self.assertEqual(client.queue.unfinished_tasks, 0)
+        exception_capture.close.assert_called_once_with()
+        self.assertTrue(all(not consumer.is_alive() for consumer in client.consumers))
+
+    def test_concurrent_join_waits_for_lifecycle_owner(self):
+        send_started = threading.Event()
+        release_send = threading.Event()
+
+        def request(batch):
+            send_started.set()
+            self.assertTrue(release_send.wait(2))
+
+        client = Client(FAKE_TEST_API_KEY, flush_at=1)
+        with mock.patch.object(client.consumers[0], "request", side_effect=request):
+            client.capture("event", distinct_id="distinct_id")
+            self.assertTrue(send_started.wait(1))
+
+            first_join = threading.Thread(target=client.join)
+            second_join = threading.Thread(target=client.join)
+            first_join.start()
+            time.sleep(0.05)
+            second_join.start()
+            time.sleep(0.05)
+            self.assertTrue(second_join.is_alive())
+
+            release_send.set()
+            first_join.join(3)
+            second_join.join(3)
+
+        self.assertFalse(first_join.is_alive())
+        self.assertFalse(second_join.is_alive())
+        self.assertTrue(client._join_cleanup_complete)
+
+    def test_join_winning_shutdown_race_drains_pending_work_without_deadlock(self):
+        first_send_started = threading.Event()
+        release_first_send = threading.Event()
+        join_started = threading.Event()
+        sent_events = []
+
+        def request(batch):
+            sent_events.extend(event["event"] for event in batch)
+            first_send_started.set()
+            self.assertTrue(release_first_send.wait(2))
+
+        client = Client(FAKE_TEST_API_KEY, flush_at=1)
+        with mock.patch.object(client.consumers[0], "request", side_effect=request):
+            client.capture("first", distinct_id="distinct_id")
+            self.assertTrue(first_send_started.wait(1))
+            client.capture("second", distinct_id="distinct_id")
+
+            original_close = client._analytics_lane.close
+
+            def observed_close():
+                original_close()
+                join_started.set()
+
+            with mock.patch.object(
+                client._analytics_lane, "close", side_effect=observed_close
+            ):
+                join_thread = threading.Thread(target=client.join)
+                shutdown_thread = threading.Thread(target=client.shutdown)
+                join_thread.start()
+                self.assertTrue(join_started.wait(1))
+                shutdown_thread.start()
+                release_first_send.set()
+                join_thread.join(3)
+                shutdown_thread.join(3)
+
+        self.assertFalse(join_thread.is_alive())
+        self.assertFalse(shutdown_thread.is_alive())
+        self.assertEqual(sent_events, ["first", "second"])
+        self.assertEqual(client.queue.unfinished_tasks, 0)
+        self.assertTrue(client._shutdown_complete)
+
+    def test_shutdown_winning_join_race_drains_pending_work(self):
+        first_send_started = threading.Event()
+        release_first_send = threading.Event()
+        shutdown_started = threading.Event()
+        sent_events = []
+
+        def request(batch):
+            sent_events.extend(event["event"] for event in batch)
+            if len(sent_events) == 1:
+                first_send_started.set()
+                self.assertTrue(release_first_send.wait(2))
+
+        client = Client(FAKE_TEST_API_KEY, flush_at=1, flush_interval=0.01)
+        with mock.patch.object(client.consumers[0], "request", side_effect=request):
+            client.capture("first", distinct_id="distinct_id")
+            self.assertTrue(first_send_started.wait(1))
+            client.capture("second", distinct_id="distinct_id")
+
+            original_close = client._analytics_lane.close
+
+            def observed_close():
+                original_close()
+                shutdown_started.set()
+
+            with mock.patch.object(
+                client._analytics_lane, "close", side_effect=observed_close
+            ):
+                shutdown_thread = threading.Thread(target=client.shutdown)
+                join_thread = threading.Thread(target=client.join)
+                shutdown_thread.start()
+                self.assertTrue(shutdown_started.wait(1))
+                join_thread.start()
+                release_first_send.set()
+                shutdown_thread.join(3)
+                join_thread.join(3)
+
+        self.assertFalse(shutdown_thread.is_alive())
+        self.assertFalse(join_thread.is_alive())
+        self.assertEqual(sent_events, ["first", "second"])
+        self.assertEqual(client.queue.unfinished_tasks, 0)
+
+    def test_join_publishes_terminal_intent_before_closing_lanes(self):
+        client = Client(FAKE_TEST_API_KEY, send=False)
+        original_close = client._analytics_lane.close
+
+        def close_analytics_lane():
+            self.assertTrue(client._join_requested)
+            original_close()
+
+        with mock.patch.object(
+            client._analytics_lane, "close", side_effect=close_analytics_lane
+        ):
+            client.join()
+
+        self.assertTrue(client._join_cleanup_complete)
+
+    def test_shutdown_after_join_runs_shutdown_only_cleanup(self):
+        client = Client(FAKE_TEST_API_KEY)
+        metrics = mock.Mock()
+        exception_capture = mock.Mock()
+        client._metrics = metrics
+        client.exception_capture = exception_capture
+
+        client.join()
+        client.shutdown()
+
+        metrics.flush.assert_called_once()
+        metrics.reset.assert_called_once()
+        exception_capture.close.assert_called_once()
+        self.assertTrue(client._shutdown_complete)
+
+    def test_async_cache_provider_default_executor_can_reenter_join(self):
+        client = Client(FAKE_TEST_API_KEY, flush_interval=0.01)
+        executor_called = threading.Event()
+
+        class AsyncProvider:
+            async def shutdown(self):
+                def reenter_join():
+                    client.join()
+                    executor_called.set()
+
+                await asyncio.get_running_loop().run_in_executor(None, reenter_join)
+
+        client._flag_definition_cache_provider = AsyncProvider()  # type: ignore[assignment]
+        join_thread = threading.Thread(target=client.join)
+        join_thread.start()
+        join_thread.join(3)
+
+        self.assertFalse(join_thread.is_alive())
+        self.assertTrue(executor_called.is_set())
+        self.assertTrue(client._join_cleanup_complete)
+
+    def test_async_cache_provider_custom_executor_can_reenter_join(self):
+        client = Client(FAKE_TEST_API_KEY, flush_interval=0.01)
+        executor_called = threading.Event()
+
+        class DelegatingExecutor(Executor):
+            def __init__(self):
+                self.executor = ThreadPoolExecutor(max_workers=1)
+
+            def submit(self, fn, /, *args, **kwargs):
+                return self.executor.submit(fn, *args, **kwargs)
+
+            def shutdown(self, wait=True, *, cancel_futures=False):
+                self.executor.shutdown(wait=wait, cancel_futures=cancel_futures)
+
+        class AsyncProvider:
+            async def shutdown(self):
+                def reenter_join():
+                    client.join()
+                    executor_called.set()
+
+                with DelegatingExecutor() as executor:
+                    await asyncio.get_running_loop().run_in_executor(
+                        executor, reenter_join
+                    )
+
+        client._flag_definition_cache_provider = AsyncProvider()  # type: ignore[assignment]
+        join_thread = threading.Thread(target=client.join)
+        join_thread.start()
+        join_thread.join(3)
+
+        self.assertFalse(join_thread.is_alive())
+        self.assertTrue(executor_called.is_set())
+        self.assertTrue(client._join_cleanup_complete)
+
+    def test_async_cache_provider_read_only_loop_falls_back_without_deadlocking(self):
+        client = Client(FAKE_TEST_API_KEY, flush_interval=0.01)
+        executor_called = threading.Event()
+
+        class ReadOnlyLoop(asyncio.SelectorEventLoop):
+            def __setattr__(self, name, value):
+                if name == "run_in_executor":
+                    raise AttributeError("run_in_executor is read-only")
+                super().__setattr__(name, value)
+
+        class AsyncProvider:
+            async def shutdown(self):
+                def reenter_join():
+                    executor_called.set()
+                    client.join()
+
+                await asyncio.get_running_loop().run_in_executor(None, reenter_join)
+
+        loop = ReadOnlyLoop()
+        client._flag_definition_cache_provider = AsyncProvider()  # type: ignore[assignment]
+        with mock.patch(
+            "posthog._async_utils.asyncio.new_event_loop", return_value=loop
+        ):
+            join_thread = threading.Thread(target=client.join)
+            join_thread.start()
+            join_thread.join(3)
+
+        self.assertFalse(join_thread.is_alive())
+        self.assertTrue(executor_called.is_set())
+        self.assertTrue(loop.is_closed())
+        self.assertTrue(client._join_cleanup_complete)
+
+    @pytest.mark.filterwarnings("ignore:This process .* is multi-threaded")
+    def test_async_cache_provider_process_executor_remains_supported(self):
+        client = Client(FAKE_TEST_API_KEY, flush_interval=0.01)
+
+        class AsyncProvider:
+            result = None
+
+            async def shutdown(self):
+                with ProcessPoolExecutor(max_workers=1) as executor:
+                    self.result = await asyncio.get_running_loop().run_in_executor(
+                        executor, abs, -6
+                    )
+
+        provider = AsyncProvider()
+        client._flag_definition_cache_provider = provider  # type: ignore[assignment]
+        client.join()
+
+        self.assertEqual(provider.result, 6)
+        self.assertTrue(client._join_cleanup_complete)
+
+    def test_async_cache_provider_executor_can_reenter_join_during_runner_close(self):
+        client = Client(FAKE_TEST_API_KEY, flush_interval=0.01)
+        finalizer_called = threading.Event()
+
+        class AsyncProvider:
+            async def shutdown(self):
+                async def pending_task():
+                    try:
+                        await asyncio.Event().wait()
+                    finally:
+                        await asyncio.to_thread(client.join)
+                        finalizer_called.set()
+
+                asyncio.create_task(pending_task())
+                await asyncio.sleep(0)
+
+        client._flag_definition_cache_provider = AsyncProvider()  # type: ignore[assignment]
+        join_thread = threading.Thread(target=client.join)
+        join_thread.start()
+        join_thread.join(3)
+
+        self.assertFalse(join_thread.is_alive())
+        self.assertTrue(finalizer_called.is_set())
+        self.assertTrue(client._join_cleanup_complete)
+
+    def test_cache_provider_shutdown_can_reenter_join(self):
+        client = Client(FAKE_TEST_API_KEY, flush_interval=0.01)
+
+        with mock.patch.object(
+            client,
+            "_shutdown_flag_definition_cache_provider",
+            side_effect=client.join,
+        ):
+            join_thread = threading.Thread(target=client.join)
+            join_thread.start()
+            join_thread.join(2)
+
+        self.assertFalse(join_thread.is_alive())
+        self.assertTrue(client._workers_joined)
+
+    def test_cache_provider_shutdown_can_reenter_join_from_another_thread(self):
+        client = Client(FAKE_TEST_API_KEY, flush_interval=0.01)
+
+        class Runner:
+            _thread = None
+
+            def owns_thread(self, thread):
+                return thread is self._thread
+
+        runner = Runner()
+        client._flag_definition_cache_provider_async_runner = runner  # type: ignore[assignment]
+
+        def reenter_join():
+            reentrant_thread = threading.Thread(target=client.join)
+            runner._thread = reentrant_thread
+            reentrant_thread.start()
+            reentrant_thread.join(1)
+            self.assertFalse(reentrant_thread.is_alive())
+
+        with mock.patch.object(
+            client,
+            "_shutdown_flag_definition_cache_provider",
+            side_effect=reenter_join,
+        ):
+            client.join()
+
+        self.assertTrue(client._workers_joined)
+        self.assertTrue(client._join_cleanup_complete)
+
+    def test_poller_shutdown_request_is_completed_by_join_owner(self):
+        client = Client(FAKE_TEST_API_KEY, flush_interval=0.01)
+
+        class ReentrantPoller(threading.Thread):
+            def __init__(self):
+                super().__init__(daemon=True)
+                self.stop_requested = threading.Event()
+
+            def run(self):
+                self.stop_requested.wait(2)
+                client.shutdown()
+
+            def stop(self):
+                self.stop_requested.set()
+                self.join(1)
+                self.assert_stopped()
+
+            def assert_stopped(self):
+                if self.is_alive():
+                    raise AssertionError("poller did not stop")
+
+        poller = ReentrantPoller()
+        client.poller = poller  # type: ignore[assignment]
+        poller.start()
+
+        client.join()
+
+        self.assertTrue(client._shutdown_complete)
+
+    def test_join_failure_does_not_retry_or_skip_later_cleanup(self):
+        client = Client(FAKE_TEST_API_KEY, flush_interval=0.01)
+
+        with (
+            mock.patch.object(
+                client,
+                "_shutdown_flag_definition_cache_provider",
+                side_effect=Exception("cleanup failed"),
+            ) as cleanup,
+            mock.patch.object(client, "_unregister_duplicate_client") as unregister,
+        ):
+            client.join()
+            client.join()
+
+        self.assertTrue(client._workers_joined)
+        self.assertTrue(client._join_cleanup_complete)
+        cleanup.assert_called_once_with()
+        unregister.assert_called_once_with()
+
+    def test_concurrent_debug_join_callers_observe_cleanup_failure(self):
+        client = Client(FAKE_TEST_API_KEY, flush_interval=0.01, debug=True)
+        cleanup_started = threading.Event()
+        release_cleanup = threading.Event()
+        owner_errors = []
+        waiter_errors = []
+
+        def cleanup():
+            cleanup_started.set()
+            self.assertTrue(release_cleanup.wait(2))
+            raise ValueError("cleanup failed")
+
+        def run_join(errors):
+            try:
+                client.join()
+            except Exception as error:
+                errors.append(error)
+
+        with mock.patch.object(
+            client,
+            "_shutdown_flag_definition_cache_provider",
+            side_effect=cleanup,
+        ):
+            owner = threading.Thread(target=run_join, args=(owner_errors,))
+            waiter = threading.Thread(target=run_join, args=(waiter_errors,))
+            owner.start()
+            self.assertTrue(cleanup_started.wait(1))
+            waiter.start()
+            time.sleep(0.05)
+            self.assertTrue(waiter.is_alive())
+
+            release_cleanup.set()
+            owner.join(2)
+            waiter.join(2)
+
+        self.assertFalse(owner.is_alive())
+        self.assertFalse(waiter.is_alive())
+        self.assertEqual(len(owner_errors), 1)
+        self.assertRegex(str(owner_errors[0]), "cleanup failed")
+        self.assertEqual(len(waiter_errors), 1)
+        self.assertRegex(str(waiter_errors[0]), "client lifecycle cleanup failed")
+        self.assertTrue(client._join_cleanup_complete)
+
+    def test_pending_shutdown_continues_when_join_cleanup_fails(self):
+        client = Client(FAKE_TEST_API_KEY, flush_interval=0.01)
+        cleanup_started = threading.Event()
+        release_cleanup = threading.Event()
+        cleanup_calls = 0
+        join_errors = []
+
+        def cleanup():
+            nonlocal cleanup_calls
+            cleanup_calls += 1
+            if cleanup_calls == 1:
+                cleanup_started.set()
+                self.assertTrue(release_cleanup.wait(2))
+                raise Exception("cleanup failed")
+
+        def run_join():
+            try:
+                client.join()
+            except Exception as error:
+                join_errors.append(error)
+
+        with mock.patch.object(
+            client,
+            "_shutdown_flag_definition_cache_provider",
+            side_effect=cleanup,
+        ):
+            join_thread = threading.Thread(target=run_join)
+            join_thread.start()
+            self.assertTrue(cleanup_started.wait(1))
+
+            shutdown_thread = threading.Thread(target=client.shutdown)
+            shutdown_thread.start()
+            time.sleep(0.05)
+            self.assertTrue(shutdown_thread.is_alive())
+
+            release_cleanup.set()
+            join_thread.join(2)
+            shutdown_thread.join(3)
+
+        self.assertFalse(join_thread.is_alive())
+        self.assertFalse(shutdown_thread.is_alive())
+        self.assertEqual(join_errors, [])
+        self.assertEqual(cleanup_calls, 1)
+        self.assertTrue(client._shutdown_complete)
+
+    def test_join_interruption_does_not_publish_completion(self):
+        client = Client(FAKE_TEST_API_KEY, send=False)
+
+        with (
+            mock.patch.object(
+                client, "_flush_or_discard_queues", side_effect=KeyboardInterrupt
+            ),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            client.join()
+
+        self.assertFalse(client._workers_joined)
+        self.assertFalse(client._join_cleanup_complete)
+        self.assertIsNone(client._lifecycle_owner)
+
+    def test_shutdown_interruption_does_not_publish_completion(self):
+        client = Client(FAKE_TEST_API_KEY, send=False)
+        metrics = mock.Mock()
+        metrics.flush.side_effect = KeyboardInterrupt
+        client._metrics = metrics
+
+        with self.assertRaises(KeyboardInterrupt):
+            client.shutdown()
+
+        self.assertFalse(client._workers_joined)
+        self.assertFalse(client._join_cleanup_complete)
+        self.assertFalse(client._shutdown_complete)
+        self.assertIsNone(client._lifecycle_owner)
+
+    def test_shutdown_failure_is_terminal_and_not_retried(self):
+        client = Client(FAKE_TEST_API_KEY, flush_interval=0.01)
+        exception_capture = mock.Mock()
+        exception_capture.close.side_effect = Exception("cleanup failed")
+        client.exception_capture = exception_capture
+
+        client.shutdown()
+        client.shutdown()
+
+        self.assertTrue(client._shutdown_complete)
+        exception_capture.close.assert_called_once_with()
+
+    def test_shutdown_failure_is_raised_after_later_cleanup_in_debug_mode(self):
+        client = Client(FAKE_TEST_API_KEY, flush_interval=0.01, debug=True)
+        metrics = mock.Mock()
+        metrics.reset.side_effect = Exception("reset failed")
+        dedupe_cache = mock.Mock()
+        dedupe_cache.clear.side_effect = Exception("clear failed")
+        exception_capture = mock.Mock()
+        client._metrics = metrics
+        client.distinct_ids_feature_flags_reported = dedupe_cache
+        client.exception_capture = exception_capture
+
+        with self.assertRaisesRegex(Exception, "reset failed"):
+            client.shutdown()
+        with self.assertRaisesRegex(RuntimeError, "client lifecycle cleanup failed"):
+            client.shutdown()
+
+        metrics.flush.assert_called_once_with()
+        metrics.reset.assert_called_once_with()
+        dedupe_cache.clear.assert_called_once_with()
+        exception_capture.close.assert_called_once_with()
+        self.assertTrue(client._workers_joined)
+        self.assertTrue(client._join_cleanup_complete)
+        self.assertTrue(client._shutdown_complete)
+
+    def test_lane_join_raises_first_failure_after_attempting_later_cleanup(self):
+        client = Client(FAKE_TEST_API_KEY, send=False)
+        lane = client._analytics_lane
+        consumer = mock.Mock()
+        first_error = ValueError("pause failed")
+        consumer._pause.side_effect = first_error
+        lane.consumers = [consumer]
+
+        with (
+            mock.patch.object(lane, "discard_undrainable_queued_work") as discard,
+            mock.patch.object(
+                lane._drain_signal,
+                "complete",
+                side_effect=RuntimeError("complete failed"),
+            ) as complete,
+            self.assertRaises(ValueError) as raised,
+        ):
+            lane.join()
+
+        self.assertIs(raised.exception, first_error)
+        consumer.join.assert_called_once_with()
+        discard.assert_called_once_with()
+        complete.assert_called_once_with()
+
+    def test_shutdown_prepares_each_lane_once(self):
+        client = Client(FAKE_TEST_API_KEY, send=False)
+        close_methods = []
+        wait_methods = []
+
+        with contextlib.ExitStack() as stack:
+            for lane in client._lanes:
+                close_methods.append(
+                    stack.enter_context(
+                        mock.patch.object(lane, "close", wraps=lane.close)
+                    )
+                )
+                wait_methods.append(
+                    stack.enter_context(
+                        mock.patch.object(
+                            lane,
+                            "wait_for_sync_sends",
+                            wraps=lane.wait_for_sync_sends,
+                        )
+                    )
+                )
+            client.shutdown()
+
+        for close, wait in zip(close_methods, wait_methods):
+            close.assert_called_once_with()
+            wait.assert_called_once_with()
 
     def test_shutdown_does_not_wait_for_idle_consumers_flush_interval(self):
         client = Client(FAKE_TEST_API_KEY, flush_interval=5)
@@ -2263,12 +3763,21 @@ class TestClient(unittest.TestCase):
 
         self.assertLess(time.monotonic() - start, 1)
 
-    def test_shutdown_waits_for_racing_enqueue_before_draining(self):
+    @parameterized.expand(
+        [
+            ("analytics", "capture", "_analytics_lane", _CAPTURE_V1_PATH),
+            ("ai_first_event", "capture_ai", "_ai_lane", _CAPTURE_AI_V1_PATH),
+        ]
+    )
+    def test_shutdown_waits_for_racing_enqueue_before_draining(
+        self, _name, method_name, lane_attr, path
+    ):
         client = Client(FAKE_TEST_API_KEY, flush_interval=0.01)
+        lane = getattr(client, lane_attr)
         put_started = threading.Event()
         release_put = threading.Event()
         shutdown_done = threading.Event()
-        original_put = client.queue.put
+        original_put = lane.queue.put
         capture_result = []
 
         def blocking_put(*args, **kwargs):
@@ -2278,14 +3787,17 @@ class TestClient(unittest.TestCase):
 
         capture_thread = threading.Thread(
             target=lambda: capture_result.append(
-                client.capture("racing event", distinct_id="distinct_id")
+                getattr(client, method_name)("$ai_racing", distinct_id="distinct_id")
             )
         )
         shutdown_thread = threading.Thread(
             target=lambda: (client.shutdown(), shutdown_done.set())
         )
 
-        with mock.patch.object(client.queue, "put", side_effect=blocking_put):
+        with (
+            patch_capture_send("consumer") as mock_send,
+            mock.patch.object(lane.queue, "put", side_effect=blocking_put),
+        ):
             capture_thread.start()
             self.assertTrue(put_started.wait(2))
             shutdown_thread.start()
@@ -2301,7 +3813,17 @@ class TestClient(unittest.TestCase):
         self.assertFalse(shutdown_thread.is_alive())
         self.assertTrue(shutdown_done.is_set())
         self.assertIsNotNone(capture_result[0])
-        self.assertTrue(client.queue.empty())
+        self.assertTrue(lane.queue.empty())
+        self.assertEqual(
+            [
+                (call.kwargs["path"], len(sent_batch(mock_send, i)))
+                for i, call in enumerate(mock_send.call_args_list)
+            ],
+            [(path, 1)],
+        )
+        self.assertFalse(
+            any(c.is_alive() for lane in client._lanes for c in lane.consumers)
+        )
 
     def test_shutdown_waits_for_sync_send_and_rejects_later_sends(self):
         client = Client(FAKE_TEST_API_KEY, sync_mode=True)
@@ -2323,7 +3845,7 @@ class TestClient(unittest.TestCase):
             target=lambda: (client.shutdown(), shutdown_done.set())
         )
 
-        with mock.patch("posthog.client.batch_post", side_effect=blocking_post) as post:
+        with patch_capture_send("client", side_effect=blocking_post) as post:
             capture_thread.start()
             self.assertTrue(send_started.wait(2))
             shutdown_thread.start()
@@ -2346,7 +3868,7 @@ class TestClient(unittest.TestCase):
         post.assert_called_once()
 
     def test_synchronous(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, sync_mode=True)
 
             msg_uuid = client.capture("test event", distinct_id="distinct_id")
@@ -2358,18 +3880,60 @@ class TestClient(unittest.TestCase):
             mock_post.assert_called_once()
 
     def test_overflow(self):
-        client = Client(FAKE_TEST_API_KEY, max_queue_size=1)
-        # Ensure consumer thread is no longer uploading
-        client.join()
-
-        for i in range(10):
-            client.capture("test event", distinct_id="distinct_id")
+        client = Client(FAKE_TEST_API_KEY, max_queue_size=1, thread=0)
+        client.capture("test event", distinct_id="distinct_id")
 
         with self.assertLogs("posthog", level="WARNING") as logs:
             msg_uuid = client.capture("test event", distinct_id="distinct_id")
         # Make sure we are informed that the queue is at capacity
         self.assertIsNone(msg_uuid)
         self.assertIn("dropping event", logs.output[0])
+
+    def test_join_discards_queued_work_when_no_consumer_can_drain_it(self):
+        client = Client(FAKE_TEST_API_KEY, thread=0)
+        client.capture("test event", distinct_id="distinct_id")
+
+        start = time.monotonic()
+        client.join()
+
+        self.assertLess(time.monotonic() - start, 1)
+        self.assertEqual(client.queue.unfinished_tasks, 0)
+
+    def test_join_discards_remaining_work_if_consumer_stops_during_drain(self):
+        send_started = threading.Event()
+        release_send = threading.Event()
+
+        def request(batch):
+            send_started.set()
+            self.assertTrue(release_send.wait(2))
+
+        client = Client(FAKE_TEST_API_KEY, flush_at=1)
+        consumer = client.consumers[0]
+        with mock.patch.object(consumer, "request", side_effect=request):
+            client.capture("first", distinct_id="distinct_id")
+            self.assertTrue(send_started.wait(1))
+            client.capture("second", distinct_id="distinct_id")
+
+            join_thread = threading.Thread(target=client.join)
+            join_thread.start()
+            time.sleep(0.05)
+            consumer.pause()
+            release_send.set()
+            join_thread.join(3)
+
+        self.assertFalse(join_thread.is_alive())
+        self.assertEqual(client.queue.unfinished_tasks, 0)
+
+    def test_shutdown_discards_queued_work_when_no_consumer_can_drain_it(self):
+        client = Client(FAKE_TEST_API_KEY, thread=0)
+        client.capture("test event", distinct_id="distinct_id")
+
+        start = time.monotonic()
+        client.shutdown()
+
+        self.assertLess(time.monotonic() - start, 1)
+        self.assertEqual(client.queue.unfinished_tasks, 0)
+        self.assertTrue(client._shutdown_complete)
 
     def test_unicode(self):
         Client("unicode_key")
@@ -2382,8 +3946,12 @@ class TestClient(unittest.TestCase):
     def test_debug(self):
         Client("bad_key", debug=True)
 
-    def test_gzip(self):
-        client = Client(FAKE_TEST_API_KEY, on_error=self.fail, gzip=True)
+    def test_gzip_compression(self):
+        client = Client(
+            FAKE_TEST_API_KEY,
+            on_error=self.fail,
+            capture_compression=CaptureCompression.GZIP,
+        )
         for _ in range(10):
             client.capture(
                 "event", distinct_id="distinct_id", properties={"trait": "value"}
@@ -2396,14 +3964,12 @@ class TestClient(unittest.TestCase):
             FAKE_TEST_API_KEY, on_error=self.fail, flush_at=10, flush_interval=3
         )
 
-        def mock_post_fn(*args, **kwargs):
-            self.assertEqual(len(kwargs["batch"]), 10)
+        def mock_post_fn(api_key, host, batch, **kwargs):
+            self.assertEqual(len(batch), 10)
 
         # the post function should be called 2 times, with a batch size of 10
         # each time.
-        with mock.patch(
-            "posthog.consumer.batch_post", side_effect=mock_post_fn
-        ) as mock_post:
+        with patch_capture_send("consumer", side_effect=mock_post_fn) as mock_post:
             for _ in range(20):
                 client.capture(
                     "event", distinct_id="distinct_id", properties={"trait": "value"}
@@ -2456,7 +4022,7 @@ class TestClient(unittest.TestCase):
         self.assertTrue(client.queue.empty())
 
     def test_enabled_to_disabled(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(
                 FAKE_TEST_API_KEY,
                 on_error=self.set_fail,
@@ -2470,7 +4036,7 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
             self.assertEqual(msg["event"], "python test event")
 
@@ -2480,7 +4046,7 @@ class TestClient(unittest.TestCase):
             self.assertFalse(self.failed)
 
     def test_disable_geoip_default_on_events(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(
                 FAKE_TEST_API_KEY,
                 on_error=self.set_fail,
@@ -2492,12 +4058,12 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             capture_msg = batch_data[0]
             self.assertEqual(capture_msg["properties"]["$geoip_disable"], True)
 
     def test_disable_geoip_override_on_events(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(
                 FAKE_TEST_API_KEY,
                 on_error=self.set_fail,
@@ -2523,17 +4089,17 @@ class TestClient(unittest.TestCase):
             self.assertEqual(mock_post.call_count, 2)
 
             # Check set event
-            set_batch = mock_post.call_args_list[0][1]["batch"]
+            set_batch = sent_batch(mock_post, 0)
             capture_msg = set_batch[0]
             self.assertEqual(capture_msg["properties"]["$geoip_disable"], True)
 
             # Check page event
-            page_batch = mock_post.call_args_list[1][1]["batch"]
+            page_batch = sent_batch(mock_post, 1)
             identify_msg = page_batch[0]
-            self.assertEqual("$geoip_disable" not in identify_msg["properties"], True)
+            self.assertIs(identify_msg["properties"]["$geoip_disable"], False)
 
     def test_disable_geoip_method_overrides_init_on_events(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(
                 FAKE_TEST_API_KEY,
                 on_error=self.set_fail,
@@ -2547,9 +4113,9 @@ class TestClient(unittest.TestCase):
 
             # Get the enqueued message from the mock
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
-            self.assertTrue("$geoip_disable" not in msg["properties"])
+            self.assertIs(msg["properties"]["$geoip_disable"], False)
 
     @mock.patch("posthog.client.flags")
     def test_disable_geoip_default_on_decide(self, patch_flags):
@@ -2944,6 +4510,25 @@ class TestClient(unittest.TestCase):
 
                 assert context == expected_context
 
+    def test_system_context_reads_the_os_once_and_returns_independent_copies(self):
+        from posthog.utils import system_context
+
+        with mock.patch("posthog.utils.platform") as mock_platform:
+            with mock.patch("posthog.utils.sys") as mock_sys:
+                mock_platform.python_implementation.return_value = "CPython"
+                mock_platform.mac_ver.return_value = ("15.1", ("", "", ""), "")
+                mock_sys.version_info = (3, 12, 1)
+                mock_sys.platform = "darwin"
+
+                first = system_context()
+                first["$os"] = "changed by a caller"
+                second = system_context()
+                system_context()
+
+        assert mock_platform.mac_ver.call_count == 1
+        assert second["$os"] == "Mac OS X"
+        assert second["$os_version"] == "15.1"
+
     @mock.patch("posthog.client.flags")
     def test_get_decide_returns_normalized_decide_response(self, patch_flags):
         patch_flags.return_value = {
@@ -2999,7 +4584,7 @@ class TestClient(unittest.TestCase):
         }
 
     def test_set_context_session_with_capture(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
             with new_context():
                 set_context_session("context-session-123")
@@ -3014,7 +4599,7 @@ class TestClient(unittest.TestCase):
 
                 # Get the enqueued message from the mock
                 mock_post.assert_called_once()
-                batch_data = mock_post.call_args[1]["batch"]
+                batch_data = sent_batch(mock_post)
                 msg = batch_data[0]
 
                 self.assertEqual(
@@ -3023,7 +4608,7 @@ class TestClient(unittest.TestCase):
 
     @parameterized.expand([("new_context",), ("scoped",)])
     def test_client_context_helpers_apply_to_capture(self, context_helper):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
 
             def capture_in_context():
@@ -3051,7 +4636,7 @@ class TestClient(unittest.TestCase):
 
             self.assertIsNotNone(msg_uuid)
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["distinct_id"], "context-user")
@@ -3062,7 +4647,7 @@ class TestClient(unittest.TestCase):
             self.assertEqual(client.get_tags(), {})
 
     def test_client_scoped_context_helpers_apply_to_capture_async(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
 
             @client.scoped(fresh=True)
@@ -3077,7 +4662,7 @@ class TestClient(unittest.TestCase):
 
             self.assertIsNotNone(msg_uuid)
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["distinct_id"], "async-scoped-user")
@@ -3093,7 +4678,7 @@ class TestClient(unittest.TestCase):
             self.assertEqual(client.get_tags(), {})
 
     def test_set_context_session_with_page_explicit_properties(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
             with new_context():
                 set_context_session("page-explicit-session-789")
@@ -3110,7 +4695,7 @@ class TestClient(unittest.TestCase):
 
                 # Get the enqueued message from the mock
                 mock_post.assert_called_once()
-                batch_data = mock_post.call_args[1]["batch"]
+                batch_data = sent_batch(mock_post)
                 msg = batch_data[0]
 
                 self.assertEqual(
@@ -3121,7 +4706,7 @@ class TestClient(unittest.TestCase):
         """Test that explicit session ID overrides context session ID in capture"""
         from posthog.contexts import new_context, set_context_session
 
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
             with new_context():
                 set_context_session("context-session-override")
@@ -3139,7 +4724,7 @@ class TestClient(unittest.TestCase):
 
                 # Get the enqueued message from the mock
                 mock_post.assert_called_once()
-                batch_data = mock_post.call_args[1]["batch"]
+                batch_data = sent_batch(mock_post)
                 msg = batch_data[0]
 
                 self.assertEqual(
@@ -3342,7 +4927,7 @@ class TestClient(unittest.TestCase):
             }
         }
 
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(
                 FAKE_TEST_API_KEY,
                 on_error=self.set_fail,
@@ -3370,7 +4955,7 @@ class TestClient(unittest.TestCase):
 
             # Check the message includes only the filtered flags
             mock_post.assert_called_once()
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
 
             self.assertEqual(msg["properties"]["$feature/flag1"], "value1")
@@ -3378,7 +4963,7 @@ class TestClient(unittest.TestCase):
             # flag2 should not be included since it wasn't requested
             self.assertNotIn("$feature/flag2", msg["properties"])
 
-    @mock.patch("posthog.client.batch_post")
+    @patch_capture_send("client")
     def test_get_feature_flag_result_with_empty_string_payload(self, patch_batch_post):
         """Test that get_feature_flag_result returns a FeatureFlagResult when payload is empty string"""
         client = Client(
@@ -3427,9 +5012,9 @@ class TestClient(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertEqual(result.key, "test-flag")
         self.assertEqual(result.get_value(), "empty-variant")
-        self.assertEqual(result.payload, "")  # Should be empty string, not None
+        self.assertIsNone(result.payload)
 
-    @mock.patch("posthog.client.batch_post")
+    @patch_capture_send("client")
     def test_get_all_flags_and_payloads_with_empty_string(self, patch_batch_post):
         """Test that get_all_flags_and_payloads includes flags with empty string payloads"""
         client = Client(
@@ -3465,7 +5050,7 @@ class TestClient(unittest.TestCase):
                     "multivariate": {
                         "variants": [{"key": "variant2", "rollout_percentage": 100}]
                     },
-                    "payloads": {"variant2": "normal payload"},
+                    "payloads": {"variant2": '"normal payload"'},
                 },
             },
         ]
@@ -3478,22 +5063,21 @@ class TestClient(unittest.TestCase):
         self.assertEqual(result["featureFlags"]["empty-payload-flag"], "variant1")
         self.assertEqual(result["featureFlags"]["normal-payload-flag"], "variant2")
 
-        # Check that empty string payload is included (not filtered out)
         self.assertIn("empty-payload-flag", result["featureFlagPayloads"])
-        self.assertEqual(result["featureFlagPayloads"]["empty-payload-flag"], "")
+        self.assertIsNone(result["featureFlagPayloads"]["empty-payload-flag"])
         self.assertEqual(
-            result["featureFlagPayloads"]["normal-payload-flag"], "normal payload"
+            result["featureFlagPayloads"]["normal-payload-flag"], '"normal payload"'
         )
 
     def test_context_tags_added(self):
-        with mock.patch("posthog.client.batch_post") as mock_post:
+        with patch_capture_send("client") as mock_post:
             client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
 
             with new_context():
                 tag("random_tag", 12345)
                 client.capture("python test event", distinct_id="distinct_id")
 
-            batch_data = mock_post.call_args[1]["batch"]
+            batch_data = sent_batch(mock_post)
             msg = batch_data[0]
             self.assertEqual(msg["properties"]["$context_tags"], ["random_tag"])
 
@@ -3542,30 +5126,18 @@ class TestClient(unittest.TestCase):
 
 
 class TestClientCaptureRetrySemantics(unittest.TestCase):
-    @parameterized.expand(
-        [
-            ("v0_sync", "v0", True),
-            ("v1_sync", "v1", True),
-            ("v0_async", "v0", False),
-            ("v1_async", "v1", False),
-        ]
-    )
-    def test_negative_max_retries_still_attempts_delivery_once(
-        self, _name, capture_mode, sync_mode
-    ):
+    @parameterized.expand([("sync", True), ("async", False)])
+    def test_negative_max_retries_still_attempts_delivery_once(self, _name, sync_mode):
         response = mock.Mock(status_code=200, headers={}, text="")
         response.json.return_value = {"results": {}}
         client = None
 
-        with (
-            mock.patch("posthog.client.batch_post") as sync_v0_post,
-            mock.patch("posthog.consumer.batch_post") as async_v0_post,
-            mock.patch("posthog.capture_v1._post_v1", return_value=response) as v1_post,
-        ):
+        with mock.patch(
+            "posthog.capture_send._post_v1", return_value=response
+        ) as v1_post:
             try:
                 client = Client(
                     FAKE_TEST_API_KEY,
-                    capture_mode=capture_mode,
                     sync_mode=sync_mode,
                     max_retries=-1,
                     flush_at=1,
@@ -3576,59 +5148,30 @@ class TestClientCaptureRetrySemantics(unittest.TestCase):
                     client.flush()
 
                 self.assertEqual(client.max_retries, 0)
-                if capture_mode == "v1":
-                    v1_post.assert_called_once()
-                    sync_v0_post.assert_not_called()
-                    async_v0_post.assert_not_called()
-                elif sync_mode:
-                    sync_v0_post.assert_called_once()
-                    async_v0_post.assert_not_called()
-                    v1_post.assert_not_called()
-                else:
-                    async_v0_post.assert_called_once()
-                    sync_v0_post.assert_not_called()
-                    v1_post.assert_not_called()
+                v1_post.assert_called_once()
             finally:
                 if client is not None and not sync_mode:
                     client.shutdown()
 
 
-class TestClientSyncCaptureMode(unittest.TestCase):
-    """Sync-mode `_enqueue` selects the analytics submitter by `capture_mode`."""
+class TestClientSyncCapture(unittest.TestCase):
+    """Sync-mode `_enqueue` sends analytics events through the v1 submitter."""
 
     def _client(self, **kwargs):
         return Client(FAKE_TEST_API_KEY, sync_mode=True, **kwargs)
 
-    @parameterized.expand(
-        [
-            ("v0", None, False),
-            ("v1", "v1", True),
-        ]
-    )
-    def test_capture_mode_selects_sync_submitter(self, _name, capture_mode, expects_v1):
-        kwargs = {"capture_mode": capture_mode} if capture_mode else {}
-        with (
-            mock.patch("posthog.client.batch_post") as mock_post,
-            mock.patch("posthog.client._send_v1_batch") as mock_v1,
-        ):
-            self._client(**kwargs).capture("evt", distinct_id="d")
-        if expects_v1:
-            mock_post.assert_not_called()
-            mock_v1.assert_called_once()
-            sent_batch = mock_v1.call_args.args[2]
-            self.assertEqual(len(sent_batch), 1)
-            self.assertEqual(sent_batch[0]["event"], "evt")
-        else:
-            mock_v1.assert_not_called()
-            mock_post.assert_called_once()
+    def test_sync_capture_posts_to_analytics_endpoint(self):
+        with mock.patch("posthog.client._send_v1_batch") as mock_v1:
+            self._client().capture("evt", distinct_id="d")
+        mock_v1.assert_called_once()
+        batch = mock_v1.call_args.args[2]
+        self.assertEqual(len(batch), 1)
+        self.assertEqual(batch[0]["event"], "evt")
+        self.assertEqual(mock_v1.call_args.kwargs["path"], _CAPTURE_V1_PATH)
 
-    def test_v1_sync_forwards_config_to_submitter(self):
-        with (
-            mock.patch("posthog.client.batch_post"),
-            mock.patch("posthog.client._send_v1_batch") as mock_v1,
-        ):
+    def test_sync_forwards_config_to_submitter(self):
+        with mock.patch("posthog.client._send_v1_batch") as mock_v1:
             self._client(
-                capture_mode="v1",
                 capture_compression=CaptureCompression.GZIP,
                 max_retries=4,
                 historical_migration=True,
@@ -3638,29 +5181,15 @@ class TestClientSyncCaptureMode(unittest.TestCase):
             self.assertEqual(kwargs["max_retries"], 4)
             self.assertEqual(kwargs["historical_migration"], True)
 
-    def test_v1_sync_gzip_flag_falls_back_to_gzip_compression(self):
-        # Legacy `gzip=True` with no explicit capture_compression -> GZIP on v1.
-        with (
-            mock.patch("posthog.client.batch_post"),
-            mock.patch("posthog.client._send_v1_batch") as mock_v1,
-        ):
-            self._client(capture_mode="v1", gzip=True).capture("evt", distinct_id="d")
-            self.assertEqual(
-                mock_v1.call_args.kwargs["compression"], CaptureCompression.GZIP
-            )
-
-    def test_v1_sync_ai_named_event_through_capture_uses_v1(self):
+    def test_sync_ai_named_event_through_capture_uses_analytics_endpoint(self):
         # `capture()` never special-cases AI events: an `$ai_*`-named event
-        # follows `capture_mode` and rides the v1 submitter like any analytics
-        # event. Only `_capture_ai()` reaches the AI lane.
-        with (
-            mock.patch("posthog.client.batch_post") as mock_post,
-            mock.patch("posthog.client._send_v1_batch") as mock_v1,
-        ):
-            client = self._client(capture_mode="v1")
+        # rides the analytics endpoint like any other event. Only
+        # `capture_ai()` reaches the AI lane.
+        with mock.patch("posthog.client._send_v1_batch") as mock_v1:
+            client = self._client()
             client.capture("$ai_generation", distinct_id="d")
-            mock_post.assert_not_called()
             mock_v1.assert_called_once()
-            sent_batch = mock_v1.call_args.args[2]
-            self.assertEqual(len(sent_batch), 1)
-            self.assertEqual(sent_batch[0]["event"], "$ai_generation")
+            batch = mock_v1.call_args.args[2]
+            self.assertEqual(len(batch), 1)
+            self.assertEqual(batch[0]["event"], "$ai_generation")
+            self.assertEqual(mock_v1.call_args.kwargs["path"], _CAPTURE_V1_PATH)
