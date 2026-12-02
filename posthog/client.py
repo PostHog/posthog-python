@@ -201,9 +201,10 @@ def no_throw(default_return=None):
 # Strict allowlist for minimal ``$feature_flag_called`` events, per the cross-SDK
 # contract: everything else — customer-passed properties, super properties, context
 # tags, and the richer parts of system context — is stripped from the
-# fully-enriched properties dict. The static platform/runtime identity keys below
-# are the exception: they're cheap and useful for debugging flag behavior by
-# platform, so they survive minimization.
+# fully-enriched properties dict. Two groups below are exceptions. The ingestion
+# inputs survive from any source, because ingestion reads them. The static
+# platform/runtime identity keys survive because they're cheap and useful for
+# debugging flag behavior by platform.
 _MINIMAL_FLAG_CALLED_EVENT_PROPERTIES: frozenset[str] = frozenset(
     {
         # Identity
@@ -228,8 +229,9 @@ _MINIMAL_FLAG_CALLED_EVENT_PROPERTIES: frozenset[str] = frozenset(
         "$is_server",
         # Ingestion inputs. Ingestion reads $geoip_disable to decide whether to add
         # GeoIP properties. It fills $ip from the capture request only when the event
-        # has none. That request comes from the app's server, not the visitor. It
-        # hashes the cookieless keys into the distinct id and session id. It drops a
+        # has none. That request comes from the app's server, not the visitor. In
+        # cookieless mode, ingestion hashes $ip, $raw_user_agent, $host, $timezone
+        # and $cookieless_extra into the distinct id and session id. It drops a
         # cookieless event that lacks $raw_user_agent, $ip or $host. The allowlist
         # keeps these keys whether or not the event is in cookieless mode.
         "$geoip_disable",
