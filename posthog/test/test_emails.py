@@ -683,6 +683,24 @@ def send_code(emails: Emails, **overrides: Any):
             {"html": HTML},
         ),
         (
+            "headers_and_tags_as_given",
+            {
+                "html": HTML,
+                "headers": {"X-Entity-Ref-ID": "order-1234"},
+                "tags": {"plan": "pro", "flow": "order-shipped"},
+            },
+            {
+                "html": HTML,
+                "headers": {"X-Entity-Ref-ID": "order-1234"},
+                "tags": {"plan": "pro", "flow": "order-shipped"},
+            },
+        ),
+        (
+            "empty_headers_and_tags_left_out",
+            {"html": HTML, "headers": {}, "tags": {}},
+            {"html": HTML},
+        ),
+        (
             "none_as_left_out",
             {
                 "html": HTML,
@@ -690,6 +708,8 @@ def send_code(emails: Emails, **overrides: Any):
                 "from_": None,
                 "reply_to": None,
                 "capture_engagement": None,
+                "headers": None,
+                "tags": None,
                 "distinct_id": None,
             },
             {"html": HTML},
@@ -811,6 +831,8 @@ async def test_async_client_posts_rendered_content_and_names_the_provider():
         from_="Acme <security@example.com>",
         reply_to="help@example.com",
         capture_engagement=False,
+        headers={"X-Entity-Ref-ID": "order-1234"},
+        tags={"plan": "pro"},
         distinct_id="user_123",
         idempotency_key="reset:user_123",
     )
@@ -831,6 +853,8 @@ async def test_async_client_posts_rendered_content_and_names_the_provider():
         "from": "Acme <security@example.com>",
         "reply_to": ["help@example.com"],
         "capture_engagement": False,
+        "headers": {"X-Entity-Ref-ID": "order-1234"},
+        "tags": {"plan": "pro"},
         "distinct_id": "user_123",
     }
 
@@ -926,6 +950,32 @@ async def test_async_client_posts_rendered_content_and_names_the_provider():
             },
             TypeError,
         ),
+        (
+            "headers_on_template_form",
+            {
+                "template_id": TEMPLATE_ID,
+                "template_key": None,
+                "subject": None,
+                "headers": {"X-Entity-Ref-ID": "order-1234"},
+            },
+            TypeError,
+        ),
+        (
+            "tags_on_template_form",
+            {
+                "template_id": TEMPLATE_ID,
+                "template_key": None,
+                "subject": None,
+                "tags": {"plan": "pro"},
+            },
+            TypeError,
+        ),
+        (
+            "headers_not_a_mapping",
+            {"html": HTML, "headers": "X-Entity-Ref-ID: order-1234"},
+            TypeError,
+        ),
+        ("tags_not_a_mapping", {"html": HTML, "tags": "plan=pro"}, TypeError),
         ("tracking_not_bool_or_dict", {"html": HTML, "tracking": "off"}, TypeError),
         ("sensitive_not_bool", {"html": HTML, "sensitive": "yes"}, TypeError),
     ]

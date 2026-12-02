@@ -106,6 +106,12 @@ A send with attachments can also raise:
   doesn't take files yet, or sending email from code is off for the project.
   ``message`` carries PostHog's answer, and no email was sent.
 
+A code send with ``headers`` or ``tags`` can also raise ``invalid_header`` or
+``invalid_tag`` when PostHog refuses a name or value,
+``sandbox_fields_unsupported`` when it comes from the PostHog test sender, and
+``field_not_accepted`` from a PostHog version that doesn't take them yet.
+A template send doesn't take either: the client raises ``TypeError``.
+
 Status: ``emails.get(message_id)`` reads what happened to a sent email, for
 30 days after the send, as an :class:`EmailStatus`. A key with only
 ``transactional_email:read`` can read statuses but not send. ``get`` raises
@@ -410,6 +416,28 @@ class CodeEmailArgs(_RecipientArgs):
             key you leave out keeps its default. Turn clicks on for a
             sensitive email only when its links are safe to send through
             PostHog's click tracking. The template form doesn't take it.
+        headers: From SDK 8.10.0. Email headers that PostHog puts on the email
+            itself, not on the HTTP request, as a mapping of header names to
+            string values. PostHog takes at most 8: ``In-Reply-To``,
+            ``References``, ``List-Unsubscribe``, ``List-Unsubscribe-Post``,
+            ``List-Id``, and any ``X-`` header except ``X-PostHog-`` and
+            ``X-SES-`` ones. A name is letters, digits and ``-``, at most 77,
+            and appears once regardless of case. A value is 1 to 870 ASCII
+            characters with no control characters, such as line breaks or
+            tabs. Only an ``X-`` header takes non-ASCII text, at most 200
+            UTF-8 bytes. A header that PostHog sets itself, such as
+            ``List-Unsubscribe`` on a marketing email, keeps PostHog's value.
+            PostHog refuses any other header with ``invalid_header``. The
+            client checks only that it is a mapping, and leaves an empty one
+            out.
+        tags: From SDK 8.10.0. Names and values that PostHog adds to the
+            email's events as ``$email_tags``, such as ``{"plan": "pro"}``,
+            for a breakdown on ``properties.$email_tags.plan``. PostHog takes
+            at most 10. A name is 1 to 64 letters, digits, ``_`` and ``-``,
+            and starts with a letter or digit. A value is 1 to 256 of the same
+            characters. PostHog refuses any other tag with ``invalid_tag``.
+            The client checks only that it is a mapping, and leaves an empty
+            one out.
         distinct_id: The recipient's distinct ID in your product.
         idempotency_key: 1 to 255 visible ASCII characters. Template sends
             and code sends share one set of keys: a key already used for
@@ -432,6 +460,8 @@ class CodeEmailArgs(_RecipientArgs):
     capture_engagement: NotRequired[Optional[bool]]
     sensitive: NotRequired[Optional[bool]]
     tracking: NotRequired[Optional[Union[bool, EmailTracking]]]
+    headers: NotRequired[Optional[Mapping[str, str]]]
+    tags: NotRequired[Optional[Mapping[str, str]]]
 
 
 _ATTACHMENT_FIELDS = frozenset(EmailAttachment.__annotations__)
@@ -447,6 +477,8 @@ _OPTIONAL_CODE_FIELDS = frozenset(
         "capture_engagement",
         "sensitive",
         "tracking",
+        "headers",
+        "tags",
     }
 )
 
@@ -601,6 +633,12 @@ def _sender(args: Mapping[str, Any]) -> dict[str, Any]:
             sender[flag] = args[flag]
     if "tracking" in args:
         sender["tracking"] = _tracking(args["tracking"])
+    for field in ("headers", "tags"):
+        if field in args:
+            if not isinstance(args[field], Mapping):
+                raise TypeError(f"{field} must be a mapping of names to values.")
+            if args[field]:
+                sender[field] = dict(args[field])
     return sender
 
 
@@ -1439,6 +1477,15 @@ class Emails(_EmailsBase):
                 :class:`EmailTracking` dict.
             capture_engagement: Code form. Deprecated, use
                 ``tracking={"engagement": False}``.
+            headers: Code form, from SDK 8.10.0. Email headers for the email
+                itself, as a mapping of names to string values: at most 8,
+                ``In-Reply-To``, ``References``, ``List-Unsubscribe``,
+                ``List-Unsubscribe-Post``, ``List-Id`` or any ``X-`` header
+                except ``X-PostHog-`` and ``X-SES-``. :class:`CodeEmailArgs`
+                gives the limits on values.
+            tags: Code form, from SDK 8.10.0. Names and values that PostHog
+                adds to the email's events as ``$email_tags``, at most 10.
+                :class:`CodeEmailArgs` gives the limits.
             distinct_id: The recipient's distinct ID in your product. The
                 email's events go to this person. Without it, they go to a
                 person whose distinct ID is the email address.
@@ -1465,6 +1512,11 @@ class Emails(_EmailsBase):
                 request, ``attachment_upload_failed`` when the storage
                 refused an upload, and ``network_error`` with ``field``
                 naming the attachment when the storage didn't answer.
+                With ``headers`` or ``tags``, ``code`` is ``invalid_header`` or
+                ``invalid_tag`` when PostHog refuses one,
+                ``sandbox_fields_unsupported`` from the PostHog test sender,
+                and ``field_not_accepted`` from a PostHog version that doesn't
+                take them yet.
             TypeError, ValueError: An argument has the wrong type or format,
                 the call passes both ``template_id`` and ``template_key`` or
                 neither, or it passes a field its form doesn't take. Nothing
@@ -1485,6 +1537,15 @@ class Emails(_EmailsBase):
                 subject="Reset your password",
                 html=rendered_html,
                 distinct_id="user_123",
+            )
+            # Email headers and event tags (not from the PostHog test sender)
+            emails.send(
+                to="user@example.com",
+                template_key="order-shipped",
+                subject="Your order shipped",
+                html=rendered_html,
+                headers={"X-Entity-Ref-ID": "order-1234"},
+                tags={"plan": "pro"},
             )
             ```
         """
