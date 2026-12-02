@@ -1,7 +1,12 @@
 import logging
 import math
 import os
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
+
+from .utils import clean
+
+if TYPE_CHECKING:
+    from .capture_event import _EventDefaults
 
 __all__ = ["AI_TRACE_SAMPLE_RATE_ENV_VAR"]
 
@@ -39,6 +44,7 @@ def _should_sample_ai_trace(trace_id: str, rate: float) -> bool:
 def _resolve_ai_trace_sample_rate(
     kwarg: Optional[float], log: logging.Logger
 ) -> Optional[float]:
+    raw_val: Any
     if kwarg is not None:
         raw_val = kwarg
         source = "ai_trace_sample_rate"
@@ -59,7 +65,7 @@ def _resolve_ai_trace_sample_rate(
 
     try:
         val = float(raw_val)
-    except (ValueError, OverflowError):
+    except (ValueError, TypeError, OverflowError):
         log.warning(
             "Invalid %s: %r. Expected a float between 0.0 and 1.0. Ignoring.",
             source,
@@ -78,8 +84,27 @@ def _resolve_ai_trace_sample_rate(
     return val
 
 
+def _resolve_ai_trace_id(
+    props: dict[str, Any], defaults: Optional["_EventDefaults"] = None
+) -> Any:
+    if "$ai_trace_id" in props:
+        return props["$ai_trace_id"]
+    if defaults is None:
+        return None
+    allowlist = defaults.property_allowlist
+    if allowlist is not None and "$ai_trace_id" not in allowlist:
+        return None
+    for layer in defaults.property_layers:
+        if "$ai_trace_id" in layer:
+            return clean(layer["$ai_trace_id"])
+    return None
+
+
 def _sample_ai_trace_event(
-    msg: dict[str, Any], rate: Optional[float], log: logging.Logger
+    msg: dict[str, Any],
+    rate: Optional[float],
+    log: logging.Logger,
+    defaults: Optional["_EventDefaults"] = None,
 ) -> bool:
     """Evaluate whether an event should be kept under ai_trace_sample_rate.
 
@@ -98,7 +123,7 @@ def _sample_ai_trace_event(
     if not isinstance(props, dict):
         return True
 
-    trace_id = props.get("$ai_trace_id")
+    trace_id = _resolve_ai_trace_id(props, defaults)
     if trace_id is None:
         return True
 

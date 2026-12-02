@@ -32,7 +32,7 @@ from ._async_request import (
     async_flags as _async_flags,
     async_remote_config as _async_remote_config,
 )
-from .ai_trace_sample_rate import (
+from ._ai_trace_sample_rate import (
     _resolve_ai_trace_sample_rate,
     _sample_ai_trace_event,
 )
@@ -558,6 +558,7 @@ class AsyncClient:
         msg: dict[str, Any],
         property_allowlist=None,
         pinned_properties=None,
+        defaults: Optional[_EventDefaults] = None,
     ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
         if self.disabled or not self._accepting:
             return None, None
@@ -587,7 +588,9 @@ class AsyncClient:
 
         msg["distinct_id"] = _stringify_id(msg.get("distinct_id"))
         cleaned = clean(msg)
-        if not _sample_ai_trace_event(cleaned, self.ai_trace_sample_rate, self.log):
+        if not _sample_ai_trace_event(
+            cleaned, self.ai_trace_sample_rate, self.log, defaults
+        ):
             return None, None
         return cleaned, sent_uuid
 
@@ -720,10 +723,13 @@ class AsyncClient:
         """Queue an AI event for the AI capture endpoint without blocking.
 
         Takes the same arguments and returns the same value as ``capture()``:
-        the event UUID, or None when the event was not admitted (disabled
-        client, dropped by ``ai_trace_sample_rate``, or dropped by ``before_send``).
-        The event uses a separate queue with a larger per-event size cap. The
-        payload is sent as given, with no redaction or truncation.
+        the event UUID, or None when the event was not admitted (disabled or
+        shut-down client, full queue, or dropped by ``ai_trace_sample_rate``).
+        ``before_send`` runs asynchronously in the background consumer worker;
+        use ``capture_ai_immediate()`` if you need ``before_send`` drops
+        reflected in the return value. The event uses a separate queue with a
+        larger per-event size cap. The payload is sent as given, with no
+        redaction or truncation.
         """
         self._log_non_ai_event(event)
         return self._capture(event, self._ai_lane, kwargs)
@@ -740,7 +746,9 @@ class AsyncClient:
     ) -> Optional[str]:
         try:
             msg, property_allowlist, defaults = self._build_capture_event(event, kwargs)
-            prepared, sent_uuid = self._prepare_event(msg, property_allowlist)
+            prepared, sent_uuid = self._prepare_event(
+                msg, property_allowlist, defaults=defaults
+            )
             if prepared is None or sent_uuid is None:
                 return None
             if not self.send:
@@ -800,7 +808,9 @@ class AsyncClient:
         error_batch: list[dict[str, Any]] = []
         try:
             msg, property_allowlist, defaults = self._build_capture_event(event, kwargs)
-            prepared, sent_uuid = self._prepare_event(msg, property_allowlist)
+            prepared, sent_uuid = self._prepare_event(
+                msg, property_allowlist, defaults=defaults
+            )
             if prepared is None or sent_uuid is None:
                 return None
             processed = await self._process_event(prepared, defaults)

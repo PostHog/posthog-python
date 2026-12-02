@@ -734,7 +734,6 @@ attribute posthog.ai.types.TokenUsage.reasoning_tokens: Optional[int]
 attribute posthog.ai.types.TokenUsage.web_search_count: Optional[int]
 attribute posthog.ai.types.ToolInProgress.block: StreamingContentBlock
 attribute posthog.ai.types.ToolInProgress.input_string: str
-attribute posthog.ai_trace_sample_rate.AI_TRACE_SAMPLE_RATE_ENV_VAR = 'POSTHOG_AI_TRACE_SAMPLE_RATE'
 attribute posthog.api_key = None
 attribute posthog.args.ExcInfo = Union[Tuple[Type[BaseException], BaseException, Optional[TracebackType]], Tuple[None, None, None]]
 attribute posthog.args.ExceptionArg = Union[BaseException, ExcInfo]
@@ -2064,7 +2063,6 @@ module posthog.ai.sanitization
 module posthog.ai.stream
 module posthog.ai.types
 module posthog.ai.utils
-module posthog.ai_trace_sample_rate
 module posthog.args
 module posthog.async_client
 module posthog.bucketed_rate_limiter

@@ -54,7 +54,7 @@ from posthog.tracing._otlp import host_resource_attributes
 from posthog.tracing._pipeline import PostHogTraces
 from posthog.tracing.span import Span
 from posthog.tracing._span import inert_span as _inert_span
-from posthog.ai_trace_sample_rate import (
+from ._ai_trace_sample_rate import (
     _resolve_ai_trace_sample_rate,
     _sample_ai_trace_event,
 )
