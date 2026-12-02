@@ -1,5 +1,4 @@
 from typing import TYPE_CHECKING, Any, Optional, cast
-from urllib.parse import urlsplit, urlunsplit
 
 from .. import contexts
 from ..client import Client
@@ -37,11 +36,15 @@ except ImportError:
 
 def _url_without_query(url):
     # type: (str) -> str
-    """Return ``url`` without its query string and fragment."""
+    """Return ``url`` without its query string and fragment.
+
+    Django percent-encodes "?" and "#" in the path, so the first "?" starts the
+    query. Avoid ``urlsplit``: it re-validates bracketed hosts and raises for
+    some that Django accepts, such as ``[1:2]``.
+    """
     if not url:
         return url
-    parts = urlsplit(url)
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    return url.split("?", 1)[0].split("#", 1)[0]
 
 
 if TYPE_CHECKING:
@@ -246,7 +249,12 @@ class PosthogContextMiddleware:
 
         # Extract current URL without the query string, as the Flask and ASGI
         # integrations do. The path remains available as `$request_path`.
-        absolute_url = _url_without_query(request.build_absolute_uri())
+        # Django can raise ValueError for hosts it accepted (e.g. `[1:2]` with a
+        # dot-segment path); leave the URL out rather than fail the request.
+        try:
+            absolute_url = _url_without_query(request.build_absolute_uri())
+        except ValueError:
+            absolute_url = None
         if absolute_url:
             tags["$current_url"] = absolute_url
 
