@@ -1276,10 +1276,10 @@ attribute posthog.types.FlagsResponse.requestId: str
 attribute posthog.types.LegacyFlagMetadata.payload: Any
 attribute posthog.types.SendFeatureFlagsOptions.flag_keys_filter: Optional[list[str]]
 attribute posthog.types.SendFeatureFlagsOptions.group_properties: Optional[dict[str, dict[str, Any]]]
-attribute posthog.types.SendFeatureFlagsOptions.group_property_keys_known_absent: Optional[dict[str, list[str]]]
+attribute posthog.types.SendFeatureFlagsOptions.group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]]
 attribute posthog.types.SendFeatureFlagsOptions.only_evaluate_locally: Optional[bool]
 attribute posthog.types.SendFeatureFlagsOptions.person_properties: Optional[dict[str, Any]]
-attribute posthog.types.SendFeatureFlagsOptions.person_property_keys_known_absent: Optional[list[str]]
+attribute posthog.types.SendFeatureFlagsOptions.person_property_keys_known_absent: Optional[Iterable[str]]
 attribute posthog.types.SendFeatureFlagsOptions.should_send: bool
 attribute posthog.types.UnresolvedFlagReason.EXPERIENCE_CONTINUITY = 'experience_continuity'
 attribute posthog.types.UnresolvedFlagReason.MISSING_CONTEXT = 'missing_context'

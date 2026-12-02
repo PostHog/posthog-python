@@ -8,7 +8,9 @@ from typing import (
     Callable,
     ClassVar,
     Dict,
+    Iterable,
     List,
+    Mapping,
     Optional,
     Type,
     TypedDict,
@@ -79,8 +81,8 @@ class SendFeatureFlagsOptions(TypedDict, total=False):
     person_properties: Optional[dict[str, Any]]
     group_properties: Optional[dict[str, dict[str, Any]]]
     flag_keys_filter: Optional[list[str]]
-    person_property_keys_known_absent: Optional[list[str]]
-    group_property_keys_known_absent: Optional[dict[str, list[str]]]
+    person_property_keys_known_absent: Optional[Iterable[str]]
+    group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]]
 
 
 class FeatureFlagEvaluationRuntime(str, Enum):
