@@ -6542,10 +6542,14 @@ class Client(object):
 
         # Keep the properties of a group type without a key: a filter of that group
         # type reads them, and the flags service needs them for group context.
-        all_group_properties = {
-            group_name: dict(properties or {})
-            for group_name, properties in (group_properties or {}).items()
-        }
+        all_group_properties = (
+            {
+                group_name: dict(properties or {})
+                for group_name, properties in group_properties.items()
+            }
+            if group_properties
+            else {}
+        )
         if groups:
             for group_name in groups:
                 all_group_properties[group_name] = {

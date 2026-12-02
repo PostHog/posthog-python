@@ -1057,8 +1057,10 @@ def _get_condition_context(
     group_properties,
     _evaluation_context,
 ):
-    """The properties and bucketing value a condition is matched with, or None
-    when the condition is skipped.
+    """The properties, bucketing value and aggregation a condition is matched
+    with, or None when the condition is skipped. The aggregation is
+    ``_NOT_SUPPLIED`` for a direct caller that passes no groups, whose filters read
+    only the passed properties.
 
     A condition uses its own aggregation_group_type_index when it has the key, an
     explicit null meaning the person, and the flag-level aggregation otherwise.
@@ -1068,12 +1070,17 @@ def _get_condition_context(
         "aggregation_group_type_index", flag_aggregation
     )
 
+    routed_aggregation = _NOT_SUPPLIED if groups is None else condition_aggregation
     if condition_aggregation is None:
         if flag_aggregation is None:
-            return properties, bucketing_value
+            return properties, bucketing_value, routed_aggregation
         # A person condition of a group flag reads the person, not the group.
-        return _evaluation_context.person_properties, resolve_bucketing_value(
-            flag, _evaluation_context.distinct_id, _evaluation_context.device_id
+        return (
+            _evaluation_context.person_properties,
+            resolve_bucketing_value(
+                flag, _evaluation_context.distinct_id, _evaluation_context.device_id
+            ),
+            routed_aggregation,
         )
 
     if condition_aggregation == flag_aggregation and (
@@ -1082,7 +1089,7 @@ def _get_condition_context(
     ):
         # A direct caller that passes no groups, or groups without the group type
         # mapping, passes the flag-level group's properties and bucketing value.
-        return properties, bucketing_value
+        return properties, bucketing_value, routed_aggregation
 
     group_name = group_type_mapping.get(str(condition_aggregation))
     if not group_name or not _is_usable_group_key((groups or {}).get(group_name)):
@@ -1093,13 +1100,17 @@ def _get_condition_context(
         )
         return None
     if condition_aggregation == flag_aggregation:
-        return properties, bucketing_value
+        return properties, bucketing_value, condition_aggregation
     if group_name not in group_properties:
         raise InconclusiveMatchError(
             "Group properties were not passed",
             reason=UnresolvedFlagReason.MISSING_CONTEXT,
         )
-    return group_properties[group_name], _group_key_to_string(groups[group_name])
+    return (
+        group_properties[group_name],
+        _group_key_to_string(groups[group_name]),
+        condition_aggregation,
+    )
 
 
 def _match_flag_condition(
@@ -1133,7 +1144,7 @@ def _match_flag_condition(
     )
     if context is None:
         return ConditionMatch.NO_MATCH, None
-    effective_properties, effective_bucketing = context
+    effective_properties, effective_bucketing, condition_aggregation = context
     match_result = is_condition_match(
         flag,
         distinct_id,
@@ -1146,12 +1157,7 @@ def _match_flag_condition(
         device_id=device_id,
         property_matching_version=property_matching_version,
         _evaluation_context=_evaluation_context,
-        # A direct caller without groups passes only the condition's properties.
-        _condition_aggregation=(
-            _NOT_SUPPLIED
-            if groups is None
-            else condition.get("aggregation_group_type_index", flag_aggregation)
-        ),
+        _condition_aggregation=condition_aggregation,
     )
     if match_result == ConditionMatch.MATCH:
         variant_override = condition.get("variant")
@@ -1303,6 +1309,7 @@ def _match_condition_filter(
     property_matching_version: int,
     _evaluation_context,
     _condition_aggregation=_NOT_SUPPLIED,
+    _routes_filter=False,
 ) -> bool:
     property_type = prop.get("type")
     if property_type == "cohort":
@@ -1330,6 +1337,19 @@ def _match_condition_filter(
             property_matching_version=property_matching_version,
             _evaluation_context=_evaluation_context,
         )
+    if (
+        _routes_filter
+        and _condition_aggregation is not _NOT_SUPPLIED
+        and (
+            property_type == "group"
+            or (property_type == "person" and _condition_aggregation is not None)
+        )
+    ):
+        properties = _filter_properties(
+            prop, properties, _condition_aggregation, _evaluation_context
+        )
+        if properties is None:
+            return False
     _assert_property_filter_type_supported(prop)
     return match_property(prop, properties, property_matching_version)
 
@@ -1399,18 +1419,9 @@ def _match_condition_properties(
     server_evaluation_error: Optional[RequiresServerEvaluation] = None
     for prop in condition.get("properties"):
         try:
-            filter_properties = (
-                properties
-                if condition_aggregation is _NOT_SUPPLIED
-                else _filter_properties(
-                    prop, properties, condition_aggregation, _evaluation_context
-                )
-            )
-            if filter_properties is None:
-                return False
             matches = _match_condition_filter(
                 prop,
-                filter_properties,
+                properties,
                 cohort_properties,
                 flags_by_key,
                 evaluation_cache,
@@ -1419,6 +1430,7 @@ def _match_condition_properties(
                 property_matching_version=property_matching_version,
                 _evaluation_context=_evaluation_context,
                 _condition_aggregation=condition_aggregation,
+                _routes_filter=True,
             )
         except RequiresServerEvaluation as e:
             # Fall back to the server only when this is the first filter that could
@@ -2349,9 +2361,9 @@ def _match_property_group_entry(
         # In a group condition a person leaf reads the person, as the flags service
         # does. Other leaves keep reading the condition's properties.
         if (
-            prop.get("type") == "person"
-            and _condition_aggregation is not _NOT_SUPPLIED
+            _condition_aggregation is not _NOT_SUPPLIED
             and _condition_aggregation is not None
+            and prop.get("type") == "person"
         ):
             property_values = _evaluation_context.person_properties
         matches = _match_condition_filter(
