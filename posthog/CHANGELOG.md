@@ -1,5 +1,20 @@
 # posthog
 
+## 8.9.0 — 2026-12-02
+
+### Minor changes
+
+- [e53e7bce](https://github.com/posthog/posthog-python/commit/e53e7bce802ca1698e7d43f072aaf19db1f3fe29) The Django middleware no longer includes the query string in `$current_url`, matching the Flask and ASGI integrations. This is a deliberate privacy-driven change to the default, since query strings can carry sensitive values. `$request_path` is unchanged.
+  
+  Filters, cohorts or transformations that read query parameters from Django `$current_url` (for example "`$current_url` contains `utm_source=`") will no longer see them. To keep the previous value, set `POSTHOG_MW_EXTRA_PROPERTIES = lambda request: {"$current_url": request.build_absolute_uri()}`; to keep specific parameters, add them as their own properties. — Thanks @LukasReschke for your first contribution 🎉!
+- [7a4fe28d](https://github.com/posthog/posthog-python/commit/7a4fe28d996aeb7526c43e1328025d1670f0e01a) Add `person_property_keys_known_absent` and `group_property_keys_known_absent` to flag evaluation. Local evaluation treats a listed key as absent, so `is_not_set` and negated operators match without a `/flags` request, and a listed `$feature_enrollment/<flag key>` means not enrolled. Remote requests send the listed keys. Each list allows at most 1000 keys; a longer list raises `ValueError` and nothing is sent. With these keys in the `send_feature_flags` options of `capture()`, an invalid list is logged and the event is not sent; with `debug=True`, `capture()` raises instead. — Thanks @marandaneto!
+
+### Patch changes
+
+- [7a4fe28d](https://github.com/posthog/posthog-python/commit/7a4fe28d996aeb7526c43e1328025d1670f0e01a) Local evaluation now treats an empty-string, `None`, boolean, list or dict group key as no group key, as the flags service does. Conditions aggregated on that group type are skipped locally without a `/flags` request, so a flag with only such conditions resolves as `false`, directly or as a dependency. Before, an empty string was used as the bucketing key and the other kinds fell back to `/flags`. — Thanks @marandaneto!
+- [7a4fe28d](https://github.com/posthog/posthog-python/commit/7a4fe28d996aeb7526c43e1328025d1670f0e01a) Local evaluation now evaluates a flag dependency as if the referenced flag were evaluated directly with the same inputs. It uses the referenced flag's own aggregation, properties and bucketing value, as the flags service does. Before, a person flag that depended on a group flag evaluated the group flag with the person's properties and distinct ID, and could return a different value than `/flags`. A group dependency whose group isn't passed now skips its group conditions locally instead of falling back to `/flags`, resolving as `false` when it has no matching person condition and no holdout above 0%. — Thanks @marandaneto!
+- [7a4fe28d](https://github.com/posthog/posthog-python/commit/7a4fe28d996aeb7526c43e1328025d1670f0e01a) Local evaluation of a group flag without a usable group key now skips only its group conditions, as the flags service does. Its conditions aggregated on the person still run and can enable the flag, directly or as a dependency. A group flag with a holdout above 0% and no usable group key is inconclusive (`missing_context`) and falls back to `/flags`. — Thanks @marandaneto!
+
 ## 8.8.0 — 2026-12-02
 
 ### Minor changes
