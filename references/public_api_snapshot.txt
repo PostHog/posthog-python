@@ -1624,11 +1624,11 @@ function posthog.feature_enabled(key: str, distinct_id: ID_TYPES, groups: Option
 function posthog.feature_flag_definitions()
 function posthog.feature_flags.evaluate_flag_dependency(property, flags_by_key, evaluation_cache, distinct_id, properties, cohort_properties, device_id=None, property_matching_version: int = 1, *, _evaluation_context=None)
 function posthog.feature_flags.get_matching_variant(flag, bucketing_value)
-function posthog.feature_flags.is_condition_match(feature_flag, distinct_id, condition, properties, cohort_properties, flags_by_key=None, evaluation_cache=None, *, bucketing_value, device_id=None, property_matching_version: int = 1, _evaluation_context=None) -> ConditionMatch
-function posthog.feature_flags.match_cohort(property, property_values, cohort_properties, flags_by_key=None, evaluation_cache=None, distinct_id=None, device_id=None, property_matching_version: int = 1, *, _evaluation_context=None) -> bool
+function posthog.feature_flags.is_condition_match(feature_flag, distinct_id, condition, properties, cohort_properties, flags_by_key=None, evaluation_cache=None, *, bucketing_value, device_id=None, property_matching_version: int = 1, _evaluation_context=None, _condition_aggregation=_NOT_SUPPLIED) -> ConditionMatch
+function posthog.feature_flags.match_cohort(property, property_values, cohort_properties, flags_by_key=None, evaluation_cache=None, distinct_id=None, device_id=None, property_matching_version: int = 1, *, _evaluation_context=None, _condition_aggregation=_NOT_SUPPLIED) -> bool
 function posthog.feature_flags.match_feature_flag_properties(flag, distinct_id, properties, *, cohort_properties=None, flags_by_key=None, evaluation_cache=None, device_id=None, bucketing_value=None, group_type_mapping=None, groups=None, group_properties=None, property_matching_version: int = 1, _evaluation_context=None) -> FlagValue
 function posthog.feature_flags.match_property(property, property_values, property_matching_version: int = 1) -> bool
-function posthog.feature_flags.match_property_group(property_group, property_values, cohort_properties, flags_by_key=None, evaluation_cache=None, distinct_id=None, device_id=None, property_matching_version: int = 1, *, _evaluation_context=None) -> bool
+function posthog.feature_flags.match_property_group(property_group, property_values, cohort_properties, flags_by_key=None, evaluation_cache=None, distinct_id=None, device_id=None, property_matching_version: int = 1, *, _evaluation_context=None, _condition_aggregation=_NOT_SUPPLIED) -> bool
 function posthog.feature_flags.matches_dependency_value(expected_value, actual_value)
 function posthog.feature_flags.parse_datetime(value: str) -> datetime.datetime
 function posthog.feature_flags.parse_semver(value: str) -> tuple

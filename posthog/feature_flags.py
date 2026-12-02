@@ -1146,6 +1146,12 @@ def _match_flag_condition(
         device_id=device_id,
         property_matching_version=property_matching_version,
         _evaluation_context=_evaluation_context,
+        # A direct caller without groups passes only the condition's properties.
+        _condition_aggregation=(
+            _NOT_SUPPLIED
+            if groups is None
+            else condition.get("aggregation_group_type_index", flag_aggregation)
+        ),
     )
     if match_result == ConditionMatch.MATCH:
         variant_override = condition.get("variant")
@@ -1216,6 +1222,75 @@ def _assert_property_filter_type_supported(prop) -> None:
         )
 
 
+def _is_group_filter_without_group_type(prop, condition_aggregation) -> bool:
+    """A group filter without ``group_type_index`` in a person condition has no
+    group type to read."""
+    return (
+        prop.get("type") == "group"
+        and prop.get("group_type_index") is None
+        and condition_aggregation is None
+    )
+
+
+def _filter_properties(prop, properties, condition_aggregation, _evaluation_context):
+    """The properties a condition filter reads, as the flags service routes it, or
+    None when the filter can't match.
+
+    In a group condition a person filter reads the person. A group filter whose
+    ``group_type_index`` names another group type reads that group type. Other
+    filters read the condition's ``properties``.
+    """
+    property_type = prop.get("type")
+    if property_type == "person":
+        if condition_aggregation is None:
+            return properties
+        return _evaluation_context.person_properties
+    if property_type != "group":
+        return properties
+    if _is_group_filter_without_group_type(prop, condition_aggregation):
+        raise InconclusiveMatchError(
+            f"Can't evaluate group filter '{prop.get('key')}' without a group_type_index in a person condition locally",
+            reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+        )
+    index = prop.get("group_type_index")
+    if index is None or str(index) == str(condition_aggregation):
+        return properties
+
+    key = prop.get("key")
+    absent = {key: _KnownAbsent("group", str(index), _NOT_SUPPLIED)}
+    group_name = _evaluation_context.group_type_mapping.get(str(index))
+    if not group_name:
+        # The flags service can't tell which supplied group has this index, so with
+        # any group context the filter doesn't match. Without it, the filter reads
+        # no properties.
+        return None if _has_group_context(_evaluation_context) else absent
+    group_properties = _evaluation_context.group_properties.get(group_name) or {}
+    if key not in group_properties and not _is_usable_group_key(
+        _evaluation_context.groups.get(group_name)
+    ):
+        # Without a usable key there is no group to load properties for, so the
+        # supplied properties are complete and a missing key is absent.
+        return {**group_properties, **absent}
+    return group_properties
+
+
+def _has_group_context(_evaluation_context) -> bool:
+    """A usable group key, or a supplied group property other than an unusable
+    ``$group_key``, as the flags service decides."""
+    if any(_is_usable_group_key(key) for key in _evaluation_context.groups.values()):
+        return True
+    for group_properties in _evaluation_context.group_properties.values():
+        for key, value in (group_properties or {}).items():
+            if isinstance(value, _KnownAbsent):
+                # A listed key is not a supplied property.
+                value = value.replaced_value
+                if value is _NOT_SUPPLIED:
+                    continue
+            if key != "$group_key" or _is_usable_group_key(value):
+                return True
+    return False
+
+
 def _match_condition_filter(
     prop,
     properties,
@@ -1227,6 +1302,7 @@ def _match_condition_filter(
     device_id,
     property_matching_version: int,
     _evaluation_context,
+    _condition_aggregation=_NOT_SUPPLIED,
 ) -> bool:
     property_type = prop.get("type")
     if property_type == "cohort":
@@ -1240,6 +1316,7 @@ def _match_condition_filter(
             device_id=device_id,
             property_matching_version=property_matching_version,
             _evaluation_context=_evaluation_context,
+            _condition_aggregation=_condition_aggregation,
         )
     if property_type == "flag":
         return evaluate_flag_dependency(
@@ -1270,6 +1347,7 @@ def is_condition_match(
     device_id=None,
     property_matching_version: int = 1,
     _evaluation_context=None,
+    _condition_aggregation=_NOT_SUPPLIED,
 ) -> ConditionMatch:
     rollout_percentage = condition.get("rollout_percentage")
     if len(condition.get("properties") or []) > 0:
@@ -1284,6 +1362,7 @@ def is_condition_match(
             device_id,
             property_matching_version,
             _evaluation_context,
+            _condition_aggregation,
         ):
             return ConditionMatch.NO_MATCH
 
@@ -1311,6 +1390,7 @@ def _match_condition_properties(
     device_id,
     property_matching_version,
     _evaluation_context,
+    condition_aggregation=_NOT_SUPPLIED,
 ) -> bool:
     # Filters in a condition have no defined order, so an inconclusive filter does
     # not stop the loop: a later filter can still rule the condition out or carry a
@@ -1319,9 +1399,18 @@ def _match_condition_properties(
     server_evaluation_error: Optional[RequiresServerEvaluation] = None
     for prop in condition.get("properties"):
         try:
+            filter_properties = (
+                properties
+                if condition_aggregation is _NOT_SUPPLIED
+                else _filter_properties(
+                    prop, properties, condition_aggregation, _evaluation_context
+                )
+            )
+            if filter_properties is None:
+                return False
             matches = _match_condition_filter(
                 prop,
-                properties,
+                filter_properties,
                 cohort_properties,
                 flags_by_key,
                 evaluation_cache,
@@ -1329,6 +1418,7 @@ def _match_condition_properties(
                 device_id=device_id,
                 property_matching_version=property_matching_version,
                 _evaluation_context=_evaluation_context,
+                _condition_aggregation=condition_aggregation,
             )
         except RequiresServerEvaluation as e:
             # Fall back to the server only when this is the first filter that could
@@ -2106,6 +2196,7 @@ def match_cohort(
     property_matching_version: int = 1,
     *,
     _evaluation_context=None,
+    _condition_aggregation=_NOT_SUPPLIED,
 ) -> bool:
     # Cohort properties are in the form of property groups like this:
     # {
@@ -2142,6 +2233,7 @@ def match_cohort(
         device_id=device_id,
         property_matching_version=property_matching_version,
         _evaluation_context=_evaluation_context,
+        _condition_aggregation=_condition_aggregation,
     )
     return not matches if operator == "not_in" else matches
 
@@ -2162,6 +2254,7 @@ def match_property_group(
     property_matching_version: int = 1,
     *,
     _evaluation_context=None,
+    _condition_aggregation=_NOT_SUPPLIED,
 ) -> bool:
     is_and, properties = _get_property_group_values(property_group)
     if not properties:
@@ -2182,6 +2275,7 @@ def match_property_group(
                 device_id,
                 property_matching_version,
                 _evaluation_context,
+                _condition_aggregation,
             )
             if effective_match != is_and:
                 decisive_result = effective_match
@@ -2233,6 +2327,7 @@ def _match_property_group_entry(
     device_id,
     property_matching_version,
     _evaluation_context,
+    _condition_aggregation=_NOT_SUPPLIED,
 ):
     if not isinstance(prop, dict):
         raise RequiresServerEvaluation("Cohort property group entry must be an object")
@@ -2247,9 +2342,18 @@ def _match_property_group_entry(
             device_id=device_id,
             property_matching_version=property_matching_version,
             _evaluation_context=_evaluation_context,
+            _condition_aggregation=_condition_aggregation,
         )
         negation = False
     else:
+        # In a group condition a person leaf reads the person, as the flags service
+        # does. Other leaves keep reading the condition's properties.
+        if (
+            prop.get("type") == "person"
+            and _condition_aggregation is not _NOT_SUPPLIED
+            and _condition_aggregation is not None
+        ):
+            property_values = _evaluation_context.person_properties
         matches = _match_condition_filter(
             prop,
             property_values,
@@ -2260,6 +2364,7 @@ def _match_property_group_entry(
             device_id=device_id,
             property_matching_version=property_matching_version,
             _evaluation_context=_evaluation_context,
+            _condition_aggregation=_condition_aggregation,
         )
         negation = prop.get("negation", False)
     return matches != bool(negation)
@@ -2287,8 +2392,14 @@ def _get_definition_unresolved_reason(
 
 
 def _has_unsupported_condition(flag_filters, flags_by_key, cohort_properties) -> bool:
+    flag_aggregation = flag_filters.get("aggregation_group_type_index")
     for condition in flag_filters.get("groups") or []:
+        condition_aggregation = condition.get(
+            "aggregation_group_type_index", flag_aggregation
+        )
         for prop in condition.get("properties") or []:
+            if _is_group_filter_without_group_type(prop, condition_aggregation):
+                return True
             if _is_unsupported_property(prop, flags_by_key, cohort_properties, set()):
                 return True
     return False
