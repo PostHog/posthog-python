@@ -1470,6 +1470,9 @@ class Emails(_EmailsBase):
                 :class:`EmailTracking` dict.
             capture_engagement: Code form. Deprecated, use
                 ``tracking={"engagement": False}``.
+            category: Code form. The key of one of the project's message
+                categories, such as ``"newsletter"``. See
+                :class:`CodeEmailArgs` for what a marketing category does.
             distinct_id: The recipient's distinct ID in your product. The
                 email's events go to this person. Without it, they go to a
                 person whose distinct ID is the email address.
