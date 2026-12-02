@@ -1,5 +1,34 @@
 # posthog
 
+## 8.9.1 — 2026-12-02
+
+### Patch changes
+
+- [eeb99487](https://github.com/posthog/posthog-python/commit/eeb99487d11854461012d2488127aa3863898095) Local evaluation now reads each property filter from the properties the flags service routes it to. In a group condition, a `person` filter and a person cohort leaf read the person properties and person known-absent keys. A `group` filter whose `group_type_index` names another group type reads that group type's properties and known-absent keys. A `group` filter without `group_type_index` in a person condition is inconclusive (`unsupported_definition`) and falls back to `/flags`. Group properties passed for a group type without a key in `groups` are now kept for local evaluation and sent to `/flags`. — Thanks @marandaneto!
+
+## 8.9.0 — 2026-12-02
+
+### Minor changes
+
+- [e53e7bce](https://github.com/posthog/posthog-python/commit/e53e7bce802ca1698e7d43f072aaf19db1f3fe29) The Django middleware no longer includes the query string in `$current_url`, matching the Flask and ASGI integrations. This is a deliberate privacy-driven change to the default, since query strings can carry sensitive values. `$request_path` is unchanged.
+  
+  Filters, cohorts or transformations that read query parameters from Django `$current_url` (for example "`$current_url` contains `utm_source=`") will no longer see them. To keep the previous value, set `POSTHOG_MW_EXTRA_PROPERTIES = lambda request: {"$current_url": request.build_absolute_uri()}`; to keep specific parameters, add them as their own properties. — Thanks @LukasReschke for your first contribution 🎉!
+- [7a4fe28d](https://github.com/posthog/posthog-python/commit/7a4fe28d996aeb7526c43e1328025d1670f0e01a) Add `person_property_keys_known_absent` and `group_property_keys_known_absent` to flag evaluation. Local evaluation treats a listed key as absent, so `is_not_set` and negated operators match without a `/flags` request, and a listed `$feature_enrollment/<flag key>` means not enrolled. Remote requests send the listed keys. Each list allows at most 1000 keys; a longer list raises `ValueError` and nothing is sent. With these keys in the `send_feature_flags` options of `capture()`, an invalid list is logged and the event is not sent; with `debug=True`, `capture()` raises instead. — Thanks @marandaneto!
+
+### Patch changes
+
+- [7a4fe28d](https://github.com/posthog/posthog-python/commit/7a4fe28d996aeb7526c43e1328025d1670f0e01a) Local evaluation now treats an empty-string, `None`, boolean, list or dict group key as no group key, as the flags service does. Conditions aggregated on that group type are skipped locally without a `/flags` request, so a flag with only such conditions resolves as `false`, directly or as a dependency. Before, an empty string was used as the bucketing key and the other kinds fell back to `/flags`. — Thanks @marandaneto!
+- [7a4fe28d](https://github.com/posthog/posthog-python/commit/7a4fe28d996aeb7526c43e1328025d1670f0e01a) Local evaluation now evaluates a flag dependency as if the referenced flag were evaluated directly with the same inputs. It uses the referenced flag's own aggregation, properties and bucketing value, as the flags service does. Before, a person flag that depended on a group flag evaluated the group flag with the person's properties and distinct ID, and could return a different value than `/flags`. A group dependency whose group isn't passed now skips its group conditions locally instead of falling back to `/flags`, resolving as `false` when it has no matching person condition and no holdout above 0%. — Thanks @marandaneto!
+- [7a4fe28d](https://github.com/posthog/posthog-python/commit/7a4fe28d996aeb7526c43e1328025d1670f0e01a) Local evaluation of a group flag without a usable group key now skips only its group conditions, as the flags service does. Its conditions aggregated on the person still run and can enable the flag, directly or as a dependency. A group flag with a holdout above 0% and no usable group key is inconclusive (`missing_context`) and falls back to `/flags`. — Thanks @marandaneto!
+
+## 8.8.0 — 2026-12-02
+
+### Minor changes
+
+- [fcaabffd](https://github.com/posthog/posthog-python/commit/fcaabffd129d4878f0904e7fcb1bf0e721a6e554) An AI event sent through `capture_ai` that is over the per-event size cap is now sent without its content instead of being dropped. The SDK removes `$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools` (those present), and adds `$ai_content_removal_reason` (`event_too_large`) and `$ai_event_bytes_before_removal`. If the event is still over the cap, or carries none of those properties, it is dropped as before. Events on the analytics lane are never stripped.
+  
+  The AI lane now measures an event by the serialized size of its properties, as capture does, instead of the whole event. `capture_ai_max_event_bytes` defaults to 8 MiB, capture's per-event AI cap, and `$ai_event_bytes_before_removal` is the size of the properties before removal. — Thanks @carlos-marchal-ph!
+
 ## 8.7.2 — 2026-12-01
 
 ### Patch changes

@@ -165,7 +165,7 @@ app.add_middleware(PosthogASGIMiddleware)
 ### `Client(...)`
 
 ```python
-Client(project_api_key: str, host=None, *, debug=False, max_queue_size=10000, send=True, on_error=None, flush_at=100, flush_interval=5.0, max_retries=3, sync_mode=False, timeout: float = 15, thread=1, poll_interval=30, personal_api_key=None, disabled=False, disable_geoip=True, is_server=True, historical_migration=False, feature_flags_request_timeout_seconds: float = 3, feature_flags_request_max_retries=1, super_properties=None, super_options=None, enable_exception_autocapture=False, log_captured_exceptions=False, project_root=None, privacy_mode=False, before_send=None, flag_fallback_cache_url=None, enable_local_evaluation=True, flag_definition_cache_provider: Optional[FlagDefinitionCacheProvider] = None, capture_exception_code_variables=False, code_variables_mask_patterns=None, code_variables_ignore_patterns=None, code_variables_mask_url_credentials=None, code_variables_detect_secrets=None, in_app_modules: list[str] | None = None, enable_exception_autocapture_rate_limiting=False, exception_autocapture_bucket_size=ExceptionCapture.DEFAULT_BUCKET_SIZE, exception_autocapture_refill_rate=ExceptionCapture.DEFAULT_REFILL_RATE, exception_autocapture_refill_interval_seconds=ExceptionCapture.DEFAULT_REFILL_INTERVAL_SECONDS, capture_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_max_queue_size: int = 1000, capture_ai_timeout: float = 30, capture_ai_max_event_bytes: int = AI_MAX_MSG_SIZE, secret_key=None, metrics: Optional[dict] = None, enable_full_ai_capture=False, capture_trace_context=False, traces: Optional[dict] = None, app_host: Optional[str] = None, email_request_timeout_seconds: float = 15, email_request_max_retries: int = 2, migrated_from: Optional[str] = None)
+Client(project_api_key: str, host=None, *, debug=False, max_queue_size=10000, send=True, on_error=None, flush_at=100, flush_interval=5.0, max_retries=3, sync_mode=False, timeout: float = 15, thread=1, poll_interval=30, personal_api_key=None, disabled=False, disable_geoip=True, is_server=True, historical_migration=False, feature_flags_request_timeout_seconds: float = 3, feature_flags_request_max_retries=1, super_properties=None, super_options=None, enable_exception_autocapture=False, log_captured_exceptions=False, project_root=None, privacy_mode=False, before_send=None, flag_fallback_cache_url=None, enable_local_evaluation=True, flag_definition_cache_provider: Optional[FlagDefinitionCacheProvider] = None, capture_exception_code_variables=False, code_variables_mask_patterns=None, code_variables_ignore_patterns=None, code_variables_mask_url_credentials=None, code_variables_detect_secrets=None, in_app_modules: list[str] | None = None, enable_exception_autocapture_rate_limiting=False, exception_autocapture_bucket_size=ExceptionCapture.DEFAULT_BUCKET_SIZE, exception_autocapture_refill_rate=ExceptionCapture.DEFAULT_REFILL_RATE, exception_autocapture_refill_interval_seconds=ExceptionCapture.DEFAULT_REFILL_INTERVAL_SECONDS, capture_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_max_queue_size: int = 1000, capture_ai_timeout: float = 30, capture_ai_max_event_bytes: int = _AI_MAX_PROPERTIES_SIZE, secret_key=None, metrics: Optional[dict] = None, enable_full_ai_capture=False, capture_trace_context=False, traces: Optional[dict] = None, app_host: Optional[str] = None, email_request_timeout_seconds: float = 15, email_request_max_retries: int = 2, migrated_from: Optional[str] = None)
 ```
 
 Initialize a new PostHog client instance.
@@ -226,7 +226,7 @@ Name | Description
 `capture_ai_compression` | `Optional[Union[CaptureCompression, str]]`. Request-body compression for `capture_ai()` uploads, set independently of `capture_compression`. Defaults to no compression, and the env var does not apply. `CaptureCompression.ZSTD` suits large AI payloads. Default: `None`.
 `capture_ai_max_queue_size` | `int`. Maximum number of AI events buffered before upload. Defaults to 1000, lower than `max_queue_size` because AI events are much larger. Default: `1000`.
 `capture_ai_timeout` | `float`. Seconds allowed for one AI upload request. Defaults to 30, longer than `timeout` because AI batches are much larger. Default: `30`.
-`capture_ai_max_event_bytes` | `int`. Largest serialized AI event the SDK sends; a larger one is dropped with an error log. Defaults to the AI endpoint's ceiling plus envelope headroom, and may only be lowered. Default: `AI_MAX_MSG_SIZE`.
+`capture_ai_max_event_bytes` | `int`. Largest serialized size of an AI event's properties the SDK sends, measured like PostHog's per-event AI cap. A larger event is sent without its content properties when that fits, and otherwise dropped with an error log. Defaults to that cap, 8 MiB, and may only be lowered. Default: `AI_MAX_PROPERTIES_SIZE`.
 
 **Examples:**
 
@@ -462,7 +462,7 @@ Beta: the signature is stable; operational limits (per-event size cap, batching,
 
 Use the `posthog.ai` wrappers for OpenAI, Anthropic, Gemini, LangChain, and OpenTelemetry rather than building `$ai_*` payloads by hand.
 
-Takes the same arguments and returns the same value as `capture()`: the event UUID, or None when the event was not admitted (disabled client, or dropped by `before_send`). The event is queued on an isolated AI lane with its own consumer pool and a higher per-event size cap, posting to the dedicated AI ingestion endpoint. The payload is sent as given — no redaction or truncation is applied here.
+Takes the same arguments and returns the same value as `capture()`: the event UUID, or None when the event was not admitted (disabled client, or dropped by `before_send`). The event is queued on an isolated AI lane with its own consumer pool and a higher per-event size cap, posting to the dedicated AI ingestion endpoint. The payload is sent as given, with one exception: an event over `capture_ai_max_event_bytes` is sent without `$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools`, and with `$ai_content_removal_reason="event_too_large"` and `$ai_event_bytes_before_removal` added. It is dropped with an error log if it is still too large.
 
 ## Capture exception
 
@@ -564,7 +564,7 @@ posthog.flush(timeout_seconds=10)
 ### `Client.get_feature_flag`
 
 ```python
-get_feature_flag(key: str, distinct_id: ID_TYPES, *, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = True, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None) -> Optional[FlagValue]
+get_feature_flag(key: str, distinct_id: ID_TYPES, *, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = True, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> Optional[FlagValue]
 ```
 
 Get multivariate feature flag value for a user.
@@ -584,6 +584,8 @@ Name | Description
 `send_feature_flag_events` | `bool`. Whether to send feature flag events. Default: `True`.
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP for this request. Default: `None`.
 `device_id` | `Optional[str]`. The device ID for this request. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 **Examples:**
 
@@ -600,7 +602,7 @@ if enabled_variant == 'variant-key': # replace 'variant-key' with the key of you
 ### `Client.get_feature_flag_payload`
 
 ```python
-get_feature_flag_payload(key: str, distinct_id: ID_TYPES, *, match_value: Optional[FlagValue] = None, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = False, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None) -> Optional[object]
+get_feature_flag_payload(key: str, distinct_id: ID_TYPES, *, match_value: Optional[FlagValue] = None, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = False, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> Optional[object]
 ```
 
 Get the payload for a feature flag.
@@ -621,6 +623,8 @@ Name | Description
 `send_feature_flag_events` | `bool`. Deprecated. Use get_feature_flag() instead if you need events. Default: `False`.
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP for this request. Default: `None`.
 `device_id` | `Optional[str]`. The device ID for this request. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 **Returns:**
 
@@ -644,7 +648,7 @@ if flags.is_enabled('flag-key'):
 ### `Client.get_feature_flag_result`
 
 ```python
-get_feature_flag_result(key: str, distinct_id: ID_TYPES, *, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = True, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None) -> Optional[FeatureFlagResult]
+get_feature_flag_result(key: str, distinct_id: ID_TYPES, *, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = True, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> Optional[FeatureFlagResult]
 ```
 
 Get a FeatureFlagResult object which contains the flag result and payload for a key by evaluating locally or remotely depending on whether local evaluation is enabled and the flag can be locally evaluated. This also captures the `$feature_flag_called` event unless `send_feature_flag_events` is `False`. When the flag's config version 2 record is a complete experiment split (an experiment rule with a rule ID and a variant key), it also captures the `$experiment_exposure` event, once per distinct ID, groups, flag, rule and variant.
@@ -672,6 +676,8 @@ Name | Description
 `send_feature_flag_events` | `bool`. Whether to send feature flag events. Default: `True`.
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP for this request. Default: `None`.
 `device_id` | `Optional[str]`. The device ID for this request. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 **Returns:**
 
@@ -684,7 +690,7 @@ Type | Description
 ### `Client.get_feature_variants`
 
 ```python
-get_feature_variants(distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, disable_geoip: Optional[bool] = None, flag_keys_to_evaluate: Optional[list[str]] = None, device_id: Optional[str] = None) -> dict[str, Union[bool, str]]
+get_feature_variants(distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, disable_geoip: Optional[bool] = None, flag_keys_to_evaluate: Optional[list[str]] = None, device_id: Optional[str] = None, *, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> dict[str, Union[bool, str]]
 ```
 
 Get feature flag variants for a user.
@@ -700,11 +706,13 @@ Name | Description
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP for this request. Default: `None`.
 `flag_keys_to_evaluate` | `Optional[list[str]]`. A list of specific flag keys to evaluate. If provided, only these flags will be evaluated, improving performance. Default: `None`.
 `device_id` | `Optional[str]`. The device ID for this request. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 ### `Client.get_all_flags`
 
 ```python
-get_all_flags(distinct_id: ID_TYPES, *, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, disable_geoip: Optional[bool] = None, flag_keys_to_evaluate: Optional[list[str]] = None, device_id: Optional[str] = None) -> Optional[dict[str, Union[bool, str]]]
+get_all_flags(distinct_id: ID_TYPES, *, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, disable_geoip: Optional[bool] = None, flag_keys_to_evaluate: Optional[list[str]] = None, device_id: Optional[str] = None, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> Optional[dict[str, Union[bool, str]]]
 ```
 
 Get all feature flags for a user.
@@ -721,6 +729,8 @@ Name | Description
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP for this request. Default: `None`.
 `flag_keys_to_evaluate` | `Optional[list[str]]`. A list of specific flag keys to evaluate. If provided, only these flags will be evaluated, improving performance. Default: `None`.
 `device_id` | `Optional[str]`. The device ID for this request. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 **Examples:**
 
@@ -733,7 +743,7 @@ posthog.get_all_flags('distinct_id_of_your_user')
 ### `Client.get_feature_flags_and_payloads`
 
 ```python
-get_feature_flags_and_payloads(distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, disable_geoip: Optional[bool] = None, flag_keys_to_evaluate: Optional[list[str]] = None, device_id: Optional[str] = None) -> FlagsAndPayloads
+get_feature_flags_and_payloads(distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, disable_geoip: Optional[bool] = None, flag_keys_to_evaluate: Optional[list[str]] = None, device_id: Optional[str] = None, *, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> FlagsAndPayloads
 ```
 
 Get feature flags and payloads for a user.
@@ -749,6 +759,8 @@ Name | Description
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP for this request. Default: `None`.
 `flag_keys_to_evaluate` | `Optional[list[str]]`. A list of specific flag keys to evaluate. If provided, only these flags will be evaluated, improving performance. Default: `None`.
 `device_id` | `Optional[str]`. The device ID for this request. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 **Examples:**
 
@@ -759,7 +771,7 @@ result = posthog.get_feature_flags_and_payloads('<distinct_id>')
 ### `Client.get_all_flags_and_payloads`
 
 ```python
-get_all_flags_and_payloads(distinct_id: ID_TYPES, *, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, disable_geoip: Optional[bool] = None, flag_keys_to_evaluate: Optional[list[str]] = None, device_id: Optional[str] = None) -> FlagsAndPayloads
+get_all_flags_and_payloads(distinct_id: ID_TYPES, *, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, disable_geoip: Optional[bool] = None, flag_keys_to_evaluate: Optional[list[str]] = None, device_id: Optional[str] = None, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> FlagsAndPayloads
 ```
 
 Get all feature flags and their payloads for a user.
@@ -776,6 +788,8 @@ Name | Description
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP for this request. Default: `None`.
 `flag_keys_to_evaluate` | `Optional[list[str]]`. A list of specific flag keys to evaluate. If provided, only these flags will be evaluated, improving performance. Default: `None`.
 `device_id` | `Optional[str]`. The device ID for this request. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 **Examples:**
 
@@ -788,7 +802,7 @@ posthog.get_all_flags_and_payloads('distinct_id_of_your_user')
 ### `Client.evaluate_flags`
 
 ```python
-evaluate_flags(distinct_id: Optional[ID_TYPES] = None, *, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, disable_geoip: Optional[bool] = None, flag_keys: Optional[List[str]] = None, device_id: Optional[str] = None) -> FeatureFlagEvaluations
+evaluate_flags(distinct_id: Optional[ID_TYPES] = None, *, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, disable_geoip: Optional[bool] = None, flag_keys: Optional[List[str]] = None, device_id: Optional[str] = None, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> FeatureFlagEvaluations
 ```
 
 Evaluate all feature flags for a user in a single call and return a `FeatureFlagEvaluations` snapshot. Branch on `.is_enabled()` / `.get_flag()` and pass the same snapshot to `capture` via the `flags` option so events carry the exact flag values the code branched on.
@@ -817,6 +831,8 @@ Name | Description
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP lookup. Default: `None`.
 `flag_keys` | `Optional[List[str]]`. Optional list that scopes local evaluation, the underlying `/flags` request, and the returned snapshot. When omitted or `None`, all flags are evaluated. An empty list returns an empty snapshot without evaluating flags. A requested key absent from loaded local definitions is included in one remote fallback per `evaluate_flags` call unless `only_evaluate_locally` is True. If the server also does not know the key, it is omitted from the snapshot. Default: `None`.
 `device_id` | `Optional[str]`. Optional device ID override. If not provided, falls back to the context device_id (which may be set via tracing headers). Used by experience-continuity flags to match users across distinct_id changes. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys the caller knows are absent for this person. Local evaluation treats a listed key as absent, even when `person_properties` supplies a value for it: `is_not_set` and the negated operators match, and the other supported operators do not, with no remote fallback. An unknown operator or an omitted or null condition value still falls back to `/flags`. A listed `$feature_enrollment/<flag key>` means not enrolled. Keys starting with `__posthog_person_metadata__` are ignored. Sent to `/flags` on remote evaluation. At most 1000 keys, counting duplicates; a longer list raises `ValueError` and nothing is evaluated. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. A key applies only to its own group type. Same rules and per-group-type limit as `person_property_keys_known_absent`. Default: `None`.
 
 **Returns:**
 
@@ -877,7 +893,7 @@ Note: Errors are logged rather than raised unless `debug=True`.
 ### `Client.feature_enabled`
 
 ```python
-feature_enabled(key: str, distinct_id: ID_TYPES, *, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = True, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None) -> Optional[bool]
+feature_enabled(key: str, distinct_id: ID_TYPES, *, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = True, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> Optional[bool]
 ```
 
 Check if a feature flag is enabled for a user.
@@ -897,6 +913,8 @@ Name | Description
 `send_feature_flag_events` | `bool`. Whether to send feature flag events. Default: `True`.
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP for this request. Default: `None`.
 `device_id` | `Optional[str]`. The device ID for this request. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 **Examples:**
 
@@ -1161,7 +1179,7 @@ Get the local evaluation feature flags.
 ### `Client.get_feature_payloads`
 
 ```python
-get_feature_payloads(distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, disable_geoip: Optional[bool] = None, flag_keys_to_evaluate: Optional[list[str]] = None, device_id: Optional[str] = None) -> dict[str, Optional[str]]
+get_feature_payloads(distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, disable_geoip: Optional[bool] = None, flag_keys_to_evaluate: Optional[list[str]] = None, device_id: Optional[str] = None, *, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> dict[str, Optional[str]]
 ```
 
 Get feature flag payloads for a user, preserving valid serialized JSON.
@@ -1177,6 +1195,8 @@ Name | Description
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP for this request. Default: `None`.
 `flag_keys_to_evaluate` | `Optional[list[str]]`. A list of specific flag keys to evaluate. If provided, only these flags will be evaluated, improving performance. Default: `None`.
 `device_id` | `Optional[str]`. The device ID for this request. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 **Examples:**
 
@@ -1187,7 +1207,7 @@ payloads = posthog.get_feature_payloads('<distinct_id>')
 ### `Client.get_flags_decision`
 
 ```python
-get_flags_decision(distinct_id: Optional[ID_TYPES] = None, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, disable_geoip: Optional[bool] = None, flag_keys_to_evaluate: Optional[list[str]] = None, device_id: Optional[str] = None) -> FlagsResponse
+get_flags_decision(distinct_id: Optional[ID_TYPES] = None, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, disable_geoip: Optional[bool] = None, flag_keys_to_evaluate: Optional[list[str]] = None, device_id: Optional[str] = None, *, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> FlagsResponse
 ```
 
 Get feature flags decision.
@@ -1203,6 +1223,8 @@ Name | Description
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP for this request. Default: `None`.
 `flag_keys_to_evaluate` | `Optional[list[str]]`. A list of specific flag keys to evaluate. If provided, only these flags will be evaluated, improving performance. Default: `None`.
 `device_id` | `Optional[str]`. The device ID for this request. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 **Examples:**
 
@@ -1334,7 +1356,7 @@ This middleware wraps all calls with a posthog context. It attempts to extract t
 - Session ID, (extracted from `X-POSTHOG-SESSION-ID`)
 - Distinct ID, (extracted from `X-POSTHOG-DISTINCT-ID`, falling back to the authenticated request user ID)
 - Authenticated user email as `email`
-- Request URL as `$current_url`
+- Request URL without its query string as `$current_url`
 - Request method as `$request_method`
 - Request path as `$request_path`
 - Forwarded IP address as `$ip`
@@ -1871,7 +1893,7 @@ Needs the `async` extra, `posthog[async]`.
 ### `AsyncClient(...)`
 
 ```python
-AsyncClient(project_api_key: str, host: Optional[str] = None, *, debug: bool = False, max_queue_size: int = 10000, send: bool = True, on_error=None, flush_at: int = 100, flush_interval: float = 5.0, max_retries: int = 3, timeout: float = 15, thread: int = 1, disabled: bool = False, disable_geoip: bool = True, is_server: bool = True, historical_migration: bool = False, super_properties: Optional[dict[str, Any]] = None, super_options: Optional[dict[str, Any]] = None, before_send=None, log_captured_exceptions: bool = False, project_root: Optional[str] = None, capture_exception_code_variables: bool = False, code_variables_mask_patterns=None, code_variables_ignore_patterns=None, code_variables_mask_url_credentials=None, code_variables_detect_secrets=None, in_app_modules: Optional[list[str]] = None, capture_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_max_queue_size: int = 1000, capture_ai_timeout: float = 30, capture_ai_max_event_bytes: int = AI_MAX_MSG_SIZE, privacy_mode: bool = False, enable_full_ai_capture: bool = False, capture_trace_context: bool = False, secret_key: Optional[str] = None, personal_api_key: Optional[str] = None, feature_flags_request_timeout_seconds: float = 3, feature_flags_request_max_retries: int = 1, app_host: Optional[str] = None, email_request_timeout_seconds: float = 15, email_request_max_retries: int = 2, migrated_from: Optional[str] = None) -> None
+AsyncClient(project_api_key: str, host: Optional[str] = None, *, debug: bool = False, max_queue_size: int = 10000, send: bool = True, on_error=None, flush_at: int = 100, flush_interval: float = 5.0, max_retries: int = 3, timeout: float = 15, thread: int = 1, disabled: bool = False, disable_geoip: bool = True, is_server: bool = True, historical_migration: bool = False, super_properties: Optional[dict[str, Any]] = None, super_options: Optional[dict[str, Any]] = None, before_send=None, log_captured_exceptions: bool = False, project_root: Optional[str] = None, capture_exception_code_variables: bool = False, code_variables_mask_patterns=None, code_variables_ignore_patterns=None, code_variables_mask_url_credentials=None, code_variables_detect_secrets=None, in_app_modules: Optional[list[str]] = None, capture_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_max_queue_size: int = 1000, capture_ai_timeout: float = 30, capture_ai_max_event_bytes: int = AI_MAX_PROPERTIES_SIZE, privacy_mode: bool = False, enable_full_ai_capture: bool = False, capture_trace_context: bool = False, secret_key: Optional[str] = None, personal_api_key: Optional[str] = None, feature_flags_request_timeout_seconds: float = 3, feature_flags_request_max_retries: int = 1, app_host: Optional[str] = None, email_request_timeout_seconds: float = 15, email_request_max_retries: int = 2, migrated_from: Optional[str] = None) -> None
 ```
 
 Create an async PostHog client. Import it as `AsyncPosthog` from `posthog`.
@@ -1994,12 +2016,14 @@ Await this before a short-lived handler returns rather than calling `shutdown()`
 ### `AsyncClient.evaluate_flags`
 
 ```python
-async evaluate_flags(distinct_id: Optional[ID_TYPES] = None, *, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, disable_geoip: Optional[bool] = None, flag_keys: Optional[list[str]] = None, device_id: Optional[str] = None) -> FeatureFlagEvaluations
+async evaluate_flags(distinct_id: Optional[ID_TYPES] = None, *, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, disable_geoip: Optional[bool] = None, flag_keys: Optional[list[str]] = None, device_id: Optional[str] = None, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> FeatureFlagEvaluations
 ```
 
 Evaluate flags remotely without blocking the event loop.
 
 The returned snapshot has synchronous in-memory accessors. Pass it to `capture(flags=...)` to attach the exact values used for branching. This client does not evaluate flags locally, so the snapshot's `unresolved_flags` is always empty.
+
+`person_property_keys_known_absent` and `group_property_keys_known_absent` (keyed by group type) list property keys the caller knows are absent. They are sent to `/flags`, which treats each listed key as absent even when a value is supplied for it. Each list holds at most 1000 keys, counting duplicates; a longer list raises `ValueError` and no request is sent.
 
 ### `AsyncClient.group_identify`
 
@@ -2037,7 +2061,7 @@ capture_ai(event: str, **kwargs: Unpack[OptionalCaptureArgs]) -> Optional[str]
 
 Queue an AI event for the AI capture endpoint without blocking.
 
-Takes the same arguments and returns the same value as `capture()`. The event uses a separate queue with a larger per-event size cap. The payload is sent as given, with no redaction or truncation.
+Takes the same arguments and returns the same value as `capture()`. The event uses a separate queue with a larger per-event size cap. The payload is sent as given, with one exception: an event over `capture_ai_max_event_bytes` is sent without `$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools`, and with `$ai_content_removal_reason="event_too_large"` and `$ai_event_bytes_before_removal` added. It is dropped with an error log if it is still too large.
 
 ### `AsyncClient.capture_ai_immediate`
 
@@ -2402,7 +2426,7 @@ Capture an AI event on the dedicated AI capture endpoint.
 
 Beta: the signature is stable; operational limits (per-event size cap, batching, endpoint) may change without notice.
 
-Takes the same arguments and returns the same value as `capture()`: the event UUID, or None when the event was not admitted (disabled client, or dropped by `before_send`). The event is delivered on an isolated queue with its own consumer pool and a higher per-event size cap, posting to the dedicated AI ingestion endpoint. The payload is sent as given — no redaction or truncation is applied here.
+Takes the same arguments and returns the same value as `capture()`: the event UUID, or None when the event was not admitted (disabled client, or dropped by `before_send`). The event is delivered on an isolated queue with its own consumer pool and a higher per-event size cap, posting to the dedicated AI ingestion endpoint. The payload is sent as given, with one exception: an event over `capture_ai_max_event_bytes` is sent without `$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools`, and with `$ai_content_removal_reason="event_too_large"` and `$ai_event_bytes_before_removal` added. It is dropped with an error log if it is still too large.
 
 **Parameters:**
 
@@ -2585,7 +2609,7 @@ except Exception as e:
 ### `posthog.feature_enabled`
 
 ```python
-feature_enabled(key: str, distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = True, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None) -> Optional[bool]
+feature_enabled(key: str, distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = True, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None, *, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> Optional[bool]
 ```
 
 Use feature flags to enable or disable features for users.
@@ -2605,6 +2629,8 @@ Name | Description
 `send_feature_flag_events` | `bool`. Whether to send feature flag events. Default: `True`.
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP lookup. Default: `None`.
 `device_id` | `Optional[str]`. Optional device ID override for experience-continuity flags. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 <details class="details" open markdown="1">
 <summary>Details</summary>
@@ -2626,7 +2652,7 @@ if is_my_flag_enabled:
 ### `posthog.get_feature_flag`
 
 ```python
-get_feature_flag(key: str, distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = True, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None) -> Optional[FlagValue]
+get_feature_flag(key: str, distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = True, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None, *, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> Optional[FlagValue]
 ```
 
 Get feature flag variant for users. Used with experiments.
@@ -2646,6 +2672,8 @@ Name | Description
 `send_feature_flag_events` | `bool`. Whether to send feature flag events. Default: `True`.
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP lookup. Default: `None`.
 `device_id` | `Optional[str]`. Optional device ID override for experience-continuity flags. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 <details class="details" open markdown="1">
 <summary>Details</summary>
@@ -2667,7 +2695,7 @@ if enabled_variant == 'variant-key':
 ### `posthog.get_all_flags`
 
 ```python
-get_all_flags(distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None, flag_keys_to_evaluate: Optional[list[str]] = None) -> Optional[dict[str, FlagValue]]
+get_all_flags(distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None, flag_keys_to_evaluate: Optional[list[str]] = None, *, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> Optional[dict[str, FlagValue]]
 ```
 
 Get all flags for a given user.
@@ -2684,6 +2712,8 @@ Name | Description
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP lookup. Default: `None`.
 `device_id` | `Optional[str]`. Optional device ID override for experience-continuity flags. Default: `None`.
 `flag_keys_to_evaluate` | `Optional[list[str]]`. Optional list of flag keys to evaluate (evaluates all if None). Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 <details class="details" open markdown="1">
 <summary>Details</summary>
@@ -2703,7 +2733,7 @@ get_all_flags('distinct_id_of_your_user')
 ### `posthog.get_feature_flag_result`
 
 ```python
-get_feature_flag_result(key: str, distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = True, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None) -> Optional[FeatureFlagResult]
+get_feature_flag_result(key: str, distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = True, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None, *, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> Optional[FeatureFlagResult]
 ```
 
 Get a FeatureFlagResult object which contains the flag result and payload.
@@ -2728,6 +2758,8 @@ Name | Description
 `send_feature_flag_events` | `bool`. Whether to send a $feature_flag_called event. Default: `True`.
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP lookup. Default: `None`.
 `device_id` | `Optional[str]`. Optional device ID override for experience-continuity flags. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 Example:
 ```python
@@ -2741,7 +2773,7 @@ if result and result.enabled:
 ### `posthog.get_feature_flag_payload`
 
 ```python
-get_feature_flag_payload(key: str, distinct_id: ID_TYPES, match_value: Optional[FlagValue] = None, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = True, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None) -> Optional[object]
+get_feature_flag_payload(key: str, distinct_id: ID_TYPES, match_value: Optional[FlagValue] = None, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = True, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None, *, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> Optional[object]
 ```
 
 Get the payload associated with a feature flag value.
@@ -2762,6 +2794,8 @@ Name | Description
 `send_feature_flag_events` | `bool`. Whether to send a $feature_flag_called event. Default: `True`.
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP lookup. Default: `None`.
 `device_id` | `Optional[str]`. Optional device ID override for experience-continuity flags. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 **Returns:**
 
@@ -2799,7 +2833,7 @@ Requires secret_key to be set for authentication
 ### `posthog.get_all_flags_and_payloads`
 
 ```python
-get_all_flags_and_payloads(distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None, flag_keys_to_evaluate: Optional[list[str]] = None) -> FlagsAndPayloads
+get_all_flags_and_payloads(distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None, flag_keys_to_evaluate: Optional[list[str]] = None, *, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> FlagsAndPayloads
 ```
 
 Get all feature flag values and payloads for a user.
@@ -2816,6 +2850,8 @@ Name | Description
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP lookup. Default: `None`.
 `device_id` | `Optional[str]`. Optional device ID override for experience-continuity flags. Default: `None`.
 `flag_keys_to_evaluate` | `Optional[list[str]]`. Optional list of flag keys to evaluate. Evaluates all flags when omitted. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 **Returns:**
 
@@ -2826,7 +2862,7 @@ Type | Description
 ### `posthog.evaluate_flags`
 
 ```python
-evaluate_flags(distinct_id: Optional[ID_TYPES] = None, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, disable_geoip: Optional[bool] = None, flag_keys: Optional[list[str]] = None, device_id: Optional[str] = None) -> FeatureFlagEvaluations
+evaluate_flags(distinct_id: Optional[ID_TYPES] = None, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, disable_geoip: Optional[bool] = None, flag_keys: Optional[list[str]] = None, device_id: Optional[str] = None, *, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> FeatureFlagEvaluations
 ```
 
 Evaluate all feature flags for a user in a single call and return a `FeatureFlagEvaluations` snapshot. Branch on `.is_enabled()` / `.get_flag()` and pass the same snapshot to `capture()` via the `flags` option so events carry the exact flag values the code branched on.
@@ -2845,6 +2881,8 @@ Name | Description
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP lookup. Default: `None`.
 `flag_keys` | `Optional[list[str]]`. Optional list that scopes local evaluation, the underlying `/flags` request, and the returned snapshot. When omitted or `None`, all flags are evaluated. An empty list returns an empty snapshot without evaluating flags. A requested key absent from loaded local definitions is included in one remote fallback per `evaluate_flags` call unless `only_evaluate_locally` is `True`. If the server also does not know the key, it is omitted from the snapshot. Default: `None`.
 `device_id` | `Optional[str]`. Optional device ID override. If not provided, falls back to the context device_id (which may be set via tracing headers). Used by experience-continuity flags to match users across distinct_id changes. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys the caller knows are absent for this person. Local evaluation treats a listed key as absent, even when `person_properties` supplies a value for it: `is_not_set` and the negated operators match, and the other supported operators do not, with no remote fallback. An unknown operator or an omitted or null condition value still falls back to `/flags`. A listed `$feature_enrollment/<flag key>` means not enrolled. Keys starting with `__posthog_person_metadata__` are ignored. Sent to `/flags` on remote evaluation. At most 1000 keys, counting duplicates; a longer list raises `ValueError` and nothing is evaluated. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. A key applies only to its own group type. Same rules and per-group-type limit as `person_property_keys_known_absent`. Default: `None`.
 
 **Examples:**
 

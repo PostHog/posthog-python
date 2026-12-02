@@ -11,7 +11,7 @@ import warnings
 import weakref
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, Mapping, Optional, Union
+from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Union
 from uuid import UUID
 
 from typing_extensions import Unpack
@@ -32,6 +32,7 @@ from ._async_request import (
     async_flags as _async_flags,
     async_remote_config as _async_remote_config,
 )
+from ._ai_content_removal import fit_ai_event_async, serialized_properties_size_async
 from .args import (
     ID_TYPES,
     ExceptionArg,
@@ -92,8 +93,9 @@ from .exception_utils import (
     mark_exception_as_captured,
     try_attach_code_variables_to_frames,
 )
-from .consumer import AI_MAX_MSG_SIZE, MAX_MSG_SIZE
+from .consumer import AI_MAX_PROPERTIES_SIZE, MAX_MSG_SIZE
 from .emails import AsyncEmails, _client_emails, _validate_options
+from .feature_flags import _validate_known_absent_keys
 from .feature_flag_evaluations import (
     FeatureFlagEvaluations,
     _EvaluatedFlagRecord,
@@ -175,7 +177,7 @@ class AsyncClient:
         capture_ai_compression: Optional[Union[CaptureCompression, str]] = None,
         capture_ai_max_queue_size: int = 1000,
         capture_ai_timeout: float = 30,
-        capture_ai_max_event_bytes: int = AI_MAX_MSG_SIZE,
+        capture_ai_max_event_bytes: int = AI_MAX_PROPERTIES_SIZE,
         privacy_mode: bool = False,
         enable_full_ai_capture: bool = False,
         capture_trace_context: bool = False,
@@ -226,7 +228,7 @@ class AsyncClient:
             "capture_ai_max_event_bytes",
             capture_ai_max_event_bytes,
             integer=True,
-            maximum=AI_MAX_MSG_SIZE,
+            maximum=AI_MAX_PROPERTIES_SIZE,
         )
 
         self.api_key = (project_api_key or "").strip()
@@ -738,7 +740,13 @@ class AsyncClient:
 
         Takes the same arguments and returns the same value as ``capture()``.
         The event uses a separate queue with a larger per-event size cap. The
-        payload is sent as given, with no redaction or truncation.
+        payload is sent as given, with one exception: an event over
+        ``capture_ai_max_event_bytes`` is sent without ``$ai_input``,
+        ``$ai_output``, ``$ai_output_choices``, ``$ai_input_state``,
+        ``$ai_output_state`` and ``$ai_tools``, and with
+        ``$ai_content_removal_reason="event_too_large"`` and
+        ``$ai_event_bytes_before_removal`` added. It is dropped with an error
+        log if it is still too large.
         """
         self._log_non_ai_event(event)
         return self._capture(event, self._ai_lane, kwargs)
@@ -822,18 +830,30 @@ class AsyncClient:
             error_batch = [processed]
             if not self.send:
                 return sent_uuid
+            ai_event = lane.endpoint == _CAPTURE_AI_V1_PATH
             try:
-                event_size = await _serialized_event_size(processed)
+                capped_size = await (
+                    serialized_properties_size_async(processed)
+                    if ai_event
+                    else _serialized_event_size(processed)
+                )
             except Exception:
                 self.log.error(
                     "unable to serialize immediate event for sizing, dropping"
                 )
                 return None
-            if event_size > lane.max_msg_size:
+            if ai_event and capped_size > lane.max_msg_size:
+                fitted = await fit_ai_event_async(
+                    processed, capped_size, lane.max_msg_size, self.log
+                )
+                if fitted is not None:
+                    processed, capped_size = fitted
+                    error_batch = [processed]
+            if capped_size > lane.max_msg_size:
                 self.log.error(
                     "Event %s (%d bytes) exceeds the %dKiB limit for %s, dropping.",
                     processed.get("event"),
-                    event_size,
+                    capped_size,
                     lane.max_msg_size // 1024,
                     lane.endpoint,
                 )
@@ -1168,6 +1188,8 @@ class AsyncClient:
         disable_geoip: Optional[bool] = None,
         flag_keys: Optional[list[str]] = None,
         device_id: Optional[str] = None,
+        person_property_keys_known_absent: Optional[list[str]] = None,
+        group_property_keys_known_absent: Optional[dict[str, list[str]]] = None,
     ):
         if disable_geoip is None:
             disable_geoip = self.disable_geoip
@@ -1181,6 +1203,14 @@ class AsyncClient:
         }
         if flag_keys:
             request_data["flag_keys_to_evaluate"] = flag_keys
+        if person_property_keys_known_absent:
+            request_data["person_property_keys_known_absent"] = (
+                person_property_keys_known_absent
+            )
+        if group_property_keys_known_absent:
+            request_data["group_property_keys_known_absent"] = (
+                group_property_keys_known_absent
+            )
         response = await _async_flags(
             self.api_key,
             self.host,
@@ -1206,6 +1236,8 @@ class AsyncClient:
         disable_geoip: Optional[bool] = None,
         flag_keys: Optional[list[str]] = None,
         device_id: Optional[str] = None,
+        person_property_keys_known_absent: Optional[Iterable[str]] = None,
+        group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None,
     ) -> FeatureFlagEvaluations:
         """Evaluate flags remotely without blocking the event loop.
 
@@ -1213,8 +1245,17 @@ class AsyncClient:
         ``capture(flags=...)`` to attach the exact values used for branching.
         This client does not evaluate flags locally, so the snapshot's
         ``unresolved_flags`` is always empty.
+
+        ``person_property_keys_known_absent`` and ``group_property_keys_known_absent``
+        (keyed by group type) list property keys the caller knows are absent. They
+        are sent to ``/flags``, which treats each listed key as absent even when a
+        value is supplied for it. Each list holds at most 1000 keys, counting
+        duplicates; a longer list raises ``ValueError`` and no request is sent.
         """
         host = self._get_feature_flag_evaluations_host()
+        person_keys_known_absent, group_keys_known_absent = _validate_known_absent_keys(
+            person_property_keys_known_absent, group_property_keys_known_absent
+        )
         if distinct_id is None:
             distinct_id = _get_context_distinct_id()
         if device_id is None:
@@ -1258,6 +1299,8 @@ class AsyncClient:
                 disable_geoip=disable_geoip,
                 flag_keys=flag_keys,
                 device_id=device_id,
+                person_property_keys_known_absent=person_keys_known_absent,
+                group_property_keys_known_absent=group_keys_known_absent,
             )
             request_id = response.get("requestId")
             raw_evaluated_at = response.get("evaluatedAt")

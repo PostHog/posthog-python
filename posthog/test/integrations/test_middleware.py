@@ -37,16 +37,19 @@ class MockRequest:
         path="/test",
         host="example.com",
         is_secure=False,
+        query_string="",
     ):
         self.headers = headers or {}
         self.method = method
         self.path = path
         self._host = host
         self._is_secure = is_secure
+        self._query_string = query_string
 
     def build_absolute_uri(self):
         scheme = "https" if self._is_secure else "http"
-        return f"{scheme}://{self._host}{self.path}"
+        query = f"?{self._query_string}" if self._query_string else ""
+        return f"{scheme}://{self._host}{self.path}{query}"
 
 
 class TestPosthogContextMiddleware(unittest.TestCase):
@@ -126,6 +129,141 @@ class TestPosthogContextMiddleware(unittest.TestCase):
             self.assertIsNone(get_context_distinct_id())
             self.assertEqual(tags["$current_url"], "http://example.com/home")
             self.assertEqual(tags["$request_method"], "GET")
+
+    def test_extract_tags_omits_query_string_from_current_url(self):
+        """`$current_url` leaves out the query string"""
+
+        with new_context():
+            middleware = self.create_middleware()
+            request = MockRequest(
+                path="/items/42/",
+                is_secure=True,
+                query_string="a=1&b=2",
+            )
+
+            tags = middleware.extract_tags(request)
+
+            self.assertEqual(tags["$current_url"], "https://example.com/items/42/")
+            self.assertEqual(tags["$request_path"], "/items/42/")
+
+    @override_settings(ALLOWED_HOSTS=["example.com"])
+    def test_extract_tags_omits_query_string_from_real_django_request(self):
+        """A real Django request keeps scheme, host and path, but not the query"""
+        from django.test import RequestFactory
+
+        with new_context():
+            middleware = self.create_middleware()
+            request = RequestFactory().get(
+                "/items/42/",
+                {"a": "query-value"},
+                HTTP_HOST="example.com",
+                secure=True,
+            )
+
+            tags = middleware.extract_tags(request)
+
+            self.assertEqual(tags["$current_url"], "https://example.com/items/42/")
+            self.assertNotIn("query-value", str(tags))
+
+    @parameterized.expand(
+        [
+            ("no_query", "https://example.com/a/b", "https://example.com/a/b"),
+            ("query", "https://example.com/a?x=1", "https://example.com/a"),
+            ("fragment", "https://example.com/a?x=1#y", "https://example.com/a"),
+            ("port", "http://example.com:8000/a?x=1", "http://example.com:8000/a"),
+            ("empty", "", ""),
+        ]
+    )
+    def test_url_without_query(self, _name, url, expected):
+        from posthog.integrations.django import _url_without_query
+
+        self.assertEqual(_url_without_query(url), expected)
+
+    def _settings_middleware(self, get_response, client=None, capture_exceptions=False):
+        with override_settings(
+            POSTHOG_MW_CAPTURE_EXCEPTIONS=capture_exceptions,
+            POSTHOG_MW_CAPTURE_TRACING_HEADERS=False,
+        ):
+            middleware = PosthogContextMiddleware(get_response)
+        middleware.client = client
+        return middleware
+
+    @parameterized.expand([("path", "/items/42/"), ("dot_segment_path", "/a/../b/")])
+    @override_settings(ALLOWED_HOSTS=["*"])
+    def test_sync_request_with_malformed_bracketed_host_is_served(self, _name, path):
+        """Django accepts `[1:2]`; the middleware must not fail the request"""
+        from django.test import RequestFactory
+
+        response = object()
+        request = RequestFactory().get(path, {"a": "1"}, HTTP_HOST="[1:2]")
+        middleware = self._settings_middleware(Mock(return_value=response))
+
+        self.assertIs(middleware(request), response)
+
+    @override_settings(ALLOWED_HOSTS=["*"])
+    def test_async_request_with_malformed_bracketed_host_is_served(self):
+        from django.test import RequestFactory
+
+        response = object()
+        request = RequestFactory().get("/items/42/", HTTP_HOST="[1:2]")
+
+        async def get_response(_request):
+            return response
+
+        middleware = self._settings_middleware(get_response)
+
+        self.assertIs(asyncio.run(middleware(request)), response)
+
+    @override_settings(ALLOWED_HOSTS=["*"])
+    def test_malformed_bracketed_host_is_not_captured_as_exception(self):
+        from django.test import RequestFactory
+
+        request = RequestFactory().get("/items/42/", HTTP_HOST="[1:2]")
+        client = Mock()
+        middleware = self._settings_middleware(
+            Mock(return_value=object()), client=client, capture_exceptions=True
+        )
+
+        middleware(request)
+
+        client.capture_exception.assert_not_called()
+
+    @parameterized.expand(
+        [
+            ("path", "/items/42/", "http://[1:2]/items/42/"),
+            ("dot_segment_path", "/a/../b/", None),
+        ]
+    )
+    @override_settings(ALLOWED_HOSTS=["*"])
+    def test_malformed_bracketed_host_current_url(self, _name, path, expected):
+        from django.test import RequestFactory
+
+        request = RequestFactory().get(path, {"a": "1"}, HTTP_HOST="[1:2]")
+        with new_context():
+            tags = self._settings_middleware(Mock()).extract_tags(request)
+
+        self.assertEqual(tags.get("$current_url"), expected)
+        self.assertEqual(tags["$request_path"], path)
+
+    @override_settings(ALLOWED_HOSTS=["*"])
+    def test_valid_ipv6_host_is_kept(self):
+        from django.test import RequestFactory
+
+        request = RequestFactory().get("/items/42/", {"a": "1"}, HTTP_HOST="[::1]:8000")
+        with new_context():
+            tags = self._settings_middleware(Mock()).extract_tags(request)
+
+        self.assertEqual(tags["$current_url"], "http://[::1]:8000/items/42/")
+
+    @override_settings(ALLOWED_HOSTS=["example.com"])
+    def test_encoded_question_mark_in_path_is_kept(self):
+        from django.test import RequestFactory
+
+        request = RequestFactory().get("/a%3Fb/", {"x": "1"}, HTTP_HOST="example.com")
+        with new_context():
+            tags = self._settings_middleware(Mock()).extract_tags(request)
+
+        self.assertEqual(tags["$current_url"], "http://example.com/a%3Fb/")
 
     def test_extract_tags_partial_headers(self):
         """Test tag extraction with only some PostHog headers present"""
