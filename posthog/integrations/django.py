@@ -13,9 +13,20 @@ try:
     from asgiref.sync import iscoroutinefunction, markcoroutinefunction
 except ImportError:
     # Fallback for older Django versions without asgiref
-    import asyncio
+    import asyncio.coroutines
+    import inspect
 
-    iscoroutinefunction = asyncio.iscoroutinefunction
+    # Same check as the deprecated asyncio.iscoroutinefunction, which also
+    # accepts callables marked with `_is_coroutine` by older asgiref versions.
+    _legacy_coroutine_marker = getattr(asyncio.coroutines, "_is_coroutine", object())
+
+    def _iscoroutinefunction(func):
+        return (
+            inspect.iscoroutinefunction(func)
+            or getattr(func, "_is_coroutine", None) is _legacy_coroutine_marker
+        )
+
+    iscoroutinefunction = _iscoroutinefunction
 
     # No-op fallback for markcoroutinefunction
     # Older Django versions without asgiref typically don't support async middleware anyway
@@ -30,6 +41,15 @@ if TYPE_CHECKING:
 
 class PosthogContextMiddleware:
     """Middleware to automatically track Django requests.
+
+    Place this after ``AuthenticationMiddleware`` in Django's ``MIDDLEWARE`` list so
+    ``request.user`` identity and email are available. In Django REST Framework apps,
+    pair it with ``posthog.integrations.drf.exception_handler`` to capture handled API errors.
+
+    The middleware reads ``request.user`` before your view runs. After calling
+    ``django.contrib.auth.login()`` in a login or signup view, call
+    ``identify_context(str(user.pk))`` or hook ``user_logged_in`` so events in that
+    request attach to the user.
 
     This middleware wraps all calls with a posthog context. It attempts to extract the following from the request:
     - Session ID, (extracted from `X-POSTHOG-SESSION-ID`)

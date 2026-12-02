@@ -14,6 +14,17 @@ from posthog.test.test_flag_definition_cache import (
 )
 from posthog.test.test_utils import FAKE_TEST_API_KEY
 
+# This module covers the legacy single-flag getters; warning emission itself is
+# asserted in test_evaluate_flags.py.
+pytestmark = [
+    pytest.mark.filterwarnings(
+        r"ignore:`(feature_enabled|get_feature_flag|get_feature_flag_payload)` is deprecated:DeprecationWarning"
+    ),
+    pytest.mark.filterwarnings(
+        r"ignore:send_feature_flag_events is deprecated in get_feature_flag_payload:DeprecationWarning"
+    ),
+]
+
 
 ROWS = [
     (False, "banana", True, False),
@@ -222,9 +233,9 @@ def test_failed_or_not_modified_refresh_preserves_version(client, refresh):
 
 def test_in_flight_full_evaluation_keeps_matching_snapshot(client):
     client._update_flag_state(definitions(1))
-    from posthog import client as client_module
+    from posthog import feature_flags as feature_flags_module
 
-    original = client_module.match_feature_flag_properties
+    original = feature_flags_module.match_feature_flag_properties
     calls = 0
 
     def reload_during_evaluation(*args, **kwargs):
@@ -235,7 +246,7 @@ def test_in_flight_full_evaluation_keeps_matching_snapshot(client):
         return original(*args, **kwargs)
 
     with mock.patch(
-        "posthog.client.match_feature_flag_properties",
+        "posthog.feature_flags.match_feature_flag_properties",
         side_effect=reload_during_evaluation,
     ):
         result, fallback, _ = client._get_all_flags_and_payloads_locally(
@@ -287,7 +298,7 @@ def test_in_flight_payload_keeps_matching_snapshot(client, refresh, api, overrid
                 "variant": '"replacement-variant"',
             }
 
-    compute = client._compute_flag_locally
+    compute = client._compute_flag_with_context
     refreshed = False
 
     def refresh_after_matching(*args, **kwargs):
@@ -304,12 +315,12 @@ def test_in_flight_payload_keeps_matching_snapshot(client, refresh, api, overrid
     }
     with (
         mock.patch.object(
-            client, "_compute_flag_locally", side_effect=refresh_after_matching
+            client, "_compute_flag_with_context", side_effect=refresh_after_matching
         ),
         mock.patch.object(
             client.flag_cache,
-            "set_cached_flag",
-            wraps=client.flag_cache.set_cached_flag,
+            "_set_cached_flag",
+            wraps=client.flag_cache._set_cached_flag,
         ) as cache_write,
     ):
         if api == "result":
@@ -476,16 +487,16 @@ def test_lazy_loading_caches_first_local_result_for_outage_fallback(
 
 def test_in_flight_result_is_not_cached_in_new_generation(client):
     client._update_flag_state(definitions(1))
-    from posthog import client as client_module
+    from posthog import feature_flags as feature_flags_module
 
-    original = client_module.match_feature_flag_properties
+    original = feature_flags_module.match_feature_flag_properties
 
     def reload_during_evaluation(*args, **kwargs):
         client._update_flag_state(definitions(2))
         return original(*args, **kwargs)
 
     with mock.patch(
-        "posthog.client.match_feature_flag_properties",
+        "posthog.feature_flags.match_feature_flag_properties",
         side_effect=reload_during_evaluation,
     ):
         assert evaluate(client) is True

@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import json
+import logging
 from unittest import mock
 
 import pytest
 
-from posthog._async_consumer import _AsyncConsumer
+from posthog._async_consumer import _AsyncConsumer, _QueuedEvent
 from posthog.capture_compression import CaptureCompression
+from posthog.capture_send import _CAPTURE_AI_V1_PATH
 
 
 def make_consumer(*, retries: int) -> _AsyncConsumer:
@@ -78,3 +82,66 @@ async def test_get_or_flush_preserves_results_and_cleans_up_waiters(queued, flus
     assert not (asyncio.all_tasks() - tasks_before)
     if queued:
         consumer.queue.task_done()
+
+
+def _queued(event: dict) -> _QueuedEvent:
+    return _QueuedEvent(event, contextvars.copy_context())
+
+
+def make_ai_consumer(queue: asyncio.Queue) -> _AsyncConsumer:
+    return _AsyncConsumer(
+        queue,
+        "test-key",
+        host="https://example.com",
+        on_error=None,
+        process_event=mock.AsyncMock(side_effect=lambda event, defaults: event),
+        flush_at=1,
+        flush_interval=0.5,
+        retries=0,
+        timeout=3,
+        historical_migration=False,
+        capture_compression=CaptureCompression.NONE,
+        endpoint=_CAPTURE_AI_V1_PATH,
+        max_msg_size=2048,
+    )
+
+
+@pytest.mark.asyncio
+async def test_oversize_ai_event_is_sent_without_content(caplog):
+    queue: asyncio.Queue = asyncio.Queue()
+    event = {
+        "event": "$ai_generation",
+        "properties": {"$ai_model": "gpt-x", "$ai_input": "secret prompt " * 500},
+    }
+    measured = len(json.dumps(event["properties"]).encode())
+    await queue.put(_queued(event))
+
+    with caplog.at_level(logging.WARNING, logger="posthog"):
+        batch, _ = await make_ai_consumer(queue).next()
+
+    properties = batch[0]["properties"]
+    assert "$ai_input" not in properties
+    assert properties["$ai_model"] == "gpt-x"
+    assert properties["$ai_content_removal_reason"] == "event_too_large"
+    assert properties["$ai_event_bytes_before_removal"] == measured
+    assert "$ai_generation" in caplog.text
+    assert "secret prompt" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_ai_event_still_oversize_without_content_is_dropped(caplog):
+    queue: asyncio.Queue = asyncio.Queue()
+    await queue.put(
+        _queued(
+            {
+                "event": "$ai_generation",
+                "properties": {"$ai_input": "x", "other": "y" * 4096},
+            }
+        )
+    )
+
+    with caplog.at_level(logging.ERROR, logger="posthog"):
+        batch, _ = await make_ai_consumer(queue).next()
+
+    assert batch == []
+    assert "exceeds the 2KiB limit" in caplog.text

@@ -1,5 +1,5 @@
 import datetime  # noqa: F401
-from typing import Any, Callable, Dict, Mapping, Optional, Union  # noqa: F401
+from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Union  # noqa: F401
 
 from typing_extensions import Unpack
 
@@ -110,9 +110,16 @@ def new_context(
     """
     Create a new context scope that will be active for the duration of the with block.
 
+    Contexts store shared identity, session ID, options, and tags in ``contextvars``:
+
+    - **Scope required.** ``identify_context()``, ``tag()``, and ``set_context_*()`` silently do nothing outside ``new_context()`` or ``@scoped()``.
+    - **Propagation.** State carries across function calls and ``await`` automatically. New threads start with an empty context.
+    - **Inheritance.** Child contexts inherit parent values without mutating the parent. Pass ``fresh=True`` at request or job boundaries to clear inherited state.
+    - **Precedence.** Explicit arguments on ``capture()`` override context state, and context state overrides ``super_properties``.
+
     Args:
         fresh: Whether to start with a fresh context (default: False)
-        capture_exceptions: Whether to capture exceptions raised within the context. If omitted, defaults to the relevant client's exception autocapture setting.
+        capture_exceptions: Whether to capture uncaught exceptions escaping the ``with`` block. If omitted, defaults to the relevant client's exception autocapture setting.
         client: Optional Posthog client instance to use for this context (default: None)
 
     Examples:
@@ -134,6 +141,9 @@ def new_context(
 def scoped(fresh=False, capture_exceptions: Optional[bool] = None):
     """
     Decorator that creates a new context for the function.
+
+    Works on both sync and ``async def`` functions. Put ``scoped`` closest to
+    the function when stacking decorators.
 
     Args:
         fresh: Whether to start with a fresh context (default: False)
@@ -158,13 +168,18 @@ def set_context_session(session_id: str):
     """
     Set the session ID for the current context.
 
+    Session IDs must be valid UUIDv7 strings. Forward PostHog JS's ``X-POSTHOG-SESSION-ID`` header here to link backend events to Session Replay.
+
+    Call this inside ``new_context()`` or ``@scoped()``. Calls outside a context do nothing.
+
     Args:
         session_id: The session ID to associate with the current context and its children
 
     Examples:
         ```python
-        from posthog import set_context_session
-        set_context_session("session_123")
+        from posthog import new_context, set_context_session
+        with new_context():
+            set_context_session("session_123")
         ```
 
     Category:
@@ -178,13 +193,16 @@ def set_context_device_id(device_id: str):
     Set the device ID for the current context, associating all feature flag requests
     in this or child contexts with the given device ID.
 
+    Call this inside ``new_context()`` or ``@scoped()``. Calls outside a context do nothing.
+
     Args:
         device_id: The device ID to associate with the current context and its children
 
     Examples:
         ```python
-        from posthog import set_context_device_id
-        set_context_device_id("device_123")
+        from posthog import new_context, set_context_device_id
+        with new_context():
+            set_context_device_id("device_123")
         ```
 
     Category:
@@ -197,13 +215,16 @@ def identify_context(distinct_id: str):
     """
     Identify the current context with a distinct ID.
 
+    Call this inside ``new_context()`` or ``@scoped()``. Calls outside a context do nothing.
+
     Args:
         distinct_id: The distinct ID to associate with the current context and its children
 
     Examples:
         ```python
-        from posthog import identify_context
-        identify_context("user_123")
+        from posthog import new_context, identify_context
+        with new_context():
+            identify_context("user_123")
         ```
 
     Category:
@@ -278,14 +299,17 @@ def tag(name: str, value: Any):
     """
     Add a tag to the current context.
 
+    Call this inside ``new_context()`` or ``@scoped()``. Calls outside a context do nothing.
+
     Args:
         name: The tag key
         value: The tag value
 
     Examples:
         ```python
-        from posthog import tag
-        tag("user_id", "123")
+        from posthog import new_context, tag
+        with new_context():
+            tag("plan", "pro")
         ```
 
     Category:
@@ -477,6 +501,13 @@ Attributes:
         ``None`` keeps the client default.
     capture_ai_timeout: Seconds allowed for one AI upload request. ``None`` keeps
         the client default.
+    compression: Request-body compression for analytics uploads, passed to the
+        client as ``capture_compression``. Accepts the same values: a
+        ``CaptureCompression`` member or its string value. ``None`` falls back
+        to the ``POSTHOG_CAPTURE_COMPRESSION`` env var, then no compression. AI
+        uploads are not affected. It is not called ``capture_compression``
+        because that name would shadow the ``posthog.capture_compression``
+        module.
 """
 # Deprecated legacy alias for project_api_key. Kept for backwards compatibility.
 api_key = None  # type: Optional[str]
@@ -520,6 +551,10 @@ max_retries = None  # type: Optional[int]
 timeout = None  # type: Optional[float]
 capture_ai_max_queue_size = None  # type: Optional[int]
 capture_ai_timeout = None  # type: Optional[float]
+# The client's `capture_compression` option. Named differently because
+# `posthog.capture_compression = ...` would shadow the `posthog.capture_compression`
+# module and break `import posthog.capture_compression`.
+compression = None  # type: Optional[Union[CaptureCompression, str]]
 # Deprecated aliases for `enable_full_ai_capture`.
 _use_ai_lane = False  # type: bool
 _enable_multimodal_capture = False  # type: bool
@@ -630,8 +665,13 @@ def capture_ai(event: str, **kwargs: Unpack[OptionalCaptureArgs]) -> Optional[st
     event UUID, or None when the event was not admitted (disabled client, or
     dropped by `before_send`). The event is delivered on an isolated queue
     with its own consumer pool and a higher per-event size cap, posting to
-    the dedicated AI ingestion endpoint. The payload is sent as given — no
-    redaction or truncation is applied here.
+    the dedicated AI ingestion endpoint. The payload is sent as given, with
+    one exception: an event over `capture_ai_max_event_bytes` is sent without
+    `$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`,
+    `$ai_output_state` and `$ai_tools`, and with
+    `$ai_content_removal_reason="event_too_large"` and
+    `$ai_event_bytes_before_removal` added. It is dropped with an error log if
+    it is still too large.
 
     Args:
         event: The event name, normally one of the `$ai_*` event names.
@@ -865,6 +905,9 @@ def feature_enabled(
     send_feature_flag_events: bool = True,
     disable_geoip: Optional[bool] = None,
     device_id: Optional[str] = None,
+    *,
+    person_property_keys_known_absent: Optional[Iterable[str]] = None,
+    group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None,
 ) -> Optional[bool]:
     """
     Use feature flags to enable or disable features for users.
@@ -883,6 +926,10 @@ def feature_enabled(
         send_feature_flag_events: Whether to send feature flag events
         disable_geoip: Whether to disable GeoIP lookup
         device_id: Optional device ID override for experience-continuity flags
+        person_property_keys_known_absent: Person property keys known to be absent.
+            See ``evaluate_flags``.
+        group_property_keys_known_absent: Group property keys known to be absent,
+            keyed by group type. See ``evaluate_flags``.
 
     Details:
         You can call `posthog.load_feature_flags()` before to make sure you're not doing unexpected requests.
@@ -909,6 +956,8 @@ def feature_enabled(
         send_feature_flag_events=send_feature_flag_events,
         disable_geoip=disable_geoip,
         device_id=device_id,
+        person_property_keys_known_absent=person_property_keys_known_absent,
+        group_property_keys_known_absent=group_property_keys_known_absent,
     )
 
 
@@ -922,6 +971,9 @@ def get_feature_flag(
     send_feature_flag_events: bool = True,
     disable_geoip: Optional[bool] = None,
     device_id: Optional[str] = None,
+    *,
+    person_property_keys_known_absent: Optional[Iterable[str]] = None,
+    group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None,
 ) -> Optional[FlagValue]:
     """
     Get feature flag variant for users. Used with experiments.
@@ -940,6 +992,10 @@ def get_feature_flag(
         send_feature_flag_events: Whether to send feature flag events
         disable_geoip: Whether to disable GeoIP lookup
         device_id: Optional device ID override for experience-continuity flags
+        person_property_keys_known_absent: Person property keys known to be absent.
+            See ``evaluate_flags``.
+        group_property_keys_known_absent: Group property keys known to be absent,
+            keyed by group type. See ``evaluate_flags``.
 
     Details:
         `groups` are a mapping from group type to group key. So, if you have a group type of "organization" and a group key of "5", you would pass groups={"organization": "5"}. `group_properties` take the format: { group_type_name: { group_properties } }. So, for example, if you have the group type "organization" and the group key "5", with the properties name, and employee count, you'll send these as: group_properties={"organization": {"name": "PostHog", "employees": 11}}.
@@ -966,6 +1022,8 @@ def get_feature_flag(
         send_feature_flag_events=send_feature_flag_events,
         disable_geoip=disable_geoip,
         device_id=device_id,
+        person_property_keys_known_absent=person_property_keys_known_absent,
+        group_property_keys_known_absent=group_property_keys_known_absent,
     )
 
 
@@ -978,6 +1036,9 @@ def get_all_flags(
     disable_geoip: Optional[bool] = None,
     device_id: Optional[str] = None,
     flag_keys_to_evaluate: Optional[list[str]] = None,
+    *,
+    person_property_keys_known_absent: Optional[Iterable[str]] = None,
+    group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None,
 ) -> Optional[dict[str, FlagValue]]:
     """
     Get all flags for a given user.
@@ -991,6 +1052,10 @@ def get_all_flags(
         disable_geoip: Whether to disable GeoIP lookup
         device_id: Optional device ID override for experience-continuity flags
         flag_keys_to_evaluate: Optional list of flag keys to evaluate (evaluates all if None)
+        person_property_keys_known_absent: Person property keys known to be absent.
+            See ``evaluate_flags``.
+        group_property_keys_known_absent: Group property keys known to be absent,
+            keyed by group type. See ``evaluate_flags``.
 
     Details:
         Flags are key-value pairs where the key is the flag key and the value is the flag variant, or True, or False.
@@ -1014,6 +1079,8 @@ def get_all_flags(
         disable_geoip=disable_geoip,
         device_id=device_id,
         flag_keys_to_evaluate=flag_keys_to_evaluate,
+        person_property_keys_known_absent=person_property_keys_known_absent,
+        group_property_keys_known_absent=group_property_keys_known_absent,
     )
 
 
@@ -1027,6 +1094,9 @@ def get_feature_flag_result(
     send_feature_flag_events: bool = True,
     disable_geoip: Optional[bool] = None,
     device_id: Optional[str] = None,
+    *,
+    person_property_keys_known_absent: Optional[Iterable[str]] = None,
+    group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None,
 ) -> Optional[FeatureFlagResult]:
     """
     Get a FeatureFlagResult object which contains the flag result and payload.
@@ -1048,6 +1118,10 @@ def get_feature_flag_result(
         send_feature_flag_events: Whether to send a $feature_flag_called event.
         disable_geoip: Whether to disable GeoIP lookup.
         device_id: Optional device ID override for experience-continuity flags.
+        person_property_keys_known_absent: Person property keys known to be absent.
+            See ``evaluate_flags``.
+        group_property_keys_known_absent: Group property keys known to be absent,
+            keyed by group type. See ``evaluate_flags``.
 
     Example:
     ```python
@@ -1069,6 +1143,8 @@ def get_feature_flag_result(
         send_feature_flag_events=send_feature_flag_events,
         disable_geoip=disable_geoip,
         device_id=device_id,
+        person_property_keys_known_absent=person_property_keys_known_absent,
+        group_property_keys_known_absent=group_property_keys_known_absent,
     )
 
 
@@ -1083,6 +1159,9 @@ def get_feature_flag_payload(
     send_feature_flag_events: bool = True,
     disable_geoip: Optional[bool] = None,
     device_id: Optional[str] = None,
+    *,
+    person_property_keys_known_absent: Optional[Iterable[str]] = None,
+    group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None,
 ) -> Optional[object]:
     """
     Get the payload associated with a feature flag value.
@@ -1101,6 +1180,10 @@ def get_feature_flag_payload(
         send_feature_flag_events: Whether to send a $feature_flag_called event.
         disable_geoip: Whether to disable GeoIP lookup.
         device_id: Optional device ID override for experience-continuity flags.
+        person_property_keys_known_absent: Person property keys known to be absent.
+            See ``evaluate_flags``.
+        group_property_keys_known_absent: Group property keys known to be absent,
+            keyed by group type. See ``evaluate_flags``.
 
     Returns:
         The payload associated with the matched feature flag value, or None.
@@ -1122,6 +1205,8 @@ def get_feature_flag_payload(
         send_feature_flag_events=send_feature_flag_events,
         disable_geoip=disable_geoip,
         device_id=device_id,
+        person_property_keys_known_absent=person_property_keys_known_absent,
+        group_property_keys_known_absent=group_property_keys_known_absent,
     )
 
 
@@ -1154,6 +1239,9 @@ def get_all_flags_and_payloads(
     disable_geoip: Optional[bool] = None,
     device_id: Optional[str] = None,
     flag_keys_to_evaluate: Optional[list[str]] = None,
+    *,
+    person_property_keys_known_absent: Optional[Iterable[str]] = None,
+    group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None,
 ) -> FlagsAndPayloads:
     """
     Get all feature flag values and payloads for a user.
@@ -1168,6 +1256,10 @@ def get_all_flags_and_payloads(
         device_id: Optional device ID override for experience-continuity flags.
         flag_keys_to_evaluate: Optional list of flag keys to evaluate. Evaluates
             all flags when omitted.
+        person_property_keys_known_absent: Person property keys known to be absent.
+            See ``evaluate_flags``.
+        group_property_keys_known_absent: Group property keys known to be absent,
+            keyed by group type. See ``evaluate_flags``.
 
     Returns:
         A dict with ``featureFlags`` and ``featureFlagPayloads`` entries.
@@ -1185,6 +1277,8 @@ def get_all_flags_and_payloads(
         disable_geoip=disable_geoip,
         device_id=device_id,
         flag_keys_to_evaluate=flag_keys_to_evaluate,
+        person_property_keys_known_absent=person_property_keys_known_absent,
+        group_property_keys_known_absent=group_property_keys_known_absent,
     )
 
 
@@ -1197,6 +1291,9 @@ def evaluate_flags(
     disable_geoip: Optional[bool] = None,
     flag_keys: Optional[list[str]] = None,
     device_id: Optional[str] = None,
+    *,
+    person_property_keys_known_absent: Optional[Iterable[str]] = None,
+    group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None,
 ) -> FeatureFlagEvaluations:
     """Evaluate all feature flags for a user in a single call and return a
     :class:`FeatureFlagEvaluations` snapshot. Branch on ``.is_enabled()`` /
@@ -1226,6 +1323,19 @@ def evaluate_flags(
         device_id: Optional device ID override. If not provided, falls back to the
             context device_id (which may be set via tracing headers). Used by
             experience-continuity flags to match users across distinct_id changes.
+        person_property_keys_known_absent: Person property keys the caller knows are
+            absent for this person. Local evaluation treats a listed key as absent,
+            even when ``person_properties`` supplies a value for it: ``is_not_set``
+            and the negated operators match, and the other supported operators do
+            not, with no remote fallback. An unknown operator or an omitted or null
+            condition value still falls back to ``/flags``. A listed
+            ``$feature_enrollment/<flag key>`` means not enrolled. Keys starting
+            with ``__posthog_person_metadata__`` are ignored.
+            Sent to ``/flags`` on remote evaluation. At most 1000 keys, counting
+            duplicates; a longer list raises ``ValueError`` and nothing is evaluated.
+        group_property_keys_known_absent: Group property keys known to be absent,
+            keyed by group type. A key applies only to its own group type. Same
+            rules and per-group-type limit as ``person_property_keys_known_absent``.
 
     Examples:
         ```python
@@ -1249,6 +1359,8 @@ def evaluate_flags(
         disable_geoip=disable_geoip,
         flag_keys=flag_keys,
         device_id=device_id,
+        person_property_keys_known_absent=person_property_keys_known_absent,
+        group_property_keys_known_absent=group_property_keys_known_absent,
     )
 
 
@@ -1544,6 +1656,7 @@ def setup() -> Client:
                 for name, value in capture_settings.items()
                 if value is not None
             },
+            capture_compression=compression,
             host=host,
             debug=debug,
             on_error=on_error,
