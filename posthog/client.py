@@ -6591,8 +6591,9 @@ class Client(object):
         # type reads them, and the flags service needs them for group context.
         all_group_properties = (
             {
-                group_name: dict(properties or {})
+                group_name: dict(properties)
                 for group_name, properties in group_properties.items()
+                if properties is not None
             }
             if group_properties
             else {}

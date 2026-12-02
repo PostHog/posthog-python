@@ -247,3 +247,14 @@ class TestFilterRouting(unittest.TestCase):
             group_properties={"organization": {"plan": "free"}},
             person_property_keys_known_absent=["plan"],
         )
+
+    def test_null_group_properties_are_not_sent_to_flags(self):
+        self.flags.return_value = {"flags": {}}
+        self.client.evaluate_flags(
+            "user-1",
+            group_properties={"organization": None, "project": {"tier": "pro"}},
+        )
+        self.assertEqual(
+            self.flags.call_args.kwargs["group_properties"],
+            {"project": {"tier": "pro"}},
+        )
