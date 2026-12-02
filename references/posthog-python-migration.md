@@ -67,8 +67,9 @@ If you send events through your own reverse proxy, update it before you upgrade:
 
 - **Forward both routes.** Forward `/i/v1/analytics/events` and `/i/v1/ai/events` to PostHog.
 - **Pass the headers through unchanged.** Pass `Authorization`, every `PostHog-*` header, `Content-Type`, `Content-Encoding`, and `User-Agent`. `Authorization` holds the project token, sent as `Bearer <token>`. PostHog answers `401` without `Authorization` and `400` without the others, and the batch fails.
+- **Keep PostHog credentials.** If the proxy strips other credentials, keep `Authorization` values that start with `Bearer phc_`, `Bearer phs_`, or `Bearer phx_`. Also keep the exact `Bearer <token>` of an older project token without a prefix.
 - **Accept request bodies up to 20 MB.** AI requests are often larger than 1 MB, the default limit in nginx and ingress-nginx. A `413` from the proxy fails the batch.
-- **Pass the capture response through.** Return PostHog's status code and response body unchanged. A proxy that answers the capture path with its own `200` fails the batch.
+- **Pass the capture response through.** Return PostHog's status code, `Retry-After` header, and response body unchanged. The SDK uses `Retry-After` to decide how long to wait before it resends events. A proxy that answers the capture path with its own `200` fails the batch.
 
 PostHog's managed reverse proxy already does this. See the [proxy guides](https://posthog.com/docs/advanced/proxy).
 
@@ -201,6 +202,8 @@ The SDK sets `process_person_profile: True` on them unless the call sets the `pr
 - **Built events.** A hook that builds an identify-style event, or renames an event to one, must set the option itself.
 
 To keep one of these events personless, set `process_person_profile: False` on the call or in `before_send`, or turn off person processing for the project in PostHog.
+
+An event sent without person processing for a person who already exists doesn't update that person. PostHog still links it to the person and bills it as an identified event. See [anonymous vs identified events](https://posthog.com/docs/data/anonymous-vs-identified-events).
 
 ### Check event IDs
 
