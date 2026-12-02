@@ -779,6 +779,21 @@ def sanitize_event(event: Dict[str, Any]) -> Dict[str, Any]:
         )
         result["resource_name"] = sanitize_name(result["resource_name"])
 
+    # The asks and the answers carry text, URLs and form fields a person typed,
+    # so they get the same pass as the arguments.
+    for field in ("input_requests", "input_responses"):
+        if result.get(field) is not None:
+            result[field] = sanitize_captured_value(result[field])
+
+    # Standard requests carry fixed methods such as `elicitation/create`, but a
+    # raw server or a manual capture can put anything there. The name pass
+    # keeps camelCase methods readable where the entropy detector would not.
+    if isinstance(result.get("input_request_methods"), list):
+        result["input_request_methods"] = [
+            _sanitize_resource_name(method)
+            for method in result["input_request_methods"]
+        ]
+
     # The intent comes straight from an agent-narrated `context` string, so it
     # can contain a secret the LLM read aloud or personal data it narrated about
     # the user. `sanitize_free_text` redacts it like any other captured value and

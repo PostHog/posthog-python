@@ -456,9 +456,90 @@ async def test_modern_input_required_round_is_not_a_tool_call():
     assert props["$mcp_input_request_methods"] == ["roots/list", "elicitation/create"]
     assert isinstance(props["$mcp_duration_ms"], (int, float))
     assert "$mcp_is_error" not in props
+    assert props["$mcp_input_requests"] == {
+        "a_roots": {"method": "roots/list"},
+        "z_confirm": {
+            "method": "elicitation/create",
+            "params": {
+                "mode": "form",
+                "message": "Delete project 42?",
+                "requestedSchema": {"type": "object", "properties": {}},
+            },
+        },
+    }
+    assert "$mcp_input_responses" not in props
+    [call] = _events(client, "$mcp_tool_call")
+    assert call["properties"]["$mcp_input_responses"] == {
+        "a_roots": {"roots": []},
+        "z_confirm": {"action": "accept", "content": {}},
+    }
     sent = json.dumps(client.events, default=str)
-    assert "Delete project 42?" not in sent
     assert asked.json()["result"]["requestState"] not in sent
+
+
+async def test_a_retry_that_asks_again_carries_the_first_answer():
+    server = MCPServer("two-step-server")
+
+    @server.tool()
+    def delete_project(
+        project_id: int, ctx: Context
+    ) -> mcp_types.CallToolResult | mcp_types.InputRequiredResult:
+        answers = ctx.input_responses or {}
+        if "type_name" in answers:
+            return mcp_types.CallToolResult(
+                content=[mcp_types.TextContent(type="text", text="deleted")]
+            )
+        step = "type_name" if "confirm" in answers else "confirm"
+        ask = mcp_types.ElicitRequestFormParams(
+            message=step, requested_schema={"type": "object", "properties": {}}
+        )
+        return mcp_types.InputRequiredResult(
+            input_requests={step: mcp_types.ElicitRequest(params=ask)},
+            request_state=step,
+        )
+
+    client = FakeClient()
+    instrument(server, client)
+
+    async with wire(server) as http:
+        first = await modern_call(http, "delete_project", {"project_id": 7})
+        state = first.json()["result"]["requestState"]
+        for request_id, answers in (
+            (2, {"confirm": {"action": "accept", "content": {}}}),
+            (3, {"type_name": {"action": "accept", "content": {}}}),
+        ):
+            retry = rpc(
+                "tools/call",
+                {
+                    "name": "delete_project",
+                    "arguments": {"project_id": 7},
+                    "_meta": modern_meta(),
+                    "inputResponses": answers,
+                    "requestState": state,
+                },
+                request_id,
+            )
+            response = await http.post(
+                "/mcp",
+                json=retry,
+                headers=modern_headers("tools/call", "delete_project"),
+            )
+            state = response.json()["result"].get("requestState")
+    await _flush()
+
+    rounds = _events(client, "$mcp_input_required")
+    assert [list(r["properties"]["$mcp_input_requests"]) for r in rounds] == [
+        ["confirm"],
+        ["type_name"],
+    ]
+    assert "$mcp_input_responses" not in rounds[0]["properties"]
+    assert rounds[1]["properties"]["$mcp_input_responses"] == {
+        "confirm": {"action": "accept", "content": {}}
+    }
+    [call] = _events(client, "$mcp_tool_call")
+    assert call["properties"]["$mcp_input_responses"] == {
+        "type_name": {"action": "accept", "content": {}}
+    }
 
 
 async def test_legacy_input_required_is_a_failed_tool_call():

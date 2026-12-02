@@ -411,27 +411,42 @@ tool call whenever the registry can't rule the tool out:
 
 On the 2026-07-28 revision, a tool can answer `tools/call` with an
 `InputRequiredResult`, such as a form asking the user to confirm a delete. The
-client retries the call with the answers. The round that asks is not a tool
-call: `instrument()` sends `$mcp_input_required` with `$mcp_tool_name`,
-`$mcp_duration_ms`, and `$mcp_input_request_methods` (the `method` of each
-input request, such as `["elicitation/create"]`). The retry that completes the
-call sends the one `$mcp_tool_call`. The requests, the user's answers, and
-`requestState` are never captured.
+client asks the user, then retries the call with the answers in
+`inputResponses`. The round that asks is not a tool call, so tool-call counts
+stay the same whether or not a tool asks first.
+
+| Event | Sent for | Properties added |
+| --- | --- | --- |
+| `$mcp_input_required` | Each round the client receives | `$mcp_input_request_methods`, the `method` of each request, such as `["elicitation/create"]`; `$mcp_input_requests`, the `inputRequests` as sent, such as the form's `message` and `requestedSchema` |
+| `$mcp_tool_call` | The retry that completes the call | `$mcp_input_responses`, the `inputResponses` as sent, such as `{"confirm": {"action": "accept", "content": {"confirm": true}}}` |
+
+A retry that asks again is another `$mcp_input_required`, carrying both the new
+requests and the answers to the previous round. Requests and answers are keyed
+by the server's request keys, without `_meta`. `requestState` is never
+captured. Like `$mcp_parameters`, both properties go through the same
+redaction as every captured value: tokens, credentials in URLs, and fields with
+sensitive names such as `password` are removed. Drop them in `before_send` to
+keep form content out of PostHog.
 
 A client on an earlier revision cannot receive the round, so the framework
 answers with an error. The SDK records that as a failed `$mcp_tool_call` with
 `$mcp_error_type: "input_required"`.
 
-In a custom dispatcher, `prepare_tool_result()` sets `input_request_methods`
-when the result is a round. Record it with `capture_input_required()`:
+A tool that asks inside the call with `ctx.elicit()` makes no round: the
+question and the answer happen within one `$mcp_tool_call`.
+
+In a custom dispatcher, `prepare_tool_result()` sets `input_requests` when the
+result is a round. Record it with `capture_input_required()`, and pass the
+retry's `inputResponses` to `capture_tool_call()` as you received them:
 
 ```python
-call = posthog.prepare_tool_call(name, raw_args, original_tool=tool)
+call = posthog.prepare_tool_call(name, params.arguments, original_tool=tool)
 prepared = posthog.prepare_tool_result(dispatch(name, call.args), call)
-if prepared.input_request_methods is not None:
+if prepared.input_requests is not None:
     posthog.capture_input_required(
         name,
-        input_request_methods=prepared.input_request_methods,
+        input_requests=prepared.input_requests,
+        input_responses=params.input_responses,
         duration_ms=duration_ms,
         session_id=prepared.session_id,
         conversation_id=prepared.conversation_id,
@@ -439,6 +454,7 @@ if prepared.input_request_methods is not None:
 else:
     posthog.capture_tool_call(
         name,
+        input_responses=params.input_responses,
         duration_ms=duration_ms,
         session_id=prepared.session_id,
         conversation_id=prepared.conversation_id,

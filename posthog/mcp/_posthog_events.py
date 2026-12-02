@@ -338,6 +338,13 @@ def _add_resource_properties(event: Event, properties: Dict[str, Any]) -> None:
     )
     if is_input_required:
         properties[_P.INPUT_REQUEST_METHODS] = event.get("input_request_methods") or []
+        properties[_P.INPUT_REQUESTS] = event.get("input_requests") or {}
+    # A retry answers the previous round, whether it completes the call or asks
+    # again.
+    if event.get("input_responses") is not None and (
+        is_input_required or _is_tool_call(event)
+    ):
+        properties[_P.INPUT_RESPONSES] = event["input_responses"]
     if event.get("resource_name"):
         # Neither event is a tool call, so neither carries `$mcp_resource_name`.
         names_tool_only = is_input_required or (

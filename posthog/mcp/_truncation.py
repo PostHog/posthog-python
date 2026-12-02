@@ -49,7 +49,14 @@ _METADATA_FIELDS = (
     ("vendor_client", _MAX_METADATA_LENGTH),
 )
 
-_NORMALIZED_FIELDS = ("parameters", "response", "identify_actor_data", "error")
+_NORMALIZED_FIELDS = (
+    "parameters",
+    "response",
+    "identify_actor_data",
+    "error",
+    "input_requests",
+    "input_responses",
+)
 
 
 # --- normalize ---------------------------------------------------------------
@@ -325,6 +332,12 @@ def truncate_event(event: Dict[str, Any]) -> Dict[str, Any]:
     for key, max_length in _METADATA_FIELDS:
         if isinstance(result.get(key), str):
             result[key] = _truncate_string(result[key], max_length)
+
+    if isinstance(result.get("input_request_methods"), list):
+        result["input_request_methods"] = [
+            _truncate_string(method, _MAX_METADATA_LENGTH)
+            for method in result["input_request_methods"]
+        ]
 
     if isinstance(result.get("error"), dict):
         result["error"] = _truncate_exception_list(result["error"])

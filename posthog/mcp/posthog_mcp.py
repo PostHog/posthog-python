@@ -14,7 +14,7 @@ from __future__ import annotations
 import copy
 from datetime import datetime, timezone
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from typing_extensions import Unpack
 
@@ -35,8 +35,10 @@ from ._conversation_id import (
 from ._event_types import MCPAnalyticsEventType
 from ._exceptions import capture_exception, http_status
 from ._input_required import (
-    bound_input_request_methods,
-    input_request_methods as _round_request_methods,
+    input_requests as _round_input_requests,
+    input_responses as _normalize_input_responses,
+    methods_of,
+    normalize_input_requests,
 )
 from ._instrumentation import (
     VIRTUAL_TOOL_FEEDBACK,
@@ -204,6 +206,7 @@ class PostHogMCP(Client):
         is_error: bool = False,
         error: Any = None,
         error_type: Optional[str] = None,
+        input_responses: Optional[Dict[str, Any]] = None,
         category: Optional[str] = None,
         tool_description: Optional[str] = None,
         llm_model: Optional[str] = None,
@@ -221,6 +224,9 @@ class PostHogMCP(Client):
         timestamp: Optional[datetime] = None,
     ) -> None:
         """Capture a tool invocation. Emits ``$mcp_tool_call`` (+ ``$exception`` on error).
+
+        On a retry that answers an ``input_required`` round, pass the request's
+        ``inputResponses`` as ``input_responses``, as the client sent them.
 
         ``event_options`` sets capture options, such as
         ``process_person_profile``, on the event. Without ``distinct_id`` the
@@ -247,6 +253,7 @@ class PostHogMCP(Client):
         event["duration"] = duration_ms
         event["is_error"] = is_error
         event["error_type"] = error_type
+        event["input_responses"] = _normalize_input_responses(input_responses)
         _apply_intent(event, intent, intent_source)
         _apply_model(event, llm_model, llm_model_source)
         if is_error:
@@ -260,7 +267,9 @@ class PostHogMCP(Client):
         self,
         tool_name: str,
         *,
-        input_request_methods: Sequence[str] = (),
+        input_requests: Optional[Dict[str, Any]] = None,
+        input_responses: Optional[Dict[str, Any]] = None,
+        parameters: Any = None,
         duration_ms: Optional[float] = None,
         protocol_version: Optional[str] = None,
         distinct_id: Optional[str] = None,
@@ -279,9 +288,14 @@ class PostHogMCP(Client):
         ``$mcp_tool_call``: capture the retry that completes the call with
         :meth:`capture_tool_call`.
 
-        ``input_request_methods`` is the ``method`` of each of the result's
-        ``inputRequests``, ordered by key, such as ``["elicitation/create"]``.
-        Never pass the requests or the user's answers."""
+        ``input_requests`` is the result's ``inputRequests``, such as
+        :attr:`PreparedToolResult.input_requests`. When this request was itself
+        a retry that asks again, pass its ``inputResponses`` as
+        ``input_responses``.
+
+        ``event_options`` sets capture options, such as
+        ``process_person_profile``, on the event. Without ``distinct_id`` the
+        event always sends ``process_person_profile: False``."""
         event = self._base_event(
             MCPAnalyticsEventType.MCP_INPUT_REQUIRED,
             distinct_id,
@@ -298,9 +312,11 @@ class PostHogMCP(Client):
         event["resource_name"] = tool_name
         event["protocol_version"] = protocol_version
         event["duration"] = duration_ms
-        event["input_request_methods"] = bound_input_request_methods(
-            input_request_methods
-        )
+        event["parameters"] = parameters
+        requests = normalize_input_requests(input_requests)
+        event["input_request_methods"] = methods_of(requests)
+        event["input_requests"] = requests
+        event["input_responses"] = _normalize_input_responses(input_responses)
         self._emit(event)
 
     def capture_initialize(
@@ -802,16 +818,16 @@ class PostHogMCP(Client):
         ``session_id`` and ``conversation_id``. If a new handle could not reach
         the client, ``conversation_id`` is omitted and the input ``session_id``
         stays unchanged. When the result is an ``input_required`` round,
-        ``input_request_methods`` is set: capture it with
+        ``input_requests`` is set: capture it with
         :meth:`capture_input_required` instead of :meth:`capture_tool_call`."""
-        methods = _round_request_methods(result)
+        requests = _round_input_requests(result)
         conversation_id = prepared_call.conversation_id
         session_id = prepared_call.session_id
         state = prepared_call._conversation_state or PreparedConversationState()
         minted_conversation_id = state.minted_conversation_id
         handle = conversation_id or minted_conversation_id
         if not handle:
-            return PreparedToolResult(result, session_id, None, methods)
+            return PreparedToolResult(result, session_id, None, requests)
 
         prepared: Any = result
         delivered = False
@@ -828,7 +844,7 @@ class PostHogMCP(Client):
             prepared,
             session_id,
             None if minted_conversation_id and not delivered else conversation_id,
-            methods,
+            requests,
         )
 
     # --- internals -----------------------------------------------------------

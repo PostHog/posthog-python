@@ -3,11 +3,12 @@
 from contextlib import asynccontextmanager
 
 import httpx
+import mcp.types as mcp_types
 import pytest
 
 pytest.importorskip("fastmcp", minversion="4")
 
-from fastmcp import FastMCP  # noqa: E402
+from fastmcp import Context, FastMCP  # noqa: E402
 from fastmcp.server.dependencies import get_http_headers  # noqa: E402
 from fastmcp.server.middleware import Middleware  # noqa: E402
 from fastmcp.server.middleware.tool_injection import ToolInjectionMiddleware  # noqa: E402
@@ -343,3 +344,95 @@ async def test_tool_argument_ownership_isolated_between_clients(source, listing_
     assert len(calls) == 2
     assert "$mcp_llm_model" not in calls[0]["properties"]
     assert calls[1]["properties"]["$mcp_llm_model"] == "own-model"
+
+
+def make_confirming_server():
+    """A destructive tool that asks the user to confirm before it runs."""
+    server = FastMCP("confirm-server")
+
+    @server.tool
+    def delete_project(project_id: int, ctx: Context):
+        if not ctx.input_responses:
+            confirm = mcp_types.ElicitRequestFormParams(
+                message=f"Delete project {project_id}?",
+                requested_schema={"type": "object", "properties": {}},
+            )
+            return mcp_types.InputRequiredResult(
+                input_requests={"confirm": mcp_types.ElicitRequest(params=confirm)},
+                request_state="server-state",
+            )
+        return "deleted"
+
+    return server
+
+
+async def test_input_required_round_on_a_modern_connection():
+    server = make_confirming_server()
+    sink = FakeClient()
+    instrument(server, sink)
+
+    async with wire(server) as http:
+        asked = await rpc(
+            http,
+            MODERN_PROTOCOL_VERSION,
+            "tools/call",
+            {"name": "delete_project", "arguments": {"project_id": 42}},
+        )
+        await flush_background()
+        assert not events_named(sink, "$mcp_tool_call")
+
+        done = await rpc(
+            http,
+            MODERN_PROTOCOL_VERSION,
+            "tools/call",
+            {
+                "name": "delete_project",
+                "arguments": {"project_id": 42},
+                "inputResponses": {"confirm": {"action": "accept", "content": {}}},
+                "requestState": asked["requestState"],
+            },
+        )
+    await flush_background()
+
+    assert asked["resultType"] == "input_required"
+    assert done["content"][0]["text"] == "deleted"
+    assert len(events_named(sink, "$mcp_tool_call")) == 1
+    [round_event] = events_named(sink, "$mcp_input_required")
+    assert round_event["properties"]["$mcp_input_request_methods"] == [
+        "elicitation/create"
+    ]
+    assert round_event["properties"]["$mcp_input_requests"]["confirm"]["params"][
+        "message"
+    ] == ("Delete project 42?")
+    [call] = events_named(sink, "$mcp_tool_call")
+    assert call["properties"]["$mcp_input_responses"] == {
+        "confirm": {"action": "accept", "content": {}}
+    }
+
+
+async def test_input_required_round_on_a_legacy_connection_is_a_failed_call():
+    server = make_confirming_server()
+    sink = FakeClient()
+    instrument(server, sink)
+
+    async with wire(server) as http:
+        await initialize(http, LEGACY_PROTOCOL_VERSION)
+        headers = legacy_headers()
+        headers["mcp-protocol-version"] = LEGACY_PROTOCOL_VERSION
+        response = await http.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "delete_project", "arguments": {"project_id": 1}},
+            },
+        )
+    await flush_background()
+
+    assert "error" in response.json()
+    assert not events_named(sink, "$mcp_input_required")
+    [call] = events_named(sink, "$mcp_tool_call")
+    assert call["properties"]["$mcp_is_error"] is True
+    assert call["properties"]["$mcp_error_type"] == "input_required"

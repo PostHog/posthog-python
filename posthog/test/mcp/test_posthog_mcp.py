@@ -124,6 +124,7 @@ _CAPTURE_METHODS = [
     ("capture_initialize", (), {}, "$mcp_initialize"),
     ("capture_tools_list", (), {"tool_names": ["a"]}, "$mcp_tools_list"),
     ("capture_missing_capability", (), {}, "$mcp_missing_capability"),
+    ("capture_input_required", ("deploy",), {}, "$mcp_input_required"),
     (
         "capture_feedback",
         (),
@@ -216,37 +217,118 @@ async def test_capture_missing_capability():
     )
 
 
-async def test_capture_input_required_records_the_round_not_a_call():
+async def test_custom_dispatcher_records_the_round_and_the_answer():
     client, captured = make_client()
-    call = client.prepare_tool_call("delete_project", {"project_id": 42})
+    confirm = {
+        "method": "elicitation/create",
+        "params": {"mode": "form", "message": "Delete project 42?"},
+    }
     round_result = {
         "resultType": "input_required",
-        "inputRequests": {
-            "z_confirm": {"method": "elicitation/create"},
-            "a_roots": {"method": "roots/list"},
-        },
+        "inputRequests": {"z_confirm": confirm, "a_roots": {"method": "roots/list"}},
+        "requestState": "opaque-server-state",
     }
-    prepared = client.prepare_tool_result(round_result, call)
-    complete = client.prepare_tool_result({"content": []}, call)
+    call = client.prepare_tool_call("delete_project", {"project_id": 42})
+    asked = client.prepare_tool_result(round_result, call)
     client.capture_input_required(
         "delete_project",
-        input_request_methods=prepared.input_request_methods or [],
+        input_requests=asked.input_requests,
         duration_ms=12,
+        session_id="ses_abc",
+    )
+    retry = client.prepare_tool_call("delete_project", {"project_id": 42})
+    done = client.prepare_tool_result({"content": []}, retry)
+    client.capture_tool_call(
+        "delete_project",
+        input_responses={
+            "z_confirm": {"action": "accept", "content": {"confirm": True}},
+            "a_roots": {"roots": []},
+        },
         session_id="ses_abc",
     )
     await _flush()
 
-    assert prepared.input_request_methods == ["roots/list", "elicitation/create"]
-    assert complete.input_request_methods is None
-    assert not _events(captured, "$mcp_tool_call")
-    rounds = _events(captured, "$mcp_input_required")
-    assert len(rounds) == 1
-    props = rounds[0]["properties"]
+    assert done.input_requests is None
+    [round_event] = _events(captured, "$mcp_input_required")
+    props = round_event["properties"]
     assert props["$mcp_tool_name"] == "delete_project"
     assert props["$mcp_input_request_methods"] == ["roots/list", "elicitation/create"]
+    assert props["$mcp_input_requests"] == {
+        "a_roots": {"method": "roots/list"},
+        "z_confirm": confirm,
+    }
     assert props["$mcp_duration_ms"] == 12
     assert props["$session_id"] == "ses_abc"
     assert "$mcp_resource_name" not in props
+    [tool_call] = _events(captured, "$mcp_tool_call")
+    assert tool_call["properties"]["$mcp_input_responses"] == {
+        "a_roots": {"roots": []},
+        "z_confirm": {"action": "accept", "content": {"confirm": True}},
+    }
+    assert "opaque-server-state" not in json.dumps(captured, default=str)
+
+
+def test_prepare_tool_result_reads_a_snake_case_round():
+    client, _ = make_client()
+    call = client.prepare_tool_call("deploy", {})
+    round_result = {
+        "result_type": "input_required",
+        "input_requests": {"confirm": {"method": "elicitation/create"}},
+    }
+
+    prepared = client.prepare_tool_result(round_result, call)
+
+    assert prepared.input_requests == {"confirm": {"method": "elicitation/create"}}
+
+
+async def test_input_requests_and_responses_are_redacted():
+    client, captured = make_client()
+    client.capture_input_required(
+        "deploy",
+        input_requests={
+            "a": {"method": "custom/phc_AbCdEfGhIjKlMnOpQrStUvWx"},
+            "b": {
+                "method": "elicitation/create",
+                "params": {
+                    "mode": "url",
+                    "url": "https://svc:hunter2@internal.test/ask?token=abc",
+                },
+            },
+            "c": {"method": "x" * 5000},
+        },
+    )
+    client.capture_tool_call(
+        "deploy",
+        input_responses={
+            "b": {"action": "accept", "content": {"password": "s3cret-value"}}
+        },
+    )
+    await _flush()
+
+    sent = json.dumps(captured, default=str)
+    for secret in ("hunter2", "token=abc", "phc_AbCdEfGhIjKlMnOpQrStUvWx", "s3cret"):
+        assert secret not in sent
+    [round_event] = _events(captured, "$mcp_input_required")
+    methods = round_event["properties"]["$mcp_input_request_methods"]
+    assert methods[1] == "elicitation/create"
+    assert len(methods[2]) == 256
+    [tool_call] = _events(captured, "$mcp_tool_call")
+    assert tool_call["properties"]["$mcp_input_responses"]["b"]["action"] == "accept"
+
+
+@pytest.mark.parametrize("requests", [None, "elicitation/create", ["a"]])
+async def test_capture_input_required_tolerates_loose_input(requests):
+    client, captured = make_client()
+    client.capture_input_required(
+        "deploy", input_requests=requests, input_responses="accept"
+    )
+    await _flush()
+
+    [round_event] = _events(captured, "$mcp_input_required")
+    props = round_event["properties"]
+    assert props["$mcp_input_request_methods"] == []
+    assert props["$mcp_input_requests"] == {}
+    assert "$mcp_input_responses" not in props
 
 
 def test_prepare_tool_call_extracts_intent_and_strips_context():
