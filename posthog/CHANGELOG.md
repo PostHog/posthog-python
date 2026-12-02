@@ -1,5 +1,11 @@
 # posthog
 
+## 8.10.1 — 2026-12-02
+
+### Patch changes
+
+- [70b45239](https://github.com/posthog/posthog-python/commit/70b45239f67c6c01fae041be9173ffb4446b4b93) Minimal `$feature_flag_called` events now keep the ingestion inputs `$ip`, `$raw_user_agent`, `$host`, `$timezone` and `$cookieless_extra` whenever the full event carries them. Previously the allowlist stripped the visitor `$ip` that a request integration such as the Django middleware attaches, so with GeoIP enabled (`disable_geoip=False`) ingestion resolved the flag call's GeoIP location from the app server's IP, and a cookieless event lost the inputs ingestion needs to keep it. — Thanks @haacked!
+
 ## 8.10.0 — 2026-12-02
 
 ### Minor changes
