@@ -1,3 +1,4 @@
+import json
 import os
 import threading
 import unittest
@@ -18,10 +19,10 @@ from posthog.ai.utils import (
 from posthog.async_client import AsyncPosthog
 from posthog.capture_compression import CAPTURE_COMPRESSION_ENV_VAR, CaptureCompression
 from posthog.client import Client
-from posthog.consumer import AI_MAX_MSG_SIZE, AI_MAX_PROPERTIES_SIZE, MAX_MSG_SIZE
+from posthog.consumer import AI_MAX_PROPERTIES_SIZE, MAX_MSG_SIZE
 from posthog.capture_send import _CAPTURE_AI_V1_PATH, _CAPTURE_V1_PATH
 from posthog.version import VERSION
-from posthog.test.capture_helpers import patch_capture_send, sent_batch
+from posthog.test.capture_helpers import patch_capture_send, sent_batch, sent_events
 from posthog.test.test_utils import TEST_API_KEY
 
 
@@ -161,11 +162,12 @@ class TestLaneSizeCaps(unittest.TestCase):
     def _client(self):
         return Client(TEST_API_KEY, send=False, flush_interval=0.05)
 
-    def _sized_event(self, name: str, payload_bytes: int) -> dict:
+    def _sized_event(self, name: str, properties_bytes: int) -> dict:
+        padding = properties_bytes - len(json.dumps({"p": ""}))
         return {
             "event": name,
             "distinct_id": "distinct_id",
-            "properties": {"p": "x" * payload_bytes},
+            "properties": {"p": "x" * padding},
         }
 
     def test_ai_lane_accepts_multi_megabyte_events(self):
@@ -179,7 +181,7 @@ class TestLaneSizeCaps(unittest.TestCase):
     @parameterized.expand(
         [
             ("properties_at_endpoint_ceiling", {}, AI_MAX_PROPERTIES_SIZE, True),
-            ("over_guard", {}, AI_MAX_MSG_SIZE, False),
+            ("properties_over_endpoint_ceiling", {}, AI_MAX_PROPERTIES_SIZE + 1, False),
             (
                 "over_lowered_cap",
                 {"capture_ai_max_event_bytes": 1024 * 1024},
@@ -188,11 +190,11 @@ class TestLaneSizeCaps(unittest.TestCase):
             ),
         ]
     )
-    def test_ai_lane_size_guard(self, _name, config, payload_bytes, accepted):
+    def test_ai_lane_size_guard(self, _name, config, properties_bytes, accepted):
         client = Client(TEST_API_KEY, send=False, flush_interval=0.05, **config)
         client._ai_lane.start()
         consumer = client._ai_lane.consumers[0]
-        client._ai_lane.queue.put(self._sized_event("$ai_generation", payload_bytes))
+        client._ai_lane.queue.put(self._sized_event("$ai_generation", properties_bytes))
         self.assertEqual(
             [e["event"] for e in consumer.next()],
             ["$ai_generation"] if accepted else [],
@@ -215,13 +217,90 @@ class TestLaneSizeCaps(unittest.TestCase):
         mock_send.assert_not_called()
         self.assertIn("exceeds the 1024KiB limit", "\n".join(logs.output))
 
-    def test_sync_mode_ai_event_at_endpoint_ceiling_is_sent(self):
+    def test_sync_mode_oversize_ai_event_is_sent_without_content(self):
+        client = Client(
+            TEST_API_KEY, sync_mode=True, capture_ai_max_event_bytes=1024 * 1024
+        )
+        with patch_capture_send("client") as mock_send:
+            with self.assertLogs("posthog", level="WARNING") as logs:
+                result = client.capture_ai(
+                    "$ai_generation",
+                    distinct_id="d",
+                    properties={"$ai_model": "m", "$ai_input": "x" * (2 * 1024 * 1024)},
+                )
+
+        self.assertIsNotNone(result)
+        mock_send.assert_called_once()
+        properties = sent_batch(mock_send)[0]["properties"]
+        self.assertNotIn("$ai_input", properties)
+        self.assertEqual(properties["$ai_model"], "m")
+        self.assertEqual(properties["$ai_content_removal_reason"], "event_too_large")
+        self.assertGreater(
+            properties["$ai_event_bytes_before_removal"], 2 * 1024 * 1024
+        )
+        self.assertNotIn("xxxxxxxx", "\n".join(logs.output))
+
+    def test_background_lane_sends_stripped_and_keeps_caller_properties(self):
+        cap = 1024 * 1024
+        client = Client(
+            TEST_API_KEY, flush_interval=0.05, capture_ai_max_event_bytes=cap
+        )
+        props = {"$ai_model": "m", "$ai_input": "x" * (2 * cap)}
+        with patch_capture_send("consumer") as send:
+            uid = client.capture_ai("$ai_generation", distinct_id="d", properties=props)
+            client.flush()
+        client.shutdown()
+        events = sent_events(send)
+        self.assertEqual(len(events), 1)
+        self.assertNotIn("$ai_input", events[0]["properties"])
+        self.assertEqual(str(events[0]["uuid"]), str(uid))
+        self.assertEqual(set(props), {"$ai_model", "$ai_input"})
+
+    def test_sync_mode_oversize_ai_event_overwrites_client_supplied_removal_properties(
+        self,
+    ):
+        client = Client(
+            TEST_API_KEY, sync_mode=True, capture_ai_max_event_bytes=1024 * 1024
+        )
+        with patch_capture_send("client") as mock_send:
+            client.capture_ai(
+                "$ai_generation",
+                distinct_id="d",
+                properties={
+                    "$ai_input": "x" * (2 * 1024 * 1024),
+                    "$ai_content_removal_reason": "client_value",
+                    "$ai_event_bytes_before_removal": 1,
+                },
+            )
+
+        properties = sent_batch(mock_send)[0]["properties"]
+        self.assertEqual(properties["$ai_content_removal_reason"], "event_too_large")
+        self.assertGreater(
+            properties["$ai_event_bytes_before_removal"], 2 * 1024 * 1024
+        )
+
+    def test_sync_mode_ai_event_still_oversize_without_content_is_dropped(self):
+        client = Client(
+            TEST_API_KEY, sync_mode=True, capture_ai_max_event_bytes=1024 * 1024
+        )
+        with patch_capture_send("client") as mock_send:
+            with self.assertLogs("posthog", level="ERROR"):
+                result = client.capture_ai(
+                    "$ai_generation",
+                    distinct_id="d",
+                    properties={"$ai_input": "x", "p": "x" * (2 * 1024 * 1024)},
+                )
+
+        self.assertIsNone(result)
+        mock_send.assert_not_called()
+
+    def test_sync_mode_ai_event_near_endpoint_ceiling_is_sent(self):
         client = Client(TEST_API_KEY, sync_mode=True)
         with patch_capture_send("client") as mock_send:
             result = client.capture_ai(
                 "$ai_generation",
                 distinct_id="d",
-                properties={"p": "x" * AI_MAX_PROPERTIES_SIZE},
+                properties={"p": "x" * (AI_MAX_PROPERTIES_SIZE - 1024)},
             )
 
         self.assertIsNotNone(result)
@@ -246,7 +325,7 @@ class TestAiLaneWireConfig(unittest.TestCase):
 
     @parameterized.expand(
         [
-            ("defaults", {}, CaptureCompression.NONE, 30, 1000, AI_MAX_MSG_SIZE),
+            ("defaults", {}, CaptureCompression.NONE, 30, 1000, AI_MAX_PROPERTIES_SIZE),
             (
                 "configured",
                 {
@@ -295,7 +374,7 @@ class TestAiLaneWireConfig(unittest.TestCase):
             (
                 "event_bytes_over_ceiling",
                 "capture_ai_max_event_bytes",
-                AI_MAX_MSG_SIZE + 1,
+                AI_MAX_PROPERTIES_SIZE + 1,
             ),
             ("event_bytes_zero", "capture_ai_max_event_bytes", 0),
             ("event_bytes_float", "capture_ai_max_event_bytes", 1024.5),

@@ -665,8 +665,13 @@ def capture_ai(event: str, **kwargs: Unpack[OptionalCaptureArgs]) -> Optional[st
     event UUID, or None when the event was not admitted (disabled client, or
     dropped by `before_send`). The event is delivered on an isolated queue
     with its own consumer pool and a higher per-event size cap, posting to
-    the dedicated AI ingestion endpoint. The payload is sent as given — no
-    redaction or truncation is applied here.
+    the dedicated AI ingestion endpoint. The payload is sent as given, with
+    one exception: an event over `capture_ai_max_event_bytes` is sent without
+    `$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`,
+    `$ai_output_state` and `$ai_tools`, and with
+    `$ai_content_removal_reason="event_too_large"` and
+    `$ai_event_bytes_before_removal` added. It is dropped with an error log if
+    it is still too large.
 
     Args:
         event: The event name, normally one of the `$ai_*` event names.
