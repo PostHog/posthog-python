@@ -53,8 +53,10 @@ List-Unsubscribe headers. A marketing email can't have ``cc`` or ``bcc``.
 A marketing email needs a verified sending domain. PostHog refuses an
 unknown key with ``category_not_found``, a marketing email with copies with
 ``marketing_copies_unsupported``, and a marketing email from PostHog's test
-sender, used while the project has no verified domain, with
-``sandbox_fields_unsupported``.
+sender with ``sandbox_fields_unsupported``. It refuses a marketing email with
+``attachments`` after the upload: with ``workflow_can_wait`` from a verified
+domain, or ``sandbox_fields_unsupported`` from the test sender. A PostHog
+version without categories refuses ``category`` with a 400 naming the field.
 
 ``posthog.emails`` above is the client's property. For async code, use
 ``AsyncPosthog`` or :class:`AsyncEmails` with ``posthog[async]`` installed.
@@ -440,8 +442,8 @@ class CodeEmailArgs(_RecipientArgs):
             project has no category with that key, and
             ``marketing_copies_unsupported`` for a marketing email with
             ``cc`` or ``bcc``, and ``sandbox_fields_unsupported`` for a
-            marketing email while the project has no verified sending
-            domain. The template form doesn't take it.
+            marketing email from PostHog's test sender. The module docstring
+            covers attachments. The template form doesn't take it.
         distinct_id: The recipient's distinct ID in your product.
         idempotency_key: 1 to 255 visible ASCII characters. Template sends
             and code sends share one set of keys: a key already used for

@@ -1059,6 +1059,41 @@ def test_code_send_validation_order_still_checks_recipient_before_template_and_c
     assert adapter.requests == []
 
 
+@parameterized.expand(
+    [
+        ("category_not_found", {"category": "retired"}, "category"),
+        (
+            "marketing_copies_unsupported",
+            {"category": "newsletter", "cc": "team@example.com"},
+            "cc",
+        ),
+    ]
+)
+def test_a_refused_categorized_send_raises_posthogs_code_without_a_retry(
+    code, fields, attr
+):
+    refusal = (
+        400,
+        {"type": "validation_error", "code": code, "detail": "Nope.", "attr": attr},
+        {},
+    )
+    emails, adapter = emails_with([refusal, accepted()])
+
+    with pytest.raises(EmailError) as raised:
+        send_code(emails, html=HTML, **fields)
+
+    error = raised.value
+    assert (error.status_code, error.code, error.name, error.field) == (
+        400,
+        code,
+        "validation_error",
+        attr,
+    )
+    assert [json.loads(r.body or b"{}")["category"] for r in adapter.requests] == [
+        fields["category"]
+    ]
+
+
 def test_a_refused_send_names_the_field_from_attr():
     posthog = FakePostHog()
     posthog.send_fields = SEND_FIELDS - {"cc"}
