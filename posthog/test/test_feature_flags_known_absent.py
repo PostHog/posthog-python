@@ -304,8 +304,11 @@ class TestKnownAbsentLocalEvaluation(unittest.TestCase):
         self.assert_local(
             flag,
             True,
-            groups={"organization": "org-1"},
-            group_properties={"organization": {"tier": "gold"}},
+            groups={"organization": "org-1", "project": "proj-1"},
+            group_properties={
+                "organization": {"tier": "gold"},
+                "project": {"tier": "silver"},
+            },
             group_property_keys_known_absent={"organization": ["tier", "tier"]},
         )
 
@@ -370,7 +373,11 @@ class TestKnownAbsentLocalEvaluation(unittest.TestCase):
 
     def test_person_keys_do_not_resolve_a_group_filter_in_a_person_flag(self):
         flag = _flag("flag", [_group_filter("is_not_set", key="tier")])
-        self.assert_remote(flag, person_property_keys_known_absent=["tier"])
+        self.assert_remote(
+            flag,
+            groups={"organization": "org-1"},
+            person_property_keys_known_absent=["tier"],
+        )
 
     def test_group_keys_do_not_resolve_a_person_filter_in_a_group_flag(self):
         flag = _flag(
@@ -405,7 +412,7 @@ class TestKnownAbsentLocalEvaluation(unittest.TestCase):
         )
         self.assert_remote(
             flag,
-            groups={"organization": "org-1"},
+            groups={"organization": "org-1", "project": "proj-1"},
             group_property_keys_known_absent={"organization": ["tier"]},
         )
 

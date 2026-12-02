@@ -6587,7 +6587,17 @@ class Client(object):
     ):
         person_properties = person_properties or {}
 
-        all_group_properties = {}
+        # Keep the properties of a group type without a key: a filter of that group
+        # type reads them, and the flags service needs them for group context.
+        all_group_properties = (
+            {
+                group_name: dict(properties)
+                for group_name, properties in group_properties.items()
+                if properties is not None
+            }
+            if group_properties
+            else {}
+        )
         if groups:
             for group_name in groups:
                 all_group_properties[group_name] = {
