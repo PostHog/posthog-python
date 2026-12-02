@@ -796,6 +796,71 @@ class TestPosthogContextMiddlewareAsync(unittest.TestCase):
         asyncio.run(run_test())
 
 
+class TestPosthogContextMiddlewareMinimalFlagCalled(unittest.TestCase):
+    """A minimal `$feature_flag_called` event captured while the middleware handles
+    a request keeps the visitor's IP and user agent and strips the request URL."""
+
+    @patch("posthog.client.flags")
+    def test_minimal_flag_called_keeps_request_ip_and_strips_request_url(
+        self, patch_flags
+    ):
+        from posthog.client import Client
+        from posthog.test.test_utils import FAKE_TEST_API_KEY
+
+        patch_flags.return_value = {
+            "flags": {
+                "beta-ui": {
+                    "key": "beta-ui",
+                    "enabled": True,
+                    "variant": None,
+                    "reason": {"description": "Matched condition set 1"},
+                    "metadata": {"id": 1, "version": 1, "has_experiment": False},
+                },
+            },
+            "minimalFlagCalledEvents": True,
+        }
+        captured = []
+
+        def before_send(msg):
+            captured.append(msg)
+            return msg
+
+        client = Client(FAKE_TEST_API_KEY, send=False, before_send=before_send)
+
+        def get_response(request):
+            client.get_feature_flag_result("beta-ui", "user-123")
+            return Mock()
+
+        middleware = PosthogContextMiddleware(get_response)
+        middleware.client = client
+        request = MockRequest(
+            headers={
+                "X-Forwarded-For": "203.0.113.7",
+                "User-Agent": "TestAgent/1.0",
+            },
+            method="POST",
+            path="/api/checkout",
+            host="api.example.com",
+            is_secure=True,
+        )
+
+        middleware(request)
+
+        events = [m for m in captured if m["event"] == "$feature_flag_called"]
+        self.assertEqual(len(events), 1)
+        properties = events[0]["properties"]
+        self.assertIs(properties["$feature_flag_has_experiment"], False)
+        self.assertEqual(properties["$ip"], "203.0.113.7")
+        self.assertEqual(properties["$raw_user_agent"], "TestAgent/1.0")
+        for key in (
+            "$current_url",
+            "$user_agent",
+            "$request_method",
+            "$request_path",
+        ):
+            self.assertNotIn(key, properties)
+
+
 class TestPosthogContextMiddlewareHybrid(unittest.TestCase):
     """Test hybrid middleware behavior with mixed sync/async chains"""
 

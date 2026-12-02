@@ -13,7 +13,9 @@ from unittest import mock
 
 from parameterized import parameterized
 
+from posthog.capture_v1 import _to_v1_event
 from posthog.client import _MINIMAL_FLAG_CALLED_EVENT_PROPERTIES, Client
+from posthog.contexts import new_context, tag
 from posthog.request import GetResponse
 from posthog.test.test_utils import FAKE_TEST_API_KEY
 from posthog.utils import system_context
@@ -525,3 +527,86 @@ class TestMinimizationViaEvaluateFlagsSnapshot(_CapturedEventsMixin, unittest.Te
         # construction time instead of this response's own field, it would have
         # minimized instead.
         self.assertEqual(properties["$feature/variant-flag"], "variant-value")
+
+
+class TestMinimalEventIngestionInputs(_CapturedEventsMixin, unittest.TestCase):
+    """Ingestion reads these properties to resolve the event's IP, GeoIP location
+    and cookieless identity, so a minimal event keeps them whenever the full event
+    carries them. Request-scoped properties that describe the visitor's browser or
+    the backend URL are stripped."""
+
+    INGESTION_INPUTS = {
+        "$ip": "203.0.113.7",
+        "$raw_user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)",
+        "$host": "app.example.com",
+        "$timezone": "Europe/London",
+        "$cookieless_extra": "tenant-42",
+    }
+    REQUEST_ONLY_PROPERTIES = {
+        "$current_url": "https://api.example.com/api/checkout",
+        "$browser": "Chrome",
+        "$browser_version": "120",
+        "$device_type": "Desktop",
+        "$viewport_width": 1440,
+        "$viewport_height": 900,
+        "$user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)",
+        "$request_method": "POST",
+        "$request_path": "/api/checkout",
+        "email": "user@example.com",
+    }
+
+    def _minimal_flag_call_with_tags(self, patch_flags, tags):
+        patch_flags.return_value = _flags_response(has_experiment=False, gate=True)
+        client, captured = self._make_client()
+        with new_context(fresh=True, capture_exceptions=False):
+            for key, value in tags.items():
+                tag(key, value)
+            client.get_feature_flag_result("person-flag", "some-distinct-id")
+        return captured
+
+    @mock.patch("posthog.client.flags")
+    def test_keeps_ingestion_inputs_outside_cookieless_mode(self, patch_flags):
+        captured = self._minimal_flag_call_with_tags(
+            patch_flags, {**self.INGESTION_INPUTS, **self.REQUEST_ONLY_PROPERTIES}
+        )
+
+        properties = self._flag_called_properties(captured)
+        for key, value in self.INGESTION_INPUTS.items():
+            self.assertEqual(properties.get(key), value, key)
+        self.assertNotIn("$cookieless_mode", properties)
+        for key in self.REQUEST_ONLY_PROPERTIES:
+            self.assertNotIn(key, properties)
+        self.assertIs(properties["$feature_flag_has_experiment"], False)
+
+    @mock.patch("posthog.client.flags")
+    def test_keeps_ingestion_inputs_when_cookieless_mode_is_an_option(
+        self, patch_flags
+    ):
+        captured = self._minimal_flag_call_with_tags(
+            patch_flags,
+            {
+                "$cookieless_mode": True,
+                **self.INGESTION_INPUTS,
+                **self.REQUEST_ONLY_PROPERTIES,
+            },
+        )
+
+        events = [m for m in captured if m["event"] == "$feature_flag_called"]
+        self.assertEqual(len(events), 1)
+        wire_event = _to_v1_event(events[0])
+        self.assertEqual(wire_event["options"], {"cookieless_mode": True})
+        for key, value in self.INGESTION_INPUTS.items():
+            self.assertEqual(wire_event["properties"].get(key), value, key)
+        self.assertNotIn("$cookieless_mode", wire_event["properties"])
+        for key in self.REQUEST_ONLY_PROPERTIES:
+            self.assertNotIn(key, wire_event["properties"])
+
+    @mock.patch("posthog.client.flags")
+    def test_keeps_server_os_and_runtime_identity(self, patch_flags):
+        captured = self._minimal_flag_call_with_tags(
+            patch_flags, self.REQUEST_ONLY_PROPERTIES
+        )
+
+        properties = self._flag_called_properties(captured)
+        for key, value in system_context().items():
+            self.assertEqual(properties.get(key), value, key)
