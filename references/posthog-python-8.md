@@ -514,7 +514,7 @@ emails: Emails
 
 Send transactional email from PostHog email templates or from content in your code, and read the status of each email sent with `get`.
 
-Needs `secret_key`, a project secret API key with the `transactional_email:write` scope. Template sends need SDK 7.81.0 or later, and sends from code 7.84.0 or later. Sends from code take `headers` and `tags` from 8.8.0. `Emails.send` lists each field and the version it needs. Use 8.0.2 or later, because earlier versions call `/api/projects/@current/...` paths, which PostHog is removing.
+Needs `secret_key`, a project secret API key with the `transactional_email:write` scope. Template sends need SDK 7.81.0 or later, and sends from code 7.84.0 or later. Sends from code take `headers` and `tags` from 8.10.0. `Emails.send` lists each field and the version it needs. Use 8.0.2 or later, because earlier versions call `/api/projects/@current/...` paths, which PostHog is removing.
 
 Sends go to `app_host`, or to the PostHog Cloud app host of `host`. For any other `host`, such as a reverse proxy or a self-hosted PostHog, set `app_host`, or each call raises `EmailError` with `code` `missing_app_host`.
 
@@ -1990,7 +1990,7 @@ Send transactional email from PostHog templates or inline code, and read deliver
 - **Requirements.** Needs `posthog[async]` and a `secret_key` project secret API key with the `transactional_email:write` scope.
 - **Routing.** Sends go to `app_host`, or to the PostHog Cloud app host of `host`. For any other `host`, set `app_host`, or each call raises `EmailError` with `code` `missing_app_host`.
 - **Retries and timeouts.** Configured by `email_request_timeout_seconds` and `email_request_max_retries`. `Emails` lists the errors a send retries and the backoff.
-- **Fields.** Takes the same fields as `Emails.send`, including `headers` and `tags` on sends from code from SDK 8.8.0.
+- **Fields.** Takes the same fields as `Emails.send`, including `headers` and `tags` on sends from code from SDK 8.10.0.
 - **Lifecycle.** A disabled or shut-down client sends nothing. See `posthog.emails` for full setup.
 
 **Examples:**
@@ -4026,8 +4026,8 @@ Name | Description
 `sensitive` | Code form, from SDK 7.89.0. Marks an email that carries login links, reset tokens or codes.
 `tracking` | Code form, from SDK 7.89.0. `True`, `False` or an `EmailTracking` dict.
 `capture_engagement` | Code form. Deprecated, use `tracking={"engagement": False}`.
-`headers` | Code form, from SDK 8.8.0. Email headers for the email itself, as a mapping of names to string values: at most 8, `In-Reply-To`, `References`, `List-Unsubscribe`, `List-Unsubscribe-Post`, `List-Id` or any `X-` header except `X-PostHog-` and `X-SES-`. `CodeEmailArgs` gives the limits on values.
-`tags` | Code form, from SDK 8.8.0. Names and values that PostHog adds to the email's events as `$email_tags`, at most 10. `CodeEmailArgs` gives the limits.
+`headers` | Code form, from SDK 8.10.0. Email headers for the email itself, as a mapping of names to string values: at most 8, `In-Reply-To`, `References`, `List-Unsubscribe`, `List-Unsubscribe-Post`, `List-Id` or any `X-` header except `X-PostHog-` and `X-SES-`. `CodeEmailArgs` gives the limits on values.
+`tags` | Code form, from SDK 8.10.0. Names and values that PostHog adds to the email's events as `$email_tags`, at most 10. `CodeEmailArgs` gives the limits.
 `distinct_id` | The recipient's distinct ID in your product. The email's events go to this person. Without it, they go to a person whose distinct ID is the email address.
 `idempotency_key` | 1 to 255 visible ASCII characters. A send with a key that PostHog has already accepted queues nothing and returns the first send's result. Without it, the client makes a key that covers its own retries. Pass a key derived from what the email is for, such as `welcome:user_123`, to cover retries outside this call, too. PostHog keeps a key for 7 days, so finish your own retries within 7 days of the first send.
 `max_retries` | Overrides the client's maximum number of retries for this send. `0` turns retries off.
@@ -4042,7 +4042,7 @@ Type | Description
 
 Type | Description
 ---- | -----------
-`EmailError` | PostHog did not queue the email, or the client could not tell whether it did, after the retries that `Emails` describes. Branch on `code`. With attachments, `code` is `too_many_attachments`, `message_too_large` or `invalid_attachment` before any request, `attachment_upload_failed` when the storage refused an upload, and `network_error` with `field` naming the attachment when the storage didn't answer. With `headers` or `tags`, `code` is `invalid_header` or `invalid_tag` when PostHog refuses one, `sandbox_fields_unsupported` from the PostHog test sender, and `field_not_accepted` while PostHog has not turned them on for the project.
+`EmailError` | PostHog did not queue the email, or the client could not tell whether it did, after the retries that `Emails` describes. Branch on `code`. With attachments, `code` is `too_many_attachments`, `message_too_large` or `invalid_attachment` before any request, `attachment_upload_failed` when the storage refused an upload, and `network_error` with `field` naming the attachment when the storage didn't answer. With `headers` or `tags`, `code` is `invalid_header` or `invalid_tag` when PostHog refuses one, `sandbox_fields_unsupported` from the PostHog test sender, and `field_not_accepted` from a PostHog version that doesn't take them yet.
 `(TypeError, ValueError)` | An argument has the wrong type or format, the call passes both `template_id` and `template_key` or neither, or it passes a field its form doesn't take. Nothing is sent.
 
 **Examples:**
@@ -4060,9 +4060,16 @@ emails.send(
     template_key="password-reset",
     subject="Reset your password",
     html=rendered_html,
+    distinct_id="user_123",
+)
+# Email headers and event tags (not from the PostHog test sender)
+emails.send(
+    to="user@example.com",
+    template_key="order-shipped",
+    subject="Your order shipped",
+    html=rendered_html,
     headers={"X-Entity-Ref-ID": "order-1234"},
     tags={"plan": "pro"},
-    distinct_id="user_123",
 )
 ```
 
@@ -4543,8 +4550,8 @@ Name | Description
 `capture_engagement` | Deprecated, use `tracking={"engagement": False}`. It keeps working, but PostHog refuses a send that sets both `capture_engagement` and `tracking`. Captures the email's engagement events as events of the recipient. Defaults to `True`. A project whose admin turned engagement capture off captures nothing, whatever the send asks. A template made in PostHog follows the project's setting, so the template form doesn't take it.
 `sensitive` | Marks the email as sensitive, such as one that carries login links, reset tokens or codes. A sensitive email keeps its links as they are unless `tracking` turns clicks on, leaves its subject off engagement events, and keeps its content out of PostHog's logs. Without it, a send whose `template_key` matches a template saved in PostHog follows that template's setting, and any other send is sensitive. The template form doesn't take it.
 `tracking` | What PostHog tracks for this email. Without it, PostHog counts opens with its open pixel, captures engagement events, and counts clicks only when the email isn't sensitive. `True` turns on opens, clicks and engagement events. `False` turns off all tracking, including kinds PostHog adds later: PostHog can't count the email's opens or clicks, and captures no engagement events. An `EmailTracking` dict turns each kind on or off, and a key you leave out keeps its default. Turn clicks on for a sensitive email only when its links are safe to send through PostHog's click tracking. The template form doesn't take it.
-`headers` | From SDK 8.8.0. Email headers that PostHog puts on the email itself, not on the HTTP request, as a mapping of header names to string values. PostHog takes at most 8: `In-Reply-To`, `References`, `List-Unsubscribe`, `List-Unsubscribe-Post`, `List-Id`, and any `X-` header except `X-PostHog-` and `X-SES-` ones. A value is at most 870 ASCII characters with no line breaks. Only an `X-` header takes non-ASCII text, at most 200 UTF-8 bytes. A header that PostHog sets itself, such as `List-Unsubscribe` on a marketing email, keeps PostHog's value. PostHog refuses any other header with `invalid_header`. The client checks only that it is a mapping, and leaves an empty one out.
-`tags` | From SDK 8.8.0. Names and values that PostHog adds to the email's events as `$email_tags`, such as `{"plan": "pro"}`, for a breakdown on `properties.$email_tags.plan`. PostHog takes at most 10. A name is 1 to 64 letters, digits, `_` and `-`, and starts with a letter or digit. A value is 1 to 256 of the same characters. PostHog refuses any other tag with `invalid_tag`. The client checks only that it is a mapping, and leaves an empty one out.
+`headers` | From SDK 8.10.0. Email headers that PostHog puts on the email itself, not on the HTTP request, as a mapping of header names to string values. PostHog takes at most 8: `In-Reply-To`, `References`, `List-Unsubscribe`, `List-Unsubscribe-Post`, `List-Id`, and any `X-` header except `X-PostHog-` and `X-SES-` ones. A name is letters, digits and `-`, at most 77, and appears once regardless of case. A value is 1 to 870 ASCII characters with no control characters, such as line breaks or tabs. Only an `X-` header takes non-ASCII text, at most 200 UTF-8 bytes. A header that PostHog sets itself, such as `List-Unsubscribe` on a marketing email, keeps PostHog's value. PostHog refuses any other header with `invalid_header`. The client checks only that it is a mapping, and leaves an empty one out.
+`tags` | From SDK 8.10.0. Names and values that PostHog adds to the email's events as `$email_tags`, such as `{"plan": "pro"}`, for a breakdown on `properties.$email_tags.plan`. PostHog takes at most 10. A name is 1 to 64 letters, digits, `_` and `-`, and starts with a letter or digit. A value is 1 to 256 of the same characters. PostHog refuses any other tag with `invalid_tag`. The client checks only that it is a mapping, and leaves an empty one out.
 `distinct_id` | The recipient's distinct ID in your product.
 `idempotency_key` | 1 to 255 visible ASCII characters. Template sends and code sends share one set of keys: a key already used for another email, or for a `template_id` send, raises `idempotency_key_reused`. A retry with the same key returns the first send's result, also when its workflow was paused since.
 `max_retries` | Overrides the client's maximum number of retries for this send. `0` turns retries off.

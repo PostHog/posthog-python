@@ -1880,7 +1880,7 @@ class Client(object):
         Needs ``secret_key``, a project secret API key with the ``transactional_email:write``
         scope. Template sends need SDK 7.81.0 or later, and sends from code
         7.84.0 or later. Sends from code take ``headers`` and ``tags`` from
-        8.8.0. ``Emails.send`` lists each field and the version it needs.
+        8.10.0. ``Emails.send`` lists each field and the version it needs.
         Use 8.0.2 or later, because earlier versions call
         ``/api/projects/@current/...`` paths, which PostHog is removing.
 
