@@ -32,6 +32,7 @@ from ._async_request import (
     async_flags as _async_flags,
     async_remote_config as _async_remote_config,
 )
+from ._ai_content_removal import fit_ai_event_async, serialized_properties_size_async
 from .args import (
     ID_TYPES,
     ExceptionArg,
@@ -92,7 +93,7 @@ from .exception_utils import (
     mark_exception_as_captured,
     try_attach_code_variables_to_frames,
 )
-from .consumer import AI_MAX_MSG_SIZE, MAX_MSG_SIZE
+from .consumer import AI_MAX_PROPERTIES_SIZE, MAX_MSG_SIZE
 from .emails import AsyncEmails, _client_emails, _validate_options
 from .feature_flags import _validate_known_absent_keys
 from .feature_flag_evaluations import (
@@ -176,7 +177,7 @@ class AsyncClient:
         capture_ai_compression: Optional[Union[CaptureCompression, str]] = None,
         capture_ai_max_queue_size: int = 1000,
         capture_ai_timeout: float = 30,
-        capture_ai_max_event_bytes: int = AI_MAX_MSG_SIZE,
+        capture_ai_max_event_bytes: int = AI_MAX_PROPERTIES_SIZE,
         privacy_mode: bool = False,
         enable_full_ai_capture: bool = False,
         capture_trace_context: bool = False,
@@ -227,7 +228,7 @@ class AsyncClient:
             "capture_ai_max_event_bytes",
             capture_ai_max_event_bytes,
             integer=True,
-            maximum=AI_MAX_MSG_SIZE,
+            maximum=AI_MAX_PROPERTIES_SIZE,
         )
 
         self.api_key = (project_api_key or "").strip()
@@ -389,8 +390,8 @@ class AsyncClient:
         delivery status with ``get``.
 
         - **Requirements.** Needs ``posthog[async]`` and a ``secret_key`` project secret API key with the ``transactional_email:write`` scope.
-        - **Routing.** Sends go to ``app_host``, or to the PostHog Cloud app host of ``host``.
-        - **Retries and timeouts.** Configured by ``email_request_timeout_seconds`` and ``email_request_max_retries``.
+        - **Routing.** Sends go to ``app_host``, or to the PostHog Cloud app host of ``host``. For any other ``host``, set ``app_host``, or each call raises ``EmailError`` with ``code`` ``missing_app_host``.
+        - **Retries and timeouts.** Configured by ``email_request_timeout_seconds`` and ``email_request_max_retries``. ``Emails`` lists the errors a send retries and the backoff.
         - **Lifecycle.** A disabled or shut-down client sends nothing. See ``posthog.emails`` for full setup.
 
         Examples:
@@ -738,7 +739,13 @@ class AsyncClient:
 
         Takes the same arguments and returns the same value as ``capture()``.
         The event uses a separate queue with a larger per-event size cap. The
-        payload is sent as given, with no redaction or truncation.
+        payload is sent as given, with one exception: an event over
+        ``capture_ai_max_event_bytes`` is sent without ``$ai_input``,
+        ``$ai_output``, ``$ai_output_choices``, ``$ai_input_state``,
+        ``$ai_output_state`` and ``$ai_tools``, and with
+        ``$ai_content_removal_reason="event_too_large"`` and
+        ``$ai_event_bytes_before_removal`` added. It is dropped with an error
+        log if it is still too large.
         """
         self._log_non_ai_event(event)
         return self._capture(event, self._ai_lane, kwargs)
@@ -822,18 +829,30 @@ class AsyncClient:
             error_batch = [processed]
             if not self.send:
                 return sent_uuid
+            ai_event = lane.endpoint == _CAPTURE_AI_V1_PATH
             try:
-                event_size = await _serialized_event_size(processed)
+                capped_size = await (
+                    serialized_properties_size_async(processed)
+                    if ai_event
+                    else _serialized_event_size(processed)
+                )
             except Exception:
                 self.log.error(
                     "unable to serialize immediate event for sizing, dropping"
                 )
                 return None
-            if event_size > lane.max_msg_size:
+            if ai_event and capped_size > lane.max_msg_size:
+                fitted = await fit_ai_event_async(
+                    processed, capped_size, lane.max_msg_size, self.log
+                )
+                if fitted is not None:
+                    processed, capped_size = fitted
+                    error_batch = [processed]
+            if capped_size > lane.max_msg_size:
                 self.log.error(
                     "Event %s (%d bytes) exceeds the %dKiB limit for %s, dropping.",
                     processed.get("event"),
-                    event_size,
+                    capped_size,
                     lane.max_msg_size // 1024,
                     lane.endpoint,
                 )

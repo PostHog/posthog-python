@@ -33,6 +33,7 @@ from uuid import UUID, uuid4
 
 from typing_extensions import Unpack
 
+from ._ai_content_removal import fit_ai_event, serialized_properties_size
 from posthog._async_utils import _BackgroundEventLoopRunner
 from posthog._disabled_lane_queue import _DisabledLaneQueue
 from posthog.args import (
@@ -73,7 +74,9 @@ from posthog.capture_send import (
     _capture_loss_message,
     _send_v1_batch,
 )
-from posthog.consumer import AI_MAX_MSG_SIZE, MAX_MSG_SIZE, Consumer, _DrainSignal
+from .consumer import AI_MAX_MSG_SIZE as AI_MAX_MSG_SIZE  # a public name here
+from .consumer import AI_MAX_PROPERTIES_SIZE as _AI_MAX_PROPERTIES_SIZE
+from .consumer import MAX_MSG_SIZE, Consumer, _DrainSignal
 from posthog.contexts import (
     _get_current_context,
     _get_active_span_context,
@@ -1254,7 +1257,7 @@ class Client(object):
         capture_ai_compression: Optional[Union[CaptureCompression, str]] = None,
         capture_ai_max_queue_size: int = 1000,
         capture_ai_timeout: float = 30,
-        capture_ai_max_event_bytes: int = AI_MAX_MSG_SIZE,
+        capture_ai_max_event_bytes: int = _AI_MAX_PROPERTIES_SIZE,
         secret_key=None,
         metrics: Optional[dict] = None,
         enable_full_ai_capture=False,
@@ -1302,8 +1305,12 @@ class Client(object):
             poll_interval: Seconds between local feature flag definition refreshes.
             secret_key: A Personal API Key or Project Secret API Key, used to
                 authenticate local feature flag evaluation, remote config
-                payloads, and decrypted flag payloads. For example,
-                ``posthog.Client(project_api_key, secret_key="phx_...")``.
+                payloads, and decrypted flag payloads. ``emails`` needs a
+                Project Secret API Key with the ``transactional_email:write``
+                scope to send, and ``transactional_email:read`` or
+                ``transactional_email:write`` for ``emails.get``. Keep it on
+                your server. For example,
+                ``posthog.Client(project_api_key, secret_key="phs_...")``.
             personal_api_key: Deprecated alias for ``secret_key``. Still honored
                 for backwards compatibility; prefer ``secret_key``, which also
                 accepts a Project Secret API Key.
@@ -1329,12 +1336,23 @@ class Client(object):
             app_host: Your PostHog app host, such as ``https://posthog.example.com``.
                 ``emails`` sends there. Needed only when ``host`` is not PostHog
                 Cloud, for example a reverse proxy, which must not receive the
-                secret key.
+                secret key, or a self-hosted PostHog. ``emails`` is the only
+                part of this client that uses ``app_host``. Feature flag methods,
+                such as ``get_feature_flag``, ``feature_enabled`` and
+                ``evaluate_flags``, load flag definitions from ``host`` with
+                ``secret_key``, even with ``enable_local_evaluation=False``, and
+                ``get_remote_config_payload`` sends it to ``host`` too. With
+                ``enable_local_evaluation=True``, a process forked after this
+                client is created, such as a gunicorn or Celery worker, polls
+                ``host`` with it. When ``host`` must not see the key, send email
+                from a standalone ``posthog.emails.Emails(secret_key, host=app_host)``
+                and leave ``secret_key`` off this client.
             email_request_timeout_seconds: Timeout in seconds for each email send
                 request. Defaults to 15.
             email_request_max_retries: Number of retries for an email send after a
                 network error, a rate limit, or an unavailable service. Defaults to 2.
-                Set to 0 when a job runner already retries the send.
+                Set to 0 when a job runner already retries the send. See
+                ``posthog.emails.Emails`` for which errors retry and the backoff.
             migrated_from: The email provider you moved from, such as
                 ``"resend"``. ``emails`` sends it with every request.
             super_properties: Properties for every captured event. They fill
@@ -1466,10 +1484,11 @@ class Client(object):
             capture_ai_timeout: Seconds allowed for one AI upload request.
                 Defaults to 30, longer than ``timeout`` because AI batches are
                 much larger.
-            capture_ai_max_event_bytes: Largest serialized AI event the SDK
-                sends; a larger one is dropped with an error log. Defaults to
-                the AI endpoint's ceiling plus envelope headroom, and may only
-                be lowered.
+            capture_ai_max_event_bytes: Largest serialized size of an AI
+                event's properties the SDK sends, measured like PostHog's
+                per-event AI cap. A larger event is sent without its content
+                properties when that fits, and otherwise dropped with an error
+                log. Defaults to that cap, 8 MiB, and may only be lowered.
 
         Examples:
             ```python
@@ -1603,7 +1622,7 @@ class Client(object):
             "capture_ai_max_event_bytes",
             capture_ai_max_event_bytes,
             integer=True,
-            maximum=AI_MAX_MSG_SIZE,
+            maximum=_AI_MAX_PROPERTIES_SIZE,
         )
         self.super_properties = super_properties
         self.super_options = super_options
@@ -1839,9 +1858,11 @@ class Client(object):
             service_name=resource_attributes.get("service.name")
             or metrics_config.get("service_name"),
             resource_attributes=resource_attributes,
-            is_enabled=lambda: (client := weak_self()) is not None
-            and not client.disabled
-            and client.send,
+            is_enabled=lambda: (
+                (client := weak_self()) is not None
+                and not client.disabled
+                and client.send
+            ),
             export_interval_seconds=_validated_flush_interval(
                 metrics_config.get("flush_interval", _DEFAULT_FLUSH_INTERVAL_SECONDS)
             ),
@@ -1857,10 +1878,20 @@ class Client(object):
         in your code, and read the status of each email sent with ``get``.
 
         Needs ``secret_key``, a project secret API key with the ``transactional_email:write``
-        scope. Sends go to ``app_host``, or to the PostHog Cloud app host of
-        ``host``. ``email_request_timeout_seconds`` and ``email_request_max_retries``
-        configure each send. A disabled or shut-down client sends nothing. See
-        ``posthog.emails`` for setup.
+        scope. Template sends need SDK 7.81.0 or later, and sends from code
+        7.84.0 or later. ``Emails.send`` lists each field and the version it needs.
+        Use 8.0.2 or later, because earlier versions call
+        ``/api/projects/@current/...`` paths, which PostHog is removing.
+
+        Sends go to ``app_host``, or to the PostHog Cloud app host of ``host``.
+        For any other ``host``, such as a reverse proxy or a self-hosted
+        PostHog, set ``app_host``, or each call raises ``EmailError`` with
+        ``code`` ``missing_app_host``.
+
+        Each request times out after ``email_request_timeout_seconds``, 15 by
+        default. A send retries up to ``email_request_max_retries`` times, 2 by
+        default, with the same idempotency key. ``Emails`` lists the errors it
+        retries and the backoff. A disabled or shut-down client sends nothing.
 
         Examples:
             ```python
@@ -2549,7 +2580,12 @@ class Client(object):
         client, or dropped by `before_send`). The event is queued on an
         isolated AI lane with its own consumer pool and a higher per-event
         size cap, posting to the dedicated AI ingestion endpoint. The payload
-        is sent as given — no redaction or truncation is applied here.
+        is sent as given, with one exception: an event over
+        `capture_ai_max_event_bytes` is sent without `$ai_input`, `$ai_output`,
+        `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and
+        `$ai_tools`, and with `$ai_content_removal_reason="event_too_large"`
+        and `$ai_event_bytes_before_removal` added. It is dropped with an
+        error log if it is still too large.
 
         Category:
             Capture
@@ -3507,20 +3543,31 @@ class Client(object):
         if self.sync_mode:
             self.log.debug("enqueued with blocking %s.", msg["event"])
 
+            ai_event = lane.endpoint == _CAPTURE_AI_V1_PATH
             try:
-                event_size = len(
-                    json.dumps(msg, cls=_DatetimeSerializer, allow_nan=False).encode()
+                capped_size = (
+                    serialized_properties_size(msg)
+                    if ai_event
+                    else len(
+                        json.dumps(
+                            msg, cls=_DatetimeSerializer, allow_nan=False
+                        ).encode()
+                    )
                 )
             except Exception:
                 self.log.error("Unable to serialize event for sizing, dropping.")
                 return None
-            if event_size > lane.max_msg_size:
+            if ai_event and capped_size > lane.max_msg_size:
+                fitted = fit_ai_event(msg, capped_size, lane.max_msg_size, self.log)
+                if fitted is not None:
+                    msg, capped_size = fitted
+            if capped_size > lane.max_msg_size:
                 # Log only name and size: AI events may carry unredacted
                 # multimodal payloads that must not leak into logs.
                 self.log.error(
                     "Event %s (%d bytes) exceeds the %dKiB limit for %s, dropping.",
                     msg["event"],
-                    event_size,
+                    capped_size,
                     lane.max_msg_size // 1024,
                     lane.endpoint,
                 )
