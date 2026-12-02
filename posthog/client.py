@@ -4844,25 +4844,41 @@ class Client(object):
             if _definition_snapshot is not None
             else self._local_evaluation_snapshot()
         )
+        return self._compute_flag_with_context(
+            feature_flag,
+            _FlagEvaluationContext(
+                distinct_id,
+                groups or {},
+                person_properties or {},
+                group_properties or {},
+                snapshot["group_type_mapping"],
+                device_id,
+            ),
+            snapshot,
+            warn_on_unknown_groups,
+        )
+
+    @staticmethod
+    def _compute_flag_with_context(
+        feature_flag,
+        evaluation_context: _FlagEvaluationContext,
+        snapshot: _LocalEvaluationSnapshot,
+        warn_on_unknown_groups: bool,
+    ) -> Union[FlagValue, FeatureFlag]:
         if not _is_config_version_1(feature_flag):
             return _evaluate_definition(
                 feature_flag,
                 snapshot["parsed_v2_definitions"],
-                distinct_id=distinct_id,
-                properties=_without_known_absent_markers(person_properties or {}),
+                distinct_id=evaluation_context.distinct_id,
+                properties=_without_known_absent_markers(
+                    evaluation_context.person_properties
+                ),
                 property_matching_version=snapshot.get("property_matching_version", 1),
             )
 
         return _compute_flag_locally(
             feature_flag,
-            _FlagEvaluationContext(
-                distinct_id=distinct_id,
-                groups=groups or {},
-                person_properties=person_properties or {},
-                group_properties=group_properties or {},
-                group_type_mapping=snapshot["group_type_mapping"],
-                device_id=device_id,
-            ),
+            evaluation_context,
             cohort_properties=snapshot["cohorts"],
             flags_by_key=snapshot["flags_by_key"],
             property_matching_version=snapshot.get("property_matching_version", 1),
@@ -5455,14 +5471,18 @@ class Client(object):
                     )
                 )
                 try:
-                    response = self._compute_flag_locally(
+                    response = self._compute_flag_with_context(
                         flag,
-                        distinct_id,
-                        groups=groups,
-                        person_properties=person_properties,
-                        group_properties=group_properties,
-                        device_id=device_id,
-                        _definition_snapshot=snapshot,
+                        _FlagEvaluationContext(
+                            distinct_id,
+                            groups or {},
+                            person_properties,
+                            group_properties,
+                            snapshot["group_type_mapping"],
+                            device_id,
+                        ),
+                        snapshot,
+                        warn_on_unknown_groups=True,
                     )
                     self.log.debug(
                         f"Successfully computed flag locally: {key} -> {response}"
@@ -6256,17 +6276,18 @@ class Client(object):
                     flag for flag in snapshot["flags"] if flag["key"] in flag_keys_set
                 ]
 
+            evaluation_context = _FlagEvaluationContext(
+                distinct_id,
+                groups or {},
+                person_properties,
+                group_properties,
+                snapshot["group_type_mapping"],
+                device_id,
+            )
             for flag in flags_to_process:
                 try:
-                    value = self._compute_flag_locally(
-                        flag,
-                        distinct_id,
-                        groups=groups,
-                        person_properties=person_properties,
-                        group_properties=group_properties,
-                        warn_on_unknown_groups=warn_on_unknown_groups,
-                        device_id=device_id,
-                        _definition_snapshot=snapshot,
+                    value = self._compute_flag_with_context(
+                        flag, evaluation_context, snapshot, warn_on_unknown_groups
                     )
                     if isinstance(value, FeatureFlag):
                         # A config version 2 record renders as a remote one does.
@@ -6501,6 +6522,11 @@ class Client(object):
         """Mark listed keys with the group types of the definitions that evaluate them."""
         local_person_properties = dict(person_properties or {})
         local_person_properties.setdefault("distinct_id", distinct_id)
+        if (
+            not person_property_keys_known_absent
+            and not group_property_keys_known_absent
+        ):
+            return local_person_properties, group_properties or {}
         return _mark_known_absent_properties(
             local_person_properties,
             group_properties or {},

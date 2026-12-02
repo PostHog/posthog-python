@@ -135,6 +135,11 @@ def _validate_known_absent_keys(
     for a wrong type and ``ValueError`` for a list over the limit, so nothing is
     evaluated or sent. Lists are never truncated.
     """
+    if (
+        person_property_keys_known_absent is None
+        and group_property_keys_known_absent is None
+    ):
+        return None, None
     person_keys = _known_absent_key_list(
         person_property_keys_known_absent, "person_property_keys_known_absent"
     )
@@ -355,6 +360,9 @@ def _get_holdout_variant(flag, bucketing_value) -> Optional[str]:
     Mirrors the server's evaluation order: a held-out value never reaches the flag's
     release conditions, so callers check this before matching any condition.
     """
+    filters = flag.get("filters")
+    if not filters or not filters.get("holdout"):
+        return None
     percentage = _holdout_exclusion_percentage(flag)
     if percentage is None:
         return None
@@ -1895,8 +1903,10 @@ def _match_property_value(
             reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
         )
 
-    override_value = _supplied_value(property_values, key, property)
-    if isinstance(override_value, _KnownAbsent):
+    override_value = property_values.get(key, _NOT_SUPPLIED)
+    if type(override_value) is _KnownAbsent and not override_value.applies_to(property):
+        override_value = override_value.replaced_value
+    if type(override_value) is _KnownAbsent:
         # Like the flags service, resolve without parsing, compiling or
         # validating a present condition value. A null value reads as omitted.
         if value is None and operator not in ("is_set", "is_not_set"):

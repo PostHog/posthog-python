@@ -298,7 +298,7 @@ def test_in_flight_payload_keeps_matching_snapshot(client, refresh, api, overrid
                 "variant": '"replacement-variant"',
             }
 
-    compute = client._compute_flag_locally
+    compute = client._compute_flag_with_context
     refreshed = False
 
     def refresh_after_matching(*args, **kwargs):
@@ -315,7 +315,7 @@ def test_in_flight_payload_keeps_matching_snapshot(client, refresh, api, overrid
     }
     with (
         mock.patch.object(
-            client, "_compute_flag_locally", side_effect=refresh_after_matching
+            client, "_compute_flag_with_context", side_effect=refresh_after_matching
         ),
         mock.patch.object(
             client.flag_cache,
