@@ -371,7 +371,16 @@ async def test_input_requests_and_responses_are_redacted():
     assert tool_call["properties"]["$mcp_input_responses"]["b"]["action"] == "accept"
 
 
-@pytest.mark.parametrize("requests", [None, "elicitation/create", ["a"]])
+class _UnreadableRequest:
+    def model_dump(self, **kwargs):
+        raise RuntimeError("cannot dump")
+
+
+@pytest.mark.parametrize(
+    "requests",
+    [None, "elicitation/create", ["a"], {"confirm": _UnreadableRequest()}],
+    ids=["none", "bare_string", "list", "unreadable_model"],
+)
 async def test_capture_input_required_tolerates_loose_input(requests):
     client, captured = make_client()
     client.capture_input_required(

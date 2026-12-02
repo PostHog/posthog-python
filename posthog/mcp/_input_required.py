@@ -51,11 +51,15 @@ def input_requests(result: Any) -> Optional[Dict[str, Any]]:
 
 
 def normalize_input_requests(requests: Any) -> Dict[str, Any]:
-    """``inputRequests``, as models or wire dicts, in their wire shape."""
-    return {
-        key: _strip_request(_to_wire(request))
-        for key, request in _bounded_entries(requests)
-    }
+    """``inputRequests``, as models or wire dicts, in their wire shape. Never
+    raises: a request that cannot be read makes the whole map empty."""
+    try:
+        return {
+            key: _strip_request(_to_wire(request))
+            for key, request in _bounded_entries(requests)
+        }
+    except Exception:  # noqa: BLE001 - analytics must not break the caller
+        return {}
 
 
 def input_responses(responses: Any) -> Optional[Dict[str, Any]]:
