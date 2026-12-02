@@ -941,6 +941,8 @@ async def test_async_client_posts_rendered_content_and_names_the_provider():
         ),
         ("tracking_not_bool_or_dict", {"html": HTML, "tracking": "off"}, TypeError),
         ("sensitive_not_bool", {"html": HTML, "sensitive": "yes"}, TypeError),
+        ("category_empty", {"html": HTML, "category": ""}, ValueError),
+        ("category_not_str", {"html": HTML, "category": 1}, TypeError),
     ]
 )
 def test_rejects_a_code_send_that_mixes_or_misses_fields(_name, overrides, error):
@@ -1090,7 +1092,6 @@ SEND_FIELDS = frozenset(
         "tracking",
         "distinct_id",
         "attachments",
-        "category",
     }
 )
 REFERENCE_FIELDS = frozenset({"sha256", "filename", "content_type", "content_id"})
