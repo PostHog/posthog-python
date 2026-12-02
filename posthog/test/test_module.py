@@ -1,4 +1,5 @@
 import datetime
+import os
 import unittest
 from typing import get_type_hints
 from unittest import mock
@@ -6,7 +7,8 @@ from unittest import mock
 from parameterized import parameterized
 
 import posthog
-from posthog import Posthog
+from posthog import CaptureCompression, Posthog
+from posthog.capture_compression import CAPTURE_COMPRESSION_ENV_VAR
 from posthog.test.capture_helpers import patch_capture_send, sent_batch
 
 
@@ -68,8 +70,28 @@ class TestModule(unittest.TestCase):
         )
 
 
+CAPTURE_SETTINGS = (
+    "max_queue_size",
+    "max_retries",
+    "timeout",
+    "capture_ai_max_queue_size",
+    "capture_ai_timeout",
+    "compression",
+)
+
+
+def lane_settings(client):
+    return {
+        lane.name: (lane.queue.maxsize, lane.timeout, lane.max_retries)
+        for lane in (client._analytics_lane, client._ai_lane)
+    }
+
+
 class TestModuleLevelSetup(unittest.TestCase):
     def setUp(self):
+        for setting in CAPTURE_SETTINGS:
+            self.addCleanup(setattr, posthog, setting, getattr(posthog, setting))
+            setattr(posthog, setting, None)
         self._original_default_client = posthog.default_client
         self._original_api_key = posthog.api_key
         self._original_project_api_key = posthog.project_api_key
@@ -170,6 +192,63 @@ class TestModuleLevelSetup(unittest.TestCase):
         client = posthog.setup()
 
         self.assertEqual(getattr(client, setting), value)
+
+    def test_setup_sizes_each_capture_lane_from_the_module_settings(self):
+        posthog.api_key = "phc_test"
+        posthog.max_queue_size = 7
+        posthog.max_retries = 0
+        posthog.timeout = 4
+        posthog.capture_ai_max_queue_size = 3
+        posthog.capture_ai_timeout = 9
+
+        client = posthog.setup()
+
+        analytics, ai = lane_settings(client).values()
+        self.assertEqual(analytics, (7, 4, 0))
+        self.assertEqual(ai, (3, 9, 0))
+
+    def test_setup_keeps_the_client_defaults_for_unset_capture_settings(self):
+        posthog.api_key = "phc_test"
+        explicit = Posthog("phc_test", send=False)
+        self.addCleanup(explicit.shutdown)
+
+        self.assertEqual(lane_settings(posthog.setup()), lane_settings(explicit))
+
+    @parameterized.expand(
+        [
+            ("enum", CaptureCompression.GZIP, None, CaptureCompression.GZIP),
+            ("string", "deflate", None, CaptureCompression.DEFLATE),
+            ("over_env", "gzip", "deflate", CaptureCompression.GZIP),
+            ("env_fallback", None, "gzip", CaptureCompression.GZIP),
+            ("default", None, None, CaptureCompression.NONE),
+        ]
+    )
+    def test_setup_resolves_capture_compression_from_the_module_compression_setting(
+        self, _name, module_value, env_value, expected
+    ):
+        posthog.api_key = "phc_test"
+        posthog.compression = module_value
+        env = {} if env_value is None else {CAPTURE_COMPRESSION_ENV_VAR: env_value}
+
+        with mock.patch.dict(os.environ, env, clear=False):
+            if env_value is None:
+                os.environ.pop(CAPTURE_COMPRESSION_ENV_VAR, None)
+            client = posthog.setup()
+
+        self.assertEqual(client.capture_compression, expected)
+        self.assertEqual(client.capture_ai_compression, CaptureCompression.NONE)
+
+    def test_compression_setting_keeps_the_capture_compression_module_importable(
+        self,
+    ):
+        posthog.compression = CaptureCompression.GZIP
+
+        import posthog.capture_compression as capture_compression_module
+
+        self.assertEqual(
+            capture_compression_module.CAPTURE_COMPRESSION_ENV_VAR,
+            CAPTURE_COMPRESSION_ENV_VAR,
+        )
 
     def test_setup_propagates_and_updates_privacy_mode(self):
         posthog.api_key = "phc_test"

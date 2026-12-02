@@ -22,6 +22,8 @@ import os
 import sys
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any, Dict, List, Optional
+from urllib.parse import parse_qs, urlparse
+from uuid import UUID
 
 import httpx
 import pytest
@@ -60,14 +62,15 @@ def make_pod(
     stateless: bool = True,
     options: Optional[MCPAnalyticsOptions] = None,
     bind: bool = True,
+    register: Any = None,
 ):
     """One instrumented server of ``kind``, as ``(asgi_app, lifespan, server)``.
 
-    ``bind`` only matters for an mcp 1.x low-level server: nothing autowires it,
+    ``register`` adds more tools to a high-level server. ``bind`` only matters for an mcp 1.x low-level server: nothing autowires it,
     so the middleware is mounted by hand, with or without ``server=``."""
     options = options or MCPAnalyticsOptions(enable_conversation_id=False)
     if kind == "fastmcp":
-        return _fastmcp_pod(client, options, stateless)
+        return _fastmcp_pod(client, options, stateless, register)
     if kind == "lowlevel":
         return _lowlevel_pod(client, options, stateless, bind)
     if MCP_MAJOR < 2:
@@ -91,6 +94,8 @@ def make_pod(
     def add(a: int, b: int) -> int:
         return a + b
 
+    if register:
+        register(server)
     instrument(server, client, options)
     if MCP_MAJOR < 2:
         app = server.streamable_http_app()
@@ -99,7 +104,7 @@ def make_pod(
     return app, server.session_manager.run(), server
 
 
-def _fastmcp_pod(client, options, stateless):
+def _fastmcp_pod(client, options, stateless, register):
     fastmcp = pytest.importorskip("fastmcp")
 
     server = fastmcp.FastMCP("handshake")
@@ -108,6 +113,8 @@ def _fastmcp_pod(client, options, stateless):
     def add(a: int, b: int) -> int:
         return a + b
 
+    if register:
+        register(server)
     instrument(server, client, options)
     app = server.http_app(json_response=True, stateless_http=stateless)
     return app, app.router.lifespan_context(app), server
@@ -680,7 +687,10 @@ async def sse_server(client: FakeClient):
         await asyncio.wait_for(serving, timeout=10)
 
 
-async def test_sse_transport_handshake_then_calls():
+@pytest.mark.parametrize("offered_version", [PROTOCOL_VERSION, "2026-07-28"])
+async def test_sse_transport_handshake_then_calls(offered_version):
+    from posthog.mcp.session import derive_session_id_from_mcp_session
+
     client = FakeClient()
     async with sse_server(client) as url:
         async with httpx.AsyncClient(base_url=url, timeout=20) as http:
@@ -702,7 +712,14 @@ async def test_sse_transport_handshake_then_calls():
                     assert response.status_code == 202, response.text
                     return json.loads(await next_data()) if request_id else None
 
-                await send("initialize", initialize_params("sse-client"), 1)
+                await send(
+                    "initialize",
+                    {
+                        **initialize_params("sse-client"),
+                        "protocolVersion": offered_version,
+                    },
+                    1,
+                )
                 await send("notifications/initialized", {})
                 await send("tools/list", {}, 2)
                 for request_id in (3, 4):
@@ -718,19 +735,21 @@ async def test_sse_transport_handshake_then_calls():
     (init,) = _events(client, "$mcp_initialize")
     calls = _events(client, "$mcp_tool_call")
     assert len(calls) == 2
-    assert {c["properties"]["$session_id"] for c in calls} == {
-        init["properties"]["$session_id"]
+    expected = derive_session_id_from_mcp_session(
+        UUID(hex=parse_qs(urlparse(endpoint).query)["session_id"][0]).hex
+    )
+    assert {e["properties"]["$session_id"] for e in [init, *calls]} == {expected}
+    assert {e["properties"]["$mcp_session_source"] for e in [init, *calls]} == {
+        "transport"
     }
 
 
 # --- the middleware is per request and fail-safe -----------------------------------
 
 
-@pytest.mark.skipif(MCP_MAJOR >= 2, reason="mcp 2.x has no first-request fallback")
-async def test_a_route_without_the_middleware_keeps_the_fallback():
+async def test_a_route_without_the_middleware_gives_each_request_its_own_session():
     # One process, one server, two routes: the autowired app with the bound
-    # middleware, and the session manager mounted by hand without it. Each route
-    # reports its own handshakes, once.
+    # middleware, and the session manager mounted by hand without it.
     client = FakeClient()
     app, lifespan, server = make_pod(client)
     async with lifespan:
@@ -745,12 +764,31 @@ async def test_a_route_without_the_middleware_keeps_the_fallback():
                 await call_add(lb, headers, 4)
     await _flush()
 
-    inits = _events(client, "$mcp_initialize")
-    assert len(inits) == 2
+    inits = {e["properties"]["$session_id"] for e in _events(client, "$mcp_initialize")}
     calls = _events(client, "$mcp_tool_call")
-    assert {c["properties"]["$session_id"] for c in calls} == {
-        e["properties"]["$session_id"] for e in inits
-    }
+    wired, unwired = calls[:2], calls[2:]
+    (wired_session,) = {c["properties"]["$session_id"] for c in wired}
+    assert wired_session in inits
+    unwired_sessions = {c["properties"]["$session_id"] for c in unwired}
+    assert len(unwired_sessions - inits) == 2
+    assert {c["properties"]["$mcp_session_source"] for c in unwired} == {"generated"}
+
+
+async def test_handshake_session_id_keeps_its_public_contract():
+    from posthog.mcp._internal import MCPAnalyticsData
+    from posthog.mcp.asgi import handshake_session_id
+    from posthog.mcp.session import derive_session_id_from_mcp_session
+    from posthog.mcp.session_token import SessionTokenPayload
+
+    data = MCPAnalyticsData(options=MCPAnalyticsOptions())
+
+    assert await handshake_session_id(
+        data, "transport", None
+    ) == derive_session_id_from_mcp_session("transport")
+    assert (
+        await handshake_session_id(data, None, SessionTokenPayload(session_id="ses_t"))
+        == "ses_t"
+    )
 
 
 async def test_a_handshake_leaves_the_shared_session_alone():

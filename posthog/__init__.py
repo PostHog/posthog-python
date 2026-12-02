@@ -110,9 +110,16 @@ def new_context(
     """
     Create a new context scope that will be active for the duration of the with block.
 
+    Contexts store shared identity, session ID, options, and tags in ``contextvars``:
+
+    - **Scope required.** ``identify_context()``, ``tag()``, and ``set_context_*()`` silently do nothing outside ``new_context()`` or ``@scoped()``.
+    - **Propagation.** State carries across function calls and ``await`` automatically. New threads start with an empty context.
+    - **Inheritance.** Child contexts inherit parent values without mutating the parent. Pass ``fresh=True`` at request or job boundaries to clear inherited state.
+    - **Precedence.** Explicit arguments on ``capture()`` override context state, and context state overrides ``super_properties``.
+
     Args:
         fresh: Whether to start with a fresh context (default: False)
-        capture_exceptions: Whether to capture exceptions raised within the context. If omitted, defaults to the relevant client's exception autocapture setting.
+        capture_exceptions: Whether to capture uncaught exceptions escaping the ``with`` block. If omitted, defaults to the relevant client's exception autocapture setting.
         client: Optional Posthog client instance to use for this context (default: None)
 
     Examples:
@@ -134,6 +141,9 @@ def new_context(
 def scoped(fresh=False, capture_exceptions: Optional[bool] = None):
     """
     Decorator that creates a new context for the function.
+
+    Works on both sync and ``async def`` functions. Put ``scoped`` closest to
+    the function when stacking decorators.
 
     Args:
         fresh: Whether to start with a fresh context (default: False)
@@ -158,13 +168,18 @@ def set_context_session(session_id: str):
     """
     Set the session ID for the current context.
 
+    Session IDs must be valid UUIDv7 strings. Forward PostHog JS's ``X-POSTHOG-SESSION-ID`` header here to link backend events to Session Replay.
+
+    Call this inside ``new_context()`` or ``@scoped()``. Calls outside a context do nothing.
+
     Args:
         session_id: The session ID to associate with the current context and its children
 
     Examples:
         ```python
-        from posthog import set_context_session
-        set_context_session("session_123")
+        from posthog import new_context, set_context_session
+        with new_context():
+            set_context_session("session_123")
         ```
 
     Category:
@@ -178,13 +193,16 @@ def set_context_device_id(device_id: str):
     Set the device ID for the current context, associating all feature flag requests
     in this or child contexts with the given device ID.
 
+    Call this inside ``new_context()`` or ``@scoped()``. Calls outside a context do nothing.
+
     Args:
         device_id: The device ID to associate with the current context and its children
 
     Examples:
         ```python
-        from posthog import set_context_device_id
-        set_context_device_id("device_123")
+        from posthog import new_context, set_context_device_id
+        with new_context():
+            set_context_device_id("device_123")
         ```
 
     Category:
@@ -197,13 +215,16 @@ def identify_context(distinct_id: str):
     """
     Identify the current context with a distinct ID.
 
+    Call this inside ``new_context()`` or ``@scoped()``. Calls outside a context do nothing.
+
     Args:
         distinct_id: The distinct ID to associate with the current context and its children
 
     Examples:
         ```python
-        from posthog import identify_context
-        identify_context("user_123")
+        from posthog import new_context, identify_context
+        with new_context():
+            identify_context("user_123")
         ```
 
     Category:
@@ -278,14 +299,17 @@ def tag(name: str, value: Any):
     """
     Add a tag to the current context.
 
+    Call this inside ``new_context()`` or ``@scoped()``. Calls outside a context do nothing.
+
     Args:
         name: The tag key
         value: The tag value
 
     Examples:
         ```python
-        from posthog import tag
-        tag("user_id", "123")
+        from posthog import new_context, tag
+        with new_context():
+            tag("plan", "pro")
         ```
 
     Category:
@@ -466,6 +490,24 @@ Attributes:
         each exception type's bucket.
     exception_autocapture_refill_interval_seconds: Seconds between token refills
         for autocaptured exception rate limiting.
+    max_queue_size: Maximum number of analytics events buffered before upload.
+        ``None`` keeps the client default. AI events use
+        ``capture_ai_max_queue_size``.
+    max_retries: Number of upload retries on both capture lanes. ``None`` keeps
+        the client default.
+    timeout: Seconds allowed for one analytics upload request. ``None`` keeps the
+        client default. AI uploads use ``capture_ai_timeout``.
+    capture_ai_max_queue_size: Maximum number of AI events buffered before upload.
+        ``None`` keeps the client default.
+    capture_ai_timeout: Seconds allowed for one AI upload request. ``None`` keeps
+        the client default.
+    compression: Request-body compression for analytics uploads, passed to the
+        client as ``capture_compression``. Accepts the same values: a
+        ``CaptureCompression`` member or its string value. ``None`` falls back
+        to the ``POSTHOG_CAPTURE_COMPRESSION`` env var, then no compression. AI
+        uploads are not affected. It is not called ``capture_compression``
+        because that name would shadow the ``posthog.capture_compression``
+        module.
 """
 # Deprecated legacy alias for project_api_key. Kept for backwards compatibility.
 api_key = None  # type: Optional[str]
@@ -502,6 +544,17 @@ flag_definition_cache_provider = None  # type: Optional[FlagDefinitionCacheProvi
 # Captures full AI content in AI SDK wrapper events: skips truncation and
 # passes media unredacted. `privacy_mode` always wins.
 enable_full_ai_capture = False  # type: bool
+# Queue, retry and timeout settings for the global client's two capture lanes.
+# `None` keeps the client's own default.
+max_queue_size = None  # type: Optional[int]
+max_retries = None  # type: Optional[int]
+timeout = None  # type: Optional[float]
+capture_ai_max_queue_size = None  # type: Optional[int]
+capture_ai_timeout = None  # type: Optional[float]
+# The client's `capture_compression` option. Named differently because
+# `posthog.capture_compression = ...` would shadow the `posthog.capture_compression`
+# module and break `import posthog.capture_compression`.
+compression = None  # type: Optional[Union[CaptureCompression, str]]
 # Deprecated aliases for `enable_full_ai_capture`.
 _use_ai_lane = False  # type: bool
 _enable_multimodal_capture = False  # type: bool
@@ -1512,8 +1565,21 @@ def setup() -> Client:
     global default_client
     if not default_client:
         configured_api_key = (project_api_key or "").strip() or (api_key or "").strip()
+        capture_settings: Dict[str, Any] = {
+            "max_queue_size": max_queue_size,
+            "max_retries": max_retries,
+            "timeout": timeout,
+            "capture_ai_max_queue_size": capture_ai_max_queue_size,
+            "capture_ai_timeout": capture_ai_timeout,
+        }
         default_client = Client(
             configured_api_key,
+            **{
+                name: value
+                for name, value in capture_settings.items()
+                if value is not None
+            },
+            capture_compression=compression,
             host=host,
             debug=debug,
             on_error=on_error,

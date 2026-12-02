@@ -220,6 +220,29 @@ def variant_lookup_table(feature_flag):
     return lookup_table
 
 
+# Built once: a tuple written in the check would be built on every evaluation.
+_NUMBER_TYPES = (int, float)
+
+
+def _is_config_version_1(flag) -> bool:
+    """Whether a flag definition is config version 1, the format this module reads.
+
+    It is when ``filters.version`` is absent or the number 1. Any other value, also
+    one that is not a number, belongs to the config version 2 evaluator, which
+    accepts only version 2.
+    """
+    filters = flag.get("filters") if isinstance(flag, dict) else None
+    if not isinstance(filters, dict) or "version" not in filters:
+        return True
+    version = filters["version"]
+    # bool is an int subclass, so True == 1 would read as version 1 without this.
+    return (
+        isinstance(version, _NUMBER_TYPES)
+        and not isinstance(version, bool)
+        and version == 1
+    )
+
+
 def _flag_dependency_shape_problem(prop) -> Optional[str]:
     """Describe why a flag dependency condition is malformed, or return None.
 
@@ -297,6 +320,7 @@ def evaluate_flag_dependency(
     _assert_dependency_definitions_loaded(
         dependency_chain, flags_by_key, evaluation_cache
     )
+    _assert_dependency_formats_supported(dependency_chain, flags_by_key)
     _evaluate_dependency_chain(
         dependency_chain,
         flags_by_key,
@@ -375,6 +399,22 @@ def _assert_dependency_definitions_loaded(
             f"Cannot evaluate flag dependency '{missing_dependency}' - flag not found in local flags",
             reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
         )
+
+
+def _assert_dependency_formats_supported(dependency_chain, flags_by_key):
+    # A config version 1 flag cannot depend on a config version 2 flag: reading one
+    # here as version 1 would give it a value. Like a cohort missing from the local
+    # cohorts, the filter sends the whole flag to the server, unless an earlier filter
+    # of the same condition was inconclusive. That filter then takes precedence, as for
+    # any inconclusive filter, and a later condition can still answer for the flag.
+    # The flags service leaves a version 1 flag that depends on a version 2 flag out
+    # of the definitions feed, so this is a guard.
+    for key in dependency_chain:
+        if not _is_config_version_1(flags_by_key.get(key)):
+            raise RequiresServerEvaluation(
+                f"Flag dependency '{key}' is not a config version 1 flag",
+                reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+            )
 
 
 def _evaluate_dependency_chain(
@@ -629,6 +669,7 @@ def _match_flag_conditions(
                 cohort_properties,
                 group_type_mapping,
             )
+            e.reason = _pick_unresolved_reason(inconclusive_reason, e.reason)
             raise
         except InconclusiveMatchError as e:
             # Evaluation error (bad regex, invalid date, missing property, etc.)
@@ -795,6 +836,22 @@ def _match_feature_enrollment(flag, flag_filters, properties) -> bool:
     return enrollment is True or enrollment == "true"
 
 
+# Filter types matched against the person or group properties the caller passes. Cohort
+# and flag filters have their own matching. Any other type, such as "person_metadata"
+# (a value /flags reads from the persons table, not from person properties), can't be
+# evaluated locally: matching it against a caller property with the same key could
+# disagree with /flags. A missing, null, or empty type is a person filter.
+_PROPERTY_FILTER_TYPES = (None, "", "person", "group")
+
+
+def _assert_property_filter_type_supported(prop) -> None:
+    if prop.get("type") not in _PROPERTY_FILTER_TYPES:
+        raise InconclusiveMatchError(
+            f"Can't evaluate a '{prop['type']}' filter on '{prop.get('key')}' locally",
+            reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+        )
+
+
 def _match_condition_filter(
     prop,
     properties,
@@ -829,6 +886,7 @@ def _match_condition_filter(
             device_id=device_id,
             property_matching_version=property_matching_version,
         )
+    _assert_property_filter_type_supported(prop)
     return match_property(prop, properties, property_matching_version)
 
 
@@ -930,6 +988,7 @@ def _raise_condition_errors(feature_flag, server_evaluation_error, inconclusive_
     # Re-raise the original error type: match_feature_flag_properties stops at it
     # and falls back to the server instead of trying later conditions.
     if server_evaluation_error is not None:
+        server_evaluation_error.reason = inconclusive_reason
         raise server_evaluation_error
     if inconclusive_reason is not None:
         raise InconclusiveMatchError(
@@ -1730,9 +1789,10 @@ def match_property_group(
             )
             if effective_match != is_and:
                 decisive_result = effective_match
-        except RequiresServerEvaluation:
+        except RequiresServerEvaluation as e:
             # Static/missing cohorts and malformed definitions always require server evaluation,
             # even when another branch would otherwise resolve the group locally.
+            e.reason = _pick_unresolved_reason(inconclusive_reason, e.reason)
             raise
         except InconclusiveMatchError as e:
             log.debug(f"Failed to compute property {prop} locally: {e}")
@@ -1841,6 +1901,7 @@ def _is_unsupported_property(
         return _is_unsupported_dependency(prop, flags_by_key)
     if property_type != "cohort":
         try:
+            _assert_property_filter_type_supported(prop)
             _assert_filter_supported(prop)
         except InconclusiveMatchError:
             return True
@@ -1868,7 +1929,10 @@ def _is_unsupported_dependency(prop, flags_by_key) -> bool:
     dependency_chain = prop.get("dependency_chain")
     if not isinstance(dependency_chain, list) or not dependency_chain:
         return True
-    return any(not flags_by_key.get(key) for key in dependency_chain)
+    return any(
+        not flags_by_key.get(key) or not _is_config_version_1(flags_by_key[key])
+        for key in dependency_chain
+    )
 
 
 def _is_unsupported_property_group(

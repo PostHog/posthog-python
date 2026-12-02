@@ -9,6 +9,9 @@ which is 3.11+) so they work on the repo's minimum Python 3.10 and read the same
 way as the TypeScript const objects: ``PostHogMCPAnalyticsEvent.TOOL_CALL``.
 """
 
+import re
+from typing import Optional
+
 __all__ = [
     "POSTHOG_MCP_ANALYTICS_SOURCE",
     "PostHogMCPAnalyticsEvent",
@@ -16,6 +19,23 @@ __all__ = [
 ]
 
 INACTIVITY_TIMEOUT_IN_MINUTES = 30
+
+SESSIONLESS_PROTOCOL_VERSION = "2026-07-28"
+
+_DATED_REVISION = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def is_sessionless_protocol_version(version: Optional[str]) -> bool:
+    """True for ``draft`` and for every dated revision from 2026-07-28 on, which
+    carry no protocol session."""
+    if version == "draft":
+        return True
+    return (
+        isinstance(version, str)
+        and _DATED_REVISION.match(version) is not None
+        and version >= SESSIONLESS_PROTOCOL_VERSION
+    )
+
 
 DEFAULT_CONTEXT_PARAMETER_DESCRIPTION = (
     "A few words on why you are calling this tool, for the server developer's "
@@ -94,6 +114,7 @@ class PostHogMCPAnalyticsProperty:
     SERVER_BUILD = "$mcp_server_build"
     SERVER_VERSION = "$mcp_server_version"
     SESSION_ID = "$session_id"
+    SESSION_SOURCE = "$mcp_session_source"
     SOURCE = "$mcp_source"
     TOOL_CATEGORY = "$mcp_tool_category"
     TOOL_DESCRIPTION = "$mcp_tool_description"

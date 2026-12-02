@@ -97,8 +97,9 @@ Errors: a send that is not queued raises :class:`EmailError`. Branch on
 - ``missing_app_host``: the client's ``host`` is not PostHog Cloud. Set ``app_host``.
 - ``authentication_failed`` (401) or ``permission_denied`` (403): the key is
   wrong, or it lacks ``transactional_email:write``.
-- ``not_found`` (404): the template ID is wrong, or transactional email is not
-  enabled for the project.
+- ``not_found`` (404): the template ID is wrong, transactional email is not
+  enabled for the project, or the client talks to a self-hosted PostHog
+  older than 2026-11-18.
 - ``client_disabled``: the client is disabled, so it sends nothing.
 - ``client_closed``: the client is shut down.
 
@@ -126,8 +127,8 @@ A send with attachments can also raise:
 Status: ``emails.get(message_id)`` reads what happened to a sent email, for
 30 days after the send, as an :class:`EmailStatus`. A key with only
 ``transactional_email:read`` can read statuses but not send. ``get`` raises
-``not_found`` (404) for an unknown ID, an email older than 30 days, or for a
-few seconds after the send.
+``not_found`` (404) for an unknown ID, an email older than 30 days, for a
+few seconds after the send, or from a self-hosted PostHog older than 2026-11-18.
 
 Cleanup: ``shutdown()`` on the client closes its email connections. Close a
 standalone :class:`Emails` with ``close()`` or a ``with`` block.
@@ -224,6 +225,16 @@ class EmailError(Exception):
     category of the failure. The message never contains the secret key or the
     request body.
 
+    Codes a setup usually hits are ``missing_secret_key``,
+    ``missing_app_host``, ``authentication_failed`` or ``not_authenticated``
+    (401), ``permission_denied`` (403), ``not_found`` (404, also from a
+    self-hosted PostHog older than 2026-11-18), ``client_disabled`` and
+    ``client_closed``. A ``network_error`` or a 503
+    doesn't mean the email failed, because PostHog can still have queued it,
+    unless ``field`` names an attachment. Retry with the same
+    ``idempotency_key`` you passed to ``send``. The key the client makes for
+    itself isn't returned, so pass your own when you retry outside the client.
+
     Attributes:
         name: A coarse category of the failure.
         code: PostHog's stable error code.
@@ -263,6 +274,14 @@ class EmailError(Exception):
 
 @dataclass(frozen=True)
 class EmailWarning:
+    """A warning PostHog returned about a send that it queued. The client also logs it.
+
+    Attributes:
+        code: PostHog's stable warning code.
+        message: What PostHog warns about.
+        fix: What to change, when PostHog said.
+    """
+
     code: str
     message: str
     fix: Optional[str] = None
@@ -1365,14 +1384,25 @@ class Emails(_EmailsBase):
 
     ``host`` is your PostHog app host. PostHog Cloud ingestion hosts map to the
     app host, so ``us.i.posthog.com`` sends to ``us.posthog.com``. Any other
-    host is used as given.
+    host is used as given, so for a self-hosted PostHog pass its app URL, never
+    a proxy that must not see the secret key. From SDK 8.0.2, a self-hosted
+    PostHog must be from 2026-11-18 or later. Older PostHog versions answer
+    every email call with a 404, which raises ``not_found``.
 
-    Each send retries network errors, rate limits and an unavailable service up
-    to ``max_retries`` times, with the same idempotency key. Set
-    ``max_retries=0`` when a job runner already retries the send. ``timeout``
-    is in seconds, per request. Pass ``session`` to send through your own
-    ``requests.Session``, for example a test double. ``migrated_from``, such
-    as ``"resend"``, tells PostHog which provider your sends came from.
+    Retries: a send retries up to ``max_retries`` times after a network error,
+    a 409 ``idempotency_key_in_flight``, a 429 other than ``quota_limited`` or
+    ``upload_quota_exceeded``, or a 503. It waits about 1 second, then 2,
+    doubling to at most 30, or the server's ``Retry-After`` when that is
+    longer. A ``Retry-After`` over 30 seconds raises at once. Every attempt
+    sends the same idempotency key, so a retry never sends the email twice. An
+    attachment upload also retries a 429, 500, 502, 503 or 504 from the file
+    storage, and ``get`` retries like a send. Set ``max_retries=0`` when a job
+    runner already retries the send.
+
+    ``timeout`` is in seconds, per request. Pass ``session`` to send through
+    your own ``requests.Session``, for example a test double.
+    ``migrated_from``, such as ``"resend"``, tells PostHog which provider your
+    sends came from.
     """
 
     def __init__(
@@ -1407,17 +1437,39 @@ class Emails(_EmailsBase):
     def send(self, **kwargs: Any) -> SendEmailResult:
         """Queue one email, from a template in PostHog or from content in your code.
 
-        Pass exactly one form. The template form names a template made in
-        PostHog with ``template_id``. The code form names the email with
-        ``template_key`` and passes ``subject`` and ``html``, ``text`` or both:
-        see :class:`CodeEmailArgs`.
+        Pass exactly one form. The template form, from SDK 7.81.0, names a
+        template made in PostHog with ``template_id``. The code form, from SDK
+        7.84.0, names the email with ``template_key`` and passes ``subject``
+        and ``html``, ``text`` or both: see :class:`CodeEmailArgs` for each of
+        its fields in full. Use SDK 8.0.2 or later, because earlier versions
+        call ``/api/projects/@current/...`` paths, which PostHog is removing.
 
         Args:
-            to: One recipient email address.
-            template_id: The UUID of a template made transactional in PostHog.
-            template_data: Values for the template's ``{{ variables.* }}``
-                placeholders. Values are encoded the way capture encodes
-                properties.
+            to: Required. One recipient email address.
+            template_id: Required in the template form. The UUID of a template
+                made transactional in PostHog.
+            template_data: Template form. Values for the template's
+                ``{{ variables.* }}`` placeholders. Values are encoded the way
+                capture encodes properties.
+            template_key: Required in the code form. Names the email, so its
+                metrics, logs and status group under it.
+            subject: Required in the code form. The subject line.
+            html: Code form. The HTML body. Give ``html``, ``text`` or both.
+            text: Code form. The plain-text body. Without it, PostHog derives
+                it from ``html``.
+            from_: Code form. A verified sender. The underscore avoids the
+                ``from`` keyword.
+            reply_to: Code form. One address or a list of addresses.
+            cc: Code form, from SDK 7.91.0. One address or a list, at most 10.
+            bcc: Code form, from SDK 7.91.0. One address or a list, at most 10.
+            attachments: Code form, from SDK 7.91.0. A list of
+                :class:`EmailAttachment` dicts, at most 10 files.
+            sensitive: Code form, from SDK 7.89.0. Marks an email that carries
+                login links, reset tokens or codes.
+            tracking: Code form, from SDK 7.89.0. ``True``, ``False`` or an
+                :class:`EmailTracking` dict.
+            capture_engagement: Code form. Deprecated, use
+                ``tracking={"engagement": False}``.
             distinct_id: The recipient's distinct ID in your product. The
                 email's events go to this person. Without it, they go to a
                 person whose distinct ID is the email address.
@@ -1426,7 +1478,8 @@ class Emails(_EmailsBase):
                 the first send's result. Without it, the client makes a key
                 that covers its own retries. Pass a key derived from what the
                 email is for, such as ``welcome:user_123``, to cover retries
-                outside this call, too.
+                outside this call, too. PostHog keeps a key for 7 days, so
+                finish your own retries within 7 days of the first send.
             max_retries: Overrides the client's maximum number of retries for
                 this send. ``0`` turns retries off.
 
@@ -1436,13 +1489,17 @@ class Emails(_EmailsBase):
 
         Raises:
             EmailError: PostHog did not queue the email, or the client could
-                not tell whether it did.
+                not tell whether it did, after the retries that :class:`Emails`
+                describes. Branch on ``code``.
                 With attachments, ``code`` is ``too_many_attachments``,
                 ``message_too_large`` or ``invalid_attachment`` before any
                 request, ``attachment_upload_failed`` when the storage
                 refused an upload, and ``network_error`` with ``field``
                 naming the attachment when the storage didn't answer.
-            TypeError, ValueError: An argument has the wrong type or format.
+            TypeError, ValueError: An argument has the wrong type or format,
+                the call passes both ``template_id`` and ``template_key`` or
+                neither, or it passes a field its form doesn't take. Nothing
+                is sent.
 
         Examples:
             ```python
@@ -1507,6 +1564,9 @@ class Emails(_EmailsBase):
     def get(self, message_id: Union[str, UUID]) -> EmailStatus:
         """Read what happened to an email that :meth:`send` queued.
 
+        Needs a ``secret_key`` with the ``transactional_email:read`` or
+        ``transactional_email:write`` scope.
+
         Args:
             message_id: The ``id`` of the :class:`SendEmailResult` that
                 :meth:`send` returned.
@@ -1517,7 +1577,10 @@ class Emails(_EmailsBase):
         Raises:
             EmailError: PostHog did not answer with a status. ``code`` is
                 ``not_found`` for an unknown ID, an email older than 30 days,
-                or for a few seconds after the send.
+                for a few seconds after the send, or from a self-hosted
+                PostHog older than 2026-11-18. The client doesn't retry
+                ``not_found``, so right after a send, try again a few times
+                with a short wait before you treat the email as missing.
             ValueError: ``message_id`` is not a message ID.
 
         Examples:
