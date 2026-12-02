@@ -316,6 +316,26 @@ async def test_round_masks_the_message_and_drops_the_answers():
     assert "Baker Street" not in json.dumps(captured, default=str)
 
 
+async def test_round_masks_an_email_inside_a_url_in_the_message():
+    client, captured = make_client()
+    client.capture_input_required(
+        "send_invoice",
+        input_requests={
+            "confirm": {
+                "method": "elicitation/create",
+                "params": {
+                    "message": "Confirm https://example.com/?email=jane.doe@example.com&token=abc"
+                },
+            }
+        },
+    )
+    await _flush()
+
+    sent = json.dumps(captured, default=str)
+    assert "jane.doe" not in sent
+    assert "token=abc" not in sent
+
+
 async def test_input_requests_and_responses_are_redacted():
     client, captured = make_client()
     client.capture_input_required(

@@ -928,14 +928,16 @@ def sanitize_event(event: Dict[str, Any]) -> Dict[str, Any]:
         )
         result["resource_name"] = sanitize_name(result["resource_name"])
 
-    for field in ("input_requests", "input_responses"):
-        if result.get(field) is not None:
-            result[field] = sanitize_captured_value(result[field])
+    # The message pass runs on the original text: the generic pass percent-encodes
+    # URLs, and an encoded address no longer matches the email pattern.
     if isinstance(result.get("input_requests"), dict):
         result["input_requests"] = {
             key: _sanitize_request_message(request)
             for key, request in result["input_requests"].items()
         }
+    for field in ("input_requests", "input_responses"):
+        if result.get(field) is not None:
+            result[field] = sanitize_captured_value(result[field])
 
     # Standard requests carry fixed methods such as `elicitation/create`, but a
     # raw server or a manual capture can put anything there. The name pass
