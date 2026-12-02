@@ -539,16 +539,7 @@ class RedisFlagCache:
         self.stale_ttl = stale_ttl
         self.key_prefix = key_prefix
         self.version_key = f"{key_prefix}version"
-        # Listed results live outside the key_prefix namespace, so SDK versions
-        # that ignore the listing digest never read them as unlisted results.
-        # A leading character that differs from the prefix's first one keeps the
-        # two disjoint, and the full prefix keeps each app's listed entries apart.
-        self._listed_key_prefix = (
-            f"{'-' if key_prefix[0] == '_' else '_'}{key_prefix}"
-            f"{_KNOWN_ABSENT_LISTING}:"
-            if key_prefix
-            else None
-        )
+        self._listed_key_prefix = f"{key_prefix}__{_KNOWN_ABSENT_LISTING}__:"
         self._snapshot = None
         self._minimum_version = None
         self._write_lock = threading.Lock()
@@ -575,16 +566,11 @@ class RedisFlagCache:
     def _get_cache_key(self, distinct_id, flag_key, listing_digest=None):
         if listing_digest is None:
             return f"{self.key_prefix}{distinct_id}:{flag_key}"
-        if self._listed_key_prefix is None:
-            return None
         # One listed slot per user and flag: a new listing replaces the old one.
         return f"{self._listed_key_prefix}{distinct_id}:{flag_key}"
 
     def _key_patterns(self):
-        patterns = [f"{self.key_prefix}*"]
-        if self._listed_key_prefix is not None:
-            patterns.append(f"{self._listed_key_prefix}*")
-        return patterns
+        return [f"{self.key_prefix}*"]
 
     def _serialize_entry(
         self,
@@ -601,8 +587,12 @@ class RedisFlagCache:
         # Use clean to make flag_result JSON-serializable for cross-platform compatibility
         serialized_result = clean(flag_result)
 
+        # A listed key can equal an unlisted one for a crafted distinct_id. SDK
+        # versions that ignore the listing digest read only "flag_result" and treat
+        # a missing one as a cache miss, so they never serve a listed result.
+        result_field = "flag_result" if listing_digest is None else "listed_flag_result"
         entry = {
-            "flag_result": serialized_result,
+            result_field: serialized_result,
             "flag_version": flag_definition_version,
             "timestamp": timestamp,
         }
@@ -621,7 +611,10 @@ class RedisFlagCache:
     def _deserialize_entry(self, data):
         try:
             entry = json.loads(data)
-            flag_result = entry["flag_result"]
+            listing_digest = entry.get("known_absent_listing_digest")
+            flag_result = entry[
+                "flag_result" if listing_digest is None else "listed_flag_result"
+            ]
             if entry.get("flag_result_type") == _FEATURE_FLAG_RESULT_TYPE:
                 if (
                     entry.get("flag_result_schema_version")
@@ -636,7 +629,7 @@ class RedisFlagCache:
             )
             result._snapshot_fingerprint = entry.get("snapshot_fingerprint")
             result._is_remote = entry.get("evaluation_source") == "remote"
-            result._listing_digest = entry.get("known_absent_listing_digest")
+            result._listing_digest = listing_digest
             return result
         except (json.JSONDecodeError, KeyError, TypeError, ValueError):
             # If deserialization fails, treat as cache miss
@@ -649,7 +642,11 @@ class RedisFlagCache:
 
             if data:
                 entry = self._deserialize_entry(data)
-                if entry and self._is_entry_current(entry):
+                if (
+                    entry
+                    and entry._listing_digest is None
+                    and self._is_entry_current(entry)
+                ):
                     if self._snapshot is not None:
                         valid = current_flag_version == self._snapshot[
                             0
@@ -679,8 +676,6 @@ class RedisFlagCache:
                 max_stale_age = self.stale_ttl
 
             cache_key = self._get_cache_key(distinct_id, flag_key, listing_digest)
-            if cache_key is None:
-                return None
             data = self.redis.get(cache_key)
 
             if data:
@@ -733,8 +728,6 @@ class RedisFlagCache:
     ):
         try:
             cache_key = self._get_cache_key(distinct_id, flag_key, listing_digest)
-            if cache_key is None:
-                return
             # Capture provenance before any blocking work. Never stamp an old
             # evaluation with the fingerprint installed by a concurrent refresh.
             snapshot = self._snapshot

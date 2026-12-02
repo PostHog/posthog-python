@@ -1037,18 +1037,45 @@ class TestRedisFlagCache(unittest.TestCase):
         assert default_cache.key_prefix == "posthog:flags:"
         assert default_cache.version_key == "posthog:flags:version"
 
-    def test_listed_cache_key_is_outside_the_unlisted_prefix(self):
-        for key_prefix in ("test:flags:", "test_flags_", "x", "_", "_flags:"):
+    def test_listed_cache_key_stays_inside_the_key_prefix(self):
+        for key_prefix in ("test:flags:", "_flags:", "x", ""):
             cache = utils.RedisFlagCache(self.redis, key_prefix=key_prefix)
             listed_key = cache._get_cache_key("user", "beta", "digest")
-            assert not listed_key.startswith(key_prefix)
-            assert cache._get_cache_key("user", "beta").startswith(key_prefix)
+            assert listed_key.startswith(key_prefix)
+            assert listed_key != cache._get_cache_key("user", "beta")
+            assert cache._key_patterns() == [f"{key_prefix}*"]
+
+    def test_listed_entry_round_trips_with_an_empty_key_prefix(self):
+        cache = utils.RedisFlagCache(self.redis, key_prefix="")
+        cache._set_cached_flag("user", "beta", True, 1, listing_digest="digest")
         assert (
-            utils.RedisFlagCache(self.redis, key_prefix="")._get_cache_key(
-                "user", "beta", "digest"
-            )
-            is None
+            cache._get_stale_cached_flag("user", "beta", listing_digest="digest")
+            is True
         )
+
+    def test_clearing_one_prefix_keeps_listed_entries_of_another(self):
+        flags = utils.RedisFlagCache(self.redis, key_prefix="flags:")
+        underscored = utils.RedisFlagCache(self.redis, key_prefix="_flags:")
+        flags._set_cached_flag("user", "beta", True, 1, listing_digest="digest")
+        underscored.clear()
+        underscored.invalidate_version(1)
+        assert (
+            flags._get_stale_cached_flag("user", "beta", listing_digest="digest")
+            is True
+        )
+
+    def test_listed_entry_reads_as_a_miss_where_only_unlisted_results_are_read(self):
+        # Released SDKs read entry["flag_result"] and treat a KeyError as a miss,
+        # and a listed key can equal an unlisted one for a crafted distinct_id.
+        self.cache._set_cached_flag("user", "beta", True, 1, listing_digest="digest")
+        [listed_key] = [k for k in self.redis.store if k != self.cache.version_key]
+        entry = json.loads(self.redis.store[listed_key])
+        assert "flag_result" not in entry
+        assert entry["flag_version"] == 1
+        colliding_id = listed_key[len(self.cache.key_prefix) :].rsplit(":", 1)[0]
+        assert self.cache._get_cache_key(colliding_id, "beta") == listed_key
+        assert self.cache.get_cached_flag(colliding_id, "beta", 1) is None
+        assert self.cache.get_stale_cached_flag(colliding_id, "beta") is None
 
     def test_listed_entries_stay_within_their_own_key_prefix(self):
         caches = [
@@ -1407,12 +1434,11 @@ class TestRedisFlagCache(unittest.TestCase):
             mock.patch.object(self.redis, "scan", side_effect=scan_page) as scan,
         ):
             self.cache._invalidate_snapshot("snapshot-a")
-        assert scan.call_count == 3
+        assert scan.call_count == 2
         assert last_key not in self.redis.store
         assert self.redis.scan_calls == [
             (0, "test:flags:*", 100),
             (1, "test:flags:*", 100),
-            (0, "_test:flags:known_absent:*", 100),
         ]
         assert self.cache._get_cache_key("user", "old") not in self.redis.store
         assert len(self.redis.store) == 5
@@ -1512,7 +1538,6 @@ class TestRedisFlagCache(unittest.TestCase):
         assert self.redis.scan_calls == [
             (0, "test:flags:*", 100),
             (1, "test:flags:*", 100),
-            (0, "_test:flags:known_absent:*", 100),
         ]
         assert old_key not in self.redis.store
         assert invalid_key not in self.redis.store
@@ -1544,6 +1569,5 @@ class TestRedisFlagCache(unittest.TestCase):
         assert self.redis.scan_calls == [
             (0, "test:flags:*", 100),
             (1, "test:flags:*", 100),
-            (0, "_test:flags:known_absent:*", 100),
         ]
         assert self.redis.store == {"other:key": "value"}

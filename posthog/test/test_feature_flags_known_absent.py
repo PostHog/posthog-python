@@ -1263,12 +1263,12 @@ class TestKnownAbsentFallbackCache(unittest.TestCase):
         )
         self.assertEqual(self.evaluate(), REMOTE_VALUE)
 
-    def test_redis_listed_entry_is_outside_the_unlisted_namespace(self):
+    def test_redis_listed_entry_is_not_read_as_an_unlisted_result(self):
         cache = self._use_redis_cache()
         self.client.feature_flags = [self._person_flag]
         self.assertIs(self.evaluate(person_property_keys_known_absent=["plan"]), True)
         [listed_key] = [key for key in cache.redis.store if key != cache.version_key]
-        self.assertFalse(listed_key.startswith(cache.key_prefix))
+        self.assertTrue(listed_key.startswith(cache.key_prefix))
         # SDK versions that ignore the listing digest read only unlisted keys.
         self.assertIsNone(
             RedisFlagCache(cache.redis).get_stale_cached_flag("user-1", "flag")
