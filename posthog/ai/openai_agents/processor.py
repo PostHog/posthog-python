@@ -23,12 +23,13 @@ from posthog.ai.media import ensure_serializable as _ensure_serializable
 from posthog.ai.sanitization import _full_ai_capture_enabled, _placeholder
 from posthog.ai.utils import (
     _ai_event_options,
-    _user_distinct_id,
     _capture_processor_event,
-    _resolve_ai_client,
-    finalize_ai_content,
     _format_error_summary,
     _privacy_mode_enabled,
+    _resolve_ai_client,
+    _resolve_distinct_id,
+    _user_distinct_id,
+    finalize_ai_content,
     with_privacy_mode as _with_privacy_mode,
 )
 from posthog.client import Client
@@ -47,6 +48,13 @@ def _parse_iso_timestamp(iso_str: Optional[str]) -> Optional[float]:
         return dt.timestamp()
     except (ValueError, AttributeError):
         return None
+
+
+def _usage_count(usage: Any, key: str) -> Optional[int]:
+    """Read a top-level token count from a usage dict or usage object."""
+    if isinstance(usage, dict):
+        return usage.get(key)
+    return getattr(usage, key, None) if usage else None
 
 
 def _usage_detail(usage: Any, details_keys: tuple, key: str) -> Optional[int]:
@@ -111,7 +119,9 @@ class PostHogTracingProcessor(TracingProcessor):
         Args:
             client: Optional PostHog client instance. If not provided, uses the default client.
             distinct_id: Either a string distinct ID or a callable that takes a Trace
-                and returns a distinct ID. If not provided, uses the trace_id.
+                and returns a distinct ID. When omitted or blank, falls back to the
+                active PostHog context distinct ID (set via ``identify_context``),
+                or uses the trace_id in personless mode.
             privacy_mode: If True, redacts input/output content from events.
             groups: Optional PostHog groups to associate with all events.
             properties: Optional additional properties to include with all events.
@@ -140,19 +150,19 @@ class PostHogTracingProcessor(TracingProcessor):
     def _get_distinct_id(self, trace: Optional[Trace]) -> Optional[str]:
         """Resolve the distinct ID for a trace.
 
-        Returns the user-provided distinct ID (string or callable result),
-        or None if no user-provided ID is available. Callers should treat
-        None as a signal to use a fallback ID in personless mode.
+        Returns the explicit distinct ID (string or callable result), the active
+        PostHog context distinct ID, or None if neither is available. Callers
+        should treat None as a signal to use a fallback ID in personless mode.
         """
         if callable(self._distinct_id):
             if trace:
                 result = self._distinct_id(trace)
-                if result:
+                if _user_distinct_id(result) is not None:
                     return str(result)
-            return None
-        elif self._distinct_id:
+        elif _user_distinct_id(self._distinct_id) is not None:
             return str(self._distinct_id)
-        return None
+        ctx_id = _resolve_distinct_id(None)
+        return str(ctx_id) if ctx_id is not None else None
 
     def _with_privacy_mode(self, value: Any) -> Any:
         """Apply privacy mode redaction if enabled."""
@@ -205,15 +215,19 @@ class PostHogTracingProcessor(TracingProcessor):
 
         Without a distinct ID, the event is personless and uses its trace ID.
         """
+        resolved_id = _resolve_distinct_id(distinct_id)
         _capture_processor_event(
             self._client,
             event,
             properties,
             default_properties=self._properties,
-            distinct_id=_user_distinct_id(distinct_id)
-            or properties.get("$ai_trace_id"),
+            distinct_id=(
+                resolved_id
+                if resolved_id is not None
+                else properties.get("$ai_trace_id")
+            ),
             groups=self._groups,
-            personless=_user_distinct_id(distinct_id) is None,
+            personless=resolved_id is None,
             default_options=self._options,
         )
 
@@ -249,7 +263,11 @@ class PostHogTracingProcessor(TracingProcessor):
             trace_name = trace_info.get("name") or trace.name
             group_id = trace_info.get("group_id") or getattr(trace, "group_id", None)
             metadata = trace_info.get("metadata") or getattr(trace, "metadata", None)
-            distinct_id = trace_info.get("distinct_id") or self._get_distinct_id(trace)
+            distinct_id = (
+                trace_info.get("distinct_id")
+                if trace_info.get("distinct_id") is not None
+                else self._get_distinct_id(trace)
+            )
 
             # Calculate trace-level latency
             start_time = trace_info.get("start_time")
@@ -317,7 +335,11 @@ class PostHogTracingProcessor(TracingProcessor):
             # None means no user-provided ID: _capture_event falls back to the
             # trace ID and makes the event personless.
             trace_info = self._trace_metadata.get(trace_id, {})
-            distinct_id = trace_info.get("distinct_id") or self._get_distinct_id(None)
+            distinct_id = (
+                trace_info.get("distinct_id")
+                if trace_info.get("distinct_id") is not None
+                else self._get_distinct_id(None)
+            )
 
             # Get group_id from trace metadata for linking
             group_id = self._get_group_id(trace_id)
@@ -733,13 +755,17 @@ class PostHogTracingProcessor(TracingProcessor):
         response = span_data.response
         response_id = response.id if response else None
 
-        # Try to extract usage from response
+        # Try to extract usage from response. With trace_include_sensitive_data
+        # off the SDK leaves the response unset but still records usage on the
+        # span, as a dict of the same shape.
         usage = getattr(response, "usage", None) if response else None
+        if usage is None:
+            usage = getattr(span_data, "usage", None)
         total_cost_usd = getattr(usage, "cost", None) if usage else None
         # None when the response never reported a count: absent means unknown,
         # 0 is a report of nothing.
-        input_tokens = getattr(usage, "input_tokens", None) if usage else None
-        output_tokens = getattr(usage, "output_tokens", None) if usage else None
+        input_tokens = _usage_count(usage, "input_tokens")
+        output_tokens = _usage_count(usage, "output_tokens")
 
         # Try to extract model from response
         model = getattr(response, "model", None) if response else None

@@ -1,8 +1,9 @@
 """Generate the SDK reference Markdown from source with griffe2md, which never imports the SDK.
 
 docs/capabilities.json maps each entry's label to a PostHog/sdk-specs capability, shown in
-the sdk-specs README's order. Its `utils` lists the Client members that go to SDK utils, and
-its `next` maps labels that only the next major has.
+the sdk-specs README's order. A type mapped there shows in its capability's section, not
+under Types. Its `utils` lists the Client members that go to SDK utils, and its `next` maps
+labels that only the next major has.
 
     python bin/docs_scripts/generate_markdown.py --sdk-specs DIR [--major 8]
 """
@@ -21,8 +22,10 @@ ROOT = Path(__file__).resolve().parents[2]
 TYPES = """args.OptionalCaptureArgs feature_flag_evaluations.FeatureFlagEvaluations types.FeatureFlagResult
 types.FeatureFlag types.FlagsAndPayloads types.UnresolvedFlagReason feature_flags.InconclusiveMatchError
 feature_flags.RequiresServerEvaluation capture_send.CaptureError tracing.span.Span emails.Emails
-emails.EmailError emails.SendEmailResult args.OptionalSetArgs emails.CodeEmailArgs""".split()
-UTILS = """integrations.django.PosthogContextMiddleware integrations.flask.PosthogFlaskIntegration
+emails.AsyncEmails emails.EmailError emails.SendEmailResult emails.EmailWarning emails.EmailStatus
+args.OptionalSetArgs emails.TemplateEmailArgs emails.CodeEmailArgs emails.EmailTracking emails.EmailAttachment""".split()
+UTILS = """integrations.django.PosthogContextMiddleware integrations.drf.exception_handler
+integrations.drf.create_exception_handler integrations.flask.PosthogFlaskIntegration
 integrations.asgi.PosthogASGIMiddleware integrations.celery.PosthogCeleryIntegration
 request.set_socket_options request.enable_keep_alive request.disable_connection_reuse""".split()
 FIRST = ["setup", "capture", "identify"]
@@ -86,6 +89,74 @@ for kind in ("functions", "classes", "attributes"):
     )
 
 
+def fold_parameter_tables(md: str) -> str:
+    """Fold 4-column parameter tables into 2 columns (Name | Description)."""
+    out, in_params = [], False
+    for line in md.splitlines():
+        if line == "Name | Type | Description | Default":
+            out.append("Name | Description")
+            in_params = True
+            continue
+        if in_params:
+            if line.startswith("---- |"):
+                out.append("---- | -----------")
+                continue
+            if not line.strip() or not line.startswith("`"):
+                in_params = False
+            else:
+                parts = re.split(r"(?<!\\) \| ", line)
+                if len(parts) == 4:
+                    name, typ, desc, default = (p.strip() for p in parts)
+                    cells = []
+                    if typ:
+                        cells.append(f"{typ}.")
+                    if desc:
+                        if default and desc[-1] not in ".!?:":
+                            desc += "."
+                        cells.append(desc)
+                    if default == "*required*":
+                        cells.append("Required.")
+                    elif default:
+                        cells.append(f"Default: {default}.")
+                    out.append(f"{name} | {' '.join(cells)}")
+                    continue
+        out.append(line)
+    return "\n".join(out)
+
+
+def unwrap_prose(md: str) -> str:
+    """Join hard-wrapped lines inside prose paragraphs and bullet items."""
+    out, in_fence = [], False
+    for line in md.splitlines():
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            out.append(line)
+            continue
+        if in_fence:
+            out.append(line)
+            continue
+        stripped = line.strip()
+        is_special = (
+            not stripped
+            or stripped.startswith(("#", "|", "<", "**", "Bases:", "----"))
+            or " | " in line
+            or bool(re.match(r"^(?:[-*]|\d+\.) ", stripped))
+        )
+        prev = out[-1] if out else ""
+        prev_stripped = prev.strip()
+        prev_is_joinable = (
+            bool(prev_stripped)
+            and not prev_stripped.startswith(("#", "|", "<", "**", "Bases:", "----"))
+            and " | " not in prev
+            and not prev.lstrip().startswith("```")
+        )
+        if not is_special and prev_is_joinable:
+            out[-1] = f"{prev.rstrip()} {stripped}"
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
 def entry(obj, name: str) -> str:
     template = ENV.get_template(f"{obj.kind.value}.md.jinja")
     md = template.render(**griffe2md.prepare_context(obj, CONFIG))
@@ -95,6 +166,10 @@ def entry(obj, name: str) -> str:
     md = re.sub(r"<code>(.*?)</code>", r"`\1`", md.replace("<br>", "<br />"))
     # A parameter documented only in the docstring, like a **kwargs key, isn't required.
     md = re.sub(r"^(`\w+` \|  \| .*) \| \*required\*$", r"\1 | ", md, flags=re.M)
+    # An unannotated function's Returns row starts with " | ", which GFM shifts into Type.
+    md = re.sub(r"(Type \| Description\n---- \| -----------\n) \| ", r"\1- | ", md)
+    md = fold_parameter_tables(md)
+    md = unwrap_prose(md)
     return re.sub(r"^### .*$", f"### `{name}`", md.strip(), count=1, flags=re.M)
 
 
@@ -153,7 +228,7 @@ def reference(pkg, caps: dict[str, str], current: bool) -> list[str]:
     found = {label("Client", m) for m in sync} | {
         label("AsyncClient", m) for m in asyncs
     }
-    found |= {f"posthog.{m.name}" for m in module}
+    found |= {f"posthog.{m.name}" for m in module} | {o.name for o in types}
     for obj in [*sync, *asyncs, *module, *utils, *types]:
         clean(obj)
     data = json.loads((ROOT / "docs/capabilities.json").read_text())
@@ -176,14 +251,19 @@ def reference(pkg, caps: dict[str, str], current: bool) -> list[str]:
     )
     out = []
     for slug, title in caps.items():
-        if tagged := [m for t, m in client if t == slug]:
-            out += [f"## {title}", *(entry(m, label("Client", m)) for m in tagged)]
+        tagged = [entry(m, label("Client", m)) for t, m in client if t == slug]
+        tagged += [entry(o, o.name) for o in types if mapped.get(o.name) == slug]
+        if tagged:
+            out += [f"## {title}", *tagged]
     out += ["## SDK utils", *(entry(m, label("Client", m)) for t, m in client if not t)]
     out += [entry(o, f"posthog.{o.path.removeprefix('posthog.')}") for o in utils]
     out += ["## AsyncClient", "Needs the `async` extra, `posthog[async]`."]
     out += [entry(m, label("AsyncClient", m)) for _, m in asyncs]
     out += ["## Module functions", *(entry(m, f"posthog.{m.name}") for m in module)]
-    return out + ["## Types", *(entry(o, o.name) for o in types)]
+    return out + [
+        "## Types",
+        *(entry(o, o.name) for o in types if o.name not in mapped),
+    ]
 
 
 def front_matter(title: str, sections: list[str]) -> str:

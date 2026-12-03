@@ -40,6 +40,7 @@ def capture_event(
     full_event: Dict[str, Any] = {
         "id": event_input.get("id") or "",
         "session_id": session_id,
+        "session_source": event_input.get("session_source"),
         "event_type": event_input.get("event_type") or MCPAnalyticsEventType.CUSTOM,
         "event_name": event_input.get("event_name"),
         "timestamp": timestamp,
@@ -59,6 +60,9 @@ def capture_event(
         "tool_category": event_input.get("tool_category"),
         "tool_description": event_input.get("tool_description"),
         "listed_tool_names": event_input.get("listed_tool_names"),
+        "input_request_methods": event_input.get("input_request_methods"),
+        "input_requests": event_input.get("input_requests"),
+        "input_responses": event_input.get("input_responses"),
         "parameters": event_input.get("parameters"),
         "response": event_input.get("response"),
         "user_intent": event_input.get("user_intent"),
