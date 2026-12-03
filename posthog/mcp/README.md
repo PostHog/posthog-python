@@ -106,7 +106,7 @@ instrument(
 |--------|--------------|
 | `capture_parameters` | No event carries `$mcp_parameters`. Argument names (`$mcp_input_keys`), intent, model and conversation id are still captured. |
 | `capture_responses` | `$mcp_tool_call` carries no `$mcp_response`, and each request in `$mcp_input_requests` keeps only its `method` and, for an elicitation, its `mode`. |
-| `capture_error_messages` | `$mcp_error_message` and the `$exception` value are `Tool <name> returned an error`. The failure, `$mcp_error_type` and `$mcp_error_status` are still captured. |
+| `capture_error_messages` | `$mcp_error_message` and the `$exception` value are `Tool <name> returned an error`, or `tools/list returned an error` and the like for a failed listing or resource read. The failure, `$mcp_error_type` and `$mcp_error_status` are still captured. |
 
 An option that is off skips the work, not only the property: the SDK does not
 serialize, sanitize or truncate that payload, so a large result adds nothing to

@@ -271,9 +271,10 @@ class MCPAnalyticsOptions:
     # keeps only the method (and an elicitation's mode) of each request in
     # `$mcp_input_requests`.
     capture_responses: bool = True
-    # Send a failed tool call's text as `$mcp_error_message` and the
-    # `$exception` value. On by default. False sends `Tool <name> returned an
-    # error` in both. The failure, its type and its status are still captured.
+    # Send a failure's text as `$mcp_error_message` and the `$exception`
+    # value. On by default. False sends `Tool <name> returned an error` in both
+    # (`tools/list` or `resources/read` in place of the tool for those
+    # requests). The failure, its type and its status are still captured.
     # An `isError` result's content is governed by `capture_responses`.
     capture_error_messages: bool = True
 

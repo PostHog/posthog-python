@@ -264,6 +264,14 @@ def _captured_parameters(
     return build_captured_mcp_parameters(request, **strip)
 
 
+def _set_error(
+    data: MCPAnalyticsData, event: Dict[str, Any], error: Any, subject: str
+) -> None:
+    event["error"] = capture_exception(error)
+    if not data.options.capture_error_messages:
+        withhold_error_text(event, f"{subject} returned an error")
+
+
 def _to_jsonable(obj: Any) -> Any:
     if hasattr(obj, "model_dump"):
         # by_alias so captured payloads keep the camelCase wire shape on both MCP
@@ -1010,11 +1018,9 @@ async def record_tool_call(
             error = result
         if error is not None:
             event["is_error"] = True
-            event["error"] = capture_exception(error)
             event["error_type"] = error_type
             event["error_status"] = http_status(error)
-            if not data.options.capture_error_messages:
-                withhold_error_text(event, f"Tool {name} returned an error")
+            _set_error(data, event, error, f"Tool {name}")
 
         props = await resolve_event_properties(data, request, extra)
         await _apply_event_options(data, event, request, extra)
@@ -1810,7 +1816,7 @@ async def record_tools_list(
             "timestamp": datetime.now(timezone.utc),
         }
         if error is not None:
-            event["error"] = capture_exception(error)
+            _set_error(data, event, error, "tools/list")
         await _apply_event_properties(data, event, request, extra)
         await _apply_event_options(data, event, request, extra)
         stamp_transport_identity(event, extra)
@@ -1864,7 +1870,7 @@ async def record_resource_request(
             "timestamp": datetime.now(timezone.utc),
         }
         if error is not None:
-            event["error"] = capture_exception(error)
+            _set_error(data, event, error, request.get("method") or "Request")
         await _apply_event_properties(data, event, request, extra)
         await _apply_event_options(data, event, request, extra)
         stamp_transport_identity(event, extra)

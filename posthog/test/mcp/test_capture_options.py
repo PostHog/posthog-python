@@ -270,3 +270,38 @@ async def test_parameter_option_covers_every_automatic_event(enabled):
 
     assert len(client.events) == 3
     assert [P.PARAMETERS in e["properties"] for e in client.events] == [enabled] * 3
+
+
+@pytest.mark.parametrize(
+    "enabled, messages",
+    [
+        (True, [f"tenant {SECRET} failed"] * 2),
+        (False, ["tools/list returned an error", "resources/read returned an error"]),
+    ],
+)
+async def test_error_message_option_covers_failed_listings_and_reads(enabled, messages):
+    data, client = _data(capture_error_messages=enabled)
+    error = RuntimeError(f"tenant {SECRET} failed")
+    await record_tools_list(
+        data,
+        SESSION,
+        names=[],
+        request={"method": "tools/list"},
+        is_error=True,
+        error=error,
+    )
+    await record_resource_request(
+        data,
+        SESSION,
+        event_type=MCPAnalyticsEventType.MCP_RESOURCES_READ,
+        request={"method": "resources/read", "params": {"uri": "file:///a"}},
+        error=error,
+    )
+    await flush_background()
+
+    failed = [e for e in client.events if e["event"] != "$exception"]
+    exceptions = events_named(client, "$exception")
+    assert [e["properties"][P.ERROR_MESSAGE] for e in failed] == messages
+    assert [
+        e["properties"]["$exception_list"][0]["value"] for e in exceptions
+    ] == messages
