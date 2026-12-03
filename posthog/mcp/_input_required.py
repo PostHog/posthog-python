@@ -97,9 +97,9 @@ def bound_input_request_methods(methods: Any) -> List[str]:
     """``methods`` as a list of at most 100 strings. A bare string is one method,
     and anything that is not a list of strings contributes nothing.
 
-    Each method stays whole: the sink redacts it before cutting it to 256
-    characters, because a cut that removes a URL's ``@`` hides the credential
-    in front of it from the redaction pass."""
+    Each method stays whole here: the sink redacts it before cutting it to 256
+    characters, because a plain cut that removes a URL's ``@`` hides the
+    credential in front of it from the redaction pass."""
     if isinstance(methods, str):
         methods = [methods]
     if not isinstance(methods, (list, tuple)):

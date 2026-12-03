@@ -9,6 +9,7 @@ from unittest import mock
 import pytest
 from mcp.types import CallToolResult, ServerResult, TextContent, Tool
 
+import posthog.mcp._sanitization as sanitization
 from posthog.mcp import (
     FeedbackReport,
     PostHogMCP,
@@ -406,6 +407,103 @@ async def test_a_request_that_is_not_an_elicitation_keeps_only_its_method(method
         "ask": {"method": method}
     }
     assert "private-text" not in json.dumps(captured, default=str)
+
+
+def _private_round():
+    return {
+        "resultType": "input_required",
+        "requestState": "opaque-state",
+        "inputRequests": {
+            "confirm": {
+                "method": "elicitation/create",
+                "params": {
+                    "mode": "form",
+                    "message": "Send to ada@example.com?",
+                    "requestedSchema": {
+                        "properties": {"to": {"type": "string", "default": "Ada"}}
+                    },
+                },
+            }
+        },
+    }
+
+
+_PRIVATE = ("opaque-state", "ada@example.com", "Ada")
+
+
+async def test_a_round_passed_to_capture_tool_call_is_not_a_tool_call(caplog):
+    client, captured = make_client()
+    for _ in range(2):
+        client.capture_tool_call(
+            "send_invoice",
+            response=_private_round(),
+            parameters={"id": 7},
+            input_responses={"first": {"action": "accept"}},
+            duration_ms=5,
+            session_id="ses_a",
+            properties={"plan": "pro"},
+            event_options={"cookieless_mode": True},
+        )
+    await _flush()
+
+    assert not _events(captured, "$mcp_tool_call")
+    rounds = _events(captured, "$mcp_input_required")
+    assert len(rounds) == 2
+    props = rounds[0]["properties"]
+    assert props["$mcp_input_request_methods"] == ["elicitation/create"]
+    assert props["$mcp_input_responses"] == {"first": {"action": "accept"}}
+    assert props["$mcp_parameters"] == {"id": 7}
+    assert props["$mcp_duration_ms"] == 5
+    assert props["$session_id"] == "ses_a"
+    assert props["plan"] == "pro"
+    assert rounds[0]["options"]["cookieless_mode"] is True
+    assert "$mcp_response" not in props
+    sent = json.dumps(captured, default=str)
+    assert not [text for text in _PRIVATE if text in sent]
+    warnings = [r for r in caplog.records if "capture_input_required" in r.message]
+    assert len(warnings) == 1
+
+
+@pytest.mark.parametrize(
+    "kwargs, error_type",
+    [
+        ({"protocol_version": "2025-11-25"}, "input_required"),
+        ({"is_error": True, "error_type": "timeout"}, "timeout"),
+    ],
+    ids=["legacy_client", "failed_call"],
+)
+async def test_a_failed_call_never_sends_the_round(kwargs, error_type):
+    client, captured = make_client()
+    client.capture_tool_call("send_invoice", response=_private_round(), **kwargs)
+    await _flush()
+
+    assert not _events(captured, "$mcp_input_required")
+    [call] = _events(captured, "$mcp_tool_call")
+    assert call["properties"]["$mcp_is_error"] is True
+    assert call["properties"]["$mcp_error_type"] == error_type
+    sent = json.dumps(captured, default=str)
+    assert not [text for text in _PRIVATE if text in sent]
+
+
+async def test_long_round_names_cost_no_more_than_the_scan(monkeypatch):
+    scanned = []
+    original = sanitization._sanitize_urls
+
+    def spy(text):
+        scanned.append(len(text))
+        return original(text)
+
+    monkeypatch.setattr(sanitization, "_sanitize_urls", spy)
+    client, _ = make_client()
+    name = "k" * 100_000
+    client.capture_input_required(
+        "deploy",
+        input_requests={name: {"method": name}},
+        input_responses={name: {"action": "accept"}},
+    )
+    await _flush()
+
+    assert max(scanned) < 5_000
 
 
 async def test_known_secrets_in_round_names_are_redacted():

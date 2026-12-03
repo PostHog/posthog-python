@@ -911,11 +911,14 @@ def _sanitize_request_message(request: Any) -> Any:
 
 
 def _sanitize_round_name(value: Any) -> Any:
-    # A request's key or method is a name, so it skips the entropy detector. The
-    # whole string is read: a cut could drop the `@` that ends a URL credential.
+    # A request's key or method is a name, so it skips the entropy detector. A
+    # client picks the answers' keys, so the cost cannot follow their length.
     if not isinstance(value, str):
         return value
-    return _sanitize_urls(_redact_credentials(value, _is_known_secret))
+    return _redact_bounded(
+        value,
+        lambda text: _sanitize_urls(_redact_credentials(text, _is_known_secret)),
+    )
 
 
 def _sanitize_round(entries: Any) -> Any:

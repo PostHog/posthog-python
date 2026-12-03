@@ -35,8 +35,11 @@ from ._conversation_id import (
 from ._event_types import MCPAnalyticsEventType
 from ._exceptions import capture_exception, http_status
 from ._input_required import (
+    INPUT_REQUIRED_ERROR_TYPE,
+    LEGACY_INPUT_REQUIRED_MESSAGE,
     input_requests as _round_input_requests,
     input_responses as _normalize_input_responses,
+    is_legacy_revision,
     methods_of,
     normalize_input_requests,
 )
@@ -124,6 +127,8 @@ class PostHogMCP(Client):
     / ``capture_input_required`` plus ``prepare_tool_list``, ``prepare_tool_call``
     and ``prepare_tool_result`` helpers. ``capture`` adds the configured server
     build to custom events. Other inherited methods work unchanged."""
+
+    _warned_round_as_tool_call = False
 
     def __init__(
         self,
@@ -242,6 +247,12 @@ class PostHogMCP(Client):
         ``inputResponses`` as ``input_responses``, as the client sent them. Only
         each answer's ``action`` is captured, never its content.
 
+        A ``response`` that is an ``input_required`` round is not a tool call:
+        it logs a warning and sends ``$mcp_input_required``, as
+        :meth:`capture_input_required` does. A failed call, or one from a client
+        too old to receive the round, stays a failed ``$mcp_tool_call``, without
+        the round as its response.
+
         ``request_meta`` is the ``tools/call`` request's ``_meta``. With the
         ``client_user_agent``, the ``_meta`` client name, or ``client_info`` (the
         ``initialize`` ``clientInfo``, as passed to :meth:`prepare_tool_call`)
@@ -251,6 +262,36 @@ class PostHogMCP(Client):
         ``event_options`` sets capture options, such as
         ``process_person_profile``, on the event. Without ``distinct_id`` the
         event always sends ``process_person_profile: False``."""
+        requests = _round_input_requests(response)
+        if requests is not None:
+            response = None
+            if is_legacy_revision(protocol_version):
+                is_error = True
+                error = error if error is not None else LEGACY_INPUT_REQUIRED_MESSAGE
+                error_type = error_type or INPUT_REQUIRED_ERROR_TYPE
+            if not is_error:
+                self._warn_round_as_tool_call()
+                self.capture_input_required(
+                    tool_name,
+                    input_requests=requests,
+                    input_responses=input_responses,
+                    parameters=parameters,
+                    duration_ms=duration_ms,
+                    protocol_version=protocol_version,
+                    distinct_id=distinct_id,
+                    session_id=session_id,
+                    conversation_id=conversation_id,
+                    client_user_agent=client_user_agent,
+                    vendor_client=vendor_client,
+                    set_properties=set_properties,
+                    groups=groups,
+                    properties=properties,
+                    event_options=event_options,
+                    timestamp=timestamp,
+                    request_meta=request_meta,
+                    client_info=client_info,
+                )
+                return
         event = self._base_event(
             MCPAnalyticsEventType.MCP_TOOLS_CALL,
             distinct_id,
@@ -921,6 +962,16 @@ class PostHogMCP(Client):
         )
 
     # --- internals -----------------------------------------------------------
+
+    def _warn_round_as_tool_call(self) -> None:
+        if self._warned_round_as_tool_call:
+            return
+        self._warned_round_as_tool_call = True
+        warn(
+            "capture_tool_call() received a result that asks the user for input, "
+            "which is not a tool call. It was sent as $mcp_input_required. Use "
+            "capture_input_required() for it instead."
+        )
 
     def _base_event(
         self,
