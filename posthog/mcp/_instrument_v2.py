@@ -67,6 +67,7 @@ from ._instrumentation import (
     start_tools_list_lifecycle,
     warn_ownership_lookup_failed,
 )
+from ._input_required import INPUT_REQUIRED_ERROR_TYPE
 from ._instrument_lowlevel import registered_tool_exists
 from ._internal import MCPAnalyticsData
 from ._model_parameters import (
@@ -343,6 +344,15 @@ def _tool_own_properties_v2(high_level: Any, name: str) -> Dict[str, Any]:
     return properties if isinstance(properties, dict) else {}
 
 
+def _input_responses_of(context: Any) -> Any:
+    """The ``inputResponses`` a retry carries, read through the ``Context`` the
+    tool sees. Like ``request_context``, it can raise outside a request."""
+    try:
+        return context.input_responses
+    except Exception:  # noqa: BLE001 - analytics must not break dispatch
+        return None
+
+
 def _tool_owns_param_v2(high_level: Any, name: str, param: str) -> bool:
     """Whether the tool's own JSON schema declares ``param`` — then it's a real
     tool argument we must neither inject over nor strip. Read from the tool's
@@ -399,6 +409,7 @@ def _wrap_tool_manager_call_v2(server: Any, data: MCPAnalyticsData) -> None:
             client_version=client_version,
             protocol_version=protocol_version,
             extra={"session_id": mcp_session_id, "ctx": ctx},
+            input_responses=_input_responses_of(context),
         )
 
         if lifecycle.is_missing_capability and (
@@ -636,6 +647,7 @@ def _wrap_v2_call_tool(server: Any, data: MCPAnalyticsData) -> None:
             extra={"session_id": mcp_session_id, "ctx": ctx},
             input_schema=input_schema,
             analytics_owned_parameters=parameter_ownership,
+            input_responses=getattr(params, "input_responses", None),
         )
 
         # No tool registry on a raw low-level server, so ownership is settled
@@ -677,8 +689,15 @@ def _wrap_v2_call_tool(server: Any, data: MCPAnalyticsData) -> None:
                 ):
                     raise
                 # Raw v2 handlers raise through to JSON-RPC errors; no freshly minted
-                # handle could have been delivered yet.
-                await lifecycle.record_error(error, (time.monotonic() - start) * 1000)
+                # handle could have been delivered yet. A raise after the tool
+                # returned a round is the framework refusing it to a legacy client.
+                await lifecycle.record_error(
+                    error,
+                    (time.monotonic() - start) * 1000,
+                    error_type=(
+                        INPUT_REQUIRED_ERROR_TYPE if raised.input_required else None
+                    ),
+                )
                 raise
             duration_ms = (time.monotonic() - start) * 1000
 

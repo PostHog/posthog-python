@@ -428,6 +428,71 @@ tool call whenever the registry can't rule the tool out:
 - On standalone `fastmcp.FastMCP` 3.0.0 and later, a mounted server, proxy, or
   other provider hides its disabled tools.
 
+## Tools that ask for more input
+
+On the 2026-07-28 revision, a tool can answer `tools/call` with an
+`InputRequiredResult`, such as a form asking the user to confirm a delete. The
+client asks the user, then retries the call with the answers in
+`inputResponses`. The round that asks is not a tool call, so tool-call counts
+stay the same whether or not a tool asks first.
+
+| Event | Sent for | Properties added |
+| --- | --- | --- |
+| `$mcp_input_required` | Each round the client receives | `$mcp_input_request_methods`, the `method` of each request, such as `["elicitation/create"]`; `$mcp_input_requests`, what an elicitation asks, such as the form's `message` and `requestedSchema`, and only the `method` of any other request |
+| `$mcp_tool_call` | The retry that completes the call | `$mcp_input_responses`, what the user chose for each request, such as `{"confirm": {"action": "accept"}}` |
+
+A retry that asks again is another `$mcp_input_required`, carrying both the new
+requests and the choices for the previous round. Both properties are keyed by
+the server's request keys, without `_meta`, and `requestState` is never
+captured.
+
+The requests go through the same redaction as `$mcp_parameters`: tokens,
+credentials in URLs, and fields with sensitive names such as `password` are
+removed. A request's `message` also has emails, phone numbers, card numbers and
+IP addresses removed, because servers often write the user's details into the
+question, and is cut to 2,048 characters. Values a form comes pre-filled with
+(`default` in `requestedSchema`) are dropped. The answers themselves are never captured: `$mcp_input_responses`
+keeps only an elicitation's `action` (`accept`, `decline` or `cancel`), so a
+form's `content`, the client's roots and sampled messages stay out of PostHog.
+
+A client on an earlier revision cannot receive the round, so the framework
+answers with an error. The SDK records that as a failed `$mcp_tool_call` with
+`$mcp_error_type: "input_required"`.
+
+A tool that asks inside the call with `ctx.elicit()` makes no round: the
+question and the answer happen within one `$mcp_tool_call`.
+
+In a custom dispatcher, `prepare_tool_result()` sets `input_requests` when the
+result is a round. Record it with `capture_input_required()`, and pass the
+retry's `inputResponses` to `capture_tool_call()` as you received them:
+
+```python
+call = posthog.prepare_tool_call(name, params.arguments, original_tool=tool)
+prepared = posthog.prepare_tool_result(dispatch(name, call.args), call)
+if prepared.input_requests is not None:
+    posthog.capture_input_required(
+        name,
+        input_requests=prepared.input_requests,
+        input_responses=params.input_responses,
+        duration_ms=duration_ms,
+        session_id=prepared.session_id,
+        conversation_id=prepared.conversation_id,
+    )
+else:
+    posthog.capture_tool_call(
+        name,
+        input_responses=params.input_responses,
+        duration_ms=duration_ms,
+        session_id=prepared.session_id,
+        conversation_id=prepared.conversation_id,
+    )
+return prepared.result
+```
+
+If a round reaches `capture_tool_call()` as its `response`, the SDK logs a
+warning that tells you to use `capture_input_required()`, and sends no event for
+it. With `is_error=True` it sends the failed call, without the round.
+
 ## Virtual tools on a paginated `tools/list`
 
 `instrument()` advertises up to two tools of its own: `get_more_tools`

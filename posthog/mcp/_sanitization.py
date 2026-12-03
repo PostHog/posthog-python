@@ -31,7 +31,10 @@ from ._truncation import (
     _TRUNCATION_SUFFIX,
     MAX_BREADTH,
     normalize,
+    truncate_text,
 )
+
+_MAX_ROUND_KEY_LENGTH = 256
 
 # SDK-injected arguments stripped from captured $mcp_parameters (they surface as
 # dedicated properties: $mcp_intent and $mcp_conversation_id).
@@ -894,6 +897,54 @@ def _sanitize_value_with(
     }
 
 
+def _sanitize_request_message(request: Any) -> Any:
+    # A server often writes the user's own details into the question it asks,
+    # such as the address an invoice goes to, so the message gets the
+    # personal-data pass as well.
+    params = request.get("params") if isinstance(request, dict) else None
+    if not isinstance(params, dict) or not isinstance(params.get("message"), str):
+        return request
+    return {
+        **request,
+        "params": {**params, "message": sanitize_free_text(params["message"])},
+    }
+
+
+def _sanitize_round_name(value: Any) -> Any:
+    # A request's key or method is a name, so it skips the entropy detector. A
+    # client picks the answers' keys, so the cost cannot follow their length.
+    if not isinstance(value, str):
+        return value
+    return _redact_bounded(
+        value,
+        lambda text: _sanitize_urls(_redact_credentials(text, _is_known_secret)),
+    )
+
+
+def _sanitize_round(entries: Any) -> Any:
+    # A top-level key names a question, so one called `password` does not make
+    # its entry a secret: each entry is sanitized on its own. The entries are
+    # sorted by key, so the first of two that become equal is the one whose key
+    # as received sorts first.
+    if not isinstance(entries, dict):
+        return sanitize_captured_value(entries)
+    result: Dict[str, Any] = {}
+    for key, entry in entries.items():
+        name = truncate_text(_sanitize_round_name(str(key)), _MAX_ROUND_KEY_LENGTH)
+        result.setdefault(name, sanitize_captured_value(entry))
+    return result
+
+
+def sanitize_input_requests(requests: Any) -> Any:
+    # The message pass runs on the original text: the generic pass percent-encodes
+    # URLs, and an encoded address no longer matches the email pattern.
+    if isinstance(requests, dict):
+        requests = {
+            key: _sanitize_request_message(request) for key, request in requests.items()
+        }
+    return _sanitize_round(requests)
+
+
 def sanitize_event(event: Dict[str, Any]) -> Dict[str, Any]:
     """Sanitize an event's response, parameters, user_intent and error. Returns
     a new shallow copy; does not mutate the input."""
@@ -914,6 +965,19 @@ def sanitize_event(event: Dict[str, Any]) -> Dict[str, Any]:
             else _sanitize_resource_name
         )
         result["resource_name"] = sanitize_name(result["resource_name"])
+
+    if result.get("input_requests") is not None:
+        result["input_requests"] = sanitize_input_requests(result["input_requests"])
+    if result.get("input_responses") is not None:
+        result["input_responses"] = _sanitize_round(result["input_responses"])
+
+    # Standard requests carry fixed methods such as `elicitation/create`, but a
+    # raw server or a manual capture can put anything there. The name pass
+    # keeps camelCase methods readable where the entropy detector would not.
+    if isinstance(result.get("input_request_methods"), list):
+        result["input_request_methods"] = [
+            _sanitize_round_name(method) for method in result["input_request_methods"]
+        ]
 
     # The intent comes straight from an agent-narrated `context` string, so it
     # can contain a secret the LLM read aloud or personal data it narrated about

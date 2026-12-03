@@ -911,18 +911,25 @@ def test_prepare_tool_call(kwargs, session_id, minted):
 
 
 @pytest.mark.parametrize(
+    ("method", "event_name"),
+    [
+        ("capture_tool_call", "$mcp_tool_call"),
+        ("capture_input_required", "$mcp_input_required"),
+    ],
+)
+@pytest.mark.parametrize(
     ("user_agent", "session_id"),
     [(CHATGPT, CHATGPT_SESSION), (None, "ses_caller")],
     ids=["recognized", "unrecognized"],
 )
-async def test_capture_tool_call_applies_a_client_conversation_id(
-    user_agent, session_id
+async def test_capture_applies_a_client_conversation_id(
+    method, event_name, user_agent, session_id
 ):
     fake = FakeClient()
     client = PostHogMCP("phc_test", host="https://us.i.posthog.com")
     client.capture = fake.capture
 
-    client.capture_tool_call(
+    getattr(client, method)(
         "search_docs",
         session_id="ses_caller",
         conversation_id=HANDLE,
@@ -931,7 +938,7 @@ async def test_capture_tool_call_applies_a_client_conversation_id(
     )
     await _flush()
 
-    (event,) = _events(fake, "$mcp_tool_call")
+    (event,) = _events(fake, event_name)
     assert event["properties"]["$session_id"] == session_id
     assert ("$mcp_conversation_id" in event["properties"]) is (user_agent is None)
 
