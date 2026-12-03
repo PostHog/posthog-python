@@ -63,8 +63,9 @@ If you send events through your own reverse proxy, update it before you upgrade:
 
 - **Forward both routes.** Forward `/i/v1/analytics/events` and `/i/v1/ai/events` to PostHog.
 - **Pass the headers through unchanged.** Pass `Authorization`, every `PostHog-*` header, `Content-Type`, `Content-Encoding`, and `User-Agent`. `Authorization` holds the project token, sent as `Bearer <token>`. PostHog answers `401` without `Authorization` and `400` without the others, and the batch fails.
+- **Keep PostHog credentials.** If the proxy strips other credentials, keep `Authorization` values that start with `Bearer phc_`, `Bearer phs_`, or `Bearer phx_`. Also keep the exact `Bearer <key>` of an older key without a prefix, such as a project token or personal API key.
 - **Accept request bodies up to 20 MB.** AI requests are often larger than 1 MB, the default limit in nginx and ingress-nginx. A `413` from the proxy fails the batch.
-- **Pass the capture response through.** Return PostHog's status code and response body unchanged. A proxy that answers the capture path with its own `200` fails the batch.
+- **Pass the capture response through.** Return PostHog's status code, `Retry-After` header, and response body unchanged. `Retry-After` sets the minimum wait before the SDK resends events, up to a cap (see [Update error handling](#update-error-handling)). A proxy that answers the capture path with its own `200` fails the batch.
 
 PostHog's managed reverse proxy already does this. See the [proxy guides](https://posthog.com/docs/advanced/proxy).
 
@@ -187,7 +188,7 @@ The module-level client has no AI lane settings. To change them, create a `Clien
 
 Identify-style events default to person processing on. These are `$identify`, `$create_alias`, `$merge_dangerously`, `$groupidentify`, `$set`, and `$set_once`, whether `alias`, `group_identify`, `set`, `set_once`, `capture`, or `capture_ai` sends them.
 
-The SDK sets `process_person_profile: True` on them unless the call sets the `process_person_profile` option, a `capture` or `capture_ai` call sets a `$process_person_profile` property, or the SDK generated the distinct ID. PostHog drops the `$create_alias` and `$groupidentify` events when person processing is off, with an ingestion warning, and ignores the person update of `$set` and `$set_once`.
+The SDK sets `process_person_profile: True` on them unless the call sets the `process_person_profile` option, a `capture` or `capture_ai` call sets a `$process_person_profile` property, or the SDK generated the distinct ID. PostHog drops the `$identify`, `$create_alias`, `$merge_dangerously`, and `$groupidentify` events when person processing is off, with an ingestion warning, and ignores the person update of `$set` and `$set_once`.
 
 - **Call values.** The call's own value wins over context options and tags, `super_options`, and `super_properties`. So a `False` set there never reaches these events when the SDK didn't generate the distinct ID. In 7.x.x, `$process_person_profile: False` in `super_properties` reached them too.
 - **Legacy property.** When a `capture` or `capture_ai` call sets only the `$process_person_profile` property, the SDK moves it into the option. The `properties` of `set`, `set_once`, and `group_identify` are person and group properties, so pass `process_person_profile` in the call's `options`.
@@ -407,6 +408,8 @@ Legacy option properties still work, but an option overrides its legacy property
 These four options are the full set. PostHog ignores any other key in `options`.
 
 Session and window IDs stay `$session_id` and `$window_id` properties (see [Check dropped events](#check-dropped-events)).
+
+An event without person processing doesn't update a person profile. If its distinct ID already belongs to a person, PostHog still links it to that person and, unless PostHog has turned off person processing for your project, bills it as an identified event. See [anonymous vs identified events](https://posthog.com/docs/data/anonymous-vs-identified-events).
 
 ### Send AI events with capture_ai
 
