@@ -2,4 +2,12 @@
 pypi/posthog: minor
 ---
 
-`posthog.mcp`: record `input_required` rounds as `$mcp_input_required`, not as tool calls. On the 2026-07-28 revision, a tool that asks for more input, such as a confirmation form, sent a `$mcp_tool_call` for the round and another for the retry, so one confirmed call counted twice. `instrument()` now sends `$mcp_input_required` for each round, with `$mcp_input_request_methods` and the round's `inputRequests` as `$mcp_input_requests`, and the retry that completes the call is the only `$mcp_tool_call`, carrying what the user chose for each request (`accept`, `decline` or `cancel`) as `$mcp_input_responses`. The requests are redacted like `$mcp_parameters`, with personal data also removed from an elicitation's `message`; any other request keeps only its `method`. The answers' content and `requestState` are never captured. A round returned to a client on an earlier revision, which cannot receive it, is a failed `$mcp_tool_call` with `$mcp_error_type: "input_required"`. Custom dispatchers read `PreparedToolResult.input_requests`, record rounds with the new `PostHogMCP.capture_input_required()`, and pass `input_responses=` to `capture_tool_call()`.
+`posthog.mcp`: record `input_required` rounds as `$mcp_input_required`, not as tool calls.
+
+On the 2026-07-28 MCP revision, a tool can ask the user for input, such as an approval. Each question was counted as a tool call, so one approved call counted twice.
+
+- `instrument()` sends `$mcp_input_required` for each question, with what was asked in `$mcp_input_requests`. The call that finishes is the only `$mcp_tool_call`, with the user's choice (`accept`, `decline` or `cancel`) in `$mcp_input_responses`.
+- Emails, phone numbers, card numbers and credentials in a question's `message` are masked. Pre-filled form values, what the user typed and `requestState` are never sent. Other kinds of requests, such as sampling, keep only their `method`.
+- A question sent to a client too old to receive it is a failed `$mcp_tool_call` with `$mcp_error_type: "input_required"`.
+- Custom dispatchers read `PreparedToolResult.input_requests`, record questions with the new `PostHogMCP.capture_input_required()`, and pass `input_responses=` to `capture_tool_call()`.
+- `capture_tool_call()` logs a warning and sends nothing when its `response` is a question, unless `is_error=True`.
