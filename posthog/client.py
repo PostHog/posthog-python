@@ -1909,9 +1909,11 @@ class Client(object):
             ```python
             client.emails.send(
                 to="user@example.com",
-                template_id="0190f6d2-7c1e-7b3a-9f5e-1c2d3e4f5a6b",
-                template_data={"name": "Ada"},
+                template_key="password-reset",
+                subject="Reset your password",
+                html=rendered_html,
                 distinct_id="user_123",
+                idempotency_key=f"password-reset-{reset_request_id}",
             )
             ```
         """
