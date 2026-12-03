@@ -1326,6 +1326,8 @@ class Client(object):
                 for backwards compatibility; prefer ``secret_key``, which also
                 accepts a Project Secret API Key.
             disabled: If True, disable captures and API requests. Useful in tests.
+                For a consent toggle the application can flip at runtime, use
+                ``opt_out_capturing()`` / ``opt_in_capturing()`` instead.
             disable_geoip: Whether to disable server-side GeoIP enrichment.
                 Defaults to True. Events get ``$geoip_disable`` only when the
                 event, context tags and ``super_properties`` leave it unset.
@@ -1596,6 +1598,9 @@ class Client(object):
         self.disabled = (
             disabled or not self.api_key or _is_personal_api_key(self.api_key)
         )
+        # Runtime consent state, separate from the constructor-time `disabled`
+        # kill switch. Server SDKs hold it in memory for the client's lifetime.
+        self._opted_out = False
         self.disable_geoip = disable_geoip
         self._metrics_config = metrics
         self._metrics: Optional[PostHogMetrics] = None
@@ -2492,6 +2497,64 @@ class Client(object):
             response.get("minimalFlagCalledEvents") is True
         )
         return response
+
+    def opt_out_capturing(self) -> None:
+        """
+        Stop capturing events on this client until ``opt_in_capturing()`` is called.
+
+        Use this for a consent toggle the application flips at runtime, as opposed
+        to the constructor-time ``disabled`` kill switch. While opted out, capture
+        calls return ``None`` without enqueuing an event or sending a request.
+        Events queued before the opt-out are still delivered, and feature flag
+        evaluation is unaffected. The state lives in memory for the lifetime of
+        this client; it is not persisted.
+
+        Examples:
+            ```python
+            client.opt_out_capturing()
+            ```
+
+        Category:
+            Client management
+        """
+        self._opted_out = True
+
+    def opt_in_capturing(self) -> None:
+        """
+        Resume capturing events after ``opt_out_capturing()``.
+
+        Only future calls are affected: events dropped while opted out are not
+        recreated.
+
+        Examples:
+            ```python
+            client.opt_in_capturing()
+            ```
+
+        Category:
+            Client management
+        """
+        self._opted_out = False
+
+    def is_opted_out(self) -> bool:
+        """
+        Whether capture is currently opted out on this client.
+
+        Returns:
+            True when ``opt_out_capturing()`` is in effect. A client created with
+            ``disabled=True`` is not reported as opted out: that is a separate
+            switch.
+
+        Examples:
+            ```python
+            if not client.is_opted_out():
+                client.capture('event_name', distinct_id='user_id')
+            ```
+
+        Category:
+            Client management
+        """
+        return self._opted_out
 
     @no_throw()
     def capture(
@@ -3453,7 +3516,7 @@ class Client(object):
         if lane is None:
             lane = self._analytics_lane
 
-        if self.disabled:
+        if self.disabled or self._opted_out:
             return None
 
         timestamp = msg["timestamp"]
