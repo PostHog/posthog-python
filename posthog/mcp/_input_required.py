@@ -38,15 +38,24 @@ def input_request_methods(result: Any) -> Optional[List[str]]:
     return methods_of(requests)
 
 
-def input_requests(result: Any) -> Optional[Dict[str, Any]]:
+def is_input_required(result: Any) -> bool:
+    """Whether ``result`` is an ``input_required`` round. Never raises."""
+    try:
+        return _round(result)[0]
+    except Exception:  # noqa: BLE001 - analytics must not break the tool path
+        return False
+
+
+def input_requests(result: Any, *, content: bool = True) -> Optional[Dict[str, Any]]:
     """An ``input_required`` result's ``inputRequests`` in their wire shape,
     ordered by key, without ``_meta`` or ``task``, or ``None`` when the result is
-    not one. ``requestState`` is never read. Never raises."""
+    not one. Without ``content``, each request is only what kind of input it
+    asks for (see ``kinds_of``). ``requestState`` is never read. Never raises."""
     try:
         is_round, requests = _round(result)
         if not is_round:
             return None
-        return normalize_input_requests(requests)
+        return normalize_input_requests(requests) if content else kinds_of(requests)
     except Exception:  # noqa: BLE001 - analytics must not break the tool path
         return None
 
@@ -87,24 +96,32 @@ def _choice_of(response: Any) -> Dict[str, Any]:
     return {"action": action} if action in _ACTIONS else {}
 
 
-def kinds_of(requests: Dict[str, Any]) -> Dict[str, Any]:
-    """Normalized ``requests`` reduced to what kind of input each asks for: its
-    ``method`` and, for an elicitation, its ``mode``."""
-    return {key: _kind_of(request) for key, request in requests.items()}
+def kinds_of(requests: Any) -> Dict[str, Any]:
+    """``inputRequests``, as models or wire dicts, reduced to what kind of input
+    each asks for: its ``method`` and, for an elicitation, its ``mode``. Reads
+    only those two fields, so a request is never serialized. Never raises."""
+    try:
+        return {key: _kind_of(request) for key, request in _bounded_entries(requests)}
+    except Exception:  # noqa: BLE001 - analytics must not break the caller
+        return {}
 
 
-def _kind_of(request: Dict[str, Any]) -> Dict[str, Any]:
-    kind: Dict[str, Any] = {}
-    if "method" in request:
-        kind["method"] = request["method"]
-    params = request.get("params")
-    if (
-        request.get("method") == _ELICITATION_METHOD
-        and isinstance(params, dict)
-        and "mode" in params
-    ):
-        kind["params"] = {"mode": params["mode"]}
+def _kind_of(request: Any) -> Dict[str, Any]:
+    method = _method_of(request)
+    if not isinstance(method, str):
+        return {}
+    kind: Dict[str, Any] = {"method": method}
+    mode = _field(_field(request, "params"), "mode")
+    mode = getattr(mode, "value", mode)
+    if method == _ELICITATION_METHOD and isinstance(mode, str):
+        kind["params"] = {"mode": mode}
     return kind
+
+
+def _field(value: Any, name: str) -> Any:
+    if isinstance(value, dict):
+        return value.get(name)
+    return getattr(value, name, None)
 
 
 def methods_of(requests: Dict[str, Any]) -> List[str]:
@@ -208,6 +225,4 @@ def _first_key(mapping: dict, *keys: str) -> Any:
 
 
 def _method_of(request: Any) -> Any:
-    if isinstance(request, dict):
-        return request.get("method")
-    return getattr(request, "method", None)
+    return _field(request, "method")

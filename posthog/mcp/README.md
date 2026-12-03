@@ -117,8 +117,11 @@ A tool error often repeats its arguments, and an `isError` result's content is
 part of `$mcp_response`. To keep argument values out of failures, turn all three
 off.
 
-These options apply to `instrument()`. With `PostHogMCP`, you choose what to
-pass to `capture_tool_call()`.
+These options apply to `instrument()`. `PostHogMCP` sends what you pass it:
+leave out `parameters=` and `response=`, and reduce `input_requests=` yourself.
+For a failure without its text, pass `error_type=` and no `error=`. That also
+drops the exception's type, stack and `$mcp_error_status`, which come from the
+error object.
 
 ## When the SDK sends `$mcp_initialize`
 

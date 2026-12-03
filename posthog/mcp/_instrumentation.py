@@ -56,11 +56,9 @@ from ._input_required import (
     input_requests,
     input_responses as normalize_input_responses,
     is_legacy_revision,
-    kinds_of,
     methods_of,
 )
 from ._intent import resolve_tool_call_intent, set_event_intent
-from ._posthog_events import withhold_error_text
 from ._internal import (
     MCPAnalyticsData,
     handle_identify,
@@ -264,12 +262,13 @@ def _captured_parameters(
     return build_captured_mcp_parameters(request, **strip)
 
 
-def _set_error(
-    data: MCPAnalyticsData, event: Dict[str, Any], error: Any, subject: str
-) -> None:
-    event["error"] = capture_exception(error)
-    if not data.options.capture_error_messages:
-        withhold_error_text(event, f"{subject} returned an error")
+def _set_error(data: MCPAnalyticsData, event: Dict[str, Any], error: Any) -> None:
+    withhold = not data.options.capture_error_messages
+    # Only an exception has a type and a stack worth keeping without its text.
+    event["error"] = capture_exception(
+        "" if withhold and not isinstance(error, BaseException) else error
+    )
+    event["withhold_error_text"] = withhold
 
 
 def _to_jsonable(obj: Any) -> Any:
@@ -338,7 +337,7 @@ async def record_initialize(
         "client_name": text(client_info.get("name")),
         "client_version": text(client_info.get("version")),
         "protocol_version": text(agreed) or text(params.get("protocolVersion")),
-        "parameters": request,
+        "parameters": request if data.options.capture_parameters else None,
         "response": result,
         "timestamp": timestamp,
     }
@@ -820,7 +819,7 @@ class ToolCallLifecycle:
         self._settle_custom_events(session)
         failure: Any = error
         error_type: Optional[str] = None
-        requests = input_requests(result)
+        requests = input_requests(result, content=self.data.options.capture_responses)
         if requests is not None and not is_legacy_revision(self.protocol_version):
             await record_input_required(
                 self.data,
@@ -1020,7 +1019,7 @@ async def record_tool_call(
             event["is_error"] = True
             event["error_type"] = error_type
             event["error_status"] = http_status(error)
-            _set_error(data, event, error, f"Tool {name}")
+            _set_error(data, event, error)
 
         props = await resolve_event_properties(data, request, extra)
         await _apply_event_options(data, event, request, extra)
@@ -1700,9 +1699,7 @@ async def record_input_required(
             "resource_name": name,
             "duration": duration_ms,
             "input_request_methods": methods_of(requests),
-            "input_requests": requests
-            if data.options.capture_responses
-            else kinds_of(requests),
+            "input_requests": requests,
             "input_responses": responses,
             "parameters": _captured_parameters(
                 data,
@@ -1816,7 +1813,7 @@ async def record_tools_list(
             "timestamp": datetime.now(timezone.utc),
         }
         if error is not None:
-            _set_error(data, event, error, "tools/list")
+            _set_error(data, event, error)
         await _apply_event_properties(data, event, request, extra)
         await _apply_event_options(data, event, request, extra)
         stamp_transport_identity(event, extra)
@@ -1870,7 +1867,7 @@ async def record_resource_request(
             "timestamp": datetime.now(timezone.utc),
         }
         if error is not None:
-            _set_error(data, event, error, request.get("method") or "Request")
+            _set_error(data, event, error)
         await _apply_event_properties(data, event, request, extra)
         await _apply_event_options(data, event, request, extra)
         stamp_transport_identity(event, extra)
