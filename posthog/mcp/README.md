@@ -85,6 +85,41 @@ The value must contain 1 to 256 characters. The SDK records it as
 `$mcp_server_build` on all MCP events. `PostHogMCP.capture()` also adds it to
 custom events unless the event provides its own value.
 
+## Turn off payload capture
+
+Tool arguments, results and error messages are captured by default. A server
+whose tools carry data it must not send turns each one off:
+
+```python
+instrument(
+    server,
+    posthog,
+    MCPAnalyticsOptions(
+        capture_parameters=False,
+        capture_responses=False,
+        capture_error_messages=False,
+    ),
+)
+```
+
+| Option | When `False` |
+|--------|--------------|
+| `capture_parameters` | No event carries `$mcp_parameters`. Argument names (`$mcp_input_keys`), intent, model and conversation id are still captured. |
+| `capture_responses` | `$mcp_tool_call` carries no `$mcp_response`, and each request in `$mcp_input_requests` keeps only its `method` and, for an elicitation, its `mode`. |
+| `capture_error_messages` | `$mcp_error_message` and the `$exception` value are `Tool <name> returned an error`. The failure, `$mcp_error_type` and `$mcp_error_status` are still captured. |
+
+An option that is off skips the work, not only the property: the SDK does not
+serialize, sanitize or truncate that payload, so a large result adds nothing to
+the call. `before_send` runs after that work, so use it to edit a payload you
+still want and these options to leave one out.
+
+A tool error often repeats its arguments, and an `isError` result's content is
+part of `$mcp_response`. To keep argument values out of failures, turn all three
+off.
+
+These options apply to `instrument()`. With `PostHogMCP`, you choose what to
+pass to `capture_tool_call()`.
+
 ## When the SDK sends `$mcp_initialize`
 
 One `$mcp_initialize` per `initialize` request the client sends, in the session

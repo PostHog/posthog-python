@@ -253,6 +253,19 @@ def _primary_exception(error: Any) -> Dict[str, Any]:
     return entry if isinstance(entry, dict) else {}
 
 
+def withhold_error_text(event: Event, message: str) -> None:
+    """Replace every exception value of a failed event with ``message``. The
+    type ``_primary_exception`` picks is pinned first, because a dispatch
+    wrapper is recognized by its text."""
+    error = event.get("error")
+    event["error_type"] = event.get("error_type") or _primary_exception(error).get(
+        "type"
+    )
+    for entry in (error or {}).get("$exception_list") or []:
+        if isinstance(entry, dict):
+            entry["value"] = message
+
+
 def _add_error_details(event: Event, properties: Dict[str, Any]) -> None:
     """Surface the failure reason on the primary event itself.
 

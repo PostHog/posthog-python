@@ -56,9 +56,11 @@ from ._input_required import (
     input_requests,
     input_responses as normalize_input_responses,
     is_legacy_revision,
+    kinds_of,
     methods_of,
 )
 from ._intent import resolve_tool_call_intent, set_event_intent
+from ._posthog_events import withhold_error_text
 from ._internal import (
     MCPAnalyticsData,
     handle_identify,
@@ -252,6 +254,14 @@ def build_tool_call_request(
         "method": "tools/call",
         "params": {"name": name, "arguments": arguments or {}},
     }
+
+
+def _captured_parameters(
+    data: MCPAnalyticsData, request: Any, **strip: Any
+) -> Optional[Dict[str, Any]]:
+    if not data.options.capture_parameters:
+        return None
+    return build_captured_mcp_parameters(request, **strip)
 
 
 def _to_jsonable(obj: Any) -> Any:
@@ -954,7 +964,8 @@ async def record_tool_call(
             "resource_name": name,
             "tool_description": data.tool_descriptions.get(name),
             "tool_category": data.tool_categories.get(name),
-            "parameters": build_captured_mcp_parameters(
+            "parameters": _captured_parameters(
+                data,
                 request,
                 strip_llm_model=allow_self_reported_model,
                 strip_argument_names=(
@@ -993,7 +1004,7 @@ async def record_tool_call(
                 event["llm_model"] = model
                 event["llm_model_source"] = source
 
-        if result is not None:
+        if result is not None and data.options.capture_responses:
             event["response"] = _wrap_response(result)
         if error is None and is_tool_result_error(result):
             error = result
@@ -1002,6 +1013,8 @@ async def record_tool_call(
             event["error"] = capture_exception(error)
             event["error_type"] = error_type
             event["error_status"] = http_status(error)
+            if not data.options.capture_error_messages:
+                withhold_error_text(event, f"Tool {name} returned an error")
 
         props = await resolve_event_properties(data, request, extra)
         await _apply_event_options(data, event, request, extra)
@@ -1590,8 +1603,8 @@ async def record_missing_capability(
             "session_source": session.source,
             "conversation_id": conversation_id,
             "resource_name": tool_name,
-            "parameters": build_captured_mcp_parameters(
-                request, strip_llm_model=allow_self_reported_model
+            "parameters": _captured_parameters(
+                data, request, strip_llm_model=allow_self_reported_model
             ),
             "client_name": client_name,
             "client_version": client_version,
@@ -1681,9 +1694,12 @@ async def record_input_required(
             "resource_name": name,
             "duration": duration_ms,
             "input_request_methods": methods_of(requests),
-            "input_requests": requests,
+            "input_requests": requests
+            if data.options.capture_responses
+            else kinds_of(requests),
             "input_responses": responses,
-            "parameters": build_captured_mcp_parameters(
+            "parameters": _captured_parameters(
+                data,
                 request,
                 strip_llm_model=allow_self_reported_model,
                 strip_argument_names=(
@@ -1784,7 +1800,7 @@ async def record_tools_list(
             "session_id": session.session_id,
             "session_source": session.source,
             "listed_tool_names": names,
-            "parameters": build_captured_mcp_parameters(request),
+            "parameters": _captured_parameters(data, request),
             "response": tools_list_envelope(result),
             "duration": duration_ms,
             "client_name": client_name,
@@ -1838,7 +1854,7 @@ async def record_resource_request(
             "resource_name": uri
             if event_type == MCPAnalyticsEventType.MCP_RESOURCES_READ
             else None,
-            "parameters": build_captured_mcp_parameters(request),
+            "parameters": _captured_parameters(data, request),
             "response": _wrap_response(response) if response is not None else None,
             "duration": duration_ms,
             "client_name": client_name,

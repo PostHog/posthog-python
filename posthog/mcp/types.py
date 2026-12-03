@@ -261,6 +261,21 @@ class MCPAnalyticsOptions:
     # async, called for the same events as `event_properties`. An event without
     # an identity always sends `process_person_profile: False`.
     event_options: Optional[EventOptionsFn] = None
+    # Send tool arguments as `$mcp_parameters`. On by default. False sends no
+    # `$mcp_parameters` on any event and never reads the argument values.
+    # Argument names (`$mcp_input_keys`) and the injected arguments (intent,
+    # model, conversation id) are still captured.
+    capture_parameters: bool = True
+    # Send tool results as `$mcp_response`. On by default. False sends no
+    # `$mcp_response` on `$mcp_tool_call`, never serializes the result, and
+    # keeps only the method (and an elicitation's mode) of each request in
+    # `$mcp_input_requests`.
+    capture_responses: bool = True
+    # Send a failed tool call's text as `$mcp_error_message` and the
+    # `$exception` value. On by default. False sends `Tool <name> returned an
+    # error` in both. The failure, its type and its status are still captured.
+    # An `isError` result's content is governed by `capture_responses`.
+    capture_error_messages: bool = True
 
 
 @dataclass

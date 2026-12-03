@@ -87,6 +87,26 @@ def _choice_of(response: Any) -> Dict[str, Any]:
     return {"action": action} if action in _ACTIONS else {}
 
 
+def kinds_of(requests: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalized ``requests`` reduced to what kind of input each asks for: its
+    ``method`` and, for an elicitation, its ``mode``."""
+    return {key: _kind_of(request) for key, request in requests.items()}
+
+
+def _kind_of(request: Dict[str, Any]) -> Dict[str, Any]:
+    kind: Dict[str, Any] = {}
+    if "method" in request:
+        kind["method"] = request["method"]
+    params = request.get("params")
+    if (
+        request.get("method") == _ELICITATION_METHOD
+        and isinstance(params, dict)
+        and "mode" in params
+    ):
+        kind["params"] = {"mode": params["mode"]}
+    return kind
+
+
 def methods_of(requests: Dict[str, Any]) -> List[str]:
     return bound_input_request_methods(
         [_method_of(request) for request in requests.values()]
