@@ -103,7 +103,7 @@ _URL_CREDENTIALS_RE = re.compile(
 )
 
 
-def _get_current_otel_span_properties() -> Dict[str, str]:
+def _get_current_otel_span_properties() -> Dict[str, Any]:
     try:
         from opentelemetry import trace
     except ImportError:
@@ -113,9 +113,12 @@ def _get_current_otel_span_properties() -> Dict[str, str]:
         span_context = trace.get_current_span().get_span_context()
         if not span_context.is_valid:
             return {}
+        # An unsampled trace has a valid ID but is never exported, so readers need to
+        # know whether a stored trace can exist before they look one up.
         return {
             "$trace_id": f"{span_context.trace_id:032x}",
             "$span_id": f"{span_context.span_id:016x}",
+            "$trace_sampled": bool(int(span_context.trace_flags) & 0x01),
         }
     except Exception:
         return {}
@@ -1558,15 +1561,20 @@ def _looks_like_secret(value):
     """Last-resort credential check, layered cheapest first."""
     if _PEM_PRIVATE_KEY_MARKER in value:
         return True
-    n = len(value)
-    if n < _SECRET_MIN_LENGTH:
-        return False
-    if _is_high_entropy_secret(value):
+    if len(value) >= _SECRET_MIN_LENGTH and _is_high_entropy_secret(value):
         return True
     # Known formats the entropy gate misses (e.g. AWS AKIA ids: only two char classes).
-    if n <= _KNOWN_SECRET_MAX_SCAN_LENGTH:
-        return _KNOWN_SECRET_RE.search(value) is not None
-    return False
+    return _looks_like_known_secret(value)
+
+
+def _looks_like_known_secret(value):
+    """A PEM private key or a known vendor credential format, with no entropy guess."""
+    if _PEM_PRIVATE_KEY_MARKER in value:
+        return True
+    return (
+        _SECRET_MIN_LENGTH <= len(value) <= _KNOWN_SECRET_MAX_SCAN_LENGTH
+        and _KNOWN_SECRET_RE.search(value) is not None
+    )
 
 
 def _mask_string(value, config):
