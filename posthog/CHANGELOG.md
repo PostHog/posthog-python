@@ -1,5 +1,11 @@
 # posthog
 
+## 8.11.1 — 2026-12-03
+
+### Patch changes
+
+- [26a6ab32](https://github.com/posthog/posthog-python/commit/26a6ab32176ebe9da417b433b8a2da82c449200e) fix(ai): OpenAI Agents SDK and Claude Agent SDK processors now use the active context distinct ID instead of falling back to a personless trace ID — Thanks @utkarshpatwa393-sys for your first contribution 🎉!
+
 ## 8.11.0 — 2026-12-03
 
 ### Minor changes
