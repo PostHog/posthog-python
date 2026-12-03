@@ -438,7 +438,7 @@ stay the same whether or not a tool asks first.
 
 | Event | Sent for | Properties added |
 | --- | --- | --- |
-| `$mcp_input_required` | Each round the client receives | `$mcp_input_request_methods`, the `method` of each request, such as `["elicitation/create"]`; `$mcp_input_requests`, the `inputRequests` as sent, such as the form's `message` and `requestedSchema` |
+| `$mcp_input_required` | Each round the client receives | `$mcp_input_request_methods`, the `method` of each request, such as `["elicitation/create"]`; `$mcp_input_requests`, what an elicitation asks, such as the form's `message` and `requestedSchema`, and only the `method` of any other request |
 | `$mcp_tool_call` | The retry that completes the call | `$mcp_input_responses`, what the user chose for each request, such as `{"confirm": {"action": "accept"}}` |
 
 A retry that asks again is another `$mcp_input_required`, carrying both the new

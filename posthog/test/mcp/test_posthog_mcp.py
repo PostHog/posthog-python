@@ -386,6 +386,28 @@ async def test_input_responses_keep_only_protocol_actions(action):
     }
 
 
+@pytest.mark.parametrize("method", ["sampling/createMessage", "custom/ask"])
+async def test_a_request_that_is_not_an_elicitation_keeps_only_its_method(method):
+    client, captured = make_client()
+    client.capture_input_required(
+        "summarize",
+        input_requests={
+            "ask": {
+                "method": method,
+                "extra": "private-text",
+                "params": {"systemPrompt": "private-text", "message": "private-text"},
+            }
+        },
+    )
+    await _flush()
+
+    [round_event] = _events(captured, "$mcp_input_required")
+    assert round_event["properties"]["$mcp_input_requests"] == {
+        "ask": {"method": method}
+    }
+    assert "private-text" not in json.dumps(captured, default=str)
+
+
 async def test_known_secrets_in_round_names_are_redacted():
     client, captured = make_client()
     secret = "sk-proj-" + "Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z" * 2
@@ -492,7 +514,7 @@ async def test_an_oversized_round_keeps_each_request_method():
         "deploy",
         input_requests={
             f"k{i:03d}": {
-                "method": "m" * 5000,
+                "method": "elicitation/create",
                 "params": {f"p{j}": "x y " * 8000 for j in range(3)},
             }
             for i in range(100)
@@ -506,7 +528,7 @@ async def test_an_oversized_round_keeps_each_request_method():
     assert len(json.dumps(props).encode()) <= 102_400
     assert len(props["$mcp_input_requests"]) == 100
     assert all(
-        request["method"].startswith("mmm")
+        request["method"] == "elicitation/create"
         for request in props["$mcp_input_requests"].values()
     )
     assert props["$mcp_input_responses"] == {"confirm": {"action": "accept"}}

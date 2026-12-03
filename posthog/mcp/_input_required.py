@@ -24,6 +24,7 @@ _REQUEST_PARAMS_SKIPPED = _META_KEYS + ("task",)
 _SCHEMA_KEYS = ("requestedSchema", "requested_schema")
 # Keywords whose keys are names the server chose, not schema keywords.
 _NAMED_SCHEMA_MAPS = ("properties", "patternProperties", "$defs", "definitions")
+_ELICITATION_METHOD = "elicitation/create"
 _ACTIONS = ("accept", "decline", "cancel")
 
 
@@ -142,8 +143,14 @@ def _to_wire(value: Any) -> Any:
 
 
 def _strip_request(request: Any) -> Any:
+    if not isinstance(request, dict):
+        return {}
+    # Only an elicitation is a question to the user. A sampling request is a
+    # prompt built from the conversation, the kind of text dropped from answers.
+    if request.get("method") != _ELICITATION_METHOD:
+        return {"method": request["method"]} if "method" in request else {}
     request = _strip_keys(request, _META_KEYS)
-    if isinstance(request, dict) and isinstance(request.get("params"), dict):
+    if isinstance(request.get("params"), dict):
         params = _strip_keys(request["params"], _REQUEST_PARAMS_SKIPPED)
         for key in _SCHEMA_KEYS:
             if key in params:
