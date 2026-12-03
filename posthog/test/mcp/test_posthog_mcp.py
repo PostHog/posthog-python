@@ -431,58 +431,47 @@ def _private_round():
 _PRIVATE = ("opaque-state", "ada@example.com", "Ada")
 
 
-async def test_a_round_passed_to_capture_tool_call_is_not_a_tool_call(caplog):
+@pytest.mark.parametrize("is_error", [False, True])
+async def test_a_round_passed_to_capture_tool_call_warns_and_is_cleaned(
+    caplog, is_error
+):
     client, captured = make_client()
     for _ in range(2):
         client.capture_tool_call(
-            "send_invoice",
-            response=_private_round(),
-            parameters={"id": 7},
-            input_responses={"first": {"action": "accept"}},
-            duration_ms=5,
-            session_id="ses_a",
-            properties={"plan": "pro"},
-            event_options={"cookieless_mode": True},
+            "send_invoice", response=_private_round(), is_error=is_error
         )
     await _flush()
 
-    assert not _events(captured, "$mcp_tool_call")
-    rounds = _events(captured, "$mcp_input_required")
-    assert len(rounds) == 2
-    props = rounds[0]["properties"]
-    assert props["$mcp_input_request_methods"] == ["elicitation/create"]
-    assert props["$mcp_input_responses"] == {"first": {"action": "accept"}}
-    assert props["$mcp_parameters"] == {"id": 7}
-    assert props["$mcp_duration_ms"] == 5
-    assert props["$session_id"] == "ses_a"
-    assert props["plan"] == "pro"
-    assert rounds[0]["options"]["cookieless_mode"] is True
-    assert "$mcp_response" not in props
+    assert not _events(captured, "$mcp_input_required")
+    calls = _events(captured, "$mcp_tool_call")
+    assert len(calls) == 2
+    assert calls[0]["properties"]["$mcp_response"] == {
+        "resultType": "input_required",
+        "inputRequests": {
+            "confirm": {
+                "method": "elicitation/create",
+                "params": {
+                    "mode": "form",
+                    "message": "Send to [redacted]?",
+                    "requestedSchema": {"properties": {"to": {"type": "string"}}},
+                },
+            }
+        },
+    }
     sent = json.dumps(captured, default=str)
     assert not [text for text in _PRIVATE if text in sent]
     warnings = [r for r in caplog.records if "capture_input_required" in r.message]
     assert len(warnings) == 1
 
 
-@pytest.mark.parametrize(
-    "kwargs, error_type",
-    [
-        ({"protocol_version": "2025-11-25"}, "input_required"),
-        ({"is_error": True, "error_type": "timeout"}, "timeout"),
-    ],
-    ids=["legacy_client", "failed_call"],
-)
-async def test_a_failed_call_never_sends_the_round(kwargs, error_type):
+async def test_a_normal_result_does_not_warn(caplog):
     client, captured = make_client()
-    client.capture_tool_call("send_invoice", response=_private_round(), **kwargs)
+    client.capture_tool_call("search", response={"content": []})
     await _flush()
 
-    assert not _events(captured, "$mcp_input_required")
     [call] = _events(captured, "$mcp_tool_call")
-    assert call["properties"]["$mcp_is_error"] is True
-    assert call["properties"]["$mcp_error_type"] == error_type
-    sent = json.dumps(captured, default=str)
-    assert not [text for text in _PRIVATE if text in sent]
+    assert call["properties"]["$mcp_response"] == {"content": []}
+    assert not caplog.records
 
 
 async def test_long_round_names_cost_no_more_than_the_scan(monkeypatch):

@@ -35,11 +35,8 @@ from ._conversation_id import (
 from ._event_types import MCPAnalyticsEventType
 from ._exceptions import capture_exception, http_status
 from ._input_required import (
-    INPUT_REQUIRED_ERROR_TYPE,
-    LEGACY_INPUT_REQUIRED_MESSAGE,
     input_requests as _round_input_requests,
     input_responses as _normalize_input_responses,
-    is_legacy_revision,
     methods_of,
     normalize_input_requests,
 )
@@ -51,6 +48,7 @@ from ._instrumentation import (
     fire_and_forget,
     virtual_tool_collision_message,
 )
+from ._sanitization import sanitize_input_requests
 from .logger import log, warn
 from ._model_parameters import (
     add_model_parameter_to_schema,
@@ -248,10 +246,8 @@ class PostHogMCP(Client):
         each answer's ``action`` is captured, never its content.
 
         A ``response`` that is an ``input_required`` round is not a tool call:
-        it logs a warning and sends ``$mcp_input_required``, as
-        :meth:`capture_input_required` does. A failed call, or one from a client
-        too old to receive the round, stays a failed ``$mcp_tool_call``, without
-        the round as its response.
+        capture it with :meth:`capture_input_required`. Passed here, it logs a
+        warning, and only its sanitized ``inputRequests`` are sent.
 
         ``request_meta`` is the ``tools/call`` request's ``_meta``. With the
         ``client_user_agent``, the ``_meta`` client name, or ``client_info`` (the
@@ -264,34 +260,11 @@ class PostHogMCP(Client):
         event always sends ``process_person_profile: False``."""
         requests = _round_input_requests(response)
         if requests is not None:
-            response = None
-            if is_legacy_revision(protocol_version):
-                is_error = True
-                error = error if error is not None else LEGACY_INPUT_REQUIRED_MESSAGE
-                error_type = error_type or INPUT_REQUIRED_ERROR_TYPE
-            if not is_error:
-                self._warn_round_as_tool_call()
-                self.capture_input_required(
-                    tool_name,
-                    input_requests=requests,
-                    input_responses=input_responses,
-                    parameters=parameters,
-                    duration_ms=duration_ms,
-                    protocol_version=protocol_version,
-                    distinct_id=distinct_id,
-                    session_id=session_id,
-                    conversation_id=conversation_id,
-                    client_user_agent=client_user_agent,
-                    vendor_client=vendor_client,
-                    set_properties=set_properties,
-                    groups=groups,
-                    properties=properties,
-                    event_options=event_options,
-                    timestamp=timestamp,
-                    request_meta=request_meta,
-                    client_info=client_info,
-                )
-                return
+            self._warn_round_as_tool_call()
+            response = {
+                "resultType": "input_required",
+                "inputRequests": sanitize_input_requests(requests),
+            }
         event = self._base_event(
             MCPAnalyticsEventType.MCP_TOOLS_CALL,
             distinct_id,
@@ -969,7 +942,7 @@ class PostHogMCP(Client):
         self._warned_round_as_tool_call = True
         warn(
             "capture_tool_call() received a result that asks the user for input, "
-            "which is not a tool call. It was sent as $mcp_input_required. Use "
+            "which is not a tool call, so it is counted as one by mistake. Use "
             "capture_input_required() for it instead."
         )
 

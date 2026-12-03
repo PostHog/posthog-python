@@ -935,6 +935,16 @@ def _sanitize_round(entries: Any) -> Any:
     return result
 
 
+def sanitize_input_requests(requests: Any) -> Any:
+    # The message pass runs on the original text: the generic pass percent-encodes
+    # URLs, and an encoded address no longer matches the email pattern.
+    if isinstance(requests, dict):
+        requests = {
+            key: _sanitize_request_message(request) for key, request in requests.items()
+        }
+    return _sanitize_round(requests)
+
+
 def sanitize_event(event: Dict[str, Any]) -> Dict[str, Any]:
     """Sanitize an event's response, parameters, user_intent and error. Returns
     a new shallow copy; does not mutate the input."""
@@ -956,16 +966,10 @@ def sanitize_event(event: Dict[str, Any]) -> Dict[str, Any]:
         )
         result["resource_name"] = sanitize_name(result["resource_name"])
 
-    # The message pass runs on the original text: the generic pass percent-encodes
-    # URLs, and an encoded address no longer matches the email pattern.
-    if isinstance(result.get("input_requests"), dict):
-        result["input_requests"] = {
-            key: _sanitize_request_message(request)
-            for key, request in result["input_requests"].items()
-        }
-    for field in ("input_requests", "input_responses"):
-        if result.get(field) is not None:
-            result[field] = _sanitize_round(result[field])
+    if result.get("input_requests") is not None:
+        result["input_requests"] = sanitize_input_requests(result["input_requests"])
+    if result.get("input_responses") is not None:
+        result["input_responses"] = _sanitize_round(result["input_responses"])
 
     # Standard requests carry fixed methods such as `elicitation/create`, but a
     # raw server or a manual capture can put anything there. The name pass

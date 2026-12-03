@@ -490,8 +490,8 @@ return prepared.result
 ```
 
 If a round reaches `capture_tool_call()` as its `response`, the SDK logs a
-warning and sends `$mcp_input_required` instead, so the round is never counted
-as a tool call and its `requestState` is never sent.
+warning that tells you to use `capture_input_required()`. The round still counts
+as a tool call, but its `requestState` and pre-filled values are never sent.
 
 ## Virtual tools on a paginated `tools/list`
 
