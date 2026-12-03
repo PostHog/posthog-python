@@ -490,8 +490,8 @@ return prepared.result
 ```
 
 If a round reaches `capture_tool_call()` as its `response`, the SDK logs a
-warning that tells you to use `capture_input_required()`. The round still counts
-as a tool call, but its `requestState` and pre-filled values are never sent.
+warning that tells you to use `capture_input_required()`, and sends no event for
+it. With `is_error=True` it sends the failed call, without the round.
 
 ## Virtual tools on a paginated `tools/list`
 

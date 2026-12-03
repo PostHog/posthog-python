@@ -48,7 +48,6 @@ from ._instrumentation import (
     fire_and_forget,
     virtual_tool_collision_message,
 )
-from ._sanitization import sanitize_input_requests
 from .logger import log, warn
 from ._model_parameters import (
     add_model_parameter_to_schema,
@@ -247,7 +246,8 @@ class PostHogMCP(Client):
 
         A ``response`` that is an ``input_required`` round is not a tool call:
         capture it with :meth:`capture_input_required`. Passed here, it logs a
-        warning, and only its sanitized ``inputRequests`` are sent.
+        warning and sends nothing, or the failed call without it when
+        ``is_error`` is set.
 
         ``request_meta`` is the ``tools/call`` request's ``_meta``. With the
         ``client_user_agent``, the ``_meta`` client name, or ``client_info`` (the
@@ -258,13 +258,11 @@ class PostHogMCP(Client):
         ``event_options`` sets capture options, such as
         ``process_person_profile``, on the event. Without ``distinct_id`` the
         event always sends ``process_person_profile: False``."""
-        requests = _round_input_requests(response)
-        if requests is not None:
+        if _round_input_requests(response) is not None:
             self._warn_round_as_tool_call()
-            response = {
-                "resultType": "input_required",
-                "inputRequests": sanitize_input_requests(requests),
-            }
+            if not is_error:
+                return
+            response = None
         event = self._base_event(
             MCPAnalyticsEventType.MCP_TOOLS_CALL,
             distinct_id,
@@ -942,7 +940,7 @@ class PostHogMCP(Client):
         self._warned_round_as_tool_call = True
         warn(
             "capture_tool_call() received a result that asks the user for input, "
-            "which is not a tool call, so it is counted as one by mistake. Use "
+            "which is not a tool call, so it was not captured. Use "
             "capture_input_required() for it instead."
         )
 

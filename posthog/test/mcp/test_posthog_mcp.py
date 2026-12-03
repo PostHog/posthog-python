@@ -431,37 +431,34 @@ def _private_round():
 _PRIVATE = ("opaque-state", "ada@example.com", "Ada")
 
 
-@pytest.mark.parametrize("is_error", [False, True])
-async def test_a_round_passed_to_capture_tool_call_warns_and_is_cleaned(
-    caplog, is_error
-):
+async def test_a_round_passed_to_capture_tool_call_warns_and_is_not_sent(caplog):
     client, captured = make_client()
     for _ in range(2):
-        client.capture_tool_call(
-            "send_invoice", response=_private_round(), is_error=is_error
-        )
+        client.capture_tool_call("send_invoice", response=_private_round())
     await _flush()
 
-    assert not _events(captured, "$mcp_input_required")
-    calls = _events(captured, "$mcp_tool_call")
-    assert len(calls) == 2
-    assert calls[0]["properties"]["$mcp_response"] == {
-        "resultType": "input_required",
-        "inputRequests": {
-            "confirm": {
-                "method": "elicitation/create",
-                "params": {
-                    "mode": "form",
-                    "message": "Send to [redacted]?",
-                    "requestedSchema": {"properties": {"to": {"type": "string"}}},
-                },
-            }
-        },
-    }
-    sent = json.dumps(captured, default=str)
-    assert not [text for text in _PRIVATE if text in sent]
+    assert not captured
     warnings = [r for r in caplog.records if "capture_input_required" in r.message]
     assert len(warnings) == 1
+
+
+async def test_a_failed_call_is_sent_without_the_round(caplog):
+    client, captured = make_client()
+    client.capture_tool_call(
+        "send_invoice",
+        response=_private_round(),
+        is_error=True,
+        error_type="timeout",
+    )
+    await _flush()
+
+    [call] = _events(captured, "$mcp_tool_call")
+    assert call["properties"]["$mcp_is_error"] is True
+    assert call["properties"]["$mcp_error_type"] == "timeout"
+    assert "$mcp_response" not in call["properties"]
+    sent = json.dumps(captured, default=str)
+    assert not [text for text in _PRIVATE if text in sent]
+    assert any("capture_input_required" in r.message for r in caplog.records)
 
 
 async def test_a_normal_result_does_not_warn(caplog):
