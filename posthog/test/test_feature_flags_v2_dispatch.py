@@ -332,21 +332,31 @@ def test_any_other_config_version_goes_to_the_config_version_2_evaluator(
         assert result is not None and result.get_value() == "remote"
 
 
-def test_the_definitions_request_is_unchanged(client):
-    # This release evaluates a config version 2 definition when one is loaded, but it
-    # does not ask for them yet: the request still selects the legacy definitions.
+def test_every_definitions_request_asks_for_the_version_2_feed(client):
+    # The first load and every poll select the feed that carries config version 2
+    # definitions, including a poll that sends the ETag of that feed and gets 304.
+    feed = copy.deepcopy(FEED["feed"])
     with mock.patch(
         "posthog.client.get",
-        return_value=GetResponse(
-            data={"flags": [], "group_type_mapping": {}, "cohorts": {}}
-        ),
+        side_effect=[
+            GetResponse(data=feed, etag='"feed-v2"'),
+            GetResponse(data=None, etag='"feed-v2"', not_modified=True),
+            GetResponse(data=feed, etag='"feed-v2-next"'),
+        ],
     ) as get:
         client.load_feature_flags()
+        client.load_feature_flags()
+        # The 304 kept the config version 2 definitions the first load installed.
+        assert "layout-preview" in (client.feature_flags_by_key or {})
+        client.load_feature_flags()
 
-    [request] = get.call_args_list
-    assert (
-        request.args[1] == f"/flags/definitions?token={FAKE_TEST_API_KEY}&send_cohorts"
-    )
+    expected = f"/flags/definitions?token={FAKE_TEST_API_KEY}&send_cohorts&v=2"
+    assert [request.args[1] for request in get.call_args_list] == [expected] * 3
+    assert [request.kwargs["etag"] for request in get.call_args_list] == [
+        None,
+        '"feed-v2"',
+        '"feed-v2"',
+    ]
 
 
 # --- Results ------------------------------------------------------------------------
@@ -1775,21 +1785,23 @@ class _SharedProvider(_Provider):
         self.stored = self.received[-1]
 
 
-def _unchanged_definitions_service(flags: List[Dict[str, Any]]):
+def _unchanged_definitions_service(
+    flags: List[Dict[str, Any]], timezone: Optional[str] = None
+):
     """The definitions service while the definitions do not change: 304 for their
     ETag."""
 
     def get(*args: Any, etag: Optional[str] = None, **kwargs: Any) -> GetResponse:
         if etag == '"feed"':
             return GetResponse(data=None, etag=etag, not_modified=True)
-        return GetResponse(
-            data={
-                "flags": copy.deepcopy(flags),
-                "group_type_mapping": {},
-                "cohorts": {},
-            },
-            etag='"feed"',
-        )
+        data: Dict[str, Any] = {
+            "flags": copy.deepcopy(flags),
+            "group_type_mapping": {},
+            "cohorts": {},
+        }
+        if timezone is not None:
+            data["timezone"] = timezone
+        return GetResponse(data=data, etag='"feed"')
 
     return get
 
@@ -1798,19 +1810,30 @@ LEGACY_SHELF = _v1_definition("legacy-shelf")
 
 
 @pytest.mark.parametrize(
-    "fetched, cached",
+    "fetched, timezone, cached",
     [
         # This client's feed leaves config version 2 flags out, and a release that
         # asks for them wrote them to the cache.
-        ([LEGACY_SHELF], {"flags": [LEGACY_SHELF], "flags_v2": [BOOLEAN]}),
+        ([LEGACY_SHELF], None, {"flags": [LEGACY_SHELF], "flags_v2": [BOOLEAN]}),
         # This client's feed has them, and a release that does not ask for them wrote
         # the cache.
-        ([LEGACY_SHELF, BOOLEAN], {"flags": [LEGACY_SHELF]}),
+        ([LEGACY_SHELF, BOOLEAN], None, {"flags": [LEGACY_SHELF]}),
+        # This client's feed has the project's timezone, and a release that does not
+        # keep it wrote the same flags to the cache.
+        (
+            [LEGACY_SHELF, BOOLEAN],
+            "Europe/Oslo",
+            {"flags": [LEGACY_SHELF], "flags_v2": [BOOLEAN]},
+        ),
     ],
-    ids=["version_2_flags_in_the_cache", "version_2_flags_in_the_feed"],
+    ids=[
+        "version_2_flags_in_the_cache",
+        "version_2_flags_in_the_feed",
+        "timezone_in_the_feed",
+    ],
 )
 def test_definitions_from_the_cache_do_not_keep_the_etag_of_other_definitions(
-    fetched, cached
+    fetched, timezone, cached
 ):
     # Processes on other releases can write other definitions to a shared cache.
     # The ETag of the definitions this client fetched does not describe them, so a 304
@@ -1824,7 +1847,8 @@ def test_definitions_from_the_cache_do_not_keep_the_etag_of_other_definitions(
     )
     try:
         with mock.patch(
-            "posthog.client.get", side_effect=_unchanged_definitions_service(fetched)
+            "posthog.client.get",
+            side_effect=_unchanged_definitions_service(fetched, timezone),
         ) as get:
             client._load_feature_flags()
             provider.stored = {
