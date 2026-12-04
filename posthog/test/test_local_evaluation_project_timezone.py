@@ -376,6 +376,45 @@ def test_without_a_known_timezone_dates_are_read_in_utc_as_before(client, timezo
     assert _local_values(client) == {flag["key"]: True for flag in FLAGS}
 
 
+# Without the group key, the person conditions of a group flag still run.
+EARLY_MEMBER = {
+    "id": 3,
+    "key": "early-member",
+    "active": True,
+    "filters": {
+        "aggregation_group_type_index": 0,
+        "groups": [
+            {
+                "properties": [DATE_FILTER],
+                "rollout_percentage": 100,
+                "aggregation_group_type_index": None,
+            }
+        ],
+    },
+}
+
+
+@pytest.mark.parametrize(
+    "timezone, joined_early",
+    [("Europe/Oslo", False), (ABSENT, True)],
+    ids=["oslo", "unknown"],
+)
+def test_a_person_condition_of_a_group_flag_without_a_group_key_reads_the_timezone(
+    client, timezone, joined_early
+):
+    _load(client, timezone, [EARLY_MEMBER])
+
+    with _no_remote_request():
+        snapshot = client.evaluate_flags(
+            "reader-7",
+            person_properties={"joined_at": JOINED_AT},
+            only_evaluate_locally=True,
+        )
+
+    assert snapshot.unresolved_flags == {}
+    assert snapshot.get_flag("early-member") is joined_early
+
+
 @pytest.mark.parametrize(
     "timezone, reason",
     [("Europe/Oslo", UNSUPPORTED), (ABSENT, MISSING_CONTEXT)],
