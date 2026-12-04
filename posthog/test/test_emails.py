@@ -3149,7 +3149,10 @@ def test_a_cloud_host_with_credentials_cannot_schedule_and_never_shows_them():
 
     assert adapter.requests == []
     assert raised.value.code == "scheduling_requires_cloud"
-    assert "https://us.posthog.com" in raised.value.message
+    assert raised.value.message == (
+        "Scheduled sends work only on PostHog Cloud (us.posthog.com or eu.posthog.com), "
+        "and this client sends to https://us.posthog.com, so no email was sent."
+    )
     shown = [str(raised.value), *map(str, vars(raised.value).values())]
     assert not [text for text in shown if "pa55word" in text]
 
