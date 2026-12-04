@@ -242,6 +242,9 @@ class AsyncClient:
         self.disabled = (
             disabled or not self.api_key or _is_personal_api_key(self.api_key)
         )
+        # Runtime consent state, separate from the constructor-time `disabled`
+        # kill switch. Server SDKs hold it in memory for the client's lifetime.
+        self._opted_out = False
         self.disable_geoip = disable_geoip
         self.is_server = is_server
         self.historical_migration = historical_migration
@@ -576,7 +579,7 @@ class AsyncClient:
         property_allowlist=None,
         pinned_properties=None,
     ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
-        if self.disabled or not self._accepting:
+        if self.disabled or self._opted_out or not self._accepting:
             return None, None
 
         timestamp = msg.get("timestamp")
@@ -722,6 +725,34 @@ class AsyncClient:
                 ),
             ),
         )
+
+    def opt_out_capturing(self) -> None:
+        """Stop capturing events on this client until ``opt_in_capturing()`` is called.
+
+        Use this for a consent toggle the application flips at runtime, as opposed
+        to the constructor-time ``disabled`` kill switch. While opted out, capture
+        calls return ``None`` without enqueuing an event or sending a request.
+        Events queued before the opt-out are still delivered, and feature flag
+        evaluation is unaffected. The state lives in memory for the lifetime of
+        this client; it is not persisted.
+        """
+        self._opted_out = True
+
+    def opt_in_capturing(self) -> None:
+        """Resume capturing events after ``opt_out_capturing()``.
+
+        Only future calls are affected: events dropped while opted out are not
+        recreated.
+        """
+        self._opted_out = False
+
+    def is_opted_out(self) -> bool:
+        """Whether capture is currently opted out on this client.
+
+        A client created with ``disabled=True`` is not reported as opted out: that
+        is a separate switch.
+        """
+        return self._opted_out
 
     def capture(
         self, event: str, **kwargs: Unpack[OptionalCaptureArgs]
