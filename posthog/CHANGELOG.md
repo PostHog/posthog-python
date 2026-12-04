@@ -1,5 +1,11 @@
 # posthog
 
+## 8.12.4 — 2026-12-04
+
+### Patch changes
+
+- [8f790c02](https://github.com/posthog/posthog-python/commit/8f790c029d9947d11abde6dbf254eca378851d4d) Tool spans that report an error now always carry `$ai_error`: in privacy mode it is the fixed label `ToolError`, and outside it media is redacted (even with full AI capture on) and empty content gives the same label. Claude Agent SDK tool inputs are redacted when the span is sent, so privacy and media capture settings changed while a tool ran apply. Closing the `query()` stream early now sends tool spans still waiting for a result, LangChain `PostHogMiddleware` tool spans set `$ai_span_type: "tool"` and report a returned error `ToolMessage` the same way as `CallbackHandler`, and Claude Agent SDK `tool_result` blocks in the next generation's `$ai_input` carry `is_error`. — Thanks @DanielVisca!
+
 ## 8.12.3 — 2026-12-04
 
 ### Patch changes
