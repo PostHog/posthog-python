@@ -1,5 +1,12 @@
 # posthog
 
+## 8.13.0 — 2026-12-04
+
+### Minor changes
+
+- [fd7a5d58](https://github.com/posthog/posthog-python/commit/fd7a5d581af7236ee516d4a7c84b1a037657facf) Send the same transactional email to up to 100 recipients in one request with `emails.batch()`, one email each, from a template with `template_data` per recipient or from content in your code. More than 100 recipients raises `ValueError` before anything is sent. The client gives each recipient an idempotency key that every retry reuses, and returns a result per recipient: `queued`, `failed` or `unconfirmed`. A request that fails as a whole, such as a `413` `content_too_large`, raises `EmailBatchError` with every recipient's result. — Thanks @Silthus!
+- [78f3aa29](https://github.com/posthog/posthog-python/commit/78f3aa2902c0a24e14efb573111254abb47b0d79) Schedule a transactional email with `scheduled_at` on `emails.send()`, up to 7 days ahead, on PostHog Cloud. A naive `datetime`, a string without an offset, or a client whose host isn't PostHog Cloud (`scheduling_requires_cloud`) raises before any request. The client rounds the time up to the millisecond and checks that PostHog confirmed it, raising `schedule_not_confirmed` with the email's `message_id` otherwise. Send results now carry `status` and `scheduled_at`. — Thanks @Silthus!
+
 ## 8.12.4 — 2026-12-04
 
 ### Patch changes
