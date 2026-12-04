@@ -189,6 +189,7 @@ from typing import (
     Union,
     overload,
 )
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import requests
@@ -597,6 +598,7 @@ class _PreparedSend:
     max_retries: Optional[int] = None
     files: tuple[_File, ...] = ()
     scheduled_at: Optional[datetime] = None
+    caller_set_key: bool = False
 
 
 def _prepare(args: Mapping[str, Any]) -> _PreparedSend:
@@ -663,6 +665,7 @@ def _prepare_code_send(
         max_retries=max_retries,
         files=_each_file_once(files),
         scheduled_at=scheduled_at,
+        caller_set_key=args.get("idempotency_key") is not None,
     )
 
 
@@ -936,6 +939,7 @@ def _prepare_send(
     max_retries: Optional[int] = None,
     scheduled_at: Optional[datetime] = None,
 ) -> _PreparedSend:
+    caller_set_key = idempotency_key is not None
     to, distinct_id, idempotency_key = _recipient(to, distinct_id, idempotency_key)
     max_retries = _retry_limit(max_retries)
     try:
@@ -961,6 +965,7 @@ def _prepare_send(
         idempotency_key=idempotency_key,
         max_retries=max_retries,
         scheduled_at=scheduled_at,
+        caller_set_key=caller_set_key,
     )
 
 
@@ -1162,7 +1167,9 @@ def _json_object(body: bytes) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
-def _send_parser(scheduled_at: Optional[datetime]) -> _Parse[SendEmailResult]:
+def _send_parser(prepared: _PreparedSend) -> _Parse[SendEmailResult]:
+    scheduled_at = prepared.scheduled_at
+    caller_key = prepared.idempotency_key if prepared.caller_set_key else None
     first_attempt = _now()
 
     def parse(
@@ -1187,7 +1194,7 @@ def _send_parser(scheduled_at: Optional[datetime]) -> _Parse[SendEmailResult]:
             return replace(result, scheduled_at=scheduled_at)
         if _sends_now(fields) and scheduled_at - first_attempt <= _SEND_NOW_LEEWAY:
             return result
-        raise _schedule_not_confirmed(message_id, status)
+        raise _schedule_not_confirmed(message_id, status, caller_key)
 
     return parse
 
@@ -1216,15 +1223,33 @@ def _confirms_schedule(fields: Mapping[str, Any], requested: datetime) -> bool:
     )
 
 
-def _schedule_not_confirmed(message_id: str, status: int) -> EmailError:
+def _schedule_not_confirmed(
+    message_id: str, status: int, caller_key: Optional[str]
+) -> EmailError:
+    read = (
+        f"Read the email's status with emails.get('{message_id}') before you send "
+        "it again. A 404 right after the send means PostHog hasn't recorded its "
+        "first status yet, so read again a few seconds later."
+    )
+    if caller_key is None:
+        again = (
+            " Don't send the email again: the client made this send's "
+            "idempotency_key, so any new send makes a second email."
+        )
+    else:
+        again = (
+            f" Any send of it again uses idempotency_key '{caller_key}' and the same "
+            "request, within 24 hours of the first request that used that key, so "
+            "it can't make a second email. After those 24 hours, read the status "
+            "instead: the key no longer guards against a second email."
+        )
     return EmailError(
         name="application_error",
         code="schedule_not_confirmed",
         message=f"PostHog accepted email {message_id} without confirming its "
         "scheduled_at, so it may go out at another time.",
         status_code=status,
-        fix=f"Read the email's status with emails.get('{message_id}') before you send "
-        "it again: a send with another idempotency_key makes a second email.",
+        fix=read + again,
         field="scheduled_at",
         message_id=message_id,
     )
@@ -1604,12 +1629,23 @@ class _EmailsBase:
             name="application_error",
             code="scheduling_requires_cloud",
             message="Scheduled sends work only on PostHog Cloud (us.posthog.com or "
-            f"eu.posthog.com), and this client sends to {self.host}, so no email was sent.",
+            f"eu.posthog.com), and this client sends to {_without_credentials(self.host)}, "
+            "so no email was sent.",
             why="A PostHog that doesn't schedule emails would send this one at once.",
             fix="Send without scheduled_at, or send through PostHog Cloud's app host. "
             "A reverse proxy or custom domain can't schedule emails yet.",
             field="scheduled_at",
         )
+
+
+def _without_credentials(host: str) -> str:
+    try:
+        parts = urlsplit(host)
+    except ValueError:
+        return "its app host"
+    if "@" not in parts.netloc:
+        return host
+    return parts._replace(netloc=parts.netloc.rsplit("@", 1)[1]).geturl()
 
 
 class Emails(_EmailsBase):
@@ -1813,7 +1849,7 @@ class Emails(_EmailsBase):
         )
         return self._call(
             self._posthog_request("POST", prepared.path, prepared.body, headers),
-            _send_parser(prepared.scheduled_at),
+            _send_parser(prepared),
             prepared.max_retries,
         )
 
@@ -2042,7 +2078,7 @@ class AsyncEmails(_EmailsBase):
         )
         return await self._call(
             self._posthog_request("POST", prepared.path, prepared.body, headers),
-            _send_parser(prepared.scheduled_at),
+            _send_parser(prepared),
             prepared.max_retries,
         )
 
