@@ -1,5 +1,11 @@
 # posthog
 
+## 8.12.3 — 2026-12-04
+
+### Patch changes
+
+- [d25050cf](https://github.com/posthog/posthog-python/commit/d25050cf7d78e65b4a7cabe7f6b5b56c8464d1a7) `get_feature_flag_payload(key, distinct_id, match_value=...)` now returns the payload stored for `match_value` without evaluating the flag when the flag's definition is loaded for local evaluation, as it already did for config version 2 flags. Before, it evaluated the flag first: when local evaluation could not decide the flag, for example because a person property was not passed, the read sent a `/flags` request, or returned `None` with `only_evaluate_locally=True`, although the definition holds the payload. Such a read no longer writes an evaluated value to the flag fallback cache. A flag without a local definition is still read with a `/flags` request. — Thanks @andehen!
+
 ## 8.12.2 — 2026-12-04
 
 ### Patch changes
