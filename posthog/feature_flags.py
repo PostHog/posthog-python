@@ -318,6 +318,19 @@ class _DeferredRegex(InconclusiveMatchError):
     """An unchecked regex may select a different value in an ordered condition."""
 
 
+class _DeferredDependency(NamedTuple):
+    """The evaluation cache entry of a dependency that deferred to the server, so a
+    later reference raises the same error type without evaluating it again."""
+
+    error_type: type[RequiresServerEvaluation | _DeferredRegex]
+    message: str
+
+    def error(self) -> RequiresServerEvaluation | _DeferredRegex:
+        return self.error_type(
+            self.message, reason=UnresolvedFlagReason.UNRESOLVED_DEPENDENCY
+        )
+
+
 # When several causes apply to one flag, the spec reports the first reason in this
 # order, so every SDK picks the same reason whatever order it inspects filters in.
 _UNRESOLVED_REASON_PRECEDENCE = (
@@ -550,6 +563,8 @@ def evaluate_flag_dependency(
     # value. None means inconclusive or not evaluated — distinct from a
     # definitive False, which must be allowed to match `expected_value=False`.
     actual_value = evaluation_cache.get(flag_key)
+    if isinstance(actual_value, _DeferredDependency):
+        raise actual_value.error()
     if actual_value is None:
         # A referenced flag that has no loaded definition or is missing from the
         # chain is a definition problem, not an unresolved dependency.
@@ -643,6 +658,9 @@ def _evaluate_dependency_chain(
     # skipped. This does not decide the outcome — it only populates the cache.
     for dep_flag_key in dependency_chain:
         if dep_flag_key in evaluation_cache:
+            cached = evaluation_cache[dep_flag_key]
+            if isinstance(cached, _DeferredDependency):
+                raise cached.error()
             continue
         _evaluate_dependency(
             dep_flag_key,
@@ -691,12 +709,13 @@ def _evaluate_dependency(
         )
         evaluation_cache[dep_flag_key] = dep_result
     except (RequiresServerEvaluation, _DeferredRegex) as e:
-        # Preserve how the dependency deferred. Caching None would turn the next
-        # lookup into an ordinary inconclusive match and lose that information.
-        raise type(e)(
-            f"Cannot evaluate flag dependency '{dep_flag_key}': {e}",
-            reason=UnresolvedFlagReason.UNRESOLVED_DEPENDENCY,
-        ) from e
+        # Cache how the dependency deferred. None would turn the next lookup into
+        # an ordinary inconclusive match and lose that information.
+        deferred = _DeferredDependency(
+            type(e), f"Cannot evaluate flag dependency '{dep_flag_key}': {e}"
+        )
+        evaluation_cache[dep_flag_key] = deferred
+        raise deferred.error() from e
     except InconclusiveMatchError as e:
         # If we can't evaluate a dependency, store None and propagate the error
         evaluation_cache[dep_flag_key] = None
@@ -782,7 +801,7 @@ def _compute_flag_locally(
     cohort_properties,
     flags_by_key,
     property_matching_version: int,
-    evaluation_cache: dict[str, Optional[FlagValue]],
+    evaluation_cache: dict[str, FlagValue | _DeferredDependency | None],
     warn_on_unknown_groups: bool,
 ) -> FlagValue:
     """Evaluate ``flag`` locally with its own aggregation, property context and

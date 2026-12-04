@@ -4,6 +4,7 @@ from unittest import mock
 
 import pytest
 
+from posthog import feature_flags
 from posthog.client import Client
 from posthog.feature_flags import (
     InconclusiveMatchError,
@@ -557,6 +558,59 @@ def test_regex_deferral_through_cohort_and_flag_dependency(client):
         assert dict(result.unresolved_flags) == (
             {"regex-flag": "unresolved_dependency"} if expected is None else {}
         )
+
+
+def depends_on_base(value):
+    return {
+        "type": "flag",
+        "key": "base",
+        "operator": "flag_evaluates_to",
+        "value": value,
+        "dependency_chain": ["base"],
+    }
+
+
+def test_deferred_dependency_is_evaluated_once_and_keeps_its_error_type(client):
+    client.feature_flags = [
+        {
+            "id": 1,
+            "key": "base",
+            "active": True,
+            "filters": {
+                "groups": [{"properties": [property_filter(r"^\w+$", "regex")]}]
+            },
+        },
+        {
+            "id": 2,
+            "key": "regex-flag",
+            "active": True,
+            "filters": {
+                "early_exit": True,
+                "groups": [
+                    {"properties": [depends_on_base(True)], "rollout_percentage": 100},
+                    # Disables the flag through early_exit when the server says base
+                    # is false, so the later match must not resolve the flag locally.
+                    {"properties": [depends_on_base(False)], "rollout_percentage": 0},
+                    {"properties": []},
+                ],
+            },
+        },
+    ]
+    with mock.patch(
+        "posthog.feature_flags._compute_flag_locally",
+        wraps=feature_flags._compute_flag_locally,
+    ) as compute_dependency:
+        result = client.evaluate_flags(
+            "user-1",
+            person_properties={"value": "é"},
+            flag_keys=["regex-flag"],
+            only_evaluate_locally=True,
+        )
+    assert result.get_flag("regex-flag") is None
+    assert dict(result.unresolved_flags) == {"regex-flag": "unresolved_dependency"}
+    assert [call.args[0]["key"] for call in compute_dependency.call_args_list] == [
+        "base"
+    ]
 
 
 @pytest.mark.parametrize("api", ["evaluate_flags", "get_feature_flag"])
