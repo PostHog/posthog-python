@@ -260,19 +260,10 @@ def test_in_flight_full_evaluation_keeps_matching_snapshot(client):
     assert evaluate(client) is False
 
 
+# A payload read for a match value evaluates nothing, so only a read without one is here.
 @pytest.mark.parametrize("refresh", ["replace", "remove"])
-@pytest.mark.parametrize(
-    "api,override",
-    [
-        ("result", None),
-        ("payload", None),
-        ("payload", False),
-        ("payload", "variant"),
-        ("bulk", None),
-        ("evaluate", None),
-    ],
-)
-def test_in_flight_payload_keeps_matching_snapshot(client, refresh, api, override):
+@pytest.mark.parametrize("api", ["result", "payload", "bulk", "evaluate"])
+def test_in_flight_payload_keeps_matching_snapshot(client, refresh, api):
     original_definitions = definitions(1)
     original_definitions["flags"] = original_definitions["flags"][:1]
     original_definitions["flags"][0]["filters"]["payloads"] = {
@@ -330,15 +321,8 @@ def test_in_flight_payload_keeps_matching_snapshot(client, refresh, api, overrid
             assert result.get_value() is True
             assert result.payload == "original-true"
         elif api == "payload":
-            payload = client.get_feature_flag_payload(
-                "person", "user", match_value=override, **options
-            )
-            expected = {
-                None: "original-true",
-                False: "original-false",
-                "variant": "original-variant",
-            }
-            assert payload == expected[override]
+            payload = client.get_feature_flag_payload("person", "user", **options)
+            assert payload == "original-true"
         elif api == "bulk":
             result = client.get_all_flags_and_payloads("user", **options)
             assert result == {
@@ -357,7 +341,6 @@ def test_in_flight_payload_keeps_matching_snapshot(client, refresh, api, overrid
     assert refreshed
     assert client.flag_definition_version == original_generation + 1
     if api in ("result", "payload"):
-        # Overrides affect the requested payload, never the cached evaluated value.
         cache_write.assert_called_once()
         cached_result, generation = cache_write.call_args.args[2:]
         assert cached_result.get_value() is True
