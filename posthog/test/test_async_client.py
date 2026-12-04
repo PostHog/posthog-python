@@ -13,7 +13,7 @@ import pytest
 
 from posthog import AsyncClient, AsyncPosthog, CaptureCompression
 from posthog.capture_send import _CAPTURE_AI_V1_PATH, _CAPTURE_V1_PATH
-from posthog.consumer import AI_MAX_MSG_SIZE, AI_MAX_PROPERTIES_SIZE, MAX_MSG_SIZE
+from posthog.consumer import AI_MAX_PROPERTIES_SIZE, MAX_MSG_SIZE
 from posthog.contexts import (
     identify_context,
     new_context,
@@ -372,8 +372,8 @@ async def test_capture_immediate_supports_async_before_send():
     ("method_name", "client_kwargs", "payload_size", "sent"),
     [
         ("capture_immediate", {}, MAX_MSG_SIZE, False),
-        ("capture_ai_immediate", {}, AI_MAX_PROPERTIES_SIZE, True),
-        ("capture_ai_immediate", {}, AI_MAX_MSG_SIZE, False),
+        ("capture_ai_immediate", {}, AI_MAX_PROPERTIES_SIZE - 1024, True),
+        ("capture_ai_immediate", {}, AI_MAX_PROPERTIES_SIZE, False),
         ("capture_ai_immediate", {"capture_ai_max_event_bytes": 1024}, 2048, False),
     ],
 )
@@ -391,6 +391,32 @@ async def test_capture_immediate_applies_its_lane_size_cap_after_before_send(
 
     assert (result is not None) is sent
     assert send_batch.await_count == (1 if sent else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("extra", "sent"), [({}, True), ({"other": "y" * 4096}, False)]
+)
+async def test_capture_ai_immediate_strips_content_only_when_that_fits(extra, sent):
+    def before_send(event):
+        event["properties"]["$ai_input"] = "x" * 4096
+        event["properties"].update(extra)
+        return event
+
+    with patch_async_capture_send(new=mock.AsyncMock()) as send_batch:
+        client = AsyncPosthog(
+            "test-key", before_send=before_send, capture_ai_max_event_bytes=2048
+        )
+        result = await client.capture_ai_immediate("event", distinct_id="user-1")
+        await client.shutdown()
+
+    assert (result is not None) is sent
+    if sent:
+        properties = send_batch.await_args.args[2][0]["properties"]
+        assert "$ai_input" not in properties
+        assert properties["$ai_content_removal_reason"] == "event_too_large"
+    else:
+        assert send_batch.await_count == 0
 
 
 @pytest.mark.asyncio
@@ -539,6 +565,34 @@ async def test_identify_methods_enqueue_events(
             await client.flush(timeout_seconds=1)
 
     assert batches[0][0]["event"] == expected_event
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method_name", "key"), [("set", "$set"), ("set_once", "$set_once")]
+)
+async def test_set_in_context_leaves_caller_properties_unchanged(method_name, key):
+    batches = []
+
+    async def send_batch(api_key, host, batch, **kwargs):
+        batches.append(batch)
+
+    properties = {"trait": "value"}
+    with patch_async_capture_send(side_effect=send_batch):
+        async with AsyncPosthog("test-key", flush_interval=30) as client:
+            with new_context(fresh=True):
+                tag("context_tag", "tag_value")
+                getattr(client, method_name)(
+                    distinct_id="user-1", properties=properties
+                )
+            await client.flush(timeout_seconds=1)
+
+    assert properties == {"trait": "value"}
+    assert batches[0][0][key] == {
+        "context_tag": "tag_value",
+        "trait": "value",
+        "$context_tags": ["context_tag"],
+    }
 
 
 @pytest.mark.asyncio
@@ -844,7 +898,7 @@ def test_capture_before_loop_starts_is_flushed_when_loop_runs():
         ("flush_interval", 0),
         ("capture_ai_max_queue_size", 0),
         ("capture_ai_timeout", 0),
-        ("capture_ai_max_event_bytes", AI_MAX_MSG_SIZE + 1),
+        ("capture_ai_max_event_bytes", AI_MAX_PROPERTIES_SIZE + 1),
     ],
 )
 def test_rejects_invalid_batch_settings(option, value):

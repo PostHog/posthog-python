@@ -42,6 +42,7 @@ from posthog.mcp._instrumentation import (
     _maybe_emit_initialize,
     record_feedback,
     record_initialize,
+    record_input_required,
     record_missing_capability,
     record_resource_request,
     record_tool_call,
@@ -1768,6 +1769,22 @@ async def _record_every_event_type(data, session_id):
         tool_name="send_feedback",
         arguments={},
     )
+    await record_input_required(
+        data,
+        session,
+        conversation_id=None,
+        name="deploy",
+        arguments={},
+        requests={"confirm": {"method": "elicitation/create"}},
+        responses=None,
+        allow_self_reported_model=False,
+        analytics_owned_parameters=None,
+        duration_ms=1.0,
+        client_name=None,
+        client_version=None,
+        protocol_version="2026-07-28",
+        extra=None,
+    )
     await record_tools_list(
         data, session, names=["a"], request={"method": "tools/list"}
     )
@@ -1791,6 +1808,7 @@ _EVERY_AUTO_CAPTURED_EVENT = [
     PostHogMCPAnalyticsEvent.EXCEPTION,
     PostHogMCPAnalyticsEvent.MISSING_CAPABILITY,
     PostHogMCPAnalyticsEvent.FEEDBACK,
+    PostHogMCPAnalyticsEvent.INPUT_REQUIRED,
     PostHogMCPAnalyticsEvent.TOOLS_LIST,
     PostHogMCPAnalyticsEvent.RESOURCES_LIST,
     PostHogMCPAnalyticsEvent.RESOURCE_READ,
@@ -1840,6 +1858,7 @@ async def test_event_options_callback_applies_to_every_auto_captured_event(
     assert requests == [
         "initialize",
         "initialize",
+        "tools/call",
         "tools/call",
         "tools/call",
         "tools/call",

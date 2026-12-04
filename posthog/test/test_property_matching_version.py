@@ -233,9 +233,9 @@ def test_failed_or_not_modified_refresh_preserves_version(client, refresh):
 
 def test_in_flight_full_evaluation_keeps_matching_snapshot(client):
     client._update_flag_state(definitions(1))
-    from posthog import client as client_module
+    from posthog import feature_flags as feature_flags_module
 
-    original = client_module.match_feature_flag_properties
+    original = feature_flags_module.match_feature_flag_properties
     calls = 0
 
     def reload_during_evaluation(*args, **kwargs):
@@ -246,7 +246,7 @@ def test_in_flight_full_evaluation_keeps_matching_snapshot(client):
         return original(*args, **kwargs)
 
     with mock.patch(
-        "posthog.client.match_feature_flag_properties",
+        "posthog.feature_flags.match_feature_flag_properties",
         side_effect=reload_during_evaluation,
     ):
         result, fallback, _ = client._get_all_flags_and_payloads_locally(
@@ -260,19 +260,10 @@ def test_in_flight_full_evaluation_keeps_matching_snapshot(client):
     assert evaluate(client) is False
 
 
+# A payload read for a match value evaluates nothing, so only a read without one is here.
 @pytest.mark.parametrize("refresh", ["replace", "remove"])
-@pytest.mark.parametrize(
-    "api,override",
-    [
-        ("result", None),
-        ("payload", None),
-        ("payload", False),
-        ("payload", "variant"),
-        ("bulk", None),
-        ("evaluate", None),
-    ],
-)
-def test_in_flight_payload_keeps_matching_snapshot(client, refresh, api, override):
+@pytest.mark.parametrize("api", ["result", "payload", "bulk", "evaluate"])
+def test_in_flight_payload_keeps_matching_snapshot(client, refresh, api):
     original_definitions = definitions(1)
     original_definitions["flags"] = original_definitions["flags"][:1]
     original_definitions["flags"][0]["filters"]["payloads"] = {
@@ -298,7 +289,7 @@ def test_in_flight_payload_keeps_matching_snapshot(client, refresh, api, overrid
                 "variant": '"replacement-variant"',
             }
 
-    compute = client._compute_flag_locally
+    compute = client._compute_flag_with_context
     refreshed = False
 
     def refresh_after_matching(*args, **kwargs):
@@ -315,12 +306,12 @@ def test_in_flight_payload_keeps_matching_snapshot(client, refresh, api, overrid
     }
     with (
         mock.patch.object(
-            client, "_compute_flag_locally", side_effect=refresh_after_matching
+            client, "_compute_flag_with_context", side_effect=refresh_after_matching
         ),
         mock.patch.object(
             client.flag_cache,
-            "set_cached_flag",
-            wraps=client.flag_cache.set_cached_flag,
+            "_set_cached_flag",
+            wraps=client.flag_cache._set_cached_flag,
         ) as cache_write,
     ):
         if api == "result":
@@ -330,15 +321,8 @@ def test_in_flight_payload_keeps_matching_snapshot(client, refresh, api, overrid
             assert result.get_value() is True
             assert result.payload == "original-true"
         elif api == "payload":
-            payload = client.get_feature_flag_payload(
-                "person", "user", match_value=override, **options
-            )
-            expected = {
-                None: "original-true",
-                False: "original-false",
-                "variant": "original-variant",
-            }
-            assert payload == expected[override]
+            payload = client.get_feature_flag_payload("person", "user", **options)
+            assert payload == "original-true"
         elif api == "bulk":
             result = client.get_all_flags_and_payloads("user", **options)
             assert result == {
@@ -357,7 +341,6 @@ def test_in_flight_payload_keeps_matching_snapshot(client, refresh, api, overrid
     assert refreshed
     assert client.flag_definition_version == original_generation + 1
     if api in ("result", "payload"):
-        # Overrides affect the requested payload, never the cached evaluated value.
         cache_write.assert_called_once()
         cached_result, generation = cache_write.call_args.args[2:]
         assert cached_result.get_value() is True
@@ -487,16 +470,16 @@ def test_lazy_loading_caches_first_local_result_for_outage_fallback(
 
 def test_in_flight_result_is_not_cached_in_new_generation(client):
     client._update_flag_state(definitions(1))
-    from posthog import client as client_module
+    from posthog import feature_flags as feature_flags_module
 
-    original = client_module.match_feature_flag_properties
+    original = feature_flags_module.match_feature_flag_properties
 
     def reload_during_evaluation(*args, **kwargs):
         client._update_flag_state(definitions(2))
         return original(*args, **kwargs)
 
     with mock.patch(
-        "posthog.client.match_feature_flag_properties",
+        "posthog.feature_flags.match_feature_flag_properties",
         side_effect=reload_during_evaluation,
     ):
         assert evaluate(client) is True

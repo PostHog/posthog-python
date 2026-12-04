@@ -1,6 +1,7 @@
 """Checks the Markdown reference generator's signatures, which griffe2md's own template got wrong."""
 
 import importlib.util
+import json
 from pathlib import Path
 
 import pytest
@@ -122,3 +123,13 @@ def test_prose_paragraphs_unwrap_hard_line_breaks(pkg):
         "uses the [contexts](/docs/libraries/python#posthognew_context) pattern rather than a separate `identify()` method."
         in md
     )
+
+
+def test_a_mapped_type_shows_in_its_capability_section_not_under_types(pkg):
+    data = json.loads((ROOT / "docs/capabilities.json").read_text())
+    slugs = {s for s in data.values() if isinstance(s, str)}
+    out = generator.reference(pkg, {s: s for s in sorted(slugs)}, True)
+    emails = [e for e in out if e.startswith("### `Emails`")]
+    assert len(emails) == 1
+    sections = [e for e in out[: out.index(emails[0])] if e.startswith("## ")]
+    assert sections[-1] == "## emails"

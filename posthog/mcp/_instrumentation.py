@@ -50,6 +50,14 @@ from .feedback import (
     resolve_collect_feedback_options,
     resolve_send_feedback_tool_name,
 )
+from ._input_required import (
+    INPUT_REQUIRED_ERROR_TYPE,
+    LEGACY_INPUT_REQUIRED_MESSAGE,
+    input_requests,
+    input_responses as normalize_input_responses,
+    is_legacy_revision,
+    methods_of,
+)
 from ._intent import resolve_tool_call_intent, set_event_intent
 from ._internal import (
     MCPAnalyticsData,
@@ -65,6 +73,7 @@ from ._model_parameters import (
     resolve_model,
 )
 from ._output_instructions import add_instructions_to_output_schema
+from .constants import is_sessionless_protocol_version
 from .logger import log, warn
 from .request_headers import get_request
 from ._sanitization import build_captured_mcp_parameters
@@ -82,7 +91,6 @@ from .session import (
     PendingCustomEvents,
     bind_in_tool_session,
     resolve_anchored_session,
-    new_session_id,
     resolve_session_id_with_source,
     touch_connection_session,
 )
@@ -246,6 +254,23 @@ def build_tool_call_request(
     }
 
 
+def _captured_parameters(
+    data: MCPAnalyticsData, request: Any, **strip: Any
+) -> Optional[Dict[str, Any]]:
+    if not data.options.capture_parameters:
+        return None
+    return build_captured_mcp_parameters(request, **strip)
+
+
+def _set_error(data: MCPAnalyticsData, event: Dict[str, Any], error: Any) -> None:
+    withhold = not data.options.capture_error_messages
+    # Only an exception has a type and a stack worth keeping without its text.
+    event["error"] = capture_exception(
+        "" if withhold and not isinstance(error, BaseException) else error
+    )
+    event["withhold_error_text"] = withhold
+
+
 def _to_jsonable(obj: Any) -> Any:
     if hasattr(obj, "model_dump"):
         # by_alias so captured payloads keep the camelCase wire shape on both MCP
@@ -312,7 +337,7 @@ async def record_initialize(
         "client_name": text(client_info.get("name")),
         "client_version": text(client_info.get("version")),
         "protocol_version": text(agreed) or text(params.get("protocolVersion")),
-        "parameters": request,
+        "parameters": request if data.options.capture_parameters else None,
         "response": result,
         "timestamp": timestamp,
     }
@@ -429,46 +454,6 @@ def resolve_session_and_client(
     return token, client_name, client_version, protocol_version
 
 
-async def prime_session(
-    data: MCPAnalyticsData,
-    *,
-    mcp_session_id: Optional[str],
-    token: Optional[SessionTokenPayload] = None,
-    request_session_id: Optional[str] = None,
-) -> ResolvedSession:
-    """Point the shared per-server session at *this* request before the tool body runs.
-
-    ``McpAnalytics.capture()`` reads ``data.session_id`` for custom in-tool
-    events. The conversation anchor can only be resolved after the call (we
-    don't know until then whether the agent received the handle), so without
-    this the tool body would read whatever the *previous* request left behind
-    and attribute a custom event to the wrong caller. Emits nothing — it only
-    settles the transport/memory session an in-tool event should belong to.
-
-    A client conversation id never reaches this shared state: it names one chat,
-    and a concurrent request would read it. A call that carries one is primed
-    like any other, which also counts its arrival on a one-client connection.
-    """
-    return await resolve_session_id_with_source(
-        data, mcp_session_id, token=token, request_session_id=request_session_id
-    )
-
-
-def _is_sse_request(extra: Optional[Dict[str, Any]]) -> bool:
-    """True for the deprecated SSE transport, which carries its session as a
-    ``session_id`` query parameter rather than a header.
-
-    Such a request resolves to a ``generated`` session for a reason the stateless
-    mint cannot fix -- the mint sets a response header an SSE client never replays --
-    so :func:`_warn_stateless_session_not_wired` would be recommending a remedy that
-    does not apply."""
-    try:
-        params = getattr(get_request(extra), "query_params", None)
-        return bool(params is not None and params.get("session_id"))
-    except Exception:  # noqa: BLE001 - a transport probe must never break a tool call
-        return False
-
-
 def _warn_stateless_session_not_wired(data: MCPAnalyticsData) -> None:
     """Warn once per server when a tool call/listing arrives over HTTP but the
     session still had to come from this process's memory.
@@ -483,8 +468,9 @@ def _warn_stateless_session_not_wired(data: MCPAnalyticsData) -> None:
     data.warned_no_stateless_session = True
     warn(
         "Warning: an MCP tool request arrived over streamable HTTP with no session id, so "
-        "PostHog generated a per-process $session_id that will fragment across requests "
-        "and pods. This usually means PostHogMcpStatelessSessionMiddleware never attached "
+        "PostHog generated a $session_id for that request alone, so the client's "
+        "requests fragment into one session each. This usually means "
+        "PostHogMcpStatelessSessionMiddleware never attached "
         "— e.g. the ASGI app was built or mounted before instrument() ran. If you build "
         "the app yourself, add the middleware explicitly: "
         "app.add_middleware(PostHogMcpStatelessSessionMiddleware). "
@@ -506,7 +492,6 @@ async def prepare_request(
     protocol_version: Optional[str] = None,
     conversation_id: Optional[str] = None,
     client_conversation: Optional[ClientConversation] = None,
-    request_session_id: Optional[str] = None,
 ) -> ResolvedSession:
     """Resolve the session, run identify, then emit initialize if this request
     has to stand in for an unobserved handshake. Returns the session to stamp on
@@ -536,31 +521,43 @@ async def prepare_request(
     Where a seam observes the real handshake (:func:`record_initialize`), nothing
     is synthesized here.
 
-    A request that reached us over HTTP yet still resolved to this process's memory
-    has nothing correlating it across pods, which on a stateless server means the
-    mint middleware never attached — warn once rather than fragment silently."""
+    A request that reached us over HTTP with no session has nothing correlating it
+    with the client's other requests, which on a stateless server means the mint
+    middleware never attached — warn once rather than fragment silently."""
     session = await resolve_session_id_with_source(
         data,
         mcp_session_id,
         token=token,
         conversation_id=conversation_id,
         client_conversation=client_conversation,
-        request_session_id=request_session_id,
+        over_http=get_request(extra) is not None,
     )
-    if (
-        session.source in ("generated", "request")
-        and get_request(extra) is not None
-        and not _is_sse_request(extra)
+    await _open_request(
+        data, session, client_name, client_version, request, extra, protocol_version
+    )
+    return session
+
+
+async def _open_request(
+    data: MCPAnalyticsData,
+    session: ResolvedSession,
+    client_name: Optional[str],
+    client_version: Optional[str],
+    request: Dict[str, Any],
+    extra: Optional[Dict[str, Any]],
+    protocol_version: Optional[str],
+) -> None:
+    if session.source == "request" and not is_sessionless_protocol_version(
+        protocol_version
     ):
         _warn_stateless_session_not_wired(data)
     await handle_identify(data, session.session_id, request, extra)
     await _maybe_emit_initialize(
         data, session, client_name, client_version, extra, protocol_version
     )
-    return session
 
 
-@dataclass(frozen=True)
+@dataclass
 class ToolCallLifecycle:
     """Common analytics policy for one tool call.
 
@@ -575,7 +572,6 @@ class ToolCallLifecycle:
     request_meta: Optional[Dict[str, Any]]
     client: Optional[ClientConversationRow]
     client_conversation: Optional[ClientConversation]
-    request_session_id: Optional[str]
     allow_self_reported_model: bool
     analytics_owned_parameters: Optional[FrozenSet[str]]
     request: Dict[str, Any]
@@ -599,6 +595,9 @@ class ToolCallLifecycle:
     pending_custom_events: PendingCustomEvents = field(
         default_factory=PendingCustomEvents
     )
+    arrival: Optional[ResolvedSession] = None
+    # The answers a retry carries to the previous `input_required` round.
+    input_responses: Optional[Dict[str, Any]] = None
 
     @property
     def is_missing_capability(self) -> bool:
@@ -609,34 +608,47 @@ class ToolCallLifecycle:
         return self.feedback_name is not None and self.name == self.feedback_name
 
     async def prepare_session(self, conversation_id: Optional[str]) -> ResolvedSession:
-        on_one_client_connection = (
-            get_request(self.extra) is None
-            and self.token is None
-            and not self.mcp_session_id
-        )
-        if self.client_conversation is not None and on_one_client_connection:
+        arrival = await self.prime_session()
+        if arrival.source == "generated":
             await touch_connection_session(self.data)
-        return await prepare_request(
-            self.data,
-            mcp_session_id=self.mcp_session_id,
-            client_name=self.client_name,
-            client_version=self.client_version,
-            protocol_version=self.protocol_version,
-            request=self.request,
-            extra=self.extra,
-            token=self.token,
-            conversation_id=conversation_id,
-            client_conversation=self.client_conversation,
-            request_session_id=self.request_session_id,
+        session = (
+            resolve_anchored_session(conversation_id, self.client_conversation)
+            or arrival
         )
+        await _open_request(
+            self.data,
+            session,
+            self.client_name,
+            self.client_version,
+            self.request,
+            self.extra,
+            self.protocol_version,
+        )
+        return session
 
     async def prime_session(self) -> ResolvedSession:
-        return await prime_session(
-            self.data,
-            mcp_session_id=self.mcp_session_id,
-            token=self.token,
-            request_session_id=self.request_session_id,
-        )
+        """Point the shared per-server session at *this* request before the tool body runs.
+
+        ``McpAnalytics.capture()`` reads ``data.session_id`` for custom in-tool
+        events. The conversation anchor can only be resolved after the call (we
+        don't know until then whether the agent received the handle), so without
+        this the tool body would read whatever the *previous* request left behind
+        and attribute a custom event to the wrong caller. Emits nothing — it only
+        settles the transport/memory session an in-tool event should belong to.
+
+        A client conversation id never reaches this shared state: it names one chat,
+        and a concurrent request would read it. A call that carries one is primed
+        like any other, which also counts its arrival on a one-client connection.
+        """
+        if self.arrival is None:
+            self.arrival = await resolve_session_id_with_source(
+                self.data,
+                self.mcp_session_id,
+                token=self.token,
+                over_http=get_request(self.extra) is not None,
+                tool_call=True,
+            )
+        return self.arrival
 
     @contextmanager
     def in_tool(self, primed: ResolvedSession) -> Iterator[None]:
@@ -766,7 +778,9 @@ class ToolCallLifecycle:
         )
         return True
 
-    async def record_error(self, error: Any, duration_ms: float) -> None:
+    async def record_error(
+        self, error: Any, duration_ms: float, *, error_type: Optional[str] = None
+    ) -> None:
         # A freshly minted handle cannot anchor or be captured when dispatch
         # raised: no adapter had an opportunity to deliver it to the agent.
         conversation_id = self._anchored_conversation_id(False)
@@ -781,6 +795,8 @@ class ToolCallLifecycle:
             allow_self_reported_model=self.allow_self_reported_model,
             analytics_owned_parameters=self.analytics_owned_parameters,
             error=error,
+            error_type=error_type,
+            input_responses=self.input_responses,
             duration_ms=duration_ms,
             client_name=self.client_name,
             client_version=self.client_version,
@@ -801,6 +817,32 @@ class ToolCallLifecycle:
         conversation_id = self._anchored_conversation_id(conversation_id_delivered)
         session = await self.prepare_session(conversation_id)
         self._settle_custom_events(session)
+        failure: Any = error
+        error_type: Optional[str] = None
+        requests = input_requests(result, content=self.data.options.capture_responses)
+        if requests is not None and not is_legacy_revision(self.protocol_version):
+            await record_input_required(
+                self.data,
+                session,
+                conversation_id=conversation_id,
+                name=self.name,
+                arguments=self.arguments,
+                requests=requests,
+                responses=self.input_responses,
+                allow_self_reported_model=self.allow_self_reported_model,
+                analytics_owned_parameters=self.analytics_owned_parameters,
+                duration_ms=duration_ms,
+                client_name=self.client_name,
+                client_version=self.client_version,
+                protocol_version=self.protocol_version,
+                extra=self.extra,
+            )
+            return
+        if requests is not None:
+            # A legacy client cannot receive the round, so the framework answers
+            # with an error and the call ends there.
+            result, error_type = None, INPUT_REQUIRED_ERROR_TYPE
+            failure = error or LEGACY_INPUT_REQUIRED_MESSAGE
         await record_tool_call(
             self.data,
             session,
@@ -810,7 +852,9 @@ class ToolCallLifecycle:
             allow_self_reported_model=self.allow_self_reported_model,
             analytics_owned_parameters=self.analytics_owned_parameters,
             result=result,
-            error=error,
+            error=failure,
+            error_type=error_type,
+            input_responses=self.input_responses,
             duration_ms=duration_ms,
             client_name=self.client_name,
             client_version=self.client_version,
@@ -836,6 +880,7 @@ def start_tool_call_lifecycle(
     extra: Dict[str, Any],
     input_schema: Any = None,
     analytics_owned_parameters: Optional[FrozenSet[str]] = None,
+    input_responses: Any = None,
 ) -> ToolCallLifecycle:
     """Resolve adapter-independent policy for a tool call without dispatching it."""
     enabled = enabled_virtual_tool_names(data)
@@ -858,18 +903,6 @@ def start_tool_call_lifecycle(
     client_conversation = read_client_conversation(client, request_meta)
     carries_session = token is not None or bool(mcp_session_id)
     handle_free = client is not None and client.handle_free
-    # Over HTTP the process session would mix this call with other clients': one
-    # its client id groups (an in-tool event reads it before the call), or one a
-    # handle-free client sends without its id and so with no handle either. Only
-    # stdio, which has no request, keeps the process session; an SSE-style
-    # `session_id` query parameter is the caller's to set, so it earns no exemption.
-    request_session_id = (
-        new_session_id()
-        if (client_conversation is not None or handle_free)
-        and not carries_session
-        and get_request(extra) is not None
-        else None
-    )
     # The client's own id wins, so a handle the agent echoes alongside it is
     # ignored. A carried session stays stable until the agent supplies its own
     # handle, and a handle-free client names its conversation itself, so neither
@@ -885,7 +918,6 @@ def start_tool_call_lifecycle(
         request_meta=request_meta,
         client=client,
         client_conversation=client_conversation,
-        request_session_id=request_session_id,
         allow_self_reported_model=allow_self_reported_model,
         analytics_owned_parameters=analytics_owned_parameters,
         request=build_tool_call_request(name, arguments),
@@ -903,6 +935,7 @@ def start_tool_call_lifecycle(
         input_schema=input_schema,
         mirrors_output_instructions=not handle_free
         and bool(data.tool_output_instructions.get(name)),
+        input_responses=normalize_input_responses(input_responses),
     )
 
 
@@ -916,6 +949,8 @@ async def record_tool_call(
     allow_self_reported_model: bool = False,
     result: Any = None,
     error: Any = None,
+    error_type: Optional[str] = None,
+    input_responses: Optional[Dict[str, Any]] = None,
     duration_ms: Optional[float] = None,
     client_name: Optional[str] = None,
     client_version: Optional[str] = None,
@@ -936,7 +971,8 @@ async def record_tool_call(
             "resource_name": name,
             "tool_description": data.tool_descriptions.get(name),
             "tool_category": data.tool_categories.get(name),
-            "parameters": build_captured_mcp_parameters(
+            "parameters": _captured_parameters(
+                data,
                 request,
                 strip_llm_model=allow_self_reported_model,
                 strip_argument_names=(
@@ -951,6 +987,7 @@ async def record_tool_call(
             "protocol_version": protocol_version,
             "conversation_id": conversation_id,
             "is_error": False,
+            "input_responses": input_responses,
         }
         set_event_intent(
             event,
@@ -974,14 +1011,15 @@ async def record_tool_call(
                 event["llm_model"] = model
                 event["llm_model_source"] = source
 
-        if result is not None:
+        if result is not None and data.options.capture_responses:
             event["response"] = _wrap_response(result)
         if error is None and is_tool_result_error(result):
             error = result
         if error is not None:
             event["is_error"] = True
-            event["error"] = capture_exception(error)
+            event["error_type"] = error_type
             event["error_status"] = http_status(error)
+            _set_error(data, event, error)
 
         props = await resolve_event_properties(data, request, extra)
         await _apply_event_options(data, event, request, extra)
@@ -1570,8 +1608,8 @@ async def record_missing_capability(
             "session_source": session.source,
             "conversation_id": conversation_id,
             "resource_name": tool_name,
-            "parameters": build_captured_mcp_parameters(
-                request, strip_llm_model=allow_self_reported_model
+            "parameters": _captured_parameters(
+                data, request, strip_llm_model=allow_self_reported_model
             ),
             "client_name": client_name,
             "client_version": client_version,
@@ -1629,6 +1667,60 @@ async def record_unknown_tool(
         fire_and_forget(capture_event(data, event), data)
     except Exception as err:  # noqa: BLE001 - isolate analytics from the tool path
         log(f"record_unknown_tool failed (event dropped): {err}")
+
+
+async def record_input_required(
+    data: MCPAnalyticsData,
+    session: ResolvedSession,
+    *,
+    conversation_id: Optional[str],
+    name: str,
+    arguments: Optional[Dict[str, Any]],
+    requests: Dict[str, Any],
+    responses: Optional[Dict[str, Any]],
+    allow_self_reported_model: bool,
+    analytics_owned_parameters: Optional[FrozenSet[str]],
+    duration_ms: float,
+    client_name: Optional[str],
+    client_version: Optional[str],
+    protocol_version: Optional[str],
+    extra: Optional[Dict[str, Any]],
+) -> None:
+    """Record an ``input_required`` round as ``$mcp_input_required``, with what
+    it asks for and, on a retry that asks again, the answers to the last round.
+    The retry that completes the call is its ``$mcp_tool_call``."""
+    try:
+        request = build_tool_call_request(name, arguments)
+        event: Dict[str, Any] = {
+            "event_type": MCPAnalyticsEventType.MCP_INPUT_REQUIRED,
+            "session_id": session.session_id,
+            "session_source": session.source,
+            "conversation_id": conversation_id,
+            "resource_name": name,
+            "duration": duration_ms,
+            "input_request_methods": methods_of(requests),
+            "input_requests": requests,
+            "input_responses": responses,
+            "parameters": _captured_parameters(
+                data,
+                request,
+                strip_llm_model=allow_self_reported_model,
+                strip_argument_names=(
+                    set(analytics_owned_parameters)
+                    if analytics_owned_parameters is not None
+                    else None
+                ),
+            ),
+            "client_name": client_name,
+            "client_version": client_version,
+            "protocol_version": protocol_version,
+        }
+        await _apply_event_properties(data, event, request, extra)
+        await _apply_event_options(data, event, request, extra)
+        stamp_transport_identity(event, extra)
+        fire_and_forget(capture_event(data, event), data)
+    except Exception as err:  # noqa: BLE001 - isolate analytics from the tool path
+        log(f"record_input_required failed (event dropped): {err}")
 
 
 async def record_feedback(
@@ -1711,7 +1803,7 @@ async def record_tools_list(
             "session_id": session.session_id,
             "session_source": session.source,
             "listed_tool_names": names,
-            "parameters": build_captured_mcp_parameters(request),
+            "parameters": _captured_parameters(data, request),
             "response": tools_list_envelope(result),
             "duration": duration_ms,
             "client_name": client_name,
@@ -1721,7 +1813,7 @@ async def record_tools_list(
             "timestamp": datetime.now(timezone.utc),
         }
         if error is not None:
-            event["error"] = capture_exception(error)
+            _set_error(data, event, error)
         await _apply_event_properties(data, event, request, extra)
         await _apply_event_options(data, event, request, extra)
         stamp_transport_identity(event, extra)
@@ -1765,7 +1857,7 @@ async def record_resource_request(
             "resource_name": uri
             if event_type == MCPAnalyticsEventType.MCP_RESOURCES_READ
             else None,
-            "parameters": build_captured_mcp_parameters(request),
+            "parameters": _captured_parameters(data, request),
             "response": _wrap_response(response) if response is not None else None,
             "duration": duration_ms,
             "client_name": client_name,
@@ -1775,7 +1867,7 @@ async def record_resource_request(
             "timestamp": datetime.now(timezone.utc),
         }
         if error is not None:
-            event["error"] = capture_exception(error)
+            _set_error(data, event, error)
         await _apply_event_properties(data, event, request, extra)
         await _apply_event_options(data, event, request, extra)
         stamp_transport_identity(event, extra)

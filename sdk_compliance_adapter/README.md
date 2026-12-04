@@ -59,14 +59,18 @@ explicit property matching; it does not change the SDK's default matching mode.
   enabled, forced remote calls use a separate definitions-free SDK Client so
   they cannot accidentally resolve from local rules. Legacy remote responses
   and flag-called events are preserved. Reset disposes both Clients.
+- The adapter also advertises `feature_flags_known_absent_v1`. `/get_feature_flag`
+  passes optional `person_property_keys_known_absent` and
+  `group_property_keys_known_absent` to the SDK unchanged, including empty or
+  over-limit lists, so the SDK's own validation is tested. A rejected list
+  returns HTTP 500 with the SDK's error. With `allow_remote_fallback: true` it
+  calls the SDK's default getter on the Client with local definitions, which
+  evaluates locally and falls back to `/flags` when inconclusive. That mode
+  conflicts with `force_remote: true` and `only_evaluate_locally: true` (HTTP 400).
 
 The adapter also advertises `feature_flags_local_evaluation_v2`: the SDK asks for
-definitions with `v=2` and evaluates config version 2 flags locally.
-
-- `/get_feature_flag` with `allow_remote_fallback: true` calls the SDK's default
-  getter on the Client with definitions: local first, then a `/flags` request for
-  a flag it cannot decide. It sends the flag-called events of the read and
-  conflicts with `only_evaluate_locally` and `force_remote`.
+definitions with `v=2` and evaluates config version 2 flags locally. A read with
+`allow_remote_fallback: true` (above) sends its flag-called events.
 
 The adapter is sequential (it does not advertise parallel-test support).
 
