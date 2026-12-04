@@ -165,7 +165,7 @@ app.add_middleware(PosthogASGIMiddleware)
 ### `Client(...)`
 
 ```python
-Client(project_api_key: str, host=None, *, debug=False, max_queue_size=10000, send=True, on_error=None, flush_at=100, flush_interval=5.0, max_retries=3, sync_mode=False, timeout: float = 15, thread=1, poll_interval=30, personal_api_key=None, disabled=False, disable_geoip=True, is_server=True, historical_migration=False, feature_flags_request_timeout_seconds: float = 3, feature_flags_request_max_retries=1, super_properties=None, super_options=None, enable_exception_autocapture=False, log_captured_exceptions=False, project_root=None, privacy_mode=False, before_send=None, flag_fallback_cache_url=None, enable_local_evaluation=True, flag_definition_cache_provider: Optional[FlagDefinitionCacheProvider] = None, capture_exception_code_variables=False, code_variables_mask_patterns=None, code_variables_ignore_patterns=None, code_variables_mask_url_credentials=None, code_variables_detect_secrets=None, in_app_modules: list[str] | None = None, enable_exception_autocapture_rate_limiting=False, exception_autocapture_bucket_size=ExceptionCapture.DEFAULT_BUCKET_SIZE, exception_autocapture_refill_rate=ExceptionCapture.DEFAULT_REFILL_RATE, exception_autocapture_refill_interval_seconds=ExceptionCapture.DEFAULT_REFILL_INTERVAL_SECONDS, capture_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_max_queue_size: int = 1000, capture_ai_timeout: float = 30, capture_ai_max_event_bytes: int = AI_MAX_MSG_SIZE, secret_key=None, metrics: Optional[dict] = None, enable_full_ai_capture=False, capture_trace_context=False, traces: Optional[dict] = None, app_host: Optional[str] = None, email_request_timeout_seconds: float = 15, email_request_max_retries: int = 2, migrated_from: Optional[str] = None)
+Client(project_api_key: str, host=None, *, debug=False, max_queue_size=10000, send=True, on_error=None, flush_at=100, flush_interval=5.0, max_retries=3, sync_mode=False, timeout: float = 15, thread=1, poll_interval=30, personal_api_key=None, disabled=False, disable_geoip=True, is_server=True, historical_migration=False, feature_flags_request_timeout_seconds: float = 3, feature_flags_request_max_retries=1, super_properties=None, super_options=None, enable_exception_autocapture=False, log_captured_exceptions=False, project_root=None, privacy_mode=False, before_send=None, flag_fallback_cache_url=None, enable_local_evaluation=True, flag_definition_cache_provider: Optional[FlagDefinitionCacheProvider] = None, capture_exception_code_variables=False, code_variables_mask_patterns=None, code_variables_ignore_patterns=None, code_variables_mask_url_credentials=None, code_variables_detect_secrets=None, in_app_modules: list[str] | None = None, enable_exception_autocapture_rate_limiting=False, exception_autocapture_bucket_size=ExceptionCapture.DEFAULT_BUCKET_SIZE, exception_autocapture_refill_rate=ExceptionCapture.DEFAULT_REFILL_RATE, exception_autocapture_refill_interval_seconds=ExceptionCapture.DEFAULT_REFILL_INTERVAL_SECONDS, capture_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_max_queue_size: int = 1000, capture_ai_timeout: float = 30, capture_ai_max_event_bytes: int = _AI_MAX_PROPERTIES_SIZE, secret_key=None, metrics: Optional[dict] = None, enable_full_ai_capture=False, capture_trace_context=False, traces: Optional[dict] = None, app_host: Optional[str] = None, email_request_timeout_seconds: float = 15, email_request_max_retries: int = 2, migrated_from: Optional[str] = None)
 ```
 
 Initialize a new PostHog client instance.
@@ -187,7 +187,7 @@ Name | Description
 `timeout` | `float`. HTTP request timeout in seconds for event uploads. Default: `15`.
 `thread` | Number of background consumer threads. Default: `1`.
 `poll_interval` | Seconds between local feature flag definition refreshes. Default: `30`.
-`secret_key` | A Personal API Key or Project Secret API Key, used to authenticate local feature flag evaluation, remote config payloads, and decrypted flag payloads. For example, `posthog.Client(project_api_key, secret_key="phx_...")`. Default: `None`.
+`secret_key` | A Personal API Key or Project Secret API Key, used to authenticate local feature flag evaluation, remote config payloads, and decrypted flag payloads. `emails` needs a Project Secret API Key with the `transactional_email:write` scope to send, and `transactional_email:read` or `transactional_email:write` for `emails.get`. Keep it on your server. For example, `posthog.Client(project_api_key, secret_key="phs_...")`. Default: `None`.
 `personal_api_key` | Deprecated alias for `secret_key`. Still honored for backwards compatibility; prefer `secret_key`, which also accepts a Project Secret API Key. Default: `None`.
 `disabled` | If True, disable captures and API requests. Useful in tests. Default: `False`.
 `disable_geoip` | Whether to disable server-side GeoIP enrichment. Defaults to True. Events get `$geoip_disable` only when the event, context tags and `super_properties` leave it unset. Set `disable_geoip=False` (or `$geoip_disable: False` on the event) and pass `$ip` in event properties to geolocate from a client IP. Default: `True`.
@@ -195,9 +195,9 @@ Name | Description
 `historical_migration` | Mark events as historical migration imports. Pass past `timestamp` values on those `capture()` calls. Default: `False`.
 `feature_flags_request_timeout_seconds` | `float`. Timeout in seconds for feature flag and remote config requests. Default: `3`.
 `feature_flags_request_max_retries` | Number of retries for feature flag requests after network, transport, or timeout failures. Defaults to 1. Set to 0 to disable retries. Default: `1`.
-`app_host` | `Optional[str]`. Your PostHog app host, such as `https://posthog.example.com`. `emails` sends there. Needed only when `host` is not PostHog Cloud, for example a reverse proxy, which must not receive the secret key. Default: `None`.
+`app_host` | `Optional[str]`. Your PostHog app host, such as `https://posthog.example.com`. `emails` sends there. Needed only when `host` is not PostHog Cloud, for example a reverse proxy, which must not receive the secret key, or a self-hosted PostHog. `emails` is the only part of this client that uses `app_host`. Feature flag methods, such as `get_feature_flag`, `feature_enabled` and `evaluate_flags`, load flag definitions from `host` with `secret_key`, even with `enable_local_evaluation=False`, and `get_remote_config_payload` sends it to `host` too. With `enable_local_evaluation=True`, a process forked after this client is created, such as a gunicorn or Celery worker, polls `host` with it. When `host` must not see the key, send email from a standalone `posthog.emails.Emails(secret_key, host=app_host)` and leave `secret_key` off this client. Default: `None`.
 `email_request_timeout_seconds` | `float`. Timeout in seconds for each email send request. Defaults to 15. Default: `15`.
-`email_request_max_retries` | `int`. Number of retries for an email send after a network error, a rate limit, or an unavailable service. Defaults to 2. Set to 0 when a job runner already retries the send. Default: `2`.
+`email_request_max_retries` | `int`. Number of retries for an email send after a network error, a rate limit, or an unavailable service. Defaults to 2. Set to 0 when a job runner already retries the send. See `posthog.emails.Emails` for which errors retry and the backoff. Default: `2`.
 `migrated_from` | `Optional[str]`. The email provider you moved from, such as `"resend"`. `emails` sends it with every request. Default: `None`.
 `super_properties` | Properties for every captured event. They fill only keys the event leaves unset, before `before_send` runs. `$set`, `$set_once`, `$groups` and `$group_set` fill one level deep. An event's own properties and context tags override them, and `before_send` can change or remove them. Default: `None`.
 `super_options` | Capture options for every captured event, such as `{"cookieless_mode": True}`. They fill only options the event leaves unset, before `before_send` runs. An event's own `options` and context options override them, and `before_send` can change them. They never set `process_person_profile` on identify-style events, such as `$identify` or `$set`, whose distinct ID the SDK did not generate: those default it to `True`. Default: `None`.
@@ -226,7 +226,7 @@ Name | Description
 `capture_ai_compression` | `Optional[Union[CaptureCompression, str]]`. Request-body compression for `capture_ai()` uploads, set independently of `capture_compression`. Defaults to no compression, and the env var does not apply. `CaptureCompression.ZSTD` suits large AI payloads. Default: `None`.
 `capture_ai_max_queue_size` | `int`. Maximum number of AI events buffered before upload. Defaults to 1000, lower than `max_queue_size` because AI events are much larger. Default: `1000`.
 `capture_ai_timeout` | `float`. Seconds allowed for one AI upload request. Defaults to 30, longer than `timeout` because AI batches are much larger. Default: `30`.
-`capture_ai_max_event_bytes` | `int`. Largest serialized AI event the SDK sends; a larger one is dropped with an error log. Defaults to the AI endpoint's ceiling plus envelope headroom, and may only be lowered. Default: `AI_MAX_MSG_SIZE`.
+`capture_ai_max_event_bytes` | `int`. Largest serialized size of an AI event's properties the SDK sends, measured like PostHog's per-event AI cap. A larger event is sent without its content properties when that fits, and otherwise dropped with an error log. Defaults to that cap, 8 MiB, and may only be lowered. Default: `AI_MAX_PROPERTIES_SIZE`.
 
 **Examples:**
 
@@ -462,7 +462,7 @@ Beta: the signature is stable; operational limits (per-event size cap, batching,
 
 Use the `posthog.ai` wrappers for OpenAI, Anthropic, Gemini, LangChain, and OpenTelemetry rather than building `$ai_*` payloads by hand.
 
-Takes the same arguments and returns the same value as `capture()`: the event UUID, or None when the event was not admitted (disabled client, or dropped by `before_send`). The event is queued on an isolated AI lane with its own consumer pool and a higher per-event size cap, posting to the dedicated AI ingestion endpoint. The payload is sent as given — no redaction or truncation is applied here.
+Takes the same arguments and returns the same value as `capture()`: the event UUID, or None when the event was not admitted (disabled client, or dropped by `before_send`). The event is queued on an isolated AI lane with its own consumer pool and a higher per-event size cap, posting to the dedicated AI ingestion endpoint. The payload is sent as given, with one exception: an event over `capture_ai_max_event_bytes` is sent without `$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools`, and with `$ai_content_removal_reason="event_too_large"` and `$ai_event_bytes_before_removal` added. It is dropped with an error log if it is still too large.
 
 ## Capture exception
 
@@ -514,17 +514,850 @@ emails: Emails
 
 Send transactional email from PostHog email templates or from content in your code, and read the status of each email sent with `get`.
 
-Needs `secret_key`, a project secret API key with the `transactional_email:write` scope. Sends go to `app_host`, or to the PostHog Cloud app host of `host`. `email_request_timeout_seconds` and `email_request_max_retries` configure each send. A disabled or shut-down client sends nothing. See `posthog.emails` for setup.
+Needs `secret_key`, a project secret API key with the `transactional_email:write` scope. Template sends need SDK 7.81.0 or later, and sends from code 7.84.0 or later. Sends from code take `headers` and `tags` from 8.10.0. `Emails.send` lists each field and the version it needs. Use 8.0.2 or later, because earlier versions call `/api/projects/@current/...` paths, which PostHog is removing.
+
+Sends go to `app_host`, or to the PostHog Cloud app host of `host`. For any other `host`, such as a reverse proxy or a self-hosted PostHog, set `app_host`, or each call raises `EmailError` with `code` `missing_app_host`.
+
+Each request times out after `email_request_timeout_seconds`, 15 by default. A send retries up to `email_request_max_retries` times, 2 by default, with the same idempotency key. `Emails` lists the errors it retries and the backoff. A disabled or shut-down client sends nothing.
 
 **Examples:**
 
 ```python
 client.emails.send(
     to="user@example.com",
+    template_key="password-reset",
+    subject="Reset your password",
+    html=rendered_html,
+    distinct_id="user_123",
+    idempotency_key=f"password-reset-{reset_request_id}",
+)
+```
+
+### `Emails`
+
+```python
+Emails(secret_key: Optional[str], *, host: Optional[str] = None, timeout: float = 15, max_retries: int = 2, disabled: bool = False, session: Optional[requests.Session] = None, migrated_from: Optional[str] = None) -> None
+```
+
+Bases: `_EmailsBase`
+
+Sends transactional email from PostHog email templates or from content in your code.
+
+`host` is your PostHog app host. PostHog Cloud ingestion hosts map to the app host, so `us.i.posthog.com` sends to `us.posthog.com`. Any other host is used as given, so for a self-hosted PostHog pass its app URL, never a proxy that must not see the secret key. From SDK 8.0.2, a self-hosted PostHog must be from 2026-11-18 or later. Older PostHog versions answer every email call with a 404, which raises `not_found`.
+
+Retries: a send retries up to `max_retries` times after a network error, a 409 `idempotency_key_in_flight`, a 429 other than `quota_limited` or `upload_quota_exceeded`, or a 503. It waits about 1 second, then 2, doubling to at most 30, or the server's `Retry-After` when that is longer. A `Retry-After` over 30 seconds raises at once. Every attempt sends the same idempotency key, so a retry never sends the email twice. An attachment upload also retries a 429, 500, 502, 503 or 504 from the file storage, and `get` retries like a send. Set `max_retries=0` when a job runner already retries the send.
+
+`timeout` is in seconds, per request. Pass `session` to send through your own `requests.Session`, for example a test double. `migrated_from`, such as `"resend"`, tells PostHog which provider your sends came from.
+
+**Functions:**
+
+Name | Description
+---- | -----------
+`close` | Close the HTTP connections this client opened. A `session` you passed in stays open.
+`get` | Read what happened to an email that `send` queued.
+`send` | Queue one email, from a template in PostHog or from content in your code.
+
+**Attributes:**
+
+Name | Type | Description
+---- | ---- | -----------
+`disabled` |  | 
+`host` |  | 
+`max_retries` |  | 
+`migrated_from` |  | 
+`secret_key` |  | 
+`timeout` |  | 
+
+#### `posthog.emails.Emails.close`
+
+```python
+close() -> None
+```
+
+Close the HTTP connections this client opened. A `session` you passed in stays open.
+
+#### `posthog.emails.Emails.disabled`
+
+```python
+disabled = disabled
+```
+
+#### `posthog.emails.Emails.get`
+
+```python
+get(message_id: Union[str, UUID]) -> EmailStatus
+```
+
+Read what happened to an email that `send` queued.
+
+Needs a `secret_key` with the `transactional_email:read` or `transactional_email:write` scope.
+
+**Parameters:**
+
+Name | Description
+---- | -----------
+`message_id` | `Union[str, UUID]`. The `id` of the `SendEmailResult` that `send` returned. Required.
+
+**Returns:**
+
+Type | Description
+---- | -----------
+`EmailStatus` | The email's latest status, for 30 days after the send.
+
+**Raises:**
+
+Type | Description
+---- | -----------
+`EmailError` | PostHog did not answer with a status. `code` is `not_found` for an unknown ID, an email older than 30 days, for a few seconds after the send, or from a self-hosted PostHog older than 2026-11-18. The client doesn't retry `not_found`, so right after a send, try again a few times with a short wait before you treat the email as missing.
+`ValueError` | `message_id` is not a message ID.
+
+**Examples:**
+
+```python
+result = emails.send(to="user@example.com", template_id="...")
+status = emails.get(result.id)
+if status.status == "bounced":
+    print(status.reason)
+```
+
+#### `posthog.emails.Emails.host`
+
+```python
+host = determine_app_host(host)
+```
+
+#### `posthog.emails.Emails.max_retries`
+
+```python
+max_retries = max_retries
+```
+
+#### `posthog.emails.Emails.migrated_from`
+
+```python
+migrated_from = migrated_from
+```
+
+#### `posthog.emails.Emails.secret_key`
+
+```python
+secret_key = secret_key.strip() if isinstance(secret_key, str) else None
+```
+
+#### `posthog.emails.Emails.send`
+
+```python
+send(**kwargs: Any) -> SendEmailResult
+```
+
+Queue one email, from a template in PostHog or from content in your code.
+
+Pass exactly one form. The template form, from SDK 7.81.0, names a template made in PostHog with `template_id`. The code form, from SDK 7.84.0, names the email with `template_key` and passes `subject` and `html`, `text` or both: see `CodeEmailArgs` for each of its fields in full. Use SDK 8.0.2 or later, because earlier versions call `/api/projects/@current/...` paths, which PostHog is removing.
+
+**Parameters:**
+
+Name | Description
+---- | -----------
+`to` | Required. One recipient email address.
+`template_id` | Required in the template form. The UUID of a template made transactional in PostHog.
+`template_data` | Template form. Values for the template's `{{ variables.* }}` placeholders. Values are encoded the way capture encodes properties.
+`template_key` | Required in the code form. Names the email, so its metrics, logs and status group under it.
+`subject` | Required in the code form. The subject line.
+`html` | Code form. The HTML body. Give `html`, `text` or both.
+`text` | Code form. The plain-text body. Without it, PostHog derives it from `html`.
+`from_` | Code form. A verified sender. The underscore avoids the `from` keyword.
+`reply_to` | Code form. One address or a list of addresses.
+`cc` | Code form, from SDK 7.91.0. One address or a list, at most 10.
+`bcc` | Code form, from SDK 7.91.0. One address or a list, at most 10.
+`attachments` | Code form, from SDK 7.91.0. A list of `EmailAttachment` dicts, at most 10 files.
+`sensitive` | Code form, from SDK 7.89.0. Marks an email that carries login links, reset tokens or codes.
+`tracking` | Code form, from SDK 7.89.0. `True`, `False` or an `EmailTracking` dict.
+`capture_engagement` | Code form. Deprecated, use `tracking={"engagement": False}`.
+`headers` | Code form, from SDK 8.10.0. Email headers for the email itself, as a mapping of names to string values: at most 8, `In-Reply-To`, `References`, `List-Unsubscribe`, `List-Unsubscribe-Post`, `List-Id` or any `X-` header except `X-PostHog-` and `X-SES-`. `CodeEmailArgs` gives the limits on values.
+`tags` | Code form, from SDK 8.10.0. Names and values that PostHog adds to the email's events as `$email_tags`, at most 10. `CodeEmailArgs` gives the limits.
+`distinct_id` | The recipient's distinct ID in your product. The email's events go to this person. Without it, they go to a person whose distinct ID is the email address.
+`idempotency_key` | 1 to 255 visible ASCII characters. A send with a key that PostHog has already accepted queues nothing and returns the first send's result. Without it, the client makes a key that covers its own retries. Pass a key derived from what the email is for, such as `welcome:user_123`, to cover retries outside this call, too. PostHog keeps a key for 7 days, so finish your own retries within 7 days of the first send.
+`max_retries` | Overrides the client's maximum number of retries for this send. `0` turns retries off.
+
+**Returns:**
+
+Type | Description
+---- | -----------
+`SendEmailResult` | The queued email. A result means PostHog queued the email, not that it was delivered.
+
+**Raises:**
+
+Type | Description
+---- | -----------
+`EmailError` | PostHog did not queue the email, or the client could not tell whether it did, after the retries that `Emails` describes. Branch on `code`. With attachments, `code` is `too_many_attachments`, `message_too_large` or `invalid_attachment` before any request, `attachment_upload_failed` when the storage refused an upload, and `network_error` with `field` naming the attachment when the storage didn't answer. With `headers` or `tags`, `code` is `invalid_header` or `invalid_tag` when PostHog refuses one, `sandbox_fields_unsupported` from the PostHog test sender, and `field_not_accepted` from a PostHog version that doesn't take them yet.
+`(TypeError, ValueError)` | An argument has the wrong type or format, the call passes both `template_id` and `template_key` or neither, or it passes a field its form doesn't take. Nothing is sent.
+
+**Examples:**
+
+```python
+emails.send(
+    to="user@example.com",
+    template_id="0190f6d2-7c1e-7b3a-9f5e-1c2d3e4f5a6b",
+    template_data={"name": "Ada"},
+    distinct_id="user_123",
+    idempotency_key="welcome:user_123",
+)
+emails.send(
+    to="user@example.com",
+    template_key="password-reset",
+    subject="Reset your password",
+    html=rendered_html,
+    distinct_id="user_123",
+)
+# Email headers and event tags (not from the PostHog test sender)
+emails.send(
+    to="user@example.com",
+    template_key="order-shipped",
+    subject="Your order shipped",
+    html=rendered_html,
+    headers={"X-Entity-Ref-ID": "order-1234"},
+    tags={"plan": "pro"},
+)
+```
+
+#### `posthog.emails.Emails.timeout`
+
+```python
+timeout = timeout
+```
+
+### `AsyncEmails`
+
+```python
+AsyncEmails(secret_key: Optional[str], *, host: Optional[str] = None, timeout: float = 15, max_retries: int = 2, disabled: bool = False, http_client: Any = None, migrated_from: Optional[str] = None) -> None
+```
+
+Bases: `_EmailsBase`
+
+The async counterpart of `Emails`. Needs `posthog[async]`.
+
+Pass `http_client` to send through your own `httpx.AsyncClient`, for example one with an `httpx.MockTransport` in tests.
+
+**Functions:**
+
+Name | Description
+---- | -----------
+`aclose` | Close the HTTP connections this client opened. An `http_client` you passed in stays open.
+`get` | Read what happened to an email that `send` queued.
+`send` | Queue one email, from a template in PostHog or from content in your code.
+
+**Attributes:**
+
+Name | Type | Description
+---- | ---- | -----------
+`disabled` |  | 
+`host` |  | 
+`max_retries` |  | 
+`migrated_from` |  | 
+`secret_key` |  | 
+`timeout` |  | 
+
+#### `posthog.emails.AsyncEmails.aclose`
+
+```python
+async aclose() -> None
+```
+
+Close the HTTP connections this client opened. An `http_client` you passed in stays open.
+
+#### `posthog.emails.AsyncEmails.disabled`
+
+```python
+disabled = disabled
+```
+
+#### `posthog.emails.AsyncEmails.get`
+
+```python
+async get(message_id: Union[str, UUID]) -> EmailStatus
+```
+
+Read what happened to an email that `send` queued.
+
+Takes the same argument and raises the same errors as `Emails.get`.
+
+#### `posthog.emails.AsyncEmails.host`
+
+```python
+host = determine_app_host(host)
+```
+
+#### `posthog.emails.AsyncEmails.max_retries`
+
+```python
+max_retries = max_retries
+```
+
+#### `posthog.emails.AsyncEmails.migrated_from`
+
+```python
+migrated_from = migrated_from
+```
+
+#### `posthog.emails.AsyncEmails.secret_key`
+
+```python
+secret_key = secret_key.strip() if isinstance(secret_key, str) else None
+```
+
+#### `posthog.emails.AsyncEmails.send`
+
+```python
+async send(**kwargs: Any) -> SendEmailResult
+```
+
+Queue one email, from a template in PostHog or from content in your code.
+
+Takes the same arguments and raises the same errors as `Emails.send`.
+
+**Examples:**
+
+```python
+await emails.send(
+    to="user@example.com",
     template_id="0190f6d2-7c1e-7b3a-9f5e-1c2d3e4f5a6b",
     template_data={"name": "Ada"},
     distinct_id="user_123",
 )
+```
+
+#### `posthog.emails.AsyncEmails.timeout`
+
+```python
+timeout = timeout
+```
+
+### `EmailError`
+
+```python
+EmailError(*, name: str, code: str, message: str, status_code: Optional[int] = None, why: Optional[str] = None, fix: Optional[str] = None, docs_url: Optional[str] = None, field: Optional[str] = None, retry_after: Optional[float] = None) -> None
+```
+
+Bases: `Exception`
+
+PostHog did not queue the email, or the client could not tell whether it did.
+
+Branch on `code`, PostHog's stable error code, or on `name`, a coarse category of the failure. The message never contains the secret key or the request body.
+
+Codes a setup usually hits are `missing_secret_key`, `missing_app_host`, `authentication_failed` or `not_authenticated` (401), `permission_denied` (403), `not_found` (404, also from a self-hosted PostHog older than 2026-11-18), `client_disabled` and `client_closed`. A `network_error` or a 503 doesn't mean the email failed, because PostHog can still have queued it, unless `field` names an attachment. Retry with the same `idempotency_key` you passed to `send`. The key the client makes for itself isn't returned, so pass your own when you retry outside the client.
+
+**Attributes:**
+
+Name | Type | Description
+---- | ---- | -----------
+`name` |  | A coarse category of the failure.
+`code` |  | PostHog's stable error code.
+`message` |  | What went wrong. It never contains the secret key or the request body.
+`status_code` |  | The HTTP status of the response, or `None` when none arrived.
+`why` |  | PostHog's explanation of the failure, when it gave one.
+`fix` |  | What to change to fix it, when PostHog said.
+`docs_url` |  | A docs page about the error, when PostHog gave one.
+`field` |  | The request field the error is about, when there is one.
+`retry_after` |  | Seconds to wait before retrying, when PostHog said.
+
+#### `posthog.emails.EmailError.code`
+
+```python
+code = code
+```
+
+#### `posthog.emails.EmailError.docs_url`
+
+```python
+docs_url = docs_url
+```
+
+#### `posthog.emails.EmailError.field`
+
+```python
+field = field
+```
+
+#### `posthog.emails.EmailError.fix`
+
+```python
+fix = fix
+```
+
+#### `posthog.emails.EmailError.message`
+
+```python
+message = message
+```
+
+#### `posthog.emails.EmailError.name`
+
+```python
+name = name
+```
+
+#### `posthog.emails.EmailError.retry_after`
+
+```python
+retry_after = retry_after
+```
+
+#### `posthog.emails.EmailError.status_code`
+
+```python
+status_code = status_code
+```
+
+#### `posthog.emails.EmailError.why`
+
+```python
+why = why
+```
+
+### `SendEmailResult`
+
+```python
+SendEmailResult(id: str, replayed: bool = False, warnings: tuple[EmailWarning, ...] = ()) -> None
+```
+
+The queued email. `id` is its message ID.
+
+**Attributes:**
+
+Name | Type | Description
+---- | ---- | -----------
+`id` | `str` | The email's message ID.
+`replayed` | `bool` | `True` when the response says PostHog replayed an earlier send for the same `idempotency_key` instead of sending again.
+`warnings` | `tuple[EmailWarning, ...]` | Warnings PostHog returned about the request.
+
+#### `posthog.emails.SendEmailResult.id`
+
+```python
+id: str
+```
+
+#### `posthog.emails.SendEmailResult.replayed`
+
+```python
+replayed: bool = False
+```
+
+#### `posthog.emails.SendEmailResult.warnings`
+
+```python
+warnings: tuple[EmailWarning, ...] = ()
+```
+
+### `EmailWarning`
+
+```python
+EmailWarning(code: str, message: str, fix: Optional[str] = None) -> None
+```
+
+A warning PostHog returned about a send that it queued. The client also logs it.
+
+**Attributes:**
+
+Name | Type | Description
+---- | ---- | -----------
+`code` | `str` | PostHog's stable warning code.
+`message` | `str` | What PostHog warns about.
+`fix` | `Optional[str]` | What to change, when PostHog said.
+
+#### `posthog.emails.EmailWarning.code`
+
+```python
+code: str
+```
+
+#### `posthog.emails.EmailWarning.fix`
+
+```python
+fix: Optional[str] = None
+```
+
+#### `posthog.emails.EmailWarning.message`
+
+```python
+message: str
+```
+
+### `EmailStatus`
+
+```python
+EmailStatus(id: str, status: str, created_at: datetime, status_at: datetime, reason: Optional[str] = None) -> None
+```
+
+What happened to an email that `send()` queued.
+
+`status` is one of:
+
+- `queued`: the email waits to go out.
+- `sent`: PostHog handed the email to the email provider.
+- `failed`: the email was not sent, and `reason` says why.
+- `delivered`: the recipient's mail server accepted the email.
+- `bounced` and `complained`: the recipient's mail provider reported them after delivery.
+
+Later SDK versions can see values this list does not have yet. `reason` says why a failed email was not sent, such as `provider_error` or `recipient_suppressed`, or gives the bounce type of a bounced email: `hard`, `soft` or `unknown`. It is `None` otherwise.
+
+**Attributes:**
+
+Name | Type | Description
+---- | ---- | -----------
+`id` | `str` | The email's message ID.
+`status` | `str` | Where the email is now, one of the values above.
+`created_at` | `datetime` | When PostHog queued the email.
+`status_at` | `datetime` | When the email reached its current status.
+`reason` | `Optional[str]` | Why a failed email was not sent, or a bounced email's bounce type.
+
+#### `posthog.emails.EmailStatus.created_at`
+
+```python
+created_at: datetime
+```
+
+#### `posthog.emails.EmailStatus.id`
+
+```python
+id: str
+```
+
+#### `posthog.emails.EmailStatus.reason`
+
+```python
+reason: Optional[str] = None
+```
+
+#### `posthog.emails.EmailStatus.status`
+
+```python
+status: str
+```
+
+#### `posthog.emails.EmailStatus.status_at`
+
+```python
+status_at: datetime
+```
+
+### `TemplateEmailArgs`
+
+Bases: `_RecipientArgs`
+
+A send of an email template made in PostHog, named by its ID.
+
+**Parameters:**
+
+Name | Description
+---- | -----------
+`to` | One recipient email address.
+`template_id` | The UUID of a template made transactional in PostHog.
+`template_data` | Values for the template's `{{ variables.* }}` placeholders.
+`distinct_id` | The recipient's distinct ID in your product.
+`idempotency_key` | 1 to 255 visible ASCII characters.
+`max_retries` | Overrides the client's maximum number of retries for this send. `0` turns retries off.
+
+**Attributes:**
+
+Name | Type | Description
+---- | ---- | -----------
+`distinct_id` | `NotRequired[Optional[str]]` | 
+`idempotency_key` | `NotRequired[Optional[str]]` | 
+`max_retries` | `NotRequired[Optional[int]]` | 
+`template_data` | `NotRequired[Optional[Mapping[str, Any]]]` | 
+`template_id` | `Union[str, UUID]` | 
+`to` | `str` | 
+
+#### `posthog.emails.TemplateEmailArgs.distinct_id`
+
+```python
+distinct_id: NotRequired[Optional[str]]
+```
+
+#### `posthog.emails.TemplateEmailArgs.idempotency_key`
+
+```python
+idempotency_key: NotRequired[Optional[str]]
+```
+
+#### `posthog.emails.TemplateEmailArgs.max_retries`
+
+```python
+max_retries: NotRequired[Optional[int]]
+```
+
+#### `posthog.emails.TemplateEmailArgs.template_data`
+
+```python
+template_data: NotRequired[Optional[Mapping[str, Any]]]
+```
+
+#### `posthog.emails.TemplateEmailArgs.template_id`
+
+```python
+template_id: Union[str, UUID]
+```
+
+#### `posthog.emails.TemplateEmailArgs.to`
+
+```python
+to: str
+```
+
+### `CodeEmailArgs`
+
+Bases: `_RecipientArgs`
+
+A send of email content that your code rendered for one recipient, named by a key.
+
+The content goes out as is. To send a React email, render it to HTML in your app first.
+
+An optional field passed as `None` counts as left out.
+
+A PostHog version that doesn't take a field yet, such as `cc`, refuses the send with an error that names the field in `EmailError.field`. It never drops the field and sends the rest.
+
+**Parameters:**
+
+Name | Description
+---- | -----------
+`to` | One recipient email address.
+`template_key` | Names the email, so its metrics, logs and status group under it. Letters, digits, `-` and `_`, at most 400.
+`subject` | The subject line.
+`html` | The HTML body. Give `html`, `text` or both.
+`text` | The plain-text body. Without it, PostHog derives it from `html`. HTML with no text in it, such as a single image, goes out without a plain-text part.
+`from_` | A verified sender, such as `"Acme <hello@example.com>"`.
+`reply_to` | One address or a list of addresses. An empty list sends no reply-to.
+`cc` | One address or a list of addresses that get a visible copy, at most 10.
+`bcc` | One address or a list of addresses that get a hidden copy, at most 10.
+`attachments` | Files sent with the email: at most 10 files and 40 MB per message after Base64 encoding, about 29 MB of files. The client checks both before any request. It uploads each file that PostHog doesn't hold yet, then sends the email. A file the client can't send raises `EmailError` with `code` `invalid_attachment`.
+`capture_engagement` | Deprecated, use `tracking={"engagement": False}`. It keeps working, but PostHog refuses a send that sets both `capture_engagement` and `tracking`. Captures the email's engagement events as events of the recipient. Defaults to `True`. A project whose admin turned engagement capture off captures nothing, whatever the send asks. A template made in PostHog follows the project's setting, so the template form doesn't take it.
+`sensitive` | Marks the email as sensitive, such as one that carries login links, reset tokens or codes. A sensitive email keeps its links as they are unless `tracking` turns clicks on, leaves its subject off engagement events, and keeps its content out of PostHog's logs. Without it, a send whose `template_key` matches a template saved in PostHog follows that template's setting, and any other send is sensitive. The template form doesn't take it.
+`tracking` | What PostHog tracks for this email. Without it, PostHog counts opens with its open pixel, captures engagement events, and counts clicks only when the email isn't sensitive. `True` turns on opens, clicks and engagement events. `False` turns off all tracking, including kinds PostHog adds later: PostHog can't count the email's opens or clicks, and captures no engagement events. An `EmailTracking` dict turns each kind on or off, and a key you leave out keeps its default. Turn clicks on for a sensitive email only when its links are safe to send through PostHog's click tracking. The template form doesn't take it.
+`headers` | From SDK 8.10.0. Email headers that PostHog puts on the email itself, not on the HTTP request, as a mapping of header names to string values. PostHog takes at most 8: `In-Reply-To`, `References`, `List-Unsubscribe`, `List-Unsubscribe-Post`, `List-Id`, and any `X-` header except `X-PostHog-` and `X-SES-` ones. A name is letters, digits and `-`, at most 77, and appears once regardless of case. A value is 1 to 870 ASCII characters with no control characters, such as line breaks or tabs. Only an `X-` header takes non-ASCII text, at most 200 UTF-8 bytes. A header that PostHog sets itself, such as `List-Unsubscribe` on a marketing email, keeps PostHog's value. PostHog refuses any other header with `invalid_header`. The client checks only that it is a mapping, and leaves an empty one out.
+`tags` | From SDK 8.10.0. Names and values that PostHog adds to the email's events as `$email_tags`, such as `{"plan": "pro"}`, for a breakdown on `properties.$email_tags.plan`. PostHog takes at most 10. A name is 1 to 64 letters, digits, `_` and `-`, and starts with a letter or digit. A value is 1 to 256 of the same characters. PostHog refuses any other tag with `invalid_tag`. The client checks only that it is a mapping, and leaves an empty one out.
+`distinct_id` | The recipient's distinct ID in your product.
+`idempotency_key` | 1 to 255 visible ASCII characters. Template sends and code sends share one set of keys: a key already used for another email, or for a `template_id` send, raises `idempotency_key_reused`. A retry with the same key returns the first send's result, also when its workflow was paused since.
+`max_retries` | Overrides the client's maximum number of retries for this send. `0` turns retries off.
+
+**Attributes:**
+
+Name | Type | Description
+---- | ---- | -----------
+`attachments` | `NotRequired[Optional[Sequence[EmailAttachment]]]` | 
+`bcc` | `NotRequired[Optional[Union[str, Sequence[str]]]]` | 
+`capture_engagement` | `NotRequired[Optional[bool]]` | 
+`cc` | `NotRequired[Optional[Union[str, Sequence[str]]]]` | 
+`distinct_id` | `NotRequired[Optional[str]]` | 
+`from_` | `NotRequired[Optional[str]]` | 
+`headers` | `NotRequired[Optional[Mapping[str, str]]]` | 
+`html` | `NotRequired[Optional[str]]` | 
+`idempotency_key` | `NotRequired[Optional[str]]` | 
+`max_retries` | `NotRequired[Optional[int]]` | 
+`reply_to` | `NotRequired[Optional[Union[str, Sequence[str]]]]` | 
+`sensitive` | `NotRequired[Optional[bool]]` | 
+`subject` | `str` | 
+`tags` | `NotRequired[Optional[Mapping[str, str]]]` | 
+`template_key` | `str` | 
+`text` | `NotRequired[Optional[str]]` | 
+`to` | `str` | 
+`tracking` | `NotRequired[Optional[Union[bool, EmailTracking]]]` | 
+
+#### `posthog.emails.CodeEmailArgs.attachments`
+
+```python
+attachments: NotRequired[Optional[Sequence[EmailAttachment]]]
+```
+
+#### `posthog.emails.CodeEmailArgs.bcc`
+
+```python
+bcc: NotRequired[Optional[Union[str, Sequence[str]]]]
+```
+
+#### `posthog.emails.CodeEmailArgs.capture_engagement`
+
+```python
+capture_engagement: NotRequired[Optional[bool]]
+```
+
+#### `posthog.emails.CodeEmailArgs.cc`
+
+```python
+cc: NotRequired[Optional[Union[str, Sequence[str]]]]
+```
+
+#### `posthog.emails.CodeEmailArgs.distinct_id`
+
+```python
+distinct_id: NotRequired[Optional[str]]
+```
+
+#### `posthog.emails.CodeEmailArgs.from_`
+
+```python
+from_: NotRequired[Optional[str]]
+```
+
+#### `posthog.emails.CodeEmailArgs.headers`
+
+```python
+headers: NotRequired[Optional[Mapping[str, str]]]
+```
+
+#### `posthog.emails.CodeEmailArgs.html`
+
+```python
+html: NotRequired[Optional[str]]
+```
+
+#### `posthog.emails.CodeEmailArgs.idempotency_key`
+
+```python
+idempotency_key: NotRequired[Optional[str]]
+```
+
+#### `posthog.emails.CodeEmailArgs.max_retries`
+
+```python
+max_retries: NotRequired[Optional[int]]
+```
+
+#### `posthog.emails.CodeEmailArgs.reply_to`
+
+```python
+reply_to: NotRequired[Optional[Union[str, Sequence[str]]]]
+```
+
+#### `posthog.emails.CodeEmailArgs.sensitive`
+
+```python
+sensitive: NotRequired[Optional[bool]]
+```
+
+#### `posthog.emails.CodeEmailArgs.subject`
+
+```python
+subject: str
+```
+
+#### `posthog.emails.CodeEmailArgs.tags`
+
+```python
+tags: NotRequired[Optional[Mapping[str, str]]]
+```
+
+#### `posthog.emails.CodeEmailArgs.template_key`
+
+```python
+template_key: str
+```
+
+#### `posthog.emails.CodeEmailArgs.text`
+
+```python
+text: NotRequired[Optional[str]]
+```
+
+#### `posthog.emails.CodeEmailArgs.to`
+
+```python
+to: str
+```
+
+#### `posthog.emails.CodeEmailArgs.tracking`
+
+```python
+tracking: NotRequired[Optional[Union[bool, EmailTracking]]]
+```
+
+### `EmailTracking`
+
+Bases: `TypedDict`
+
+Which kinds of tracking a send with `template_key` turns on.
+
+A key you leave out keeps its default.
+
+**Parameters:**
+
+Name | Description
+---- | -----------
+`opens` | Counts opens with PostHog's open pixel. Defaults to `True`.
+`clicks` | Counts clicks by sending the email's links through PostHog's click tracking. Defaults to `False` for a sensitive email and `True` for any other. Needs `opens`: PostHog refuses a send with `opens=False` and `clicks=True`.
+`engagement` | Captures the email's engagement events (sent, delivered, opened, clicked, bounced) as events of the recipient. Defaults to `True`. A project whose admin turned engagement capture off captures nothing, whatever the send asks.
+
+**Attributes:**
+
+Name | Type | Description
+---- | ---- | -----------
+`clicks` | `bool` | 
+`engagement` | `bool` | 
+`opens` | `bool` | 
+
+#### `posthog.emails.EmailTracking.clicks`
+
+```python
+clicks: bool
+```
+
+#### `posthog.emails.EmailTracking.engagement`
+
+```python
+engagement: bool
+```
+
+#### `posthog.emails.EmailTracking.opens`
+
+```python
+opens: bool
+```
+
+### `EmailAttachment`
+
+Bases: `TypedDict`
+
+A file sent with the email.
+
+**Parameters:**
+
+Name | Description
+---- | -----------
+`filename` | The file name the recipient sees, such as `invite.ics`.
+`content` | The file as `bytes`, `bytearray` or `memoryview`, or Base64 encoded as a string on one line with its padding, as `base64.b64encode` gives. PostHog can't fetch a file from a path or URL.
+`content_type` | The MIME type. Without it, the type follows the file name.
+`content_id` | Shows the file inline: reference it in `html` as `<img src="cid:logo">` with `content_id` `logo`.
+
+**Attributes:**
+
+Name | Type | Description
+---- | ---- | -----------
+`content` | `Union[bytes, bytearray, memoryview, str]` | 
+`content_id` | `NotRequired[str]` | 
+`content_type` | `NotRequired[str]` | 
+`filename` | `str` | 
+
+#### `posthog.emails.EmailAttachment.content`
+
+```python
+content: Union[bytes, bytearray, memoryview, str]
+```
+
+#### `posthog.emails.EmailAttachment.content_id`
+
+```python
+content_id: NotRequired[str]
+```
+
+#### `posthog.emails.EmailAttachment.content_type`
+
+```python
+content_type: NotRequired[str]
+```
+
+#### `posthog.emails.EmailAttachment.filename`
+
+```python
+filename: str
 ```
 
 ## Flush
@@ -560,7 +1393,7 @@ posthog.flush(timeout_seconds=10)
 ### `Client.get_feature_flag`
 
 ```python
-get_feature_flag(key: str, distinct_id: ID_TYPES, *, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = True, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None) -> Optional[FlagValue]
+get_feature_flag(key: str, distinct_id: ID_TYPES, *, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = True, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> Optional[FlagValue]
 ```
 
 Get multivariate feature flag value for a user.
@@ -580,6 +1413,8 @@ Name | Description
 `send_feature_flag_events` | `bool`. Whether to send feature flag events. Default: `True`.
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP for this request. Default: `None`.
 `device_id` | `Optional[str]`. The device ID for this request. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 **Examples:**
 
@@ -596,7 +1431,7 @@ if enabled_variant == 'variant-key': # replace 'variant-key' with the key of you
 ### `Client.get_feature_flag_payload`
 
 ```python
-get_feature_flag_payload(key: str, distinct_id: ID_TYPES, *, match_value: Optional[FlagValue] = None, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = False, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None) -> Optional[object]
+get_feature_flag_payload(key: str, distinct_id: ID_TYPES, *, match_value: Optional[FlagValue] = None, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = False, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> Optional[object]
 ```
 
 Get the payload for a feature flag.
@@ -617,6 +1452,8 @@ Name | Description
 `send_feature_flag_events` | `bool`. Deprecated. Use get_feature_flag() instead if you need events. Default: `False`.
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP for this request. Default: `None`.
 `device_id` | `Optional[str]`. The device ID for this request. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 **Returns:**
 
@@ -640,7 +1477,7 @@ if flags.is_enabled('flag-key'):
 ### `Client.get_feature_flag_result`
 
 ```python
-get_feature_flag_result(key: str, distinct_id: ID_TYPES, *, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = True, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None) -> Optional[FeatureFlagResult]
+get_feature_flag_result(key: str, distinct_id: ID_TYPES, *, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = True, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> Optional[FeatureFlagResult]
 ```
 
 Get a FeatureFlagResult object which contains the flag result and payload for a key by evaluating locally or remotely depending on whether local evaluation is enabled and the flag can be locally evaluated. This also captures the `$feature_flag_called` event unless `send_feature_flag_events` is `False`. When the flag's config version 2 record is a complete experiment split (an experiment rule with a rule ID and a variant key), it also captures the `$experiment_exposure` event, once per distinct ID, groups, flag, rule and variant.
@@ -668,6 +1505,8 @@ Name | Description
 `send_feature_flag_events` | `bool`. Whether to send feature flag events. Default: `True`.
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP for this request. Default: `None`.
 `device_id` | `Optional[str]`. The device ID for this request. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 **Returns:**
 
@@ -680,7 +1519,7 @@ Type | Description
 ### `Client.get_feature_variants`
 
 ```python
-get_feature_variants(distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, disable_geoip: Optional[bool] = None, flag_keys_to_evaluate: Optional[list[str]] = None, device_id: Optional[str] = None) -> dict[str, Union[bool, str]]
+get_feature_variants(distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, disable_geoip: Optional[bool] = None, flag_keys_to_evaluate: Optional[list[str]] = None, device_id: Optional[str] = None, *, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> dict[str, Union[bool, str]]
 ```
 
 Get feature flag variants for a user.
@@ -696,11 +1535,13 @@ Name | Description
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP for this request. Default: `None`.
 `flag_keys_to_evaluate` | `Optional[list[str]]`. A list of specific flag keys to evaluate. If provided, only these flags will be evaluated, improving performance. Default: `None`.
 `device_id` | `Optional[str]`. The device ID for this request. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 ### `Client.get_all_flags`
 
 ```python
-get_all_flags(distinct_id: ID_TYPES, *, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, disable_geoip: Optional[bool] = None, flag_keys_to_evaluate: Optional[list[str]] = None, device_id: Optional[str] = None) -> Optional[dict[str, Union[bool, str]]]
+get_all_flags(distinct_id: ID_TYPES, *, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, disable_geoip: Optional[bool] = None, flag_keys_to_evaluate: Optional[list[str]] = None, device_id: Optional[str] = None, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> Optional[dict[str, Union[bool, str]]]
 ```
 
 Get all feature flags for a user.
@@ -717,6 +1558,8 @@ Name | Description
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP for this request. Default: `None`.
 `flag_keys_to_evaluate` | `Optional[list[str]]`. A list of specific flag keys to evaluate. If provided, only these flags will be evaluated, improving performance. Default: `None`.
 `device_id` | `Optional[str]`. The device ID for this request. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 **Examples:**
 
@@ -729,7 +1572,7 @@ posthog.get_all_flags('distinct_id_of_your_user')
 ### `Client.get_feature_flags_and_payloads`
 
 ```python
-get_feature_flags_and_payloads(distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, disable_geoip: Optional[bool] = None, flag_keys_to_evaluate: Optional[list[str]] = None, device_id: Optional[str] = None) -> FlagsAndPayloads
+get_feature_flags_and_payloads(distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, disable_geoip: Optional[bool] = None, flag_keys_to_evaluate: Optional[list[str]] = None, device_id: Optional[str] = None, *, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> FlagsAndPayloads
 ```
 
 Get feature flags and payloads for a user.
@@ -745,6 +1588,8 @@ Name | Description
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP for this request. Default: `None`.
 `flag_keys_to_evaluate` | `Optional[list[str]]`. A list of specific flag keys to evaluate. If provided, only these flags will be evaluated, improving performance. Default: `None`.
 `device_id` | `Optional[str]`. The device ID for this request. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 **Examples:**
 
@@ -755,7 +1600,7 @@ result = posthog.get_feature_flags_and_payloads('<distinct_id>')
 ### `Client.get_all_flags_and_payloads`
 
 ```python
-get_all_flags_and_payloads(distinct_id: ID_TYPES, *, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, disable_geoip: Optional[bool] = None, flag_keys_to_evaluate: Optional[list[str]] = None, device_id: Optional[str] = None) -> FlagsAndPayloads
+get_all_flags_and_payloads(distinct_id: ID_TYPES, *, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, disable_geoip: Optional[bool] = None, flag_keys_to_evaluate: Optional[list[str]] = None, device_id: Optional[str] = None, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> FlagsAndPayloads
 ```
 
 Get all feature flags and their payloads for a user.
@@ -772,6 +1617,8 @@ Name | Description
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP for this request. Default: `None`.
 `flag_keys_to_evaluate` | `Optional[list[str]]`. A list of specific flag keys to evaluate. If provided, only these flags will be evaluated, improving performance. Default: `None`.
 `device_id` | `Optional[str]`. The device ID for this request. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 **Examples:**
 
@@ -784,7 +1631,7 @@ posthog.get_all_flags_and_payloads('distinct_id_of_your_user')
 ### `Client.evaluate_flags`
 
 ```python
-evaluate_flags(distinct_id: Optional[ID_TYPES] = None, *, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, disable_geoip: Optional[bool] = None, flag_keys: Optional[List[str]] = None, device_id: Optional[str] = None) -> FeatureFlagEvaluations
+evaluate_flags(distinct_id: Optional[ID_TYPES] = None, *, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, disable_geoip: Optional[bool] = None, flag_keys: Optional[List[str]] = None, device_id: Optional[str] = None, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> FeatureFlagEvaluations
 ```
 
 Evaluate all feature flags for a user in a single call and return a `FeatureFlagEvaluations` snapshot. Branch on `.is_enabled()` / `.get_flag()` and pass the same snapshot to `capture` via the `flags` option so events carry the exact flag values the code branched on.
@@ -813,6 +1660,8 @@ Name | Description
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP lookup. Default: `None`.
 `flag_keys` | `Optional[List[str]]`. Optional list that scopes local evaluation, the underlying `/flags` request, and the returned snapshot. When omitted or `None`, all flags are evaluated. An empty list returns an empty snapshot without evaluating flags. A requested key absent from loaded local definitions is included in one remote fallback per `evaluate_flags` call unless `only_evaluate_locally` is True. If the server also does not know the key, it is omitted from the snapshot. Default: `None`.
 `device_id` | `Optional[str]`. Optional device ID override. If not provided, falls back to the context device_id (which may be set via tracing headers). Used by experience-continuity flags to match users across distinct_id changes. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys the caller knows are absent for this person. Local evaluation treats a listed key as absent, even when `person_properties` supplies a value for it: `is_not_set` and the negated operators match, and the other supported operators do not, with no remote fallback. An unknown operator or an omitted or null condition value still falls back to `/flags`. A listed `$feature_enrollment/<flag key>` means not enrolled. Keys starting with `__posthog_person_metadata__` are ignored. Sent to `/flags` on remote evaluation. At most 1000 keys, counting duplicates; a longer list raises `ValueError` and nothing is evaluated. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. A key applies only to its own group type. Same rules and per-group-type limit as `person_property_keys_known_absent`. Default: `None`.
 
 **Returns:**
 
@@ -873,7 +1722,7 @@ Note: Errors are logged rather than raised unless `debug=True`.
 ### `Client.feature_enabled`
 
 ```python
-feature_enabled(key: str, distinct_id: ID_TYPES, *, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = True, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None) -> Optional[bool]
+feature_enabled(key: str, distinct_id: ID_TYPES, *, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = True, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> Optional[bool]
 ```
 
 Check if a feature flag is enabled for a user.
@@ -893,6 +1742,8 @@ Name | Description
 `send_feature_flag_events` | `bool`. Whether to send feature flag events. Default: `True`.
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP for this request. Default: `None`.
 `device_id` | `Optional[str]`. The device ID for this request. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 **Examples:**
 
@@ -1157,7 +2008,7 @@ Get the local evaluation feature flags.
 ### `Client.get_feature_payloads`
 
 ```python
-get_feature_payloads(distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, disable_geoip: Optional[bool] = None, flag_keys_to_evaluate: Optional[list[str]] = None, device_id: Optional[str] = None) -> dict[str, Optional[str]]
+get_feature_payloads(distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, disable_geoip: Optional[bool] = None, flag_keys_to_evaluate: Optional[list[str]] = None, device_id: Optional[str] = None, *, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> dict[str, Optional[str]]
 ```
 
 Get feature flag payloads for a user, preserving valid serialized JSON.
@@ -1173,6 +2024,8 @@ Name | Description
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP for this request. Default: `None`.
 `flag_keys_to_evaluate` | `Optional[list[str]]`. A list of specific flag keys to evaluate. If provided, only these flags will be evaluated, improving performance. Default: `None`.
 `device_id` | `Optional[str]`. The device ID for this request. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 **Examples:**
 
@@ -1183,7 +2036,7 @@ payloads = posthog.get_feature_payloads('<distinct_id>')
 ### `Client.get_flags_decision`
 
 ```python
-get_flags_decision(distinct_id: Optional[ID_TYPES] = None, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, disable_geoip: Optional[bool] = None, flag_keys_to_evaluate: Optional[list[str]] = None, device_id: Optional[str] = None) -> FlagsResponse
+get_flags_decision(distinct_id: Optional[ID_TYPES] = None, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, disable_geoip: Optional[bool] = None, flag_keys_to_evaluate: Optional[list[str]] = None, device_id: Optional[str] = None, *, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> FlagsResponse
 ```
 
 Get feature flags decision.
@@ -1199,6 +2052,8 @@ Name | Description
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP for this request. Default: `None`.
 `flag_keys_to_evaluate` | `Optional[list[str]]`. A list of specific flag keys to evaluate. If provided, only these flags will be evaluated, improving performance. Default: `None`.
 `device_id` | `Optional[str]`. The device ID for this request. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 **Examples:**
 
@@ -1330,7 +2185,7 @@ This middleware wraps all calls with a posthog context. It attempts to extract t
 - Session ID, (extracted from `X-POSTHOG-SESSION-ID`)
 - Distinct ID, (extracted from `X-POSTHOG-DISTINCT-ID`, falling back to the authenticated request user ID)
 - Authenticated user email as `email`
-- Request URL as `$current_url`
+- Request URL without its query string as `$current_url`
 - Request method as `$request_method`
 - Request path as `$request_path`
 - Forwarded IP address as `$ip`
@@ -1867,7 +2722,7 @@ Needs the `async` extra, `posthog[async]`.
 ### `AsyncClient(...)`
 
 ```python
-AsyncClient(project_api_key: str, host: Optional[str] = None, *, debug: bool = False, max_queue_size: int = 10000, send: bool = True, on_error=None, flush_at: int = 100, flush_interval: float = 5.0, max_retries: int = 3, timeout: float = 15, thread: int = 1, disabled: bool = False, disable_geoip: bool = True, is_server: bool = True, historical_migration: bool = False, super_properties: Optional[dict[str, Any]] = None, super_options: Optional[dict[str, Any]] = None, before_send=None, log_captured_exceptions: bool = False, project_root: Optional[str] = None, capture_exception_code_variables: bool = False, code_variables_mask_patterns=None, code_variables_ignore_patterns=None, code_variables_mask_url_credentials=None, code_variables_detect_secrets=None, in_app_modules: Optional[list[str]] = None, capture_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_max_queue_size: int = 1000, capture_ai_timeout: float = 30, capture_ai_max_event_bytes: int = AI_MAX_MSG_SIZE, privacy_mode: bool = False, enable_full_ai_capture: bool = False, capture_trace_context: bool = False, secret_key: Optional[str] = None, personal_api_key: Optional[str] = None, feature_flags_request_timeout_seconds: float = 3, feature_flags_request_max_retries: int = 1, app_host: Optional[str] = None, email_request_timeout_seconds: float = 15, email_request_max_retries: int = 2, migrated_from: Optional[str] = None) -> None
+AsyncClient(project_api_key: str, host: Optional[str] = None, *, debug: bool = False, max_queue_size: int = 10000, send: bool = True, on_error=None, flush_at: int = 100, flush_interval: float = 5.0, max_retries: int = 3, timeout: float = 15, thread: int = 1, disabled: bool = False, disable_geoip: bool = True, is_server: bool = True, historical_migration: bool = False, super_properties: Optional[dict[str, Any]] = None, super_options: Optional[dict[str, Any]] = None, before_send=None, log_captured_exceptions: bool = False, project_root: Optional[str] = None, capture_exception_code_variables: bool = False, code_variables_mask_patterns=None, code_variables_ignore_patterns=None, code_variables_mask_url_credentials=None, code_variables_detect_secrets=None, in_app_modules: Optional[list[str]] = None, capture_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_max_queue_size: int = 1000, capture_ai_timeout: float = 30, capture_ai_max_event_bytes: int = AI_MAX_PROPERTIES_SIZE, privacy_mode: bool = False, enable_full_ai_capture: bool = False, capture_trace_context: bool = False, secret_key: Optional[str] = None, personal_api_key: Optional[str] = None, feature_flags_request_timeout_seconds: float = 3, feature_flags_request_max_retries: int = 1, app_host: Optional[str] = None, email_request_timeout_seconds: float = 15, email_request_max_retries: int = 2, migrated_from: Optional[str] = None) -> None
 ```
 
 Create an async PostHog client. Import it as `AsyncPosthog` from `posthog`.
@@ -1962,8 +2817,9 @@ emails: AsyncEmails
 Send transactional email from PostHog templates or inline code, and read delivery status with `get`.
 
 - **Requirements.** Needs `posthog[async]` and a `secret_key` project secret API key with the `transactional_email:write` scope.
-- **Routing.** Sends go to `app_host`, or to the PostHog Cloud app host of `host`.
-- **Retries and timeouts.** Configured by `email_request_timeout_seconds` and `email_request_max_retries`.
+- **Routing.** Sends go to `app_host`, or to the PostHog Cloud app host of `host`. For any other `host`, set `app_host`, or each call raises `EmailError` with `code` `missing_app_host`.
+- **Retries and timeouts.** Configured by `email_request_timeout_seconds` and `email_request_max_retries`. `Emails` lists the errors a send retries and the backoff.
+- **Fields.** Takes the same fields as `Emails.send`, including `headers` and `tags` on sends from code from SDK 8.10.0.
 - **Lifecycle.** A disabled or shut-down client sends nothing. See `posthog.emails` for full setup.
 
 **Examples:**
@@ -1989,12 +2845,14 @@ Await this before a short-lived handler returns rather than calling `shutdown()`
 ### `AsyncClient.evaluate_flags`
 
 ```python
-async evaluate_flags(distinct_id: Optional[ID_TYPES] = None, *, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, disable_geoip: Optional[bool] = None, flag_keys: Optional[list[str]] = None, device_id: Optional[str] = None) -> FeatureFlagEvaluations
+async evaluate_flags(distinct_id: Optional[ID_TYPES] = None, *, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, disable_geoip: Optional[bool] = None, flag_keys: Optional[list[str]] = None, device_id: Optional[str] = None, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> FeatureFlagEvaluations
 ```
 
 Evaluate flags remotely without blocking the event loop.
 
 The returned snapshot has synchronous in-memory accessors. Pass it to `capture(flags=...)` to attach the exact values used for branching. This client does not evaluate flags locally, so the snapshot's `unresolved_flags` is always empty.
+
+`person_property_keys_known_absent` and `group_property_keys_known_absent` (keyed by group type) list property keys the caller knows are absent. They are sent to `/flags`, which treats each listed key as absent even when a value is supplied for it. Each list holds at most 1000 keys, counting duplicates; a longer list raises `ValueError` and no request is sent.
 
 ### `AsyncClient.group_identify`
 
@@ -2032,7 +2890,7 @@ capture_ai(event: str, **kwargs: Unpack[OptionalCaptureArgs]) -> Optional[str]
 
 Queue an AI event for the AI capture endpoint without blocking.
 
-Takes the same arguments and returns the same value as `capture()`. The event uses a separate queue with a larger per-event size cap. The payload is sent as given, with no redaction or truncation.
+Takes the same arguments and returns the same value as `capture()`. The event uses a separate queue with a larger per-event size cap. The payload is sent as given, with one exception: an event over `capture_ai_max_event_bytes` is sent without `$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools`, and with `$ai_content_removal_reason="event_too_large"` and `$ai_event_bytes_before_removal` added. It is dropped with an error log if it is still too large.
 
 ### `AsyncClient.capture_ai_immediate`
 
@@ -2397,7 +3255,7 @@ Capture an AI event on the dedicated AI capture endpoint.
 
 Beta: the signature is stable; operational limits (per-event size cap, batching, endpoint) may change without notice.
 
-Takes the same arguments and returns the same value as `capture()`: the event UUID, or None when the event was not admitted (disabled client, or dropped by `before_send`). The event is delivered on an isolated queue with its own consumer pool and a higher per-event size cap, posting to the dedicated AI ingestion endpoint. The payload is sent as given — no redaction or truncation is applied here.
+Takes the same arguments and returns the same value as `capture()`: the event UUID, or None when the event was not admitted (disabled client, or dropped by `before_send`). The event is delivered on an isolated queue with its own consumer pool and a higher per-event size cap, posting to the dedicated AI ingestion endpoint. The payload is sent as given, with one exception: an event over `capture_ai_max_event_bytes` is sent without `$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools`, and with `$ai_content_removal_reason="event_too_large"` and `$ai_event_bytes_before_removal` added. It is dropped with an error log if it is still too large.
 
 **Parameters:**
 
@@ -2580,7 +3438,7 @@ except Exception as e:
 ### `posthog.feature_enabled`
 
 ```python
-feature_enabled(key: str, distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = True, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None) -> Optional[bool]
+feature_enabled(key: str, distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = True, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None, *, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> Optional[bool]
 ```
 
 Use feature flags to enable or disable features for users.
@@ -2600,6 +3458,8 @@ Name | Description
 `send_feature_flag_events` | `bool`. Whether to send feature flag events. Default: `True`.
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP lookup. Default: `None`.
 `device_id` | `Optional[str]`. Optional device ID override for experience-continuity flags. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 <details class="details" open markdown="1">
 <summary>Details</summary>
@@ -2621,7 +3481,7 @@ if is_my_flag_enabled:
 ### `posthog.get_feature_flag`
 
 ```python
-get_feature_flag(key: str, distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = True, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None) -> Optional[FlagValue]
+get_feature_flag(key: str, distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = True, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None, *, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> Optional[FlagValue]
 ```
 
 Get feature flag variant for users. Used with experiments.
@@ -2641,6 +3501,8 @@ Name | Description
 `send_feature_flag_events` | `bool`. Whether to send feature flag events. Default: `True`.
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP lookup. Default: `None`.
 `device_id` | `Optional[str]`. Optional device ID override for experience-continuity flags. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 <details class="details" open markdown="1">
 <summary>Details</summary>
@@ -2662,7 +3524,7 @@ if enabled_variant == 'variant-key':
 ### `posthog.get_all_flags`
 
 ```python
-get_all_flags(distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None, flag_keys_to_evaluate: Optional[list[str]] = None) -> Optional[dict[str, FlagValue]]
+get_all_flags(distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None, flag_keys_to_evaluate: Optional[list[str]] = None, *, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> Optional[dict[str, FlagValue]]
 ```
 
 Get all flags for a given user.
@@ -2679,6 +3541,8 @@ Name | Description
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP lookup. Default: `None`.
 `device_id` | `Optional[str]`. Optional device ID override for experience-continuity flags. Default: `None`.
 `flag_keys_to_evaluate` | `Optional[list[str]]`. Optional list of flag keys to evaluate (evaluates all if None). Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 <details class="details" open markdown="1">
 <summary>Details</summary>
@@ -2698,7 +3562,7 @@ get_all_flags('distinct_id_of_your_user')
 ### `posthog.get_feature_flag_result`
 
 ```python
-get_feature_flag_result(key: str, distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = True, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None) -> Optional[FeatureFlagResult]
+get_feature_flag_result(key: str, distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = True, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None, *, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> Optional[FeatureFlagResult]
 ```
 
 Get a FeatureFlagResult object which contains the flag result and payload.
@@ -2723,6 +3587,8 @@ Name | Description
 `send_feature_flag_events` | `bool`. Whether to send a $feature_flag_called event. Default: `True`.
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP lookup. Default: `None`.
 `device_id` | `Optional[str]`. Optional device ID override for experience-continuity flags. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 Example:
 ```python
@@ -2736,7 +3602,7 @@ if result and result.enabled:
 ### `posthog.get_feature_flag_payload`
 
 ```python
-get_feature_flag_payload(key: str, distinct_id: ID_TYPES, match_value: Optional[FlagValue] = None, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = True, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None) -> Optional[object]
+get_feature_flag_payload(key: str, distinct_id: ID_TYPES, match_value: Optional[FlagValue] = None, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, send_feature_flag_events: bool = True, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None, *, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> Optional[object]
 ```
 
 Get the payload associated with a feature flag value.
@@ -2757,6 +3623,8 @@ Name | Description
 `send_feature_flag_events` | `bool`. Whether to send a $feature_flag_called event. Default: `True`.
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP lookup. Default: `None`.
 `device_id` | `Optional[str]`. Optional device ID override for experience-continuity flags. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 **Returns:**
 
@@ -2794,7 +3662,7 @@ Requires secret_key to be set for authentication
 ### `posthog.get_all_flags_and_payloads`
 
 ```python
-get_all_flags_and_payloads(distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None, flag_keys_to_evaluate: Optional[list[str]] = None) -> FlagsAndPayloads
+get_all_flags_and_payloads(distinct_id: ID_TYPES, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, disable_geoip: Optional[bool] = None, device_id: Optional[str] = None, flag_keys_to_evaluate: Optional[list[str]] = None, *, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> FlagsAndPayloads
 ```
 
 Get all feature flag values and payloads for a user.
@@ -2811,6 +3679,8 @@ Name | Description
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP lookup. Default: `None`.
 `device_id` | `Optional[str]`. Optional device ID override for experience-continuity flags. Default: `None`.
 `flag_keys_to_evaluate` | `Optional[list[str]]`. Optional list of flag keys to evaluate. Evaluates all flags when omitted. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys known to be absent. See `evaluate_flags`. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. See `evaluate_flags`. Default: `None`.
 
 **Returns:**
 
@@ -2821,7 +3691,7 @@ Type | Description
 ### `posthog.evaluate_flags`
 
 ```python
-evaluate_flags(distinct_id: Optional[ID_TYPES] = None, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, disable_geoip: Optional[bool] = None, flag_keys: Optional[list[str]] = None, device_id: Optional[str] = None) -> FeatureFlagEvaluations
+evaluate_flags(distinct_id: Optional[ID_TYPES] = None, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, disable_geoip: Optional[bool] = None, flag_keys: Optional[list[str]] = None, device_id: Optional[str] = None, *, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> FeatureFlagEvaluations
 ```
 
 Evaluate all feature flags for a user in a single call and return a `FeatureFlagEvaluations` snapshot. Branch on `.is_enabled()` / `.get_flag()` and pass the same snapshot to `capture()` via the `flags` option so events carry the exact flag values the code branched on.
@@ -2840,6 +3710,8 @@ Name | Description
 `disable_geoip` | `Optional[bool]`. Whether to disable GeoIP lookup. Default: `None`.
 `flag_keys` | `Optional[list[str]]`. Optional list that scopes local evaluation, the underlying `/flags` request, and the returned snapshot. When omitted or `None`, all flags are evaluated. An empty list returns an empty snapshot without evaluating flags. A requested key absent from loaded local definitions is included in one remote fallback per `evaluate_flags` call unless `only_evaluate_locally` is `True`. If the server also does not know the key, it is omitted from the snapshot. Default: `None`.
 `device_id` | `Optional[str]`. Optional device ID override. If not provided, falls back to the context device_id (which may be set via tracing headers). Used by experience-continuity flags to match users across distinct_id changes. Default: `None`.
+`person_property_keys_known_absent` | `Optional[Iterable[str]]`. Person property keys the caller knows are absent for this person. Local evaluation treats a listed key as absent, even when `person_properties` supplies a value for it: `is_not_set` and the negated operators match, and the other supported operators do not, with no remote fallback. An unknown operator or an omitted or null condition value still falls back to `/flags`. A listed `$feature_enrollment/<flag key>` means not enrolled. Keys starting with `__posthog_person_metadata__` are ignored. Sent to `/flags` on remote evaluation. At most 1000 keys, counting duplicates; a longer list raises `ValueError` and nothing is evaluated. Default: `None`.
+`group_property_keys_known_absent` | `Optional[Mapping[str, Iterable[str]]]`. Group property keys known to be absent, keyed by group type. A key applies only to its own group type. Same rules and per-group-type limit as `person_property_keys_known_absent`. Default: `None`.
 
 **Examples:**
 
@@ -3843,286 +4715,6 @@ span = posthog.start_span("http.request")
 span.update_name(f"{request.method} {route.pattern}")
 ```
 
-### `Emails`
-
-```python
-Emails(secret_key: Optional[str], *, host: Optional[str] = None, timeout: float = 15, max_retries: int = 2, disabled: bool = False, session: Optional[requests.Session] = None, migrated_from: Optional[str] = None) -> None
-```
-
-Bases: `_EmailsBase`
-
-Sends transactional email from PostHog email templates or from content in your code.
-
-`host` is your PostHog app host. PostHog Cloud ingestion hosts map to the app host, so `us.i.posthog.com` sends to `us.posthog.com`. Any other host is used as given.
-
-Each send retries network errors, rate limits and an unavailable service up to `max_retries` times, with the same idempotency key. Set `max_retries=0` when a job runner already retries the send. `timeout` is in seconds, per request. Pass `session` to send through your own `requests.Session`, for example a test double. `migrated_from`, such as `"resend"`, tells PostHog which provider your sends came from.
-
-**Functions:**
-
-Name | Description
----- | -----------
-`close` | Close the HTTP connections this client opened. A `session` you passed in stays open.
-`get` | Read what happened to an email that `send` queued.
-`send` | Queue one email, from a template in PostHog or from content in your code.
-
-**Attributes:**
-
-Name | Type | Description
----- | ---- | -----------
-`disabled` |  | 
-`host` |  | 
-`max_retries` |  | 
-`migrated_from` |  | 
-`secret_key` |  | 
-`timeout` |  | 
-
-#### `posthog.emails.Emails.close`
-
-```python
-close() -> None
-```
-
-Close the HTTP connections this client opened. A `session` you passed in stays open.
-
-#### `posthog.emails.Emails.disabled`
-
-```python
-disabled = disabled
-```
-
-#### `posthog.emails.Emails.get`
-
-```python
-get(message_id: Union[str, UUID]) -> EmailStatus
-```
-
-Read what happened to an email that `send` queued.
-
-**Parameters:**
-
-Name | Description
----- | -----------
-`message_id` | `Union[str, UUID]`. The `id` of the `SendEmailResult` that `send` returned. Required.
-
-**Returns:**
-
-Type | Description
----- | -----------
-`EmailStatus` | The email's latest status, for 30 days after the send.
-
-**Raises:**
-
-Type | Description
----- | -----------
-`EmailError` | PostHog did not answer with a status. `code` is `not_found` for an unknown ID, an email older than 30 days, or for a few seconds after the send.
-`ValueError` | `message_id` is not a message ID.
-
-**Examples:**
-
-```python
-result = emails.send(to="user@example.com", template_id="...")
-status = emails.get(result.id)
-if status.status == "bounced":
-    print(status.reason)
-```
-
-#### `posthog.emails.Emails.host`
-
-```python
-host = determine_app_host(host)
-```
-
-#### `posthog.emails.Emails.max_retries`
-
-```python
-max_retries = max_retries
-```
-
-#### `posthog.emails.Emails.migrated_from`
-
-```python
-migrated_from = migrated_from
-```
-
-#### `posthog.emails.Emails.secret_key`
-
-```python
-secret_key = secret_key.strip() if isinstance(secret_key, str) else None
-```
-
-#### `posthog.emails.Emails.send`
-
-```python
-send(**kwargs: Any) -> SendEmailResult
-```
-
-Queue one email, from a template in PostHog or from content in your code.
-
-Pass exactly one form. The template form names a template made in PostHog with `template_id`. The code form names the email with `template_key` and passes `subject` and `html`, `text` or both: see `CodeEmailArgs`.
-
-**Parameters:**
-
-Name | Description
----- | -----------
-`to` | One recipient email address.
-`template_id` | The UUID of a template made transactional in PostHog.
-`template_data` | Values for the template's `{{ variables.* }}` placeholders. Values are encoded the way capture encodes properties.
-`distinct_id` | The recipient's distinct ID in your product. The email's events go to this person. Without it, they go to a person whose distinct ID is the email address.
-`idempotency_key` | 1 to 255 visible ASCII characters. A send with a key that PostHog has already accepted queues nothing and returns the first send's result. Without it, the client makes a key that covers its own retries. Pass a key derived from what the email is for, such as `welcome:user_123`, to cover retries outside this call, too.
-`max_retries` | Overrides the client's maximum number of retries for this send. `0` turns retries off.
-
-**Returns:**
-
-Type | Description
----- | -----------
-`SendEmailResult` | The queued email. A result means PostHog queued the email, not that it was delivered.
-
-**Raises:**
-
-Type | Description
----- | -----------
-`EmailError` | PostHog did not queue the email, or the client could not tell whether it did. With attachments, `code` is `too_many_attachments`, `message_too_large` or `invalid_attachment` before any request, `attachment_upload_failed` when the storage refused an upload, and `network_error` with `field` naming the attachment when the storage didn't answer.
-`(TypeError, ValueError)` | An argument has the wrong type or format.
-
-**Examples:**
-
-```python
-emails.send(
-    to="user@example.com",
-    template_id="0190f6d2-7c1e-7b3a-9f5e-1c2d3e4f5a6b",
-    template_data={"name": "Ada"},
-    distinct_id="user_123",
-    idempotency_key="welcome:user_123",
-)
-emails.send(
-    to="user@example.com",
-    template_key="password-reset",
-    subject="Reset your password",
-    html=rendered_html,
-    distinct_id="user_123",
-)
-```
-
-#### `posthog.emails.Emails.timeout`
-
-```python
-timeout = timeout
-```
-
-### `EmailError`
-
-```python
-EmailError(*, name: str, code: str, message: str, status_code: Optional[int] = None, why: Optional[str] = None, fix: Optional[str] = None, docs_url: Optional[str] = None, field: Optional[str] = None, retry_after: Optional[float] = None) -> None
-```
-
-Bases: `Exception`
-
-PostHog did not queue the email, or the client could not tell whether it did.
-
-Branch on `code`, PostHog's stable error code, or on `name`, a coarse category of the failure. The message never contains the secret key or the request body.
-
-**Attributes:**
-
-Name | Type | Description
----- | ---- | -----------
-`name` |  | A coarse category of the failure.
-`code` |  | PostHog's stable error code.
-`message` |  | What went wrong. It never contains the secret key or the request body.
-`status_code` |  | The HTTP status of the response, or `None` when none arrived.
-`why` |  | PostHog's explanation of the failure, when it gave one.
-`fix` |  | What to change to fix it, when PostHog said.
-`docs_url` |  | A docs page about the error, when PostHog gave one.
-`field` |  | The request field the error is about, when there is one.
-`retry_after` |  | Seconds to wait before retrying, when PostHog said.
-
-#### `posthog.emails.EmailError.code`
-
-```python
-code = code
-```
-
-#### `posthog.emails.EmailError.docs_url`
-
-```python
-docs_url = docs_url
-```
-
-#### `posthog.emails.EmailError.field`
-
-```python
-field = field
-```
-
-#### `posthog.emails.EmailError.fix`
-
-```python
-fix = fix
-```
-
-#### `posthog.emails.EmailError.message`
-
-```python
-message = message
-```
-
-#### `posthog.emails.EmailError.name`
-
-```python
-name = name
-```
-
-#### `posthog.emails.EmailError.retry_after`
-
-```python
-retry_after = retry_after
-```
-
-#### `posthog.emails.EmailError.status_code`
-
-```python
-status_code = status_code
-```
-
-#### `posthog.emails.EmailError.why`
-
-```python
-why = why
-```
-
-### `SendEmailResult`
-
-```python
-SendEmailResult(id: str, replayed: bool = False, warnings: tuple[EmailWarning, ...] = ()) -> None
-```
-
-The queued email. `id` is its message ID.
-
-**Attributes:**
-
-Name | Type | Description
----- | ---- | -----------
-`id` | `str` | The email's message ID.
-`replayed` | `bool` | `True` when the response says PostHog replayed an earlier send for the same `idempotency_key` instead of sending again.
-`warnings` | `tuple[EmailWarning, ...]` | Warnings PostHog returned about the request.
-
-#### `posthog.emails.SendEmailResult.id`
-
-```python
-id: str
-```
-
-#### `posthog.emails.SendEmailResult.replayed`
-
-```python
-replayed: bool = False
-```
-
-#### `posthog.emails.SendEmailResult.warnings`
-
-```python
-warnings: tuple[EmailWarning, ...] = ()
-```
-
 ### `OptionalSetArgs`
 
 Bases: `TypedDict`
@@ -4185,154 +4777,4 @@ timestamp: NotRequired[Optional[Union[datetime, str]]]
 
 ```python
 uuid: NotRequired[Optional[Union[str, UUID]]]
-```
-
-### `CodeEmailArgs`
-
-Bases: `_RecipientArgs`
-
-A send of email content that your code rendered for one recipient, named by a key.
-
-The content goes out as is. To send a React email, render it to HTML in your app first.
-
-An optional field passed as `None` counts as left out.
-
-A PostHog version that doesn't take a field yet, such as `cc`, refuses the send with an error that names the field in `EmailError.field`. It never drops the field and sends the rest.
-
-**Parameters:**
-
-Name | Description
----- | -----------
-`to` | One recipient email address.
-`template_key` | Names the email, so its metrics, logs and status group under it. Letters, digits, `-` and `_`, at most 400.
-`subject` | The subject line.
-`html` | The HTML body. Give `html`, `text` or both.
-`text` | The plain-text body. Without it, PostHog derives it from `html`. HTML with no text in it, such as a single image, goes out without a plain-text part.
-`from_` | A verified sender, such as `"Acme <hello@example.com>"`.
-`reply_to` | One address or a list of addresses. An empty list sends no reply-to.
-`cc` | One address or a list of addresses that get a visible copy, at most 10.
-`bcc` | One address or a list of addresses that get a hidden copy, at most 10.
-`attachments` | Files sent with the email: at most 10 files and 40 MB per message after Base64 encoding, about 29 MB of files. The client checks both before any request. It uploads each file that PostHog doesn't hold yet, then sends the email. A file the client can't send raises `EmailError` with `code` `invalid_attachment`.
-`capture_engagement` | Deprecated, use `tracking={"engagement": False}`. It keeps working, but PostHog refuses a send that sets both `capture_engagement` and `tracking`. Captures the email's engagement events as events of the recipient. Defaults to `True`. A project whose admin turned engagement capture off captures nothing, whatever the send asks. A template made in PostHog follows the project's setting, so the template form doesn't take it.
-`sensitive` | Marks the email as sensitive, such as one that carries login links, reset tokens or codes. A sensitive email keeps its links as they are unless `tracking` turns clicks on, leaves its subject off engagement events, and keeps its content out of PostHog's logs. Without it, a send whose `template_key` matches a template saved in PostHog follows that template's setting, and any other send is sensitive. The template form doesn't take it.
-`tracking` | What PostHog tracks for this email. Without it, PostHog counts opens with its open pixel, captures engagement events, and counts clicks only when the email isn't sensitive. `True` turns on opens, clicks and engagement events. `False` turns off all tracking, including kinds PostHog adds later: PostHog can't count the email's opens or clicks, and captures no engagement events. An `EmailTracking` dict turns each kind on or off, and a key you leave out keeps its default. Turn clicks on for a sensitive email only when its links are safe to send through PostHog's click tracking. The template form doesn't take it.
-`distinct_id` | The recipient's distinct ID in your product.
-`idempotency_key` | 1 to 255 visible ASCII characters. Template sends and code sends share one set of keys: a key already used for another email, or for a `template_id` send, raises `idempotency_key_reused`. A retry with the same key returns the first send's result, also when its workflow was paused since.
-`max_retries` | Overrides the client's maximum number of retries for this send. `0` turns retries off.
-
-**Attributes:**
-
-Name | Type | Description
----- | ---- | -----------
-`attachments` | `NotRequired[Optional[Sequence[EmailAttachment]]]` | 
-`bcc` | `NotRequired[Optional[Union[str, Sequence[str]]]]` | 
-`capture_engagement` | `NotRequired[Optional[bool]]` | 
-`cc` | `NotRequired[Optional[Union[str, Sequence[str]]]]` | 
-`distinct_id` | `NotRequired[Optional[str]]` | 
-`from_` | `NotRequired[Optional[str]]` | 
-`html` | `NotRequired[Optional[str]]` | 
-`idempotency_key` | `NotRequired[Optional[str]]` | 
-`max_retries` | `NotRequired[Optional[int]]` | 
-`reply_to` | `NotRequired[Optional[Union[str, Sequence[str]]]]` | 
-`sensitive` | `NotRequired[Optional[bool]]` | 
-`subject` | `str` | 
-`template_key` | `str` | 
-`text` | `NotRequired[Optional[str]]` | 
-`to` | `str` | 
-`tracking` | `NotRequired[Optional[Union[bool, EmailTracking]]]` | 
-
-#### `posthog.emails.CodeEmailArgs.attachments`
-
-```python
-attachments: NotRequired[Optional[Sequence[EmailAttachment]]]
-```
-
-#### `posthog.emails.CodeEmailArgs.bcc`
-
-```python
-bcc: NotRequired[Optional[Union[str, Sequence[str]]]]
-```
-
-#### `posthog.emails.CodeEmailArgs.capture_engagement`
-
-```python
-capture_engagement: NotRequired[Optional[bool]]
-```
-
-#### `posthog.emails.CodeEmailArgs.cc`
-
-```python
-cc: NotRequired[Optional[Union[str, Sequence[str]]]]
-```
-
-#### `posthog.emails.CodeEmailArgs.distinct_id`
-
-```python
-distinct_id: NotRequired[Optional[str]]
-```
-
-#### `posthog.emails.CodeEmailArgs.from_`
-
-```python
-from_: NotRequired[Optional[str]]
-```
-
-#### `posthog.emails.CodeEmailArgs.html`
-
-```python
-html: NotRequired[Optional[str]]
-```
-
-#### `posthog.emails.CodeEmailArgs.idempotency_key`
-
-```python
-idempotency_key: NotRequired[Optional[str]]
-```
-
-#### `posthog.emails.CodeEmailArgs.max_retries`
-
-```python
-max_retries: NotRequired[Optional[int]]
-```
-
-#### `posthog.emails.CodeEmailArgs.reply_to`
-
-```python
-reply_to: NotRequired[Optional[Union[str, Sequence[str]]]]
-```
-
-#### `posthog.emails.CodeEmailArgs.sensitive`
-
-```python
-sensitive: NotRequired[Optional[bool]]
-```
-
-#### `posthog.emails.CodeEmailArgs.subject`
-
-```python
-subject: str
-```
-
-#### `posthog.emails.CodeEmailArgs.template_key`
-
-```python
-template_key: str
-```
-
-#### `posthog.emails.CodeEmailArgs.text`
-
-```python
-text: NotRequired[Optional[str]]
-```
-
-#### `posthog.emails.CodeEmailArgs.to`
-
-```python
-to: str
-```
-
-#### `posthog.emails.CodeEmailArgs.tracking`
-
-```python
-tracking: NotRequired[Optional[Union[bool, EmailTracking]]]
 ```

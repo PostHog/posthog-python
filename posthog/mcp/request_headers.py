@@ -32,6 +32,10 @@ in-memory transports carry no headers at all.
 from __future__ import annotations
 
 from typing import Any, Dict, Optional
+from uuid import UUID
+
+from .constants import is_sessionless_protocol_version
+from .session_token import read_mcp_session_header
 
 __all__ = ["get_request_headers"]
 
@@ -51,9 +55,7 @@ def get_request(extra: Any) -> Optional[Any]:
     (e.g. query params) -- one place that knows how to unwrap ``extra``/``ctx``
     down to the request, instead of each caller re-deriving it.
     """
-    ctx = extra
-    if isinstance(extra, dict):
-        ctx = extra.get("ctx")
+    ctx = _request_context(extra)
     if ctx is None:
         return None
     return getattr(ctx, "request", None)
@@ -70,6 +72,50 @@ def get_request_headers(extra: Any) -> Optional[RequestHeaderBag]:
     if source is None:
         return None
     return _to_header_bag(source)
+
+
+def read_transport_session_id(extra: Any, *, handshake: bool = False) -> Optional[str]:
+    """The ``Mcp-Session-Id`` header the client sent, else the ``session_id`` query
+    parameter of an SSE request that completed a handshake, else ``None``.
+
+    The SSE transport checks the ``session_id`` query parameter against its open
+    streams, while a stateless request never completes a handshake, so adding the
+    parameter to a request picks no session. The SDK looks the parameter up as
+    ``UUID(hex=...)``, which accepts hyphenated, braced and upper-case spellings
+    of one connection, so it is returned as the canonical hex."""
+    header = read_mcp_session_header(get_request_headers(extra))
+    if header is not None:
+        return header
+    ctx = _request_context(extra)
+    try:
+        if not (handshake or _completed_a_handshake(ctx)):
+            return None
+        params = getattr(get_request(ctx), "query_params", None)
+        value = params.get("session_id") if params is not None else None
+        return UUID(hex=value).hex if isinstance(value, str) else None
+    except Exception:  # noqa: BLE001 - a transport probe must never break a tool call
+        return None
+
+
+def _completed_a_handshake(ctx: Any) -> bool:
+    session = getattr(ctx, "session", None)
+    params = getattr(session, "client_params", None)
+    if params is None:
+        return False
+    # The negotiated version first: both SDKs keep the version the client asked
+    # for on client params even when the handshake negotiated another. mcp 2.x
+    # builds client params (snake_case) from a sessionless request's own envelope,
+    # where the negotiated and requested versions agree.
+    version = (
+        getattr(ctx, "protocol_version", None)
+        or getattr(session, "protocol_version", None)
+        or getattr(params, "protocol_version", None)
+    )
+    return not is_sessionless_protocol_version(version)
+
+
+def _request_context(extra: Any) -> Any:
+    return extra.get("ctx") if isinstance(extra, dict) else extra
 
 
 def _to_header_bag(source: Any) -> Optional[RequestHeaderBag]:

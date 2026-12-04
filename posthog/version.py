@@ -1,1 +1,1 @@
-VERSION = "8.6.1"
+VERSION = "8.11.2"

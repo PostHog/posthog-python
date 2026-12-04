@@ -74,6 +74,14 @@ def _user_distinct_id(distinct_id: Any) -> Any:
     return distinct_id if _explicit_distinct_id(distinct_id) is not None else None
 
 
+def _resolve_distinct_id(distinct_id: Any) -> Any:
+    """Return the caller's distinct id, active context distinct id, or None."""
+    explicit = _user_distinct_id(distinct_id)
+    if explicit is not None:
+        return explicit
+    return _user_distinct_id(contexts.get_context_distinct_id())
+
+
 def _ai_event_options(value: Any) -> Dict[str, Any]:
     """Return a copy of a caller's ``posthog_options``, or ``{}`` when it is not a dict."""
     if value is None:
@@ -163,7 +171,9 @@ def _capture_processor_event(
         _capture_ai_event(
             ph_client,
             event,
-            distinct_id=distinct_id or "unknown",
+            distinct_id=(
+                distinct_id if _user_distinct_id(distinct_id) is not None else "unknown"
+            ),
             properties={**properties, **(default_properties or {})},
             groups=groups,
             personless=personless,
