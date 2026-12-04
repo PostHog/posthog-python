@@ -98,13 +98,15 @@ def _format_user_input(
         formatted: List[Dict[str, Any]] = []
         for block in content:
             if hasattr(block, "tool_use_id"):
-                formatted.append(
-                    {
-                        "type": "tool_result",
-                        "tool_use_id": block.tool_use_id,
-                        "content": format_tool_result_content(block, client),
-                    }
-                )
+                tool_result: Dict[str, Any] = {
+                    "type": "tool_result",
+                    "tool_use_id": block.tool_use_id,
+                    "content": format_tool_result_content(block, client),
+                }
+                if getattr(block, "is_error", None):
+                    # Tool failure counts read is_error from these blocks.
+                    tool_result["is_error"] = True
+                formatted.append(tool_result)
             elif hasattr(block, "text"):
                 formatted.append({"type": "text", "text": block.text})
         if formatted:
