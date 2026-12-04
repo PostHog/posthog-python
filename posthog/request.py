@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Any, List, Optional, Tuple, Union, cast
+from urllib.parse import quote
 from uuid import UUID
 
 import requests
@@ -159,9 +160,13 @@ def set_socket_options(socket_options: Optional[SocketOptions]) -> None:
         socket_options: A list of ``(level, option, value)`` tuples accepted by
             urllib3/``socket.setsockopt()``, or ``None`` to reset defaults.
 
-    Example:
+    Examples:
+        ```python
+        import socket
         from posthog import set_socket_options
+
         set_socket_options([(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)])
+        ```
     """
     global _session, _flags_session, _capture_session, _socket_options
     if socket_options == _socket_options:
@@ -374,6 +379,12 @@ def flags(
         failed_attempt += 1
 
 
+def _remote_config_path(key: str) -> str:
+    if key in ("", ".", ".."):
+        raise ValueError("Remote config requires a non-empty, non-dot flag key")
+    return f"/api/projects/@current/feature_flags/{quote(key, safe='')}/remote_config"
+
+
 def remote_config(
     personal_api_key: str,
     project_api_key: str,
@@ -384,7 +395,7 @@ def remote_config(
     """Get remote config flag value from remote_config API endpoint"""
     response = get(
         personal_api_key,
-        f"/api/projects/@current/feature_flags/{key}/remote_config?token={project_api_key}",
+        f"{_remote_config_path(key)}?token={project_api_key}",
         host,
         timeout,
     )

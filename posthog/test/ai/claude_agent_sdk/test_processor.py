@@ -533,6 +533,58 @@ class TestToolSpanEmission:
         assert span["$ai_latency"] >= 0
 
     @pytest.mark.asyncio
+    async def test_next_generation_input_marks_tool_error(self, processor, mock_client):
+        await self._run(
+            processor,
+            self._tool_turn(
+                ToolResultBlock(tool_use_id="tu_1", content="boom", is_error=True)
+            ),
+        )
+
+        generations = [
+            p for name, p in self._events(mock_client) if name == "$ai_generation"
+        ]
+        tool_results = [
+            block
+            for message in generations[1]["$ai_input"]
+            if isinstance(message.get("content"), list)
+            for block in message["content"]
+            if block.get("type") == "tool_result"
+        ]
+        assert tool_results == [
+            {
+                "type": "tool_result",
+                "tool_use_id": "tu_1",
+                "content": "boom",
+                "is_error": True,
+            }
+        ]
+
+    @pytest.mark.asyncio
+    async def test_flushed_span_drops_error_passed_in_properties(self, mock_client):
+        proc = PostHogClaudeAgentProcessor(
+            client=mock_client, distinct_id="user", privacy_mode=True
+        )
+        turn = self._tool_turn(ToolResultBlock(tool_use_id="tu_1", content="x"))
+        # The result never arrives, so the span is flushed without an outcome.
+        turn = turn[:3] + [_make_result_message()]
+
+        with patch(
+            "posthog.ai.claude_agent_sdk.processor.original_query",
+            side_effect=lambda **kw: _fake_query(turn),
+        ):
+            async for _ in proc.query(
+                prompt="go",
+                options=ClaudeAgentOptions(),
+                posthog_properties={"$ai_error": "secret"},
+            ):
+                pass
+
+        [span] = [p for name, p in self._events(mock_client) if name == "$ai_span"]
+        assert "$ai_error" not in span
+        assert "$ai_is_error" not in span
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("result_arrives", [True, False])
     async def test_privacy_enabled_mid_tool_drops_buffered_content(
         self, processor, mock_client, result_arrives
@@ -559,10 +611,12 @@ class TestToolSpanEmission:
 
         spans = [p for name, p in self._events(mock_client) if name == "$ai_span"]
         assert len(spans) == 1
-        for key in ("$ai_input_state", "$ai_output_state", "$ai_error"):
+        for key in ("$ai_input_state", "$ai_output_state"):
             assert key not in spans[0]
         if result_arrives:
             assert spans[0]["$ai_is_error"] is True
+            # Privacy mode keeps a fixed label so the span still reads as an error.
+            assert spans[0]["$ai_error"] == "ToolError"
 
     @pytest.mark.asyncio
     async def test_span_carries_tool_error(self, processor, mock_client):
@@ -600,7 +654,7 @@ class TestToolSpanEmission:
         spans = [p for name, p in self._events(mock_client) if name == "$ai_span"]
         assert spans[0]["$ai_is_error"] is True
         assert "$ai_latency" in spans[0]
-        assert "$ai_error" not in spans[0]
+        assert spans[0]["$ai_error"] == "ToolError"
         assert "$ai_output_state" not in spans[0]
         assert "$ai_input_state" not in spans[0]
 
@@ -634,6 +688,60 @@ class TestToolSpanEmission:
         spans = [p for name, p in self._events(mock_client) if name == "$ai_span"]
         assert len(spans) == 1
         assert "$ai_is_error" not in spans[0]
+
+    @pytest.mark.asyncio
+    async def test_full_capture_disabled_mid_tool_redacts_buffered_input(
+        self, processor, mock_client
+    ):
+        data_url = "data:image/png;base64," + "A" * 3000
+        turn = [
+            _make_message_start(),
+            _make_assistant_message(
+                tool_uses=[{"id": "tu_1", "name": "Look", "input": {"image": data_url}}]
+            ),
+            _make_message_stop(),
+            UserMessage(content=[ToolResultBlock(tool_use_id="tu_1", content="ok")]),
+            _make_result_message(),
+        ]
+        mock_client.enable_full_ai_capture = True
+
+        async def query(messages):
+            for i, msg in enumerate(messages):
+                if i == 3:
+                    # Full capture turns off while the tool runs.
+                    mock_client.enable_full_ai_capture = False
+                yield msg
+
+        with patch(
+            "posthog.ai.claude_agent_sdk.processor.original_query",
+            side_effect=lambda **kw: query(turn),
+        ):
+            async for _ in processor.query(prompt="go", options=ClaudeAgentOptions()):
+                pass
+
+        [props] = [p for name, p in self._events(mock_client) if name == "$ai_span"]
+        assert props["$ai_input_state"]["image"] != data_url
+        assert "AAAA" not in props["$ai_input_state"]["image"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("entry_point", ["module_query", "processor_query"])
+    async def test_pending_span_is_sent_when_caller_stops_early(
+        self, mock_client, entry_point
+    ):
+        messages = self._tool_turn(ToolResultBlock(tool_use_id="tu_1", content="ok"))
+        with patch(
+            "posthog.ai.claude_agent_sdk.processor.original_query",
+            side_effect=lambda **kw: _fake_query(messages),
+        ):
+            stream = _claude_query(entry_point, mock_client, "user", None)
+            async for message in stream:
+                if isinstance(message, AssistantMessage):
+                    break
+            await stream.aclose()
+
+        [props] = [p for name, p in self._events(mock_client) if name == "$ai_span"]
+        assert props["$ai_span_name"] == "Bash"
+        assert "$ai_is_error" not in props
 
 
 class TestTraceEmission:
@@ -753,6 +861,35 @@ class TestPrivacyMode:
 
         properties = client.capture_ai.call_args.kwargs["properties"]
         assert properties["$ai_input"] == [{"role": "user", "content": "visible"}]
+
+    @pytest.mark.asyncio
+    async def test_privacy_mode_drops_input_state_passed_in_properties(
+        self, mock_client
+    ):
+        proc = PostHogClaudeAgentProcessor(
+            client=mock_client, distinct_id="user", privacy_mode=True
+        )
+        messages = TestToolSpanEmission._tool_turn(
+            ToolResultBlock(tool_use_id="tu_1", content="a.txt")
+        )
+
+        with patch(
+            "posthog.ai.claude_agent_sdk.processor.original_query",
+            side_effect=lambda **kw: _fake_query(messages),
+        ):
+            async for _ in proc.query(
+                prompt="go",
+                options=ClaudeAgentOptions(),
+                posthog_properties={"$ai_input_state": "secret"},
+            ):
+                pass
+
+        [span] = [
+            c.kwargs["properties"]
+            for c in mock_client.capture_ai.call_args_list
+            if c.kwargs["event"] == "$ai_span"
+        ]
+        assert "$ai_input_state" not in span
 
     @pytest.mark.asyncio
     async def test_privacy_mode_redacts_tool_input(self, mock_client):
@@ -877,30 +1014,39 @@ class TestMediaRedactionEndToEnd:
 
 class TestPersonlessMode:
     @pytest.mark.asyncio
-    async def test_no_distinct_id_sets_personless_option(self, mock_client):
+    @pytest.mark.parametrize(
+        "distinct_id",
+        [None, "", "   ", lambda result: "   "],
+        ids=["none", "empty", "whitespace", "callable_whitespace"],
+    )
+    @pytest.mark.parametrize("per_query", [False, True], ids=["processor", "query"])
+    async def test_missing_distinct_id_sends_personless_trace_id(
+        self, mock_client, distinct_id, per_query
+    ):
         proc = PostHogClaudeAgentProcessor(
             client=mock_client,
-            distinct_id=None,
+            distinct_id=None if per_query else distinct_id,
         )
-        messages = [
-            _make_message_start(),
-            _make_message_stop(),
-            _make_assistant_message(),
-            _make_result_message(),
-        ]
 
         with patch(
             "posthog.ai.claude_agent_sdk.processor.original_query",
-            side_effect=lambda **kw: _fake_query(messages),
+            side_effect=lambda **kw: _fake_query(_streamed_messages()),
         ):
             async for _ in proc.query(
                 prompt="Hi",
                 options=ClaudeAgentOptions(),
                 posthog_trace_id="trace-fallback",
+                posthog_distinct_id=distinct_id if per_query else None,
             ):
                 pass
 
-        for call in mock_client.capture_ai.call_args_list:
+        calls = mock_client.capture_ai.call_args_list
+        assert [call.kwargs["event"] for call in calls] == [
+            "$ai_generation",
+            "$ai_span",
+            "$ai_trace",
+        ]
+        for call in calls:
             assert call.kwargs["options"] == {"process_person_profile": False}
             assert call.kwargs["distinct_id"] == "trace-fallback"
 
@@ -1274,3 +1420,89 @@ class TestPostHogOptions:
         ]
         for call in calls:
             assert call.kwargs["options"] == {"cookieless_mode": True}
+
+
+class TestContextDistinctId:
+    @pytest.mark.asyncio
+    async def test_query_uses_context_distinct_id_and_explicit_overrides(
+        self, mock_client
+    ):
+        from posthog import identify_context, new_context
+
+        proc = PostHogClaudeAgentProcessor(client=mock_client)
+        with new_context():
+            identify_context("context-user")
+            with patch(
+                "posthog.ai.claude_agent_sdk.processor.original_query",
+                side_effect=lambda **kw: _fake_query(_streamed_messages()),
+            ):
+                async for _ in proc.query(prompt="Hi", options=ClaudeAgentOptions()):
+                    pass
+
+        calls = mock_client.capture_ai.call_args_list
+        assert [call.kwargs["event"] for call in calls] == [
+            "$ai_generation",
+            "$ai_span",
+            "$ai_trace",
+        ]
+        for call in calls:
+            assert call.kwargs["distinct_id"] == "context-user"
+            assert "options" not in call.kwargs
+
+        # Explicit per-call distinct ID (including 0) still wins over active context.
+        mock_client.capture_ai.reset_mock()
+        with new_context():
+            identify_context("context-user")
+            with patch(
+                "posthog.ai.claude_agent_sdk.processor.original_query",
+                side_effect=lambda **kw: _fake_query(_streamed_messages()),
+            ):
+                async for _ in proc.query(
+                    prompt="Hi",
+                    options=ClaudeAgentOptions(),
+                    posthog_distinct_id=0,
+                ):
+                    pass
+
+        for call in mock_client.capture_ai.call_args_list:
+            assert call.kwargs["distinct_id"] == "0"
+            assert "options" not in call.kwargs
+
+    @pytest.mark.asyncio
+    async def test_sdk_client_uses_context_distinct_id(self, mock_client):
+        from posthog import identify_context, new_context
+        from posthog.ai.claude_agent_sdk import PostHogClaudeSDKClient
+
+        sdk_client = MagicMock()
+
+        async def noop(*args, **kwargs):
+            return None
+
+        sdk_client.connect = noop
+        sdk_client.query = noop
+        sdk_client.disconnect = noop
+        sdk_client.receive_response = lambda: _fake_query(_streamed_messages())
+
+        with new_context():
+            identify_context("context-user")
+            with patch(
+                "posthog.ai.claude_agent_sdk.client.ClaudeSDKClient",
+                return_value=sdk_client,
+            ):
+                async with PostHogClaudeSDKClient(
+                    ClaudeAgentOptions(),
+                    posthog_client=mock_client,
+                ) as client:
+                    await client.query("Hi")
+                    async for _ in client.receive_response():
+                        pass
+
+        calls = mock_client.capture_ai.call_args_list
+        assert [call.kwargs["event"] for call in calls] == [
+            "$ai_generation",
+            "$ai_span",
+            "$ai_trace",
+        ]
+        for call in calls:
+            assert call.kwargs["distinct_id"] == "context-user"
+            assert "options" not in call.kwargs

@@ -322,10 +322,7 @@ def _check_reader_events(case: Dict[str, Any], events: List[_Event]) -> None:
         assert called.properties.get("$feature_flag_config_version") == (
             2 if config_version == 2 else None
         ), key
-        if called.properties["$feature_flag_response"] is not None:
-            FLAG_CALLED_SCHEMA.validate(
-                _projection(FLAG_CALLED_SCHEMA, called.properties)
-            )
+        FLAG_CALLED_SCHEMA.validate(_projection(FLAG_CALLED_SCHEMA, called.properties))
         for exposure in exposures:
             EXPOSURE_SCHEMA.validate(_projection(EXPOSURE_SCHEMA, exposure.properties))
             assert not set(EXPOSURE_LEAVES_OUT) & set(exposure.properties), key
@@ -524,48 +521,43 @@ def test_flag_called_attribution_follows_the_record(source, expected, path):
     [called] = _named(events, FLAG_CALLED, "garden-layout")
     assert _attribution(called.properties) == expected
     if failed:
-        # The vendored schema rejects the null $feature_flag_response a failed record reports.
         assert called.properties["$feature_flag_response"] is None
         assert set(called.properties["$feature_flag_error"].split(",")) == {
             "evaluation_failed",
             "errors_while_computing_flags",
         }
-    else:
-        FLAG_CALLED_SCHEMA.validate(_projection(FLAG_CALLED_SCHEMA, called.properties))
+    FLAG_CALLED_SCHEMA.validate(_projection(FLAG_CALLED_SCHEMA, called.properties))
     exposures = _named(events, EXPOSURE, "garden-layout")
     assert len(exposures) == (1 if "$feature_flag_variant_key" in expected else 0)
 
 
 # A record whose reason names no rule, or that failed, reports no rule even when it
-# carries one. Neither sends an exposure. The last element says whether a successful
-# record is a valid server outcome, which the contract's event schema then accepts.
+# carries one. Neither sends an exposure. The contract's event schema accepts every
+# call, including one with a reason code this SDK does not know.
 STRAY_RULE_CASES = [
-    ("no_rule_match", {}, True),
-    ("missing_group_key", {}, True),
-    ("flag_disabled", {}, True),
-    ("dependency_error", {"failed": True, "value": None}, True),
-    ("error", {"failed": True, "value": None}, True),
+    ("no_rule_match", {}),
+    ("missing_group_key", {}),
+    ("flag_disabled", {}),
+    ("dependency_error", {"failed": True, "value": None}),
+    ("error", {"failed": True, "value": None}),
     # A failed record reports no rule, whatever its reason code.
     (
         "experiment_split",
         {"failed": True, "value": None, "variant_key": "annual-first"},
-        True,
     ),
-    ("holdout", {"failed": True, "value": None}, False),
+    ("holdout", {"failed": True, "value": None}),
     # A reason code this SDK does not know.
-    ("future_reason", {}, False),
+    ("future_reason", {}),
 ]
 
 
 @pytest.mark.parametrize("path", ["get_feature_flag_result", "snapshot.get_flag"])
 @pytest.mark.parametrize(
-    "code, fields, valid_outcome",
+    "code, fields",
     STRAY_RULE_CASES,
-    ids=[f"{c}-{sorted(f)}" for c, f, _ in STRAY_RULE_CASES],
+    ids=[f"{c}-{sorted(f)}" for c, f in STRAY_RULE_CASES],
 )
-def test_rule_fields_are_sent_only_for_reasons_that_name_a_rule(
-    code, fields, valid_outcome, path
-):
+def test_rule_fields_are_sent_only_for_reasons_that_name_a_rule(code, fields, path):
     fields = {"value": False, **fields}
     record = _record(
         code, rule_type="experiment", rule_id=RULE, has_experiment=True, **fields
@@ -579,11 +571,11 @@ def test_rule_fields_are_sent_only_for_reasons_that_name_a_rule(
         "$feature_flag_reason_code": code,
     }
     assert _named(events, EXPOSURE) == []
-    if fields.get("failed") is True:
+    failed = fields.get("failed") is True
+    if failed:
         assert called.properties["$feature_flag_response"] is None
         assert called.properties["$feature_flag_error"] == "evaluation_failed"
-    elif valid_outcome:
-        FLAG_CALLED_SCHEMA.validate(_projection(FLAG_CALLED_SCHEMA, called.properties))
+    FLAG_CALLED_SCHEMA.validate(_projection(FLAG_CALLED_SCHEMA, called.properties))
 
 
 @pytest.mark.parametrize("method", ["get_flag", "is_enabled"])
@@ -603,6 +595,33 @@ async def test_async_a_failed_split_sends_no_exposure(method):
         "$feature_flag_reason_code": "experiment_split",
     }
     assert _named(events, EXPOSURE) == []
+    FLAG_CALLED_SCHEMA.validate(_projection(FLAG_CALLED_SCHEMA, called.properties))
+
+
+@pytest.mark.parametrize("response", ["null", "absent"])
+@pytest.mark.parametrize(
+    "error",
+    [None, "flag_missing", "errors_while_computing_flags"],
+    ids=["no_error", "flag_missing", "errors_while_computing_flags"],
+)
+def test_a_config_version_2_call_without_a_value_must_list_evaluation_failed(
+    error, response
+):
+    # The failed read is valid only because its error lists evaluation_failed.
+    record = _record("error", None, failed=True)
+    events = _read_events("get_feature_flag_result", _response(record))
+    [called] = _named(events, FLAG_CALLED)
+    properties = _projection(FLAG_CALLED_SCHEMA, called.properties)
+    FLAG_CALLED_SCHEMA.validate(properties)
+
+    if response == "absent":
+        del properties["$feature_flag_response"]
+    if error is None:
+        del properties["$feature_flag_error"]
+    else:
+        properties["$feature_flag_error"] = error
+    with pytest.raises(jsonschema.ValidationError):
+        FLAG_CALLED_SCHEMA.validate(properties)
 
 
 @pytest.mark.parametrize("path", ["get_feature_flag_result", "snapshot.get_flag"])
@@ -752,6 +771,7 @@ def test_a_config_version_2_call_reports_its_reason_by_code_only(record, path):
     [called] = _named(events, FLAG_CALLED)
     assert called.properties["$feature_flag_reason_code"] == record["reason"]["code"]
     assert "$feature_flag_reason" not in called.properties
+    FLAG_CALLED_SCHEMA.validate(_projection(FLAG_CALLED_SCHEMA, called.properties))
 
 
 @pytest.mark.parametrize("path", list(SYNC_READS))
@@ -1040,7 +1060,7 @@ def test_a_stale_cached_value_sends_no_exposure(client):
     # value instead. That value did not come from the record, even though it is equal.
     cache = mock.Mock()
     cache._set_cached_remote_flag.side_effect = RuntimeError("cache unavailable")
-    cache.get_stale_cached_flag.return_value = FeatureFlagResult(
+    cache._get_stale_cached_flag.return_value = FeatureFlagResult(
         key=FLAG, enabled=True, variant="annual", payload=None, reason=None
     )
     client.flag_cache = cache
@@ -1049,7 +1069,7 @@ def test_a_stale_cached_value_sends_no_exposure(client):
         result = client.get_feature_flag_result(FLAG, DISTINCT_ID)
 
     assert result is not None and result.get_value() == "annual"
-    cache.get_stale_cached_flag.assert_called_once()
+    cache._get_stale_cached_flag.assert_called_once()
     [called] = events
     assert called.name == FLAG_CALLED
     # The stale value is not attributed to the record's rule or variant.
