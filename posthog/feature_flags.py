@@ -477,6 +477,7 @@ def evaluate_flag_dependency(
     cohort_properties,
     device_id=None,
     property_matching_version: int = 1,
+    timezone: Optional[datetime.tzinfo] = None,
     *,
     _evaluation_context=None,
 ):
@@ -557,6 +558,7 @@ def evaluate_flag_dependency(
         _evaluation_context,
         cohort_properties,
         property_matching_version,
+        timezone,
     )
 
     # The condition matches iff the referenced flag's value matches the expected
@@ -653,6 +655,7 @@ def _evaluate_dependency_chain(
     _evaluation_context: "_FlagEvaluationContext",
     cohort_properties,
     property_matching_version,
+    timezone,
 ):
     # Evaluate and cache each flag in the chain; members already cached are
     # skipped. This does not decide the outcome — it only populates the cache.
@@ -669,6 +672,7 @@ def _evaluate_dependency_chain(
             _evaluation_context,
             cohort_properties,
             property_matching_version,
+            timezone,
         )
 
 
@@ -679,6 +683,7 @@ def _evaluate_dependency(
     _evaluation_context: "_FlagEvaluationContext",
     cohort_properties,
     property_matching_version,
+    timezone,
 ):
     dep_flag = flags_by_key[dep_flag_key]
 
@@ -704,6 +709,7 @@ def _evaluate_dependency(
             cohort_properties=cohort_properties,
             flags_by_key=flags_by_key,
             property_matching_version=property_matching_version,
+            timezone=timezone,
             evaluation_cache=evaluation_cache,
             warn_on_unknown_groups=False,
         )
@@ -801,6 +807,7 @@ def _compute_flag_locally(
     cohort_properties,
     flags_by_key,
     property_matching_version: int,
+    timezone: Optional[datetime.tzinfo] = None,
     evaluation_cache: dict[str, FlagValue | _DeferredDependency | None],
     warn_on_unknown_groups: bool,
 ) -> FlagValue:
@@ -862,6 +869,7 @@ def _compute_flag_locally(
                 cohort_properties=cohort_properties,
                 flags_by_key=flags_by_key,
                 property_matching_version=property_matching_version,
+                timezone=timezone,
                 evaluation_cache=evaluation_cache,
                 device_id=device_id,
                 bucketing_value="",
@@ -884,6 +892,7 @@ def _compute_flag_locally(
             cohort_properties=cohort_properties,
             flags_by_key=flags_by_key,
             property_matching_version=property_matching_version,
+            timezone=timezone,
             evaluation_cache=evaluation_cache,
             device_id=device_id,
             bucketing_value=group_key,
@@ -912,6 +921,7 @@ def _compute_flag_locally(
         cohort_properties=cohort_properties,
         flags_by_key=flags_by_key,
         property_matching_version=property_matching_version,
+        timezone=timezone,
         evaluation_cache=evaluation_cache,
         device_id=device_id,
         bucketing_value=bucketing_value,
@@ -936,6 +946,7 @@ def match_feature_flag_properties(
     groups=None,
     group_properties=None,
     property_matching_version: int = 1,
+    timezone: Optional[datetime.tzinfo] = None,
     _evaluation_context=None,
 ) -> FlagValue:
     if bucketing_value is None:
@@ -984,6 +995,7 @@ def match_feature_flag_properties(
         groups,
         group_properties or {},
         property_matching_version,
+        timezone,
         _evaluation_context,
     )
 
@@ -1002,6 +1014,7 @@ def _match_flag_conditions(
     groups,
     group_properties,
     property_matching_version,
+    timezone,
     _evaluation_context,
 ) -> FlagValue:
     flag_conditions = flag_filters.get("groups") or []
@@ -1027,6 +1040,7 @@ def _match_flag_conditions(
                 groups,
                 group_properties,
                 property_matching_version,
+                timezone,
                 flag_aggregation,
                 valid_variant_keys,
                 _evaluation_context,
@@ -1160,6 +1174,7 @@ def _match_flag_condition(
     groups,
     group_properties,
     property_matching_version,
+    timezone,
     flag_aggregation,
     valid_variant_keys,
     _evaluation_context,
@@ -1191,6 +1206,7 @@ def _match_flag_condition(
             bucketing_value=effective_bucketing,
             device_id=device_id,
             property_matching_version=property_matching_version,
+            timezone=timezone,
             _evaluation_context=_evaluation_context,
             _condition_aggregation=condition_aggregation,
         )
@@ -1346,6 +1362,7 @@ def _match_condition_filter(
     *,
     device_id,
     property_matching_version: int,
+    timezone: Optional[datetime.tzinfo],
     _evaluation_context,
     _condition_aggregation=_NOT_SUPPLIED,
     _routes_filter=False,
@@ -1361,6 +1378,7 @@ def _match_condition_filter(
             distinct_id,
             device_id=device_id,
             property_matching_version=property_matching_version,
+            timezone=timezone,
             _evaluation_context=_evaluation_context,
             _condition_aggregation=_condition_aggregation,
         )
@@ -1374,6 +1392,7 @@ def _match_condition_filter(
             cohort_properties,
             device_id=device_id,
             property_matching_version=property_matching_version,
+            timezone=timezone,
             _evaluation_context=_evaluation_context,
         )
     if (
@@ -1390,7 +1409,7 @@ def _match_condition_filter(
         if properties is None:
             return False
     _assert_property_filter_type_supported(prop)
-    return match_property(prop, properties, property_matching_version)
+    return match_property(prop, properties, property_matching_version, timezone)
 
 
 def is_condition_match(
@@ -1405,6 +1424,7 @@ def is_condition_match(
     bucketing_value,
     device_id=None,
     property_matching_version: int = 1,
+    timezone: Optional[datetime.tzinfo] = None,
     _evaluation_context=None,
     _condition_aggregation=_NOT_SUPPLIED,
 ) -> ConditionMatch:
@@ -1419,6 +1439,7 @@ def is_condition_match(
             evaluation_cache,
             device_id,
             property_matching_version,
+            timezone,
             _evaluation_context,
             _condition_aggregation,
         ):
@@ -1449,6 +1470,7 @@ def _match_condition_properties(
     evaluation_cache,
     device_id,
     property_matching_version,
+    timezone,
     _evaluation_context,
     condition_aggregation=_NOT_SUPPLIED,
 ) -> bool:
@@ -1468,6 +1490,7 @@ def _match_condition_properties(
                 distinct_id,
                 device_id=device_id,
                 property_matching_version=property_matching_version,
+                timezone=timezone,
                 _evaluation_context=_evaluation_context,
                 _condition_aggregation=condition_aggregation,
                 _routes_filter=True,
@@ -2074,10 +2097,10 @@ def _parse_semver_filter(operator, value) -> tuple:
         )
 
 
-def _assert_filter_supported(property) -> None:
+def _assert_filter_supported(property, timezone: Optional[datetime.tzinfo]) -> None:
     """Raise an unsupported_definition error when local evaluation can't use a
     property filter, whatever the call passes: an unknown operator, or a filter
-    value the operator can't parse."""
+    value the operator can't parse in the project's timezone."""
     operator = property.get("operator") or "exact"
     value = property.get("value")
     if operator not in PROPERTY_OPERATORS:
@@ -2091,16 +2114,20 @@ def _assert_filter_supported(property) -> None:
     elif operator in _TEXT_OPERATORS:
         _value_to_string(value, UnresolvedFlagReason.UNSUPPORTED_DEFINITION)
     else:
-        _assert_parsed_filter_supported(operator, value)
+        _assert_parsed_filter_supported(operator, value, timezone)
 
 
-def _assert_parsed_filter_supported(operator, value) -> None:
+def _assert_parsed_filter_supported(
+    operator, value, timezone: Optional[datetime.tzinfo]
+) -> None:
     if operator in ("regex", "not_regex"):
         pattern = str(value)
         if pattern:
             _compile_regex(pattern)
     elif operator in NUMERIC_OPERATORS:
         _parse_numeric_filter(value)
+    elif operator in DATE_OPERATORS and timezone is not None:
+        _parse_date_filter_in_timezone(value, timezone)
     elif operator in DATE_OPERATORS:
         _assert_date_filter_supported(str(value))
     elif operator in SEMVER_OPERATORS:
@@ -2108,22 +2135,28 @@ def _assert_parsed_filter_supported(operator, value) -> None:
 
 
 def match_property(
-    property, property_values, property_matching_version: int = 1
+    property,
+    property_values,
+    property_matching_version: int = 1,
+    timezone: Optional[datetime.tzinfo] = None,
 ) -> bool:
     try:
         return _match_property_value(
-            property, property_values, property_matching_version
+            property, property_values, property_matching_version, timezone
         )
     except InconclusiveMatchError as e:
         # An unusable filter outranks missing context, so check the filter before
         # blaming the context.
         if e.reason == UnresolvedFlagReason.MISSING_CONTEXT:
-            _assert_filter_supported(property)
+            _assert_filter_supported(property, timezone)
         raise
 
 
 def _match_property_value(
-    property, property_values, property_matching_version: int
+    property,
+    property_values,
+    property_matching_version: int,
+    timezone: Optional[datetime.tzinfo],
 ) -> bool:
     # only looks for matches where key exists in override_property_values
     key = property.get("key")
@@ -2170,7 +2203,7 @@ def _match_property_value(
         )
         return matched if operator == "exact" else not matched
 
-    return _match_scalar_property(operator, value, override_value)
+    return _match_scalar_property(operator, value, override_value, timezone)
 
 
 def _is_unmatchable_null(operator, override_value) -> bool:
@@ -2276,6 +2309,86 @@ def _compare_dates(operator, override_date, parsed_date) -> bool:
     return override_date > parsed_date
 
 
+def _match_date_property_in_timezone(
+    operator, value, override_value, timezone: datetime.tzinfo
+) -> bool:
+    """Compare dates as instants, with the dates without an offset and the relative
+    dates of both sides read in the project's timezone."""
+    parsed_date = _parse_date_filter_in_timezone(value, timezone)
+    override_date = _property_date_in_timezone(override_value, timezone)
+    return _compare_dates(operator, override_date, parsed_date)
+
+
+def _parse_date_filter_in_timezone(
+    value, timezone: datetime.tzinfo
+) -> datetime.datetime:
+    text = str(value)
+    try:
+        now = datetime.datetime.now(timezone).replace(tzinfo=None)
+        instant = _instant_in_timezone(
+            _count_back(text, now) or parse_datetime(text), timezone
+        )
+    except Exception as e:
+        raise InconclusiveMatchError(
+            "The date set on the flag is not a valid format",
+            reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+        ) from e
+    if instant is None:
+        raise InconclusiveMatchError(
+            "The date set on the flag is a time that the project's timezone skips",
+            reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+        )
+    return instant
+
+
+def _property_date_in_timezone(value, timezone: datetime.tzinfo) -> datetime.datetime:
+    """The instant a date property holds, when the project's timezone is known.
+
+    A remote evaluation sends a ``date`` or ``datetime`` as its ISO 8601 text, so one
+    without a timezone is read as that text is: as a wall clock in the project's
+    timezone, a ``date`` at midnight.
+    """
+    if not isinstance(value, (str, datetime.date)):
+        raise InconclusiveMatchError(
+            "The date provided must be a string or date object",
+            reason=UnresolvedFlagReason.MISSING_CONTEXT,
+        )
+    try:
+        if isinstance(value, str):
+            value = parse_datetime(value)
+        elif not isinstance(value, datetime.datetime):
+            value = datetime.datetime.combine(value, datetime.time())
+        instant = _instant_in_timezone(value, timezone)
+    except Exception:
+        raise InconclusiveMatchError(
+            "The date provided is not a valid format",
+            reason=UnresolvedFlagReason.MISSING_CONTEXT,
+        )
+    if instant is None:
+        raise InconclusiveMatchError(
+            "The date provided is a time that the project's timezone skips",
+            reason=UnresolvedFlagReason.MISSING_CONTEXT,
+        )
+    return instant
+
+
+def _instant_in_timezone(
+    value: datetime.datetime, timezone: datetime.tzinfo
+) -> Optional[datetime.datetime]:
+    """A datetime with a timezone as it is, and one without as a wall clock in
+    ``timezone``. A wall clock that occurs twice there is its earlier instant, and
+    one that does not occur there, in a spring-forward gap, gives None."""
+    if value.tzinfo is not None:
+        return value
+    # In UTC, so that a comparison with a datetime in the same zone uses the instant.
+    instant = value.replace(tzinfo=timezone, fold=0).astimezone(datetime.timezone.utc)
+    # A wall clock in a gap does not come back from its instant. This holds for a
+    # tzinfo that ignores fold too.
+    if instant.astimezone(timezone).replace(tzinfo=None) != value:
+        return None
+    return instant
+
+
 def _match_semver_property(operator, value, override_value) -> bool:
     flag_semver = _parse_semver_filter(operator, value)
     try:
@@ -2304,11 +2417,15 @@ def _match_semver_property(operator, value, override_value) -> bool:
     return _raise_unhandled_operator(operator)
 
 
-def _match_scalar_property(operator, value, override_value) -> bool:
+def _match_scalar_property(operator, value, override_value, timezone) -> bool:
     if operator in _TEXT_OPERATORS:
         return _match_text_property(operator, value, override_value)
     if operator in ("regex", "not_regex"):
         return _match_regex_property(operator, value, override_value)
+    if operator in DATE_OPERATORS and timezone is not None:
+        return _match_date_property_in_timezone(
+            operator, value, override_value, timezone
+        )
     if operator in DATE_OPERATORS:
         return _match_date_property(operator, value, override_value)
     if operator in SEMVER_OPERATORS:
@@ -2337,6 +2454,7 @@ def match_cohort(
     distinct_id=None,
     device_id=None,
     property_matching_version: int = 1,
+    timezone: Optional[datetime.tzinfo] = None,
     *,
     _evaluation_context=None,
     _condition_aggregation=_NOT_SUPPLIED,
@@ -2375,6 +2493,7 @@ def match_cohort(
         distinct_id,
         device_id=device_id,
         property_matching_version=property_matching_version,
+        timezone=timezone,
         _evaluation_context=_evaluation_context,
         _condition_aggregation=_condition_aggregation,
     )
@@ -2395,6 +2514,7 @@ def match_property_group(
     distinct_id=None,
     device_id=None,
     property_matching_version: int = 1,
+    timezone: Optional[datetime.tzinfo] = None,
     *,
     _evaluation_context=None,
     _condition_aggregation=_NOT_SUPPLIED,
@@ -2418,6 +2538,7 @@ def match_property_group(
                 distinct_id,
                 device_id,
                 property_matching_version,
+                timezone,
                 _evaluation_context,
                 _condition_aggregation,
             )
@@ -2472,6 +2593,7 @@ def _match_property_group_entry(
     distinct_id,
     device_id,
     property_matching_version,
+    timezone,
     _evaluation_context,
     _condition_aggregation=_NOT_SUPPLIED,
 ):
@@ -2487,6 +2609,7 @@ def _match_property_group_entry(
             distinct_id,
             device_id=device_id,
             property_matching_version=property_matching_version,
+            timezone=timezone,
             _evaluation_context=_evaluation_context,
             _condition_aggregation=_condition_aggregation,
         )
@@ -2509,6 +2632,7 @@ def _match_property_group_entry(
             distinct_id,
             device_id=device_id,
             property_matching_version=property_matching_version,
+            timezone=timezone,
             _evaluation_context=_evaluation_context,
             _condition_aggregation=_condition_aggregation,
         )
@@ -2560,7 +2684,9 @@ def _is_unsupported_property(
     if property_type != "cohort":
         try:
             _assert_property_filter_type_supported(prop)
-            _assert_filter_supported(prop)
+            # Checked in UTC: a wall clock that the project's timezone skips is
+            # found when the flag is evaluated.
+            _assert_filter_supported(prop, None)
         except InconclusiveMatchError:
             return True
         return False
@@ -2664,9 +2790,15 @@ def _subtract_years(dt: datetime.datetime, years: int) -> Optional[datetime.date
 def relative_date_parse_for_feature_flag_matching(
     value: str,
 ) -> Optional[datetime.datetime]:
+    return _count_back(value, datetime.datetime.now(datetime.timezone.utc))
+
+
+def _count_back(value: str, now: datetime.datetime) -> Optional[datetime.datetime]:
+    """The time a relative date such as ``-7d`` names, counted back from ``now`` on
+    its clock, or None when ``value`` is not one."""
     regex = r"^-?(?P<number>[0-9]+)(?P<interval>[a-z])$"
     match = re.search(regex, value)
-    parsed_dt = datetime.datetime.now(datetime.timezone.utc)
+    parsed_dt = now
     if match:
         number = int(match.group("number"))
 
