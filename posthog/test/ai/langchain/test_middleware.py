@@ -644,7 +644,11 @@ async def test_returned_tool_error_respects_privacy_mode(
     assert actual is response
     span = _event(client, "$ai_span")["properties"]
     assert span["$ai_is_error"] is True
-    assert span["$ai_error"] == "RuntimeError: Tool returned an error"
+    # The same label as CallbackHandler, so both group together in errors.
+    assert span["$ai_error"] == "ToolError"
+    assert span["$ai_span_type"] == "tool"
+    assert secret not in str(span)
+    assert [e["event"] for e in _events(client)].count("$exception") == 0
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

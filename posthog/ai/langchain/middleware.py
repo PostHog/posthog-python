@@ -21,7 +21,6 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.errors import GraphBubbleUp
 from langgraph.types import Command
 from ...client import Client
-from ..utils import _with_privacy_safe_message
 from .callbacks import (
     CallbackHandler,
     GenerationMetadata,
@@ -146,10 +145,9 @@ class PostHogMiddleware(AgentMiddleware[_PostHogMiddlewareState, Any, Any]):
         except BaseException as error:
             self._safely_call(self._finish_tool, request.state, run_id, error, False)
             raise
-        output: Any = response
-        if isinstance(response, ToolMessage) and response.status == "error":
-            output = self._returned_tool_error(response)
-        self._safely_call(self._finish_tool, request.state, run_id, output, True)
+        # An error ToolMessage is reported by the tool span itself, as
+        # `$ai_is_error` and `$ai_error`.
+        self._safely_call(self._finish_tool, request.state, run_id, response, True)
         return response
 
     async def awrap_tool_call(
@@ -169,10 +167,11 @@ class PostHogMiddleware(AgentMiddleware[_PostHogMiddlewareState, Any, Any]):
                 self._finish_tool, request.state, run_id, error, False
             )
             raise
-        output: Any = response
-        if isinstance(response, ToolMessage) and response.status == "error":
-            output = self._returned_tool_error(response)
-        await self._asafely_call(self._finish_tool, request.state, run_id, output, True)
+        # An error ToolMessage is reported by the tool span itself, as
+        # `$ai_is_error` and `$ai_error`.
+        await self._asafely_call(
+            self._finish_tool, request.state, run_id, response, True
+        )
         return response
 
     def _start_agent(self, state: Mapping[str, Any]) -> dict[str, Any]:
@@ -325,11 +324,6 @@ class PostHogMiddleware(AgentMiddleware[_PostHogMiddlewareState, Any, Any]):
             self._callback._privacy_mode
             or getattr(self._callback._ph_client, "privacy_mode", False)
         )
-
-    def _returned_tool_error(self, response: ToolMessage) -> BaseException:
-        if self._privacy_mode_enabled():
-            return _with_privacy_safe_message(RuntimeError("Tool returned an error"))
-        return RuntimeError(str(response.content))
 
     @staticmethod
     def _normalize_tool(tool: Any) -> dict[str, Any]:

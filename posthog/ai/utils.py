@@ -1108,9 +1108,9 @@ def _format_tool_error(
     """
     if _privacy_mode_enabled(ph_client, privacy_mode):
         return _PRIVACY_SAFE_TOOL_ERROR
-    # The content can carry media (data URLs, base64 blocks), so redact it
-    # the same way as `$ai_output_state` before building the message.
-    content = finalize_ai_content(content, ph_client)
+    # The content can carry media (data URLs, base64 blocks). `$ai_error` stays
+    # inline in the event, so media is redacted even with full AI capture on.
+    content = finalize_ai_content(content)
     if content is None or content == "" or content == []:
         # No error text: a fixed label rather than "null" or "[]".
         return _PRIVACY_SAFE_TOOL_ERROR

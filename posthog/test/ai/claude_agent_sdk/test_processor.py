@@ -533,6 +533,58 @@ class TestToolSpanEmission:
         assert span["$ai_latency"] >= 0
 
     @pytest.mark.asyncio
+    async def test_next_generation_input_marks_tool_error(self, processor, mock_client):
+        await self._run(
+            processor,
+            self._tool_turn(
+                ToolResultBlock(tool_use_id="tu_1", content="boom", is_error=True)
+            ),
+        )
+
+        generations = [
+            p for name, p in self._events(mock_client) if name == "$ai_generation"
+        ]
+        tool_results = [
+            block
+            for message in generations[1]["$ai_input"]
+            if isinstance(message.get("content"), list)
+            for block in message["content"]
+            if block.get("type") == "tool_result"
+        ]
+        assert tool_results == [
+            {
+                "type": "tool_result",
+                "tool_use_id": "tu_1",
+                "content": "boom",
+                "is_error": True,
+            }
+        ]
+
+    @pytest.mark.asyncio
+    async def test_flushed_span_drops_error_passed_in_properties(self, mock_client):
+        proc = PostHogClaudeAgentProcessor(
+            client=mock_client, distinct_id="user", privacy_mode=True
+        )
+        turn = self._tool_turn(ToolResultBlock(tool_use_id="tu_1", content="x"))
+        # The result never arrives, so the span is flushed without an outcome.
+        turn = turn[:3] + [_make_result_message()]
+
+        with patch(
+            "posthog.ai.claude_agent_sdk.processor.original_query",
+            side_effect=lambda **kw: _fake_query(turn),
+        ):
+            async for _ in proc.query(
+                prompt="go",
+                options=ClaudeAgentOptions(),
+                posthog_properties={"$ai_error": "secret"},
+            ):
+                pass
+
+        [span] = [p for name, p in self._events(mock_client) if name == "$ai_span"]
+        assert "$ai_error" not in span
+        assert "$ai_is_error" not in span
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("result_arrives", [True, False])
     async def test_privacy_enabled_mid_tool_drops_buffered_content(
         self, processor, mock_client, result_arrives

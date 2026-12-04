@@ -170,6 +170,22 @@ def test_merge_usage_stats_invalid_mode_does_not_mutate_target():
     assert target == {"input_tokens": 10}
 
 
+def test_format_tool_error_redacts_media_with_full_capture_on():
+    client = SimpleNamespace(privacy_mode=False, enable_full_ai_capture=True)
+    content = [
+        {
+            "type": "image",
+            "source_type": "base64",
+            "data": "iVBORw0KGgo" + "A" * 3000,
+            "mime_type": "image/png",
+        }
+    ]
+
+    error = _format_tool_error(client, False, content)
+
+    assert "iVBORw0KGgo" not in error
+
+
 def test_format_tool_error_redacts_media_blocks():
     client = SimpleNamespace(privacy_mode=False, enable_full_ai_capture=False)
     content = [
