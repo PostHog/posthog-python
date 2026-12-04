@@ -1344,6 +1344,139 @@ def test_a_version_1_flag_gives_the_payload_of_a_match_value(client):
         assert _payload(client, "legacy-colour", "green") == {"hex": "#0f0"}
 
 
+V1_PAYLOADS = {"true": '{"tier": "pro"}', "false": '"off"', "green": '"#0f0"'}
+V1_NEEDS_PLAN = {
+    "id": 31,
+    "key": "legacy-plan",
+    "active": True,
+    "filters": {
+        "groups": [{"properties": list(PLAN), "rollout_percentage": 100}],
+        "payloads": V1_PAYLOADS,
+    },
+}
+V1_MULTIVARIATE_NEEDS_PLAN = {
+    **V1_NEEDS_PLAN,
+    "filters": {
+        **V1_NEEDS_PLAN["filters"],
+        "multivariate": {
+            "variants": [
+                {"key": "green", "rollout_percentage": 50},
+                {"key": "blue", "rollout_percentage": 50},
+            ]
+        },
+    },
+}
+# A version 1 flag that local evaluation would send to the flags service, or read as
+# inactive, and the payload a match value has in it. Nothing evaluates it.
+V1_MATCHES = {
+    "boolean_true": (V1_NEEDS_PLAN, True, {"tier": "pro"}),
+    "boolean_false": (V1_NEEDS_PLAN, False, "off"),
+    "variant": (V1_MULTIVARIATE_NEEDS_PLAN, "green", "#0f0"),
+    "variant_without_payload": (V1_MULTIVARIATE_NEEDS_PLAN, "blue", None),
+    "inactive": ({**V1_NEEDS_PLAN, "active": False}, True, {"tier": "pro"}),
+    "experience_continuity": (
+        {**V1_NEEDS_PLAN, "ensure_experience_continuity": True},
+        True,
+        {"tier": "pro"},
+    ),
+    "static_cohort": (
+        {
+            **V1_NEEDS_PLAN,
+            "filters": {
+                "groups": [
+                    {
+                        "properties": [{"key": "id", "type": "cohort", "value": 404}],
+                        "rollout_percentage": 100,
+                    }
+                ],
+                "payloads": V1_PAYLOADS,
+            },
+        },
+        "green",
+        "#0f0",
+    ),
+    "no_payloads": (
+        {**V1_NEEDS_PLAN, "filters": {"groups": V1_NEEDS_PLAN["filters"]["groups"]}},
+        True,
+        None,
+    ),
+    "unreadable_payloads": (
+        {**V1_NEEDS_PLAN, "filters": {**V1_NEEDS_PLAN["filters"], "payloads": ["x"]}},
+        True,
+        None,
+    ),
+}
+
+
+@pytest.mark.parametrize("only_local", LOCAL_ONLY)
+@pytest.mark.parametrize("case", list(V1_MATCHES), ids=str)
+def test_a_version_1_match_value_reads_its_payload_without_evaluating(
+    client, case, only_local
+):
+    definition, match_value, expected = V1_MATCHES[case]
+    _load(client, definition)
+
+    with (
+        _no_remote_request(),
+        mock.patch.object(
+            client, "_compute_flag_locally", side_effect=AssertionError("evaluated")
+        ) as evaluate,
+    ):
+        payload = _payload(
+            client, definition["key"], match_value, only_evaluate_locally=only_local
+        )
+
+    assert payload == expected
+    assert evaluate.call_count == 0
+
+
+def test_a_version_1_match_value_read_caches_nothing():
+    client = Client(
+        FAKE_TEST_API_KEY,
+        send=False,
+        secret_key="secret-key",
+        flag_fallback_cache_url="memory://local/?ttl=300&size=100",
+    )
+    try:
+        _load(client, _v1_definition("legacy-colour", payloads=V1_PAYLOADS))
+        with _no_remote_request():
+            assert _payload(client, "legacy-colour", False) == "off"
+
+        assert (
+            client.flag_cache.get_stale_cached_flag(DISTINCT_ID, "legacy-colour")
+            is None
+        )
+    finally:
+        client.shutdown()
+
+
+def test_a_version_1_match_value_read_reports_the_match_value(client):
+    # A caller that opts in to flag events is told the value it passed, as for a
+    # config version 2 flag, and nothing asks the flags service for another one.
+    _load(client, V1_NEEDS_PLAN)
+
+    recording, events = _record_events(client)
+    with _no_remote_request(), recording:
+        _payload(client, "legacy-plan", True, send_feature_flag_events=True)
+
+    [called] = events
+    assert called.name == FLAG_CALLED
+    assert called.properties["$feature_flag_response"] is True
+    assert called.properties["$feature_flag_payload"] == {"tier": "pro"}
+    assert called.properties["locally_evaluated"] is True
+    assert called.properties["$feature_flag_id"] == 31
+
+
+def test_a_match_value_for_a_flag_without_a_local_definition_asks_the_service(client):
+    _load(client, V1_NEEDS_PLAN)
+
+    response = _response(_record("targeting_match", True, key="remote-only"))
+    with _serving(response) as remote:
+        _payload(client, "remote-only", True)
+
+    assert remote.call_count == 1
+
+
 @pytest.mark.parametrize("only_local", LOCAL_ONLY)
 @pytest.mark.parametrize("case", list(NO_PAYLOAD_MATCHES), ids=str)
 def test_a_match_value_without_a_payload_is_not_evaluated(client, case, only_local):

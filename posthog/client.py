@@ -5197,8 +5197,9 @@ class Client(object):
         )
 
         if isinstance(flag_value, FeatureFlagResult):
-            # A config version 2 flag read for a match value that has no payload.
-            # Nothing was evaluated, so nothing is cached.
+            # A payload read for a match value that needs no evaluation: any value of
+            # a version 1 flag, or a value without a payload in a config version 2
+            # flag. Nothing was evaluated, so nothing is cached.
             flag_result = flag_value
         elif isinstance(flag_value, FeatureFlag):
             # A config version 2 flag: read its record as a remote one is read.
@@ -5565,8 +5566,10 @@ class Client(object):
         """Return the local value, or the record of a config version 2 flag, and the
         definitions it came from, for consistent payload lookup.
 
-        A payload read passes ``match_value``. When it has no payload in a config version
-        2 flag, return its result with no payload, without evaluating the flag.
+        A payload read passes ``match_value``. A version 1 flag stores the payload of each
+        value, so return the result with the payload of ``match_value``, without
+        evaluating the flag. When the value has no payload in a config version 2 flag,
+        return its result with no payload, without evaluating the flag.
         """
         if self.feature_flags is None and self.personal_api_key:
             self.load_feature_flags()
@@ -5575,10 +5578,16 @@ class Client(object):
         snapshot = self._local_evaluation_snapshot()
         if snapshot["flags"]:
             flag = snapshot["flags_by_key"].get(key)
+            if flag and match_value is not None and _is_config_version_1(flag):
+                payload = self._compute_payload_locally(
+                    key, match_value, _definition_snapshot=snapshot
+                )
+                return FeatureFlagResult.from_value_and_payload(
+                    key, match_value, payload
+                ), snapshot
             if (
                 flag
                 and match_value is not None
-                and not _is_config_version_1(flag)
                 and _v2_match_value_has_no_payload(
                     flag, snapshot["parsed_v2_definitions"], match_value
                 )
@@ -5916,9 +5925,12 @@ class Client(object):
             else self._local_evaluation_snapshot()
         )
         flag_definition = snapshot["flags_by_key"].get(key)
-        if flag_definition:
-            flag_filters = flag_definition.get("filters") or {}
-            flag_payloads = flag_filters.get("payloads") or {}
+        flag_filters = flag_definition.get("filters") if flag_definition else None
+        flag_payloads = (
+            flag_filters.get("payloads") if isinstance(flag_filters, dict) else None
+        )
+        # Filters or payloads that are not objects hold no payload.
+        if isinstance(flag_payloads, dict):
             # For boolean flags, use lowercase keys ("true" or "false")
             # For multivariate flags, use the variant string as-is
             lookup_value = (
