@@ -119,9 +119,10 @@ off.
 
 These options apply to `instrument()`. `PostHogMCP` sends what you pass it:
 leave out `parameters=` and `response=`, and reduce `input_requests=` yourself.
-For a failure without its text, pass `error_type=` and no `error=`. That also
-drops the exception's type, stack and `$mcp_error_status`, which come from the
-error object.
+Error text has its own switch, `PostHogMCP(..., capture_error_messages=False)`.
+With it off, `capture_tool_call(error=exc)` and `capture_tools_list(error=exc)`
+send the same placeholder as above and keep the exception's type, stack and
+`$mcp_error_status`.
 
 ## When the SDK sends `$mcp_initialize`
 
