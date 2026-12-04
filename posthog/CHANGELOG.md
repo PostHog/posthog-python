@@ -1,5 +1,11 @@
 # posthog
 
+## 8.12.0 — 2026-12-04
+
+### Minor changes
+
+- [92e5724c](https://github.com/posthog/posthog-python/commit/92e5724cbb96da82c9d6cf4566cc718ee51fa2b7) `posthog.mcp`: add `capture_parameters`, `capture_responses` and `capture_error_messages` to `MCPAnalyticsOptions`. All three default to `True`; one set to `False` skips building that payload, not only sending it. — Thanks @lucasheriques!
+
 ## 8.11.2 — 2026-12-04
 
 ### Patch changes
