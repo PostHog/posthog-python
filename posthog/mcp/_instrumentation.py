@@ -262,8 +262,8 @@ def _captured_parameters(
     return build_captured_mcp_parameters(request, **strip)
 
 
-def _set_error(data: MCPAnalyticsData, event: Dict[str, Any], error: Any) -> None:
-    withhold = not data.options.capture_error_messages
+def _set_error(event: Dict[str, Any], error: Any, capture_error_messages: bool) -> None:
+    withhold = not capture_error_messages
     # Only an exception has a type and a stack worth keeping without its text.
     event["error"] = capture_exception(
         "" if withhold and not isinstance(error, BaseException) else error
@@ -1019,7 +1019,7 @@ async def record_tool_call(
             event["is_error"] = True
             event["error_type"] = error_type
             event["error_status"] = http_status(error)
-            _set_error(data, event, error)
+            _set_error(event, error, data.options.capture_error_messages)
 
         props = await resolve_event_properties(data, request, extra)
         await _apply_event_options(data, event, request, extra)
@@ -1813,7 +1813,7 @@ async def record_tools_list(
             "timestamp": datetime.now(timezone.utc),
         }
         if error is not None:
-            _set_error(data, event, error)
+            _set_error(event, error, data.options.capture_error_messages)
         await _apply_event_properties(data, event, request, extra)
         await _apply_event_options(data, event, request, extra)
         stamp_transport_identity(event, extra)
@@ -1867,7 +1867,7 @@ async def record_resource_request(
             "timestamp": datetime.now(timezone.utc),
         }
         if error is not None:
-            _set_error(data, event, error)
+            _set_error(event, error, data.options.capture_error_messages)
         await _apply_event_properties(data, event, request, extra)
         await _apply_event_options(data, event, request, extra)
         stamp_transport_identity(event, extra)
