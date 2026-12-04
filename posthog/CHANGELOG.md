@@ -1,5 +1,11 @@
 # posthog
 
+## 8.11.2 — 2026-12-04
+
+### Patch changes
+
+- [e97c901c](https://github.com/posthog/posthog-python/commit/e97c901c05e393483258b047244979fe754d60ae) Keep remote config flag keys within a single URL path segment in sync and async clients. — Thanks @shuaiyafei for your first contribution 🎉!
+
 ## 8.11.1 — 2026-12-03
 
 ### Patch changes
