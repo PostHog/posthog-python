@@ -254,6 +254,23 @@ def build_tool_call_request(
     }
 
 
+def _captured_parameters(
+    data: MCPAnalyticsData, request: Any, **strip: Any
+) -> Optional[Dict[str, Any]]:
+    if not data.options.capture_parameters:
+        return None
+    return build_captured_mcp_parameters(request, **strip)
+
+
+def _set_error(data: MCPAnalyticsData, event: Dict[str, Any], error: Any) -> None:
+    withhold = not data.options.capture_error_messages
+    # Only an exception has a type and a stack worth keeping without its text.
+    event["error"] = capture_exception(
+        "" if withhold and not isinstance(error, BaseException) else error
+    )
+    event["withhold_error_text"] = withhold
+
+
 def _to_jsonable(obj: Any) -> Any:
     if hasattr(obj, "model_dump"):
         # by_alias so captured payloads keep the camelCase wire shape on both MCP
@@ -320,7 +337,7 @@ async def record_initialize(
         "client_name": text(client_info.get("name")),
         "client_version": text(client_info.get("version")),
         "protocol_version": text(agreed) or text(params.get("protocolVersion")),
-        "parameters": request,
+        "parameters": request if data.options.capture_parameters else None,
         "response": result,
         "timestamp": timestamp,
     }
@@ -802,7 +819,7 @@ class ToolCallLifecycle:
         self._settle_custom_events(session)
         failure: Any = error
         error_type: Optional[str] = None
-        requests = input_requests(result)
+        requests = input_requests(result, content=self.data.options.capture_responses)
         if requests is not None and not is_legacy_revision(self.protocol_version):
             await record_input_required(
                 self.data,
@@ -954,7 +971,8 @@ async def record_tool_call(
             "resource_name": name,
             "tool_description": data.tool_descriptions.get(name),
             "tool_category": data.tool_categories.get(name),
-            "parameters": build_captured_mcp_parameters(
+            "parameters": _captured_parameters(
+                data,
                 request,
                 strip_llm_model=allow_self_reported_model,
                 strip_argument_names=(
@@ -993,15 +1011,15 @@ async def record_tool_call(
                 event["llm_model"] = model
                 event["llm_model_source"] = source
 
-        if result is not None:
+        if result is not None and data.options.capture_responses:
             event["response"] = _wrap_response(result)
         if error is None and is_tool_result_error(result):
             error = result
         if error is not None:
             event["is_error"] = True
-            event["error"] = capture_exception(error)
             event["error_type"] = error_type
             event["error_status"] = http_status(error)
+            _set_error(data, event, error)
 
         props = await resolve_event_properties(data, request, extra)
         await _apply_event_options(data, event, request, extra)
@@ -1590,8 +1608,8 @@ async def record_missing_capability(
             "session_source": session.source,
             "conversation_id": conversation_id,
             "resource_name": tool_name,
-            "parameters": build_captured_mcp_parameters(
-                request, strip_llm_model=allow_self_reported_model
+            "parameters": _captured_parameters(
+                data, request, strip_llm_model=allow_self_reported_model
             ),
             "client_name": client_name,
             "client_version": client_version,
@@ -1683,7 +1701,8 @@ async def record_input_required(
             "input_request_methods": methods_of(requests),
             "input_requests": requests,
             "input_responses": responses,
-            "parameters": build_captured_mcp_parameters(
+            "parameters": _captured_parameters(
+                data,
                 request,
                 strip_llm_model=allow_self_reported_model,
                 strip_argument_names=(
@@ -1784,7 +1803,7 @@ async def record_tools_list(
             "session_id": session.session_id,
             "session_source": session.source,
             "listed_tool_names": names,
-            "parameters": build_captured_mcp_parameters(request),
+            "parameters": _captured_parameters(data, request),
             "response": tools_list_envelope(result),
             "duration": duration_ms,
             "client_name": client_name,
@@ -1794,7 +1813,7 @@ async def record_tools_list(
             "timestamp": datetime.now(timezone.utc),
         }
         if error is not None:
-            event["error"] = capture_exception(error)
+            _set_error(data, event, error)
         await _apply_event_properties(data, event, request, extra)
         await _apply_event_options(data, event, request, extra)
         stamp_transport_identity(event, extra)
@@ -1838,7 +1857,7 @@ async def record_resource_request(
             "resource_name": uri
             if event_type == MCPAnalyticsEventType.MCP_RESOURCES_READ
             else None,
-            "parameters": build_captured_mcp_parameters(request),
+            "parameters": _captured_parameters(data, request),
             "response": _wrap_response(response) if response is not None else None,
             "duration": duration_ms,
             "client_name": client_name,
@@ -1848,7 +1867,7 @@ async def record_resource_request(
             "timestamp": datetime.now(timezone.utc),
         }
         if error is not None:
-            event["error"] = capture_exception(error)
+            _set_error(data, event, error)
         await _apply_event_properties(data, event, request, extra)
         await _apply_event_options(data, event, request, extra)
         stamp_transport_identity(event, extra)

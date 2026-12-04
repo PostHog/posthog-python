@@ -64,6 +64,8 @@ def build_posthog_capture_events(
     event: Event, enable_exception_autocapture: bool = True
 ) -> List[PostHogCaptureEvent]:
     options = _get_options(event)
+    if event.get("withhold_error_text") and event.get("error"):
+        event = _without_error_text(event)
     batch = [_build_capture_event(event, dict(options))]
     if (
         event.get("is_error")
@@ -251,6 +253,33 @@ def _primary_exception(error: Any) -> Dict[str, Any]:
         index += 1
     entry = exception_list[index]
     return entry if isinstance(entry, dict) else {}
+
+
+def _without_error_text(event: Event) -> Event:
+    """``event`` with every exception value replaced by a message that names
+    only the tool or method that failed. Runs after sanitizing and truncating,
+    so the name in the message is the one the event sends. The type
+    ``_primary_exception`` picks is pinned first, because a dispatch wrapper is
+    recognized by its text."""
+    error = event["error"]
+    subject = (
+        f"Tool {event.get('resource_name')}"
+        if _is_tool_call(event)
+        else str(event.get("event_type", "")).removeprefix("mcp:")
+    )
+    return {
+        **event,
+        "error_type": event.get("error_type") or _primary_exception(error).get("type"),
+        "error": {
+            **error,
+            "$exception_list": [
+                {**entry, "value": f"{subject} returned an error"}
+                if isinstance(entry, dict)
+                else entry
+                for entry in error.get("$exception_list") or []
+            ],
+        },
+    }
 
 
 def _add_error_details(event: Event, properties: Dict[str, Any]) -> None:

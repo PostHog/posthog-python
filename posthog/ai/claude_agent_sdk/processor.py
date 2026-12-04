@@ -34,6 +34,7 @@ from posthog.ai.media import ensure_serializable as _ensure_serializable
 from posthog.ai.utils import (
     _ai_event_options,
     _capture_processor_event,
+    _format_tool_error,
     _resolve_ai_client,
     _resolve_distinct_id,
     _user_distinct_id,
@@ -74,24 +75,11 @@ class _PendingToolSpan:
     groups: Dict[str, Any]
     extra_options: Optional[Dict[str, Any]] = None
     privacy: bool = False
-
-
-_TOOL_SPAN_CONTENT_PROPERTIES = ("$ai_input_state", "$ai_output_state", "$ai_error")
-
-
-def _tool_error_text(content: Any) -> str:
-    """The `$ai_error` text for an errored tool result's content."""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        texts = [
-            item["text"]
-            for item in content
-            if isinstance(item, dict) and isinstance(item.get("text"), str)
-        ]
-        if texts:
-            return "\n".join(texts)
-    return "" if content is None else str(content)
+    # The raw tool input and result. Content properties are built from them
+    # when the span is sent, so privacy and media capture settings changed
+    # while the tool ran still apply.
+    tool_input: Any = None
+    result: Any = None
 
 
 class _GenerationTracker:
@@ -663,11 +651,6 @@ class PostHogClaudeAgentProcessor:
             **extra_props,
         }
 
-        if _with_privacy_mode(self._client, privacy, True):
-            properties["$ai_input_state"] = finalize_ai_content(
-                _ensure_serializable(block.input), self._client
-            )
-
         span = _PendingToolSpan(
             properties=properties,
             start_time=time.time(),
@@ -675,6 +658,7 @@ class PostHogClaudeAgentProcessor:
             groups=groups,
             extra_options=extra_options,
             privacy=privacy,
+            tool_input=_ensure_serializable(block.input),
         )
         tool_use_id = getattr(block, "id", None)
         if tool_use_id is None:
@@ -698,15 +682,8 @@ class PostHogClaudeAgentProcessor:
         span = pending.pop(tool_use_id, None) if tool_use_id is not None else None
         if span is None:
             return
-        properties = span.properties
-        properties["$ai_latency"] = time.time() - span.start_time
-        is_error = bool(getattr(block, "is_error", False))
-        properties["$ai_is_error"] = is_error
-        if _with_privacy_mode(self._client, privacy, True):
-            content = format_tool_result_content(block, self._client)
-            properties["$ai_output_state"] = finalize_ai_content(content, self._client)
-            if is_error:
-                properties["$ai_error"] = _tool_error_text(content)
+        span.properties["$ai_latency"] = time.time() - span.start_time
+        span.result = block
         self._capture_tool_span(span)
 
     def _flush_tool_spans(self, pending: Dict[str, _PendingToolSpan]) -> None:
@@ -716,16 +693,39 @@ class PostHogClaudeAgentProcessor:
             self._capture_tool_span(span)
 
     def _capture_tool_span(self, span: _PendingToolSpan) -> None:
-        if _with_privacy_mode(self._client, span.privacy, True) is None:
-            # Privacy may have been enabled while the tool ran; drop content
-            # buffered before then.
-            for key in _TOOL_SPAN_CONTENT_PROPERTIES:
-                span.properties.pop(key, None)
+        """Send a tool span, building its content properties now."""
+        properties = span.properties
+        capture_content = (
+            _with_privacy_mode(self._client, span.privacy, True) is not None
+        )
+        # Content passed in posthog_properties is replaced or, in privacy
+        # mode, dropped.
+        for key in ("$ai_input_state", "$ai_output_state", "$ai_error"):
+            properties.pop(key, None)
+        if capture_content:
+            properties["$ai_input_state"] = finalize_ai_content(
+                span.tool_input, self._client
+            )
+        result = span.result
+        if result is not None:
+            is_error = bool(getattr(result, "is_error", False))
+            properties["$ai_is_error"] = is_error
+            output = None
+            if capture_content:
+                output = finalize_ai_content(
+                    format_tool_result_content(result, self._client), self._client
+                )
+                properties["$ai_output_state"] = output
+            if is_error:
+                # In privacy mode this is a fixed label, so output isn't needed.
+                properties["$ai_error"] = _format_tool_error(
+                    self._client, span.privacy, output
+                )
         resolved_id = self._resolve_distinct_id(span.distinct_id)
-        trace_id = span.properties["$ai_trace_id"]
+        trace_id = properties["$ai_trace_id"]
         self._capture_event(
             "$ai_span",
-            span.properties,
+            properties,
             resolved_id or trace_id,
             span.groups,
             personless=resolved_id is None,
