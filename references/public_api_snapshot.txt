@@ -1068,6 +1068,7 @@ attribute posthog.integrations.flask.PosthogFlaskIntegration.client = client
 attribute posthog.integrations.flask.PosthogFlaskIntegration.extra_properties = extra_properties
 attribute posthog.integrations.flask.PosthogFlaskIntegration.request_filter = request_filter
 attribute posthog.integrations.flask.PosthogFlaskIntegration.trust_tracing_headers: bool
+attribute posthog.integrations.logging.PosthogLoggingHandler.client = client
 attribute posthog.is_server = True
 attribute posthog.log_captured_exceptions = False
 attribute posthog.max_queue_size = None
@@ -1446,6 +1447,7 @@ class posthog.integrations.asgi.PosthogASGIMiddleware(app: _ASGIApp, client: Opt
 class posthog.integrations.celery.PosthogCeleryIntegration(client: Optional[Client] = None, capture_exceptions: bool = True, capture_task_lifecycle_events: bool = True, propagate_context: bool = True, task_filter: Optional[Callable[[Optional[str], dict[str, Any]], bool]] = None)
 class posthog.integrations.django.PosthogContextMiddleware(get_response)
 class posthog.integrations.flask.PosthogFlaskIntegration(app: Optional[Flask] = None, *, client: Optional[Client] = None, capture_exceptions: Optional[bool] = None, request_filter: Optional[Callable[[Request], bool]] = None, extra_properties: Optional[Callable[[Request], Mapping[str, Any]]] = None, trust_tracing_headers: Optional[bool] = None, capture_tracing_headers: Optional[bool] = None)
+class posthog.integrations.logging.PosthogLoggingHandler(level: Union[int, str] = logging.ERROR, client: Optional[Client] = None)
 class posthog.integrations.otel.PostHogContextSpanProcessor 
 class posthog.mcp.McpAnalytics(key: Any)
 class posthog.mcp.asgi.PostHogMcpStatelessSessionMiddleware(app: Any, server: Any = None)
@@ -1595,7 +1597,7 @@ function posthog.contexts.set_context_session(session_id: str) -> None
 function posthog.contexts.tag(key: str, value: Any) -> None
 function posthog.evaluate_flags(distinct_id: Optional[ID_TYPES] = None, groups: Optional[Mapping[str, Union[str, int]]] = None, person_properties: Optional[Dict[str, Any]] = None, group_properties: Optional[Dict[str, Dict[str, Any]]] = None, only_evaluate_locally: bool = False, disable_geoip: Optional[bool] = None, flag_keys: Optional[list[str]] = None, device_id: Optional[str] = None, *, person_property_keys_known_absent: Optional[Iterable[str]] = None, group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None) -> FeatureFlagEvaluations
 function posthog.exception_utils.attach_code_variables_to_frames(all_exceptions, exc_info, mask_patterns, ignore_patterns, mask_url_credentials=True, detect_secrets=DEFAULT_CODE_VARIABLES_DETECT_SECRETS)
-function posthog.exception_utils.construct_artificial_traceback(e)
+function posthog.exception_utils.construct_artificial_traceback(e, innermost_frame=None)
 function posthog.exception_utils.event_hint_with_exc_info(exc_info=None)
 function posthog.exception_utils.exc_info_from_error(error)
 function posthog.exception_utils.exception_is_already_captured(error)
@@ -1999,6 +2001,7 @@ method posthog.integrations.django.PosthogContextMiddleware.extract_request_user
 method posthog.integrations.django.PosthogContextMiddleware.extract_tags(request)
 method posthog.integrations.django.PosthogContextMiddleware.process_exception(request, exception)
 method posthog.integrations.flask.PosthogFlaskIntegration.init_app(app: Flask) -> None
+method posthog.integrations.logging.PosthogLoggingHandler.emit(record: logging.LogRecord) -> None
 method posthog.integrations.otel.PostHogContextSpanProcessor.on_start(span: Span, parent_context: Optional[Context] = None) -> None
 method posthog.mcp.McpAnalytics.capture(event: str, properties: Optional[dict] = None, *, event_options: Optional[Dict[str, Any]] = None) -> None
 method posthog.mcp.McpAnalytics.flush() -> None
@@ -2115,6 +2118,7 @@ module posthog.integrations.celery
 module posthog.integrations.django
 module posthog.integrations.drf
 module posthog.integrations.flask
+module posthog.integrations.logging
 module posthog.integrations.otel
 module posthog.mcp
 module posthog.mcp.asgi
