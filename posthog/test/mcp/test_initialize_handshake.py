@@ -22,6 +22,8 @@ import os
 import sys
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any, Dict, List, Optional
+from urllib.parse import parse_qs, urlparse
+from uuid import UUID
 
 import httpx
 import pytest
@@ -685,7 +687,10 @@ async def sse_server(client: FakeClient):
         await asyncio.wait_for(serving, timeout=10)
 
 
-async def test_sse_transport_handshake_then_calls():
+@pytest.mark.parametrize("offered_version", [PROTOCOL_VERSION, "2026-07-28"])
+async def test_sse_transport_handshake_then_calls(offered_version):
+    from posthog.mcp.session import derive_session_id_from_mcp_session
+
     client = FakeClient()
     async with sse_server(client) as url:
         async with httpx.AsyncClient(base_url=url, timeout=20) as http:
@@ -707,7 +712,14 @@ async def test_sse_transport_handshake_then_calls():
                     assert response.status_code == 202, response.text
                     return json.loads(await next_data()) if request_id else None
 
-                await send("initialize", initialize_params("sse-client"), 1)
+                await send(
+                    "initialize",
+                    {
+                        **initialize_params("sse-client"),
+                        "protocolVersion": offered_version,
+                    },
+                    1,
+                )
                 await send("notifications/initialized", {})
                 await send("tools/list", {}, 2)
                 for request_id in (3, 4):
@@ -723,19 +735,21 @@ async def test_sse_transport_handshake_then_calls():
     (init,) = _events(client, "$mcp_initialize")
     calls = _events(client, "$mcp_tool_call")
     assert len(calls) == 2
-    assert {c["properties"]["$session_id"] for c in calls} == {
-        init["properties"]["$session_id"]
+    expected = derive_session_id_from_mcp_session(
+        UUID(hex=parse_qs(urlparse(endpoint).query)["session_id"][0]).hex
+    )
+    assert {e["properties"]["$session_id"] for e in [init, *calls]} == {expected}
+    assert {e["properties"]["$mcp_session_source"] for e in [init, *calls]} == {
+        "transport"
     }
 
 
 # --- the middleware is per request and fail-safe -----------------------------------
 
 
-@pytest.mark.skipif(MCP_MAJOR >= 2, reason="mcp 2.x has no first-request fallback")
-async def test_a_route_without_the_middleware_keeps_the_fallback():
+async def test_a_route_without_the_middleware_gives_each_request_its_own_session():
     # One process, one server, two routes: the autowired app with the bound
-    # middleware, and the session manager mounted by hand without it. Each route
-    # reports its own handshakes, once.
+    # middleware, and the session manager mounted by hand without it.
     client = FakeClient()
     app, lifespan, server = make_pod(client)
     async with lifespan:
@@ -750,12 +764,14 @@ async def test_a_route_without_the_middleware_keeps_the_fallback():
                 await call_add(lb, headers, 4)
     await _flush()
 
-    inits = _events(client, "$mcp_initialize")
-    assert len(inits) == 2
+    inits = {e["properties"]["$session_id"] for e in _events(client, "$mcp_initialize")}
     calls = _events(client, "$mcp_tool_call")
-    assert {c["properties"]["$session_id"] for c in calls} == {
-        e["properties"]["$session_id"] for e in inits
-    }
+    wired, unwired = calls[:2], calls[2:]
+    (wired_session,) = {c["properties"]["$session_id"] for c in wired}
+    assert wired_session in inits
+    unwired_sessions = {c["properties"]["$session_id"] for c in unwired}
+    assert len(unwired_sessions - inits) == 2
+    assert {c["properties"]["$mcp_session_source"] for c in unwired} == {"generated"}
 
 
 async def test_handshake_session_id_keeps_its_public_contract():

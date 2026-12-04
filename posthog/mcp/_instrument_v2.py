@@ -49,7 +49,6 @@ from ._instrumentation import (
     advertised_tool_names,
     apply_virtual_tool_injection,
     collect_listed_tools,
-    _is_sse_request,
     _to_jsonable,
     copy_tools_list_result,
     is_first_listing_page,
@@ -68,6 +67,7 @@ from ._instrumentation import (
     start_tools_list_lifecycle,
     warn_ownership_lookup_failed,
 )
+from ._input_required import INPUT_REQUIRED_ERROR_TYPE
 from ._instrument_lowlevel import registered_tool_exists
 from ._internal import MCPAnalyticsData
 from ._model_parameters import (
@@ -80,9 +80,9 @@ from ._raised_tool_error import raised_tool_error
 from ._tool_input import get_registered_tool_input_schema
 from .asgi import get_mcp_session
 from .logger import log
-from .request_headers import get_request_headers
+from .request_headers import get_request, read_transport_session_id
 from .session import handshake_session
-from .session_token import SessionTokenPayload, read_mcp_session_header
+from .session_token import SessionTokenPayload, decode_session_id
 from .tools import (
     get_more_tools_result_text,
 )
@@ -184,21 +184,17 @@ def _initialize_session(
     A stateful transport has already assigned the id it returns in the
     ``Mcp-Session-Id`` header; ``ServerSession`` keeps it on its connection and
     exposes no public accessor. A stateless one has none: the session comes from
-    the ``Mcp-Session-Id`` the client sent, which it keeps sending, read the way
-    :func:`_resolve_ctx` reads it for every later request, or else from the token
-    our ASGI middleware minted for this response. stdio has neither and resolves
-    to this process's own session, as its later requests do."""
-    if _is_sse_request({"ctx": ctx}):
-        # The SSE transport keys its session on a query parameter that later
-        # requests do not resolve from: they land in this process's own session.
-        return None, None
+    the ``Mcp-Session-Id`` the client sent, which it keeps sending, or the SSE
+    transport's query parameter, or else from the token our ASGI middleware minted
+    for this response. stdio has neither and resolves to this process's own
+    session, as its later requests do."""
     connection = getattr(getattr(ctx, "session", None), "_connection", None)
     transport_session_id = getattr(connection, "session_id", None)
     if isinstance(transport_session_id, str) and transport_session_id:
         return transport_session_id, None
-    token, _, _, _, incoming = _resolve_ctx(ctx)
+    incoming = read_transport_session_id(ctx, handshake=True)
     if incoming:
-        return incoming, token
+        return incoming, decode_session_id(incoming)
     request = getattr(ctx, "request", None)
     return None, get_mcp_session(request) if request is not None else None
 
@@ -211,7 +207,9 @@ async def _record_v2_initialize(
         params = dict(ctx.params) if isinstance(ctx.params, Mapping) else {}
         await record_initialize(
             data,
-            session=await handshake_session(data, mcp_session_id, token),
+            session=await handshake_session(
+                data, mcp_session_id, token, over_http=get_request(ctx) is not None
+            ),
             params=params,
             result=_to_jsonable(result),
             extra={"session_id": mcp_session_id, "ctx": ctx},
@@ -297,17 +295,6 @@ def _ctx_protocol_version(ctx: Any) -> Optional[str]:
         return None
 
 
-def _ctx_mcp_session_id(ctx: Any) -> Optional[str]:
-    """Best-effort transport session id (the ``Mcp-Session-Id`` header on the
-    legacy era — 2026-07-28 removed it). ``ctx.request`` carries the transport's
-    HTTP request when there is one; ``None`` on stdio.
-
-    Reuses the same header-bag normalisation and case-insensitive lookup the
-    public ``get_request_headers``/``read_mcp_session_header`` helpers already
-    provide, instead of a second hand-rolled ``ctx.request.headers`` read."""
-    return read_mcp_session_header(get_request_headers(ctx))
-
-
 def _is_internal_dispatch(ctx: Any) -> bool:
     """True when the SDK invoked this handler itself, not for a client request.
 
@@ -331,7 +318,7 @@ def _resolve_ctx(
     for a request, with token-carried identity backfilled for stateless pods."""
     client_name, client_version = _ctx_client_info(ctx)
     protocol_version = _ctx_protocol_version(ctx)
-    mcp_session_id = _ctx_mcp_session_id(ctx)
+    mcp_session_id = read_transport_session_id(ctx)
     token, client_name, client_version, protocol_version = resolve_session_and_client(
         mcp_session_id, client_name, client_version, protocol_version
     )
@@ -355,6 +342,15 @@ def _tool_own_properties_v2(high_level: Any, name: str) -> Dict[str, Any]:
     # tool-call hot path, where a None or a string would raise or answer by
     # substring.
     return properties if isinstance(properties, dict) else {}
+
+
+def _input_responses_of(context: Any) -> Any:
+    """The ``inputResponses`` a retry carries, read through the ``Context`` the
+    tool sees. Like ``request_context``, it can raise outside a request."""
+    try:
+        return context.input_responses
+    except Exception:  # noqa: BLE001 - analytics must not break dispatch
+        return None
 
 
 def _tool_owns_param_v2(high_level: Any, name: str, param: str) -> bool:
@@ -413,6 +409,7 @@ def _wrap_tool_manager_call_v2(server: Any, data: MCPAnalyticsData) -> None:
             client_version=client_version,
             protocol_version=protocol_version,
             extra={"session_id": mcp_session_id, "ctx": ctx},
+            input_responses=_input_responses_of(context),
         )
 
         if lifecycle.is_missing_capability and (
@@ -650,6 +647,7 @@ def _wrap_v2_call_tool(server: Any, data: MCPAnalyticsData) -> None:
             extra={"session_id": mcp_session_id, "ctx": ctx},
             input_schema=input_schema,
             analytics_owned_parameters=parameter_ownership,
+            input_responses=getattr(params, "input_responses", None),
         )
 
         # No tool registry on a raw low-level server, so ownership is settled
@@ -691,8 +689,15 @@ def _wrap_v2_call_tool(server: Any, data: MCPAnalyticsData) -> None:
                 ):
                     raise
                 # Raw v2 handlers raise through to JSON-RPC errors; no freshly minted
-                # handle could have been delivered yet.
-                await lifecycle.record_error(error, (time.monotonic() - start) * 1000)
+                # handle could have been delivered yet. A raise after the tool
+                # returned a round is the framework refusing it to a legacy client.
+                await lifecycle.record_error(
+                    error,
+                    (time.monotonic() - start) * 1000,
+                    error_type=(
+                        INPUT_REQUIRED_ERROR_TYPE if raised.input_required else None
+                    ),
+                )
                 raise
             duration_ms = (time.monotonic() - start) * 1000
 

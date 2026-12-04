@@ -230,7 +230,7 @@ class TestClient(unittest.TestCase):
 
     def test_message_only_info_logs_include_posthog_prefix(self):
         self.client.flag_cache = mock.Mock()
-        self.client.flag_cache.get_stale_cached_flag.return_value = FeatureFlagResult(
+        self.client.flag_cache._get_stale_cached_flag.return_value = FeatureFlagResult(
             key="flag-key", enabled=True, variant=None, payload=None, reason=None
         )
 
@@ -2154,6 +2154,30 @@ class TestClient(unittest.TestCase):
             self.assertTrue(isinstance(msg["timestamp"], str))
             self.assertEqual(msg["uuid"], "00000000-0000-4000-8000-000000000001")
             self.assertEqual(msg["distinct_id"], "distinct_id")
+
+    @parameterized.expand([("set", "$set"), ("set_once", "$set_once")])
+    def test_set_in_context_leaves_caller_properties_unchanged(self, method, key):
+        properties = {"trait": "value"}
+        with patch_capture_send("client") as mock_post:
+            client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
+            with new_context(fresh=True):
+                tag("context_tag", "tag_value")
+                set_context_session("context-session")
+                getattr(client, method)(
+                    distinct_id="distinct_id", properties=properties
+                )
+            msg = sent_batch(mock_post)[0]
+
+        self.assertEqual(properties, {"trait": "value"})
+        self.assertEqual(
+            msg[key],
+            {
+                "context_tag": "tag_value",
+                "trait": "value",
+                "$context_tags": ["context_tag"],
+                "$session_id": "context-session",
+            },
+        )
 
     def test_basic_group_identify(self):
         with patch_capture_send("client") as mock_post:
@@ -4485,6 +4509,25 @@ class TestClient(unittest.TestCase):
                     expected_context["$os_distro"] = expected_os_distro
 
                 assert context == expected_context
+
+    def test_system_context_reads_the_os_once_and_returns_independent_copies(self):
+        from posthog.utils import system_context
+
+        with mock.patch("posthog.utils.platform") as mock_platform:
+            with mock.patch("posthog.utils.sys") as mock_sys:
+                mock_platform.python_implementation.return_value = "CPython"
+                mock_platform.mac_ver.return_value = ("15.1", ("", "", ""), "")
+                mock_sys.version_info = (3, 12, 1)
+                mock_sys.platform = "darwin"
+
+                first = system_context()
+                first["$os"] = "changed by a caller"
+                second = system_context()
+                system_context()
+
+        assert mock_platform.mac_ver.call_count == 1
+        assert second["$os"] == "Mac OS X"
+        assert second["$os_version"] == "15.1"
 
     @mock.patch("posthog.client.flags")
     def test_get_decide_returns_normalized_decide_response(self, patch_flags):

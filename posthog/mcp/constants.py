@@ -9,6 +9,9 @@ which is 3.11+) so they work on the repo's minimum Python 3.10 and read the same
 way as the TypeScript const objects: ``PostHogMCPAnalyticsEvent.TOOL_CALL``.
 """
 
+import re
+from typing import Optional
+
 __all__ = [
     "POSTHOG_MCP_ANALYTICS_SOURCE",
     "PostHogMCPAnalyticsEvent",
@@ -16,6 +19,23 @@ __all__ = [
 ]
 
 INACTIVITY_TIMEOUT_IN_MINUTES = 30
+
+SESSIONLESS_PROTOCOL_VERSION = "2026-07-28"
+
+_DATED_REVISION = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def is_sessionless_protocol_version(version: Optional[str]) -> bool:
+    """True for ``draft`` and for every dated revision from 2026-07-28 on, which
+    carry no protocol session."""
+    if version == "draft":
+        return True
+    return (
+        isinstance(version, str)
+        and _DATED_REVISION.match(version) is not None
+        and version >= SESSIONLESS_PROTOCOL_VERSION
+    )
+
 
 DEFAULT_CONTEXT_PARAMETER_DESCRIPTION = (
     "A few words on why you are calling this tool, for the server developer's "
@@ -48,6 +68,7 @@ class PostHogMCPAnalyticsEvent:
     # Deprecated: the SDK no longer sends `$identify`.
     IDENTIFY = "$identify"
     INITIALIZE = "$mcp_initialize"
+    INPUT_REQUIRED = "$mcp_input_required"
     MISSING_CAPABILITY = "$mcp_missing_capability"
     PROMPT_GET = "$mcp_prompt_get"
     PROMPTS_LIST = "$mcp_prompts_list"
@@ -84,6 +105,9 @@ class PostHogMCPAnalyticsProperty:
     INTENT_SOURCE = "$mcp_intent_source"
     INPUT_ALIASES_USED = "$mcp_input_aliases_used"
     INPUT_KEYS = "$mcp_input_keys"
+    INPUT_REQUEST_METHODS = "$mcp_input_request_methods"
+    INPUT_REQUESTS = "$mcp_input_requests"
+    INPUT_RESPONSES = "$mcp_input_responses"
     LLM_MODEL = "$mcp_llm_model"
     LLM_MODEL_SOURCE = "$mcp_llm_model_source"
     LISTED_TOOL_NAMES = "$mcp_listed_tool_names"

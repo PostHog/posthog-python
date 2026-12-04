@@ -42,9 +42,9 @@ jobs:
           token: ${{ steps.upgrader.outputs.token }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          version: "0.13.4"
+          version: "0.13.10"
 
       - name: Install new package version in main repo
         shell: bash
@@ -195,7 +195,7 @@ jobs:
       - name: Create main repo pull request
         if: steps.generate-pr-details.outputs.skip == 'false'
         id: main-repo-pr
-        uses: peter-evans/create-pull-request@15733dbdfeedb4f7fdb73d13c6f5ac83b710fab8 # v8.1.2
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
         env:
           HUSKY: "0"
         with:
@@ -243,7 +243,7 @@ jobs:
       - name: Send failure event to PostHog
         if: ${{ failure() }}
         continue-on-error: true
-        uses: PostHog/posthog-github-action@9a6a19d360820ab4d95ecc4a5a7564062c895f84 # v1.3.0
+        uses: PostHog/posthog-github-action@e2b4660315e1cdf938f7917358f25e47f566535e # v2.0.0
         with:
           posthog-token: "${{ secrets.POSTHOG_PROJECT_API_KEY }}"
           event: "posthog-sdk-github-release-workflow-failure"
