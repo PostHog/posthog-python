@@ -4,6 +4,150 @@ All notable changes to `openfeature-provider-posthog` are documented here. This
 file is maintained by [Sampo](https://github.com/bruits/sampo) from changesets in
 `.sampo/changesets/` that target `pypi/openfeature-provider-posthog`.
 
+## 0.2.36 — 2026-12-04
+
+### Patch changes
+
+- Updated dependencies: posthog@8.12.3
+
+## 0.2.35 — 2026-12-04
+
+### Patch changes
+
+- Updated dependencies: posthog@8.12.2
+
+## 0.2.34 — 2026-12-04
+
+### Patch changes
+
+- Updated dependencies: posthog@8.12.1
+
+## 0.2.33 — 2026-12-04
+
+### Patch changes
+
+- Updated dependencies: posthog@8.12.0
+
+## 0.2.32 — 2026-12-04
+
+### Patch changes
+
+- Updated dependencies: posthog@8.11.2
+
+## 0.2.31 — 2026-12-03
+
+### Patch changes
+
+- Updated dependencies: posthog@8.11.1
+
+## 0.2.30 — 2026-12-03
+
+### Patch changes
+
+- Updated dependencies: posthog@8.11.0
+
+## 0.2.29 — 2026-12-02
+
+### Patch changes
+
+- Updated dependencies: posthog@8.10.1
+
+## 0.2.28 — 2026-12-02
+
+### Patch changes
+
+- Updated dependencies: posthog@8.10.0
+
+## 0.2.27 — 2026-12-02
+
+### Patch changes
+
+- Updated dependencies: posthog@8.9.1
+
+## 0.2.26 — 2026-12-02
+
+### Patch changes
+
+- Updated dependencies: posthog@8.9.0
+
+## 0.2.25 — 2026-12-02
+
+### Patch changes
+
+- Updated dependencies: posthog@8.8.0
+
+## 0.2.24 — 2026-12-01
+
+### Patch changes
+
+- Updated dependencies: posthog@8.7.2
+
+## 0.2.23 — 2026-12-01
+
+### Patch changes
+
+- Updated dependencies: posthog@8.7.1
+
+## 0.2.22 — 2026-12-01
+
+### Patch changes
+
+- Updated dependencies: posthog@8.7.0
+
+## 0.2.21 — 2026-12-01
+
+### Patch changes
+
+- Updated dependencies: posthog@8.6.1
+
+## 0.2.20 — 2026-11-30
+
+### Patch changes
+
+- Updated dependencies: posthog@8.6.0
+
+## 0.2.19 — 2026-11-30
+
+### Patch changes
+
+- Updated dependencies: posthog@8.5.0
+
+## 0.2.18 — 2026-11-30
+
+### Patch changes
+
+- Updated dependencies: posthog@8.4.3
+
+## 0.2.17 — 2026-11-30
+
+### Patch changes
+
+- Updated dependencies: posthog@8.4.2
+
+## 0.2.16 — 2026-11-30
+
+### Patch changes
+
+- Updated dependencies: posthog@8.4.1
+
+## 0.2.15 — 2026-11-27
+
+### Patch changes
+
+- Updated dependencies: posthog@8.4.0
+
+## 0.2.14 — 2026-11-26
+
+### Patch changes
+
+- Updated dependencies: posthog@8.3.0
+
+## 0.2.13 — 2026-11-26
+
+### Patch changes
+
+- Updated dependencies: posthog@8.2.8
+
 ## 0.2.12 — 2026-11-25
 
 ### Patch changes

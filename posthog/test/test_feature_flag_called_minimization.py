@@ -15,6 +15,7 @@ from parameterized import parameterized
 
 from posthog.capture_event import _to_v1_event
 from posthog.client import _MINIMAL_FLAG_CALLED_EVENT_PROPERTIES, Client
+from posthog.contexts import new_context, set_context_option, tag
 from posthog.request import GetResponse
 from posthog.test.capture_helpers import record_sync_capture_sends
 from posthog.test.test_utils import FAKE_TEST_API_KEY
@@ -81,10 +82,13 @@ class _CapturedEventsMixin:
         )
         return client, captured
 
-    def _flag_called_properties(self, captured, index=0):
+    def _flag_called_event(self, captured, index=0):
         events = [m for m in captured if m["event"] == "$feature_flag_called"]
         assert events, "no $feature_flag_called event captured"
-        return events[index]["properties"]
+        return events[index]
+
+    def _flag_called_properties(self, captured, index=0):
+        return self._flag_called_event(captured, index)["properties"]
 
     def _assert_wire_sdk_library(self, captured):
         events = [m for m in captured if m["event"] == "$feature_flag_called"]
@@ -646,3 +650,87 @@ class TestMinimizationViaEvaluateFlagsSnapshot(_CapturedEventsMixin, unittest.Te
         # construction time instead of this response's own field, it would have
         # minimized instead.
         self.assertEqual(properties["$feature/variant-flag"], "variant-value")
+
+
+class TestMinimalEventIngestionInputs(_CapturedEventsMixin, unittest.TestCase):
+    """Ingestion reads these properties to resolve the event's IP, GeoIP location
+    and cookieless identity. A minimal event keeps them whenever the full event
+    carries them. It strips request-scoped properties that describe the visitor's
+    browser or the backend URL."""
+
+    INGESTION_INPUTS = {
+        "$ip": "203.0.113.7",
+        "$raw_user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)",
+        "$host": "app.example.com",
+        "$timezone": "Europe/London",
+        "$cookieless_extra": "tenant-42",
+    }
+    STRIPPED_PROPERTIES = {
+        "$current_url": "https://api.example.com/api/checkout",
+        "$browser": "Chrome",
+        "$browser_version": "120",
+        "$device_type": "Desktop",
+        "$viewport_width": 1440,
+        "$viewport_height": 900,
+        "$user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)",
+        "$request_method": "POST",
+        "$request_path": "/api/checkout",
+        "email": "user@example.com",
+    }
+
+    def _minimal_flag_call_with_tags(
+        self, patch_flags, tags, context_options=None, **client_kwargs
+    ):
+        patch_flags.return_value = _flags_response(has_experiment=False, gate=True)
+        client, captured = self._make_client(**client_kwargs)
+        with new_context(fresh=True, capture_exceptions=False):
+            for key, value in tags.items():
+                tag(key, value)
+            for key, value in (context_options or {}).items():
+                set_context_option(key, value)
+            client.get_feature_flag_result("person-flag", "some-distinct-id")
+        return captured
+
+    def _assert_keeps_inputs_and_strips_request_properties(self, properties):
+        for key, value in self.INGESTION_INPUTS.items():
+            self.assertEqual(properties.get(key), value, key)
+        for key in self.STRIPPED_PROPERTIES:
+            self.assertNotIn(key, properties)
+
+    @mock.patch("posthog.client.flags")
+    def test_keeps_ingestion_inputs_outside_cookieless_mode(self, patch_flags):
+        captured = self._minimal_flag_call_with_tags(
+            patch_flags, {**self.INGESTION_INPUTS, **self.STRIPPED_PROPERTIES}
+        )
+
+        properties = self._flag_called_properties(captured)
+        self._assert_keeps_inputs_and_strips_request_properties(properties)
+        self.assertIs(properties["$feature_flag_has_experiment"], False)
+        for key, value in system_context().items():
+            self.assertEqual(properties.get(key), value, key)
+
+    @parameterized.expand(
+        [
+            ("super_option", {"super_options": {"cookieless_mode": True}}),
+            ("context_option", {"context_options": {"cookieless_mode": True}}),
+            ("legacy_property", {"extra_tags": {"$cookieless_mode": True}}),
+        ]
+    )
+    @mock.patch("posthog.client.flags")
+    def test_keeps_ingestion_inputs_in_cookieless_mode(
+        self, _name, cookieless_source, patch_flags
+    ):
+        cookieless_source = dict(cookieless_source)
+        extra_tags = cookieless_source.pop("extra_tags", {})
+        captured = self._minimal_flag_call_with_tags(
+            patch_flags,
+            {**extra_tags, **self.INGESTION_INPUTS, **self.STRIPPED_PROPERTIES},
+            **cookieless_source,
+        )
+
+        wire_event = _to_v1_event(self._flag_called_event(captured))
+        self.assertEqual(wire_event["options"], {"cookieless_mode": True})
+        self.assertNotIn("$cookieless_mode", wire_event["properties"])
+        self._assert_keeps_inputs_and_strips_request_properties(
+            wire_event["properties"]
+        )

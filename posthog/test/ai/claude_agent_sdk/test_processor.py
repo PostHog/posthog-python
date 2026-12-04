@@ -962,30 +962,39 @@ class TestMediaRedactionEndToEnd:
 
 class TestPersonlessMode:
     @pytest.mark.asyncio
-    async def test_no_distinct_id_sets_personless_option(self, mock_client):
+    @pytest.mark.parametrize(
+        "distinct_id",
+        [None, "", "   ", lambda result: "   "],
+        ids=["none", "empty", "whitespace", "callable_whitespace"],
+    )
+    @pytest.mark.parametrize("per_query", [False, True], ids=["processor", "query"])
+    async def test_missing_distinct_id_sends_personless_trace_id(
+        self, mock_client, distinct_id, per_query
+    ):
         proc = PostHogClaudeAgentProcessor(
             client=mock_client,
-            distinct_id=None,
+            distinct_id=None if per_query else distinct_id,
         )
-        messages = [
-            _make_message_start(),
-            _make_message_stop(),
-            _make_assistant_message(),
-            _make_result_message(),
-        ]
 
         with patch(
             "posthog.ai.claude_agent_sdk.processor.original_query",
-            side_effect=lambda **kw: _fake_query(messages),
+            side_effect=lambda **kw: _fake_query(_streamed_messages()),
         ):
             async for _ in proc.query(
                 prompt="Hi",
                 options=ClaudeAgentOptions(),
                 posthog_trace_id="trace-fallback",
+                posthog_distinct_id=distinct_id if per_query else None,
             ):
                 pass
 
-        for call in mock_client.capture_ai.call_args_list:
+        calls = mock_client.capture_ai.call_args_list
+        assert [call.kwargs["event"] for call in calls] == [
+            "$ai_generation",
+            "$ai_span",
+            "$ai_trace",
+        ]
+        for call in calls:
             assert call.kwargs["options"] == {"process_person_profile": False}
             assert call.kwargs["distinct_id"] == "trace-fallback"
 
@@ -1359,3 +1368,89 @@ class TestPostHogOptions:
         ]
         for call in calls:
             assert call.kwargs["options"] == {"cookieless_mode": True}
+
+
+class TestContextDistinctId:
+    @pytest.mark.asyncio
+    async def test_query_uses_context_distinct_id_and_explicit_overrides(
+        self, mock_client
+    ):
+        from posthog import identify_context, new_context
+
+        proc = PostHogClaudeAgentProcessor(client=mock_client)
+        with new_context():
+            identify_context("context-user")
+            with patch(
+                "posthog.ai.claude_agent_sdk.processor.original_query",
+                side_effect=lambda **kw: _fake_query(_streamed_messages()),
+            ):
+                async for _ in proc.query(prompt="Hi", options=ClaudeAgentOptions()):
+                    pass
+
+        calls = mock_client.capture_ai.call_args_list
+        assert [call.kwargs["event"] for call in calls] == [
+            "$ai_generation",
+            "$ai_span",
+            "$ai_trace",
+        ]
+        for call in calls:
+            assert call.kwargs["distinct_id"] == "context-user"
+            assert "options" not in call.kwargs
+
+        # Explicit per-call distinct ID (including 0) still wins over active context.
+        mock_client.capture_ai.reset_mock()
+        with new_context():
+            identify_context("context-user")
+            with patch(
+                "posthog.ai.claude_agent_sdk.processor.original_query",
+                side_effect=lambda **kw: _fake_query(_streamed_messages()),
+            ):
+                async for _ in proc.query(
+                    prompt="Hi",
+                    options=ClaudeAgentOptions(),
+                    posthog_distinct_id=0,
+                ):
+                    pass
+
+        for call in mock_client.capture_ai.call_args_list:
+            assert call.kwargs["distinct_id"] == "0"
+            assert "options" not in call.kwargs
+
+    @pytest.mark.asyncio
+    async def test_sdk_client_uses_context_distinct_id(self, mock_client):
+        from posthog import identify_context, new_context
+        from posthog.ai.claude_agent_sdk import PostHogClaudeSDKClient
+
+        sdk_client = MagicMock()
+
+        async def noop(*args, **kwargs):
+            return None
+
+        sdk_client.connect = noop
+        sdk_client.query = noop
+        sdk_client.disconnect = noop
+        sdk_client.receive_response = lambda: _fake_query(_streamed_messages())
+
+        with new_context():
+            identify_context("context-user")
+            with patch(
+                "posthog.ai.claude_agent_sdk.client.ClaudeSDKClient",
+                return_value=sdk_client,
+            ):
+                async with PostHogClaudeSDKClient(
+                    ClaudeAgentOptions(),
+                    posthog_client=mock_client,
+                ) as client:
+                    await client.query("Hi")
+                    async for _ in client.receive_response():
+                        pass
+
+        calls = mock_client.capture_ai.call_args_list
+        assert [call.kwargs["event"] for call in calls] == [
+            "$ai_generation",
+            "$ai_span",
+            "$ai_trace",
+        ]
+        for call in calls:
+            assert call.kwargs["distinct_id"] == "context-user"
+            assert "options" not in call.kwargs

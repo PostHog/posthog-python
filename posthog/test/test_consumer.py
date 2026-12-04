@@ -185,6 +185,74 @@ class TestConsumer(unittest.TestCase):
         self.assertTrue(q.empty())
         self.assertEqual(q.unfinished_tasks, 0)
 
+    def _ai_event(self, **properties) -> dict:
+        return {"event": "$ai_generation", "properties": properties}
+
+    def test_oversize_ai_event_is_sent_without_content(self) -> None:
+        q = Queue()
+        consumer = Consumer(
+            q, "", endpoint=_CAPTURE_AI_V1_PATH, max_msg_size=2048, flush_interval=0.05
+        )
+        event = self._ai_event(
+            **{"$ai_model": "gpt-x", "$ai_input": "secret prompt " * 500}
+        )
+        measured = len(json.dumps(event["properties"]).encode())
+        q.put(event)
+
+        with self.assertLogs("posthog", level="WARNING") as logs:
+            batch = consumer.next()
+
+        self.assertEqual(len(batch), 1)
+        properties = batch[0]["properties"]
+        self.assertNotIn("$ai_input", properties)
+        self.assertEqual(properties["$ai_model"], "gpt-x")
+        self.assertEqual(properties["$ai_content_removal_reason"], "event_too_large")
+        self.assertEqual(properties["$ai_event_bytes_before_removal"], measured)
+        output = "\n".join(logs.output)
+        self.assertIn("$ai_generation", output)
+        self.assertIn(str(measured), output)
+        self.assertNotIn("secret prompt", output)
+        self.assertEqual(q.unfinished_tasks, 1)
+
+    def test_ai_event_still_oversize_without_content_is_dropped(self) -> None:
+        q = Queue()
+        consumer = Consumer(
+            q, "", endpoint=_CAPTURE_AI_V1_PATH, max_msg_size=2048, flush_interval=0.05
+        )
+        q.put(self._ai_event(**{"$ai_input": "x", "other": "y" * 4096}))
+
+        with self.assertLogs("posthog", level="ERROR"):
+            self.assertEqual(consumer.next(), [])
+        self.assertEqual(q.unfinished_tasks, 0)
+
+    def test_ai_event_is_sized_by_its_properties_alone(self) -> None:
+        q = Queue()
+        consumer = Consumer(
+            q, "", endpoint=_CAPTURE_AI_V1_PATH, max_msg_size=2048, flush_interval=0.05
+        )
+        event = {**self._ai_event(**{"$ai_input": "prompt"}), "distinct_id": "d" * 4096}
+        q.put(event)
+
+        self.assertEqual(consumer.next(), [event])
+
+    def test_oversize_ai_event_without_content_is_dropped_unmarked(self) -> None:
+        q = Queue()
+        consumer = Consumer(
+            q, "", endpoint=_CAPTURE_AI_V1_PATH, max_msg_size=2048, flush_interval=0.05
+        )
+        q.put(self._ai_event(other="y" * 4096))
+
+        with self.assertLogs("posthog", level="ERROR"):
+            self.assertEqual(consumer.next(), [])
+
+    def test_oversize_ai_event_on_analytics_endpoint_is_dropped(self) -> None:
+        q = Queue()
+        consumer = Consumer(q, "", max_msg_size=2048)
+        q.put(self._ai_event(**{"$ai_input": "x" * 4096}))
+
+        with self.assertLogs("posthog", level="ERROR"):
+            self.assertEqual(consumer.next(), [])
+
     def test_next_balances_dequeued_work_if_batching_is_interrupted(self) -> None:
         q = Queue()
         consumer = Consumer(q, "")
@@ -203,6 +271,28 @@ class TestConsumer(unittest.TestCase):
         big_msg = {"m": "x" * (2 * MAX_MSG_SIZE)}
         q.put(big_msg)
         self.assertEqual(consumer.next(), [big_msg])
+
+    def test_stripped_ai_event_requeued_at_batch_limit_is_warned_once(self) -> None:
+        q = Queue()
+        consumer = Consumer(
+            q, "", endpoint=_CAPTURE_AI_V1_PATH, max_msg_size=2048, flush_interval=0.05
+        )
+        with mock.patch("posthog.consumer.BATCH_SIZE_LIMIT", 600):
+            q.put({"event": "$ai_span", "properties": {"p": "a" * 500}})
+            q.put(
+                {
+                    "event": "$ai_generation",
+                    "properties": {"$ai_model": "m", "$ai_input": "x" * 4096},
+                }
+            )
+            with self.assertLogs("posthog", level="WARNING") as logs:
+                first = consumer.next()
+                second = consumer.next()
+        self.assertEqual([e["event"] for e in first], ["$ai_span"])
+        self.assertEqual(
+            second[0]["properties"]["$ai_content_removal_reason"], "event_too_large"
+        )
+        self.assertEqual(sum("without its content" in line for line in logs.output), 1)
 
     @parameterized.expand(
         [

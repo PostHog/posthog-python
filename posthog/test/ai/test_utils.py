@@ -216,3 +216,17 @@ def test_format_tool_error_keeps_plain_string_items(content, expected):
     client = SimpleNamespace(privacy_mode=False, enable_full_ai_capture=False)
 
     assert _format_tool_error(client, False, content) == expected
+
+
+def test_resolve_distinct_id_precedence():
+    from posthog import identify_context, new_context
+    from posthog.ai.utils import _resolve_distinct_id
+
+    assert _resolve_distinct_id(None) is None
+
+    with new_context():
+        identify_context("context-user")
+        assert _resolve_distinct_id(None) == "context-user"
+        assert _resolve_distinct_id("   ") == "context-user"
+        assert _resolve_distinct_id("explicit-user") == "explicit-user"
+        assert _resolve_distinct_id(0) == 0

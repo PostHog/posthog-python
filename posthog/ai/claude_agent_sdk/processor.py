@@ -36,6 +36,8 @@ from posthog.ai.utils import (
     _capture_processor_event,
     _format_tool_error,
     _resolve_ai_client,
+    _resolve_distinct_id,
+    _user_distinct_id,
     finalize_ai_content,
     with_privacy_mode as _with_privacy_mode,
 )
@@ -224,10 +226,10 @@ class PostHogClaudeAgentProcessor:
         if callable(self._distinct_id):
             if result:
                 val = self._distinct_id(result)
-                if val:
+                if _user_distinct_id(val) is not None:
                     return str(val)
             return None
-        elif self._distinct_id:
+        elif _user_distinct_id(self._distinct_id) is not None:
             return str(self._distinct_id)
         return None
 
@@ -288,7 +290,14 @@ class PostHogClaudeAgentProcessor:
         from dataclasses import replace
 
         # Per-call overrides
-        distinct_id_override = posthog_distinct_id or self._distinct_id
+        distinct_id_override = (
+            posthog_distinct_id
+            if (
+                callable(posthog_distinct_id)
+                or _user_distinct_id(posthog_distinct_id) is not None
+            )
+            else self._distinct_id
+        )
         trace_id = posthog_trace_id or str(uuid.uuid4())
         extra_props = posthog_properties or {}
         extra_options = _ai_event_options(posthog_options)
@@ -770,17 +779,22 @@ class PostHogClaudeAgentProcessor:
         override: Any,
         result: Optional["ResultMessage"] = None,
     ) -> Optional[str]:
-        """Resolve distinct_id from override or instance default."""
+        """Resolve distinct_id from override, default, or active PostHog context."""
         if callable(override):
             if result:
                 val = override(result)
-                if val:
+                if _user_distinct_id(val) is not None:
                     return str(val)
-            return None
-        elif override:
+            ctx_id = _resolve_distinct_id(None)
+            return str(ctx_id) if ctx_id is not None else None
+        elif _user_distinct_id(override) is not None:
             return str(override)
-        # Fall back to instance default
-        return self._get_distinct_id(result)
+        # Fall back to instance default, then active PostHog context
+        resolved = self._get_distinct_id(result)
+        if resolved is not None:
+            return resolved
+        ctx_id = _resolve_distinct_id(None)
+        return str(ctx_id) if ctx_id is not None else None
 
 
 def _from_subagent(message: Any) -> bool:

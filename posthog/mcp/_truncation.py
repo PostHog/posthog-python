@@ -18,7 +18,8 @@ import copy
 import json
 import math
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Set
 
 from ._server_build import MAX_SERVER_BUILD_LENGTH
 
@@ -29,12 +30,14 @@ MAX_EVENT_BYTES = 102_400  # 100KB
 
 _MAX_USER_INTENT_LENGTH = 2048
 _MAX_ERROR_MESSAGE_LENGTH = 2048
+_MAX_INPUT_MESSAGE_LENGTH = 2048
 _MAX_RESOURCE_NAME_LENGTH = 256
 _MAX_METADATA_LENGTH = 256
 _MAX_STACK_FRAMES = 50
 _MAX_CONTENT_TEXT_LENGTH = 32_768
 
 _TRUNCATION_SUFFIX = "..."
+_REDACTED_VALUE = "[redacted]"
 
 _METADATA_FIELDS = (
     ("user_intent", _MAX_USER_INTENT_LENGTH),
@@ -49,7 +52,14 @@ _METADATA_FIELDS = (
     ("vendor_client", _MAX_METADATA_LENGTH),
 )
 
-_NORMALIZED_FIELDS = ("parameters", "response", "identify_actor_data", "error")
+_NORMALIZED_FIELDS = (
+    "parameters",
+    "response",
+    "identify_actor_data",
+    "error",
+    "input_requests",
+    "input_responses",
+)
 
 
 # --- normalize ---------------------------------------------------------------
@@ -60,10 +70,23 @@ def normalize(
     depth: int = MAX_DEPTH,
     max_breadth: int = MAX_BREADTH,
     max_string_length: int = MAX_STRING_LENGTH,
+    redacts_key: Optional[Callable[[str], bool]] = None,
 ) -> Any:
     """Recursively normalize a value: cap strings, coerce non-serializable
-    values, convert datetimes, detect cycles, and bound depth/breadth."""
-    return _visit(value, depth, max_breadth, max_string_length, set())
+    values, convert datetimes, detect cycles, and bound depth/breadth. A key
+    ``redacts_key`` accepts gets ``[redacted]`` without its value being read."""
+    return _visit(
+        value, depth, max_breadth, max_string_length, _Walk(redacts_key, set())
+    )
+
+
+@dataclass
+class _Walk:
+    """What one walk shares: which keys to redact unread, and the containers on
+    the current path."""
+
+    redacts_key: Optional[Callable[[str], bool]]
+    memo: Set[int]
 
 
 def _visit(
@@ -71,7 +94,7 @@ def _visit(
     remaining_depth: int,
     max_breadth: int,
     max_string_length: int,
-    memo: set,
+    walk: _Walk,
 ) -> Any:
     if value is None:
         return None
@@ -87,7 +110,7 @@ def _visit(
         return f"[Function: {getattr(value, '__name__', '') or '<anonymous>'}]"
 
     return _visit_container(
-        value, remaining_depth, max_breadth, max_string_length, memo
+        value, remaining_depth, max_breadth, max_string_length, walk
     )
 
 
@@ -96,7 +119,7 @@ def _visit_array(
     remaining_depth: int,
     max_breadth: int,
     max_string_length: int,
-    memo: set,
+    walk: _Walk,
 ) -> List[Any]:
     result: List[Any] = []
     for i, item in enumerate(arr):
@@ -104,7 +127,7 @@ def _visit_array(
             result.append("[MaxProperties ~]")
             break
         result.append(
-            _visit(item, remaining_depth, max_breadth, max_string_length, memo)
+            _visit(item, remaining_depth, max_breadth, max_string_length, walk)
         )
     return result
 
@@ -114,7 +137,7 @@ def _visit_object(
     remaining_depth: int,
     max_breadth: int,
     max_string_length: int,
-    memo: set,
+    walk: _Walk,
 ) -> Dict[Any, Any]:
     result: Dict[Any, Any] = {}
     count = 0
@@ -122,8 +145,11 @@ def _visit_object(
         if count >= max_breadth:
             result["..."] = "[MaxProperties ~]"
             break
-        result[key] = _visit(val, remaining_depth, max_breadth, max_string_length, memo)
         count += 1
+        if walk.redacts_key is not None and walk.redacts_key(str(key)):
+            result[key] = _REDACTED_VALUE
+            continue
+        result[key] = _visit(val, remaining_depth, max_breadth, max_string_length, walk)
     return result
 
 
@@ -299,6 +325,27 @@ def _truncate_largest_fields(obj: Any, max_bytes: int) -> Any:
     return result
 
 
+def _truncate_input_request(request: Any) -> Any:
+    if not isinstance(request, dict):
+        return request
+    result = {**request}
+    if isinstance(result.get("method"), str):
+        result["method"] = truncate_text(result["method"], _MAX_METADATA_LENGTH)
+    params = result.get("params")
+    if isinstance(params, dict) and isinstance(params.get("message"), str):
+        message = truncate_text(params["message"], _MAX_INPUT_MESSAGE_LENGTH)
+        result["params"] = {**params, "message": message}
+    return result
+
+
+def _normalize_field(field: str, value: Any, depth: int) -> Any:
+    # One level deeper than the rest: a request keeps its method, and an answer
+    # its action, however little room is left.
+    if field in ("input_requests", "input_responses"):
+        depth = max(depth, 2)
+    return normalize(value, depth)
+
+
 def _truncate_to_size(event: Dict[str, Any]) -> Dict[str, Any]:
     if _json_byte_size(event) <= MAX_EVENT_BYTES:
         return event
@@ -307,14 +354,14 @@ def _truncate_to_size(event: Dict[str, Any]) -> Dict[str, Any]:
         reduced = {**event}
         for field in _NORMALIZED_FIELDS:
             if reduced.get(field) is not None:
-                reduced[field] = normalize(reduced[field], depth)
+                reduced[field] = _normalize_field(field, reduced[field], depth)
         if _json_byte_size(reduced) <= MAX_EVENT_BYTES:
             return reduced
 
     minimal = {**event}
     for field in _NORMALIZED_FIELDS:
         if minimal.get(field) is not None:
-            minimal[field] = normalize(minimal[field], 1)
+            minimal[field] = _normalize_field(field, minimal[field], 1)
     return _truncate_largest_fields(minimal, MAX_EVENT_BYTES)
 
 
@@ -325,6 +372,18 @@ def truncate_event(event: Dict[str, Any]) -> Dict[str, Any]:
     for key, max_length in _METADATA_FIELDS:
         if isinstance(result.get(key), str):
             result[key] = _truncate_string(result[key], max_length)
+
+    if isinstance(result.get("input_request_methods"), list):
+        result["input_request_methods"] = [
+            _truncate_string(method, _MAX_METADATA_LENGTH)
+            for method in result["input_request_methods"]
+        ]
+
+    if isinstance(result.get("input_requests"), dict):
+        result["input_requests"] = {
+            key: _truncate_input_request(request)
+            for key, request in result["input_requests"].items()
+        }
 
     if isinstance(result.get("error"), dict):
         result["error"] = _truncate_exception_list(result["error"])
@@ -346,32 +405,32 @@ def _visit_container(
     remaining_depth: int,
     max_breadth: int,
     max_string_length: int,
-    memo: set,
+    walk: _Walk,
 ) -> Any:
     if isinstance(value, (list, tuple)):
         oid = id(value)
-        if oid in memo:
+        if oid in walk.memo:
             return "[Circular ~]"
         if remaining_depth <= 0:
             return "[Array]"
-        memo.add(oid)
+        walk.memo.add(oid)
         result: Any = _visit_array(
-            list(value), remaining_depth - 1, max_breadth, max_string_length, memo
+            list(value), remaining_depth - 1, max_breadth, max_string_length, walk
         )
-        memo.discard(oid)
+        walk.memo.discard(oid)
         return result
 
     if isinstance(value, dict):
         oid = id(value)
-        if oid in memo:
+        if oid in walk.memo:
             return "[Circular ~]"
         if remaining_depth <= 0:
             return "[Object]"
-        memo.add(oid)
+        walk.memo.add(oid)
         result = _visit_object(
-            value, remaining_depth - 1, max_breadth, max_string_length, memo
+            value, remaining_depth - 1, max_breadth, max_string_length, walk
         )
-        memo.discard(oid)
+        walk.memo.discard(oid)
         return result
 
     return str(value)

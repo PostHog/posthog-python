@@ -1,6 +1,7 @@
 """Checks the Markdown reference generator's signatures, which griffe2md's own template got wrong."""
 
 import importlib.util
+import json
 from pathlib import Path
 
 import pytest
@@ -86,3 +87,49 @@ def test_getting_started_pins_the_install_to_the_page_major(major, pin):
     text = generator.getting_started(major)
     assert f"pip install {pin}" in text
     assert "{major}" not in text and "{next_major}" not in text
+
+
+def test_unannotated_returns_gets_a_placeholder_type(pkg):
+    md = generator.entry(
+        pkg["get_remote_config_payload"], "posthog.get_remote_config_payload"
+    )
+    assert "- | The payload associated" in md
+
+
+def test_drf_helpers_are_in_utils():
+    assert "integrations.drf.exception_handler" in generator.UTILS
+    assert "integrations.drf.create_exception_handler" in generator.UTILS
+
+
+def test_parameter_tables_fold_type_and_default_into_two_columns(pkg):
+    cls = pkg["client.Client"]
+    generator.clean(cls)
+    md = generator.entry(cls.members["__init__"], "Client(...)")
+    assert "Name | Description\n---- | -----------" in md
+    assert "Name | Type | Description | Default" not in md
+    assert "`project_api_key` | `str`. PostHog project API key/token. Required." in md
+    assert (
+        "`flag_definition_cache_provider` | `Optional[FlagDefinitionCacheProvider]`."
+        in md
+    )
+    assert "Default: `None`." in md
+
+
+def test_prose_paragraphs_unwrap_hard_line_breaks(pkg):
+    cls = pkg["client.Client"]
+    generator.clean(cls)
+    md = generator.entry(cls.members["identify_context"], "Client.identify_context")
+    assert (
+        "uses the [contexts](/docs/libraries/python#posthognew_context) pattern rather than a separate `identify()` method."
+        in md
+    )
+
+
+def test_a_mapped_type_shows_in_its_capability_section_not_under_types(pkg):
+    data = json.loads((ROOT / "docs/capabilities.json").read_text())
+    slugs = {s for s in data.values() if isinstance(s, str)}
+    out = generator.reference(pkg, {s: s for s in sorted(slugs)}, True)
+    emails = [e for e in out if e.startswith("### `Emails`")]
+    assert len(emails) == 1
+    sections = [e for e in out[: out.index(emails[0])] if e.startswith("## ")]
+    assert sections[-1] == "## emails"
