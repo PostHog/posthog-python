@@ -715,6 +715,24 @@ def send_code(emails: Emails, **overrides: Any):
             {"html": HTML},
         ),
         (
+            "headers_and_tags_as_given",
+            {
+                "html": HTML,
+                "headers": {"X-Entity-Ref-ID": "order-1234"},
+                "tags": {"plan": "pro", "flow": "order-shipped"},
+            },
+            {
+                "html": HTML,
+                "headers": {"X-Entity-Ref-ID": "order-1234"},
+                "tags": {"plan": "pro", "flow": "order-shipped"},
+            },
+        ),
+        (
+            "empty_headers_and_tags_left_out",
+            {"html": HTML, "headers": {}, "tags": {}},
+            {"html": HTML},
+        ),
+        (
             "none_as_left_out",
             {
                 "html": HTML,
@@ -722,6 +740,8 @@ def send_code(emails: Emails, **overrides: Any):
                 "from_": None,
                 "reply_to": None,
                 "capture_engagement": None,
+                "headers": None,
+                "tags": None,
                 "distinct_id": None,
             },
             {"html": HTML},
@@ -843,6 +863,8 @@ async def test_async_client_posts_rendered_content_and_names_the_provider():
         from_="Acme <security@example.com>",
         reply_to="help@example.com",
         capture_engagement=False,
+        headers={"X-Entity-Ref-ID": "order-1234"},
+        tags={"plan": "pro"},
         distinct_id="user_123",
         idempotency_key="reset:user_123",
     )
@@ -863,6 +885,8 @@ async def test_async_client_posts_rendered_content_and_names_the_provider():
         "from": "Acme <security@example.com>",
         "reply_to": ["help@example.com"],
         "capture_engagement": False,
+        "headers": {"X-Entity-Ref-ID": "order-1234"},
+        "tags": {"plan": "pro"},
         "distinct_id": "user_123",
     }
 
@@ -958,6 +982,32 @@ async def test_async_client_posts_rendered_content_and_names_the_provider():
             },
             TypeError,
         ),
+        (
+            "headers_on_template_form",
+            {
+                "template_id": TEMPLATE_ID,
+                "template_key": None,
+                "subject": None,
+                "headers": {"X-Entity-Ref-ID": "order-1234"},
+            },
+            TypeError,
+        ),
+        (
+            "tags_on_template_form",
+            {
+                "template_id": TEMPLATE_ID,
+                "template_key": None,
+                "subject": None,
+                "tags": {"plan": "pro"},
+            },
+            TypeError,
+        ),
+        (
+            "headers_not_a_mapping",
+            {"html": HTML, "headers": "X-Entity-Ref-ID: order-1234"},
+            TypeError,
+        ),
+        ("tags_not_a_mapping", {"html": HTML, "tags": "plan=pro"}, TypeError),
         ("tracking_not_bool_or_dict", {"html": HTML, "tracking": "off"}, TypeError),
         ("sensitive_not_bool", {"html": HTML, "sensitive": "yes"}, TypeError),
     ]
@@ -2882,14 +2932,60 @@ def test_a_scheduled_send_posts_its_time_as_utc_milliseconds(_name, when, wire):
     assert result.scheduled_at == datetime.fromisoformat(wire.replace("Z", "+00:00"))
 
 
-def test_a_code_send_takes_scheduled_at_too():
-    emails, adapter = emails_with([scheduled()])
+def answers_with(**fields: Any) -> Fault:
+    def fault(incoming: Incoming, handle: Handler) -> Answer:
+        answer = handle(incoming)
+        return Answer.of_json(answer.status, {**json.loads(answer.body), **fields})
 
-    result = send_code(
-        emails, html=HTML, scheduled_at=datetime(2026, 12, 1, 9, tzinfo=timezone.utc)
+    return fault
+
+
+def records_into(bodies: list[dict[str, Any]], fault: Fault) -> Fault:
+    def record(incoming: Incoming, handle: Handler) -> Answer:
+        bodies.append(json.loads(incoming.body))
+        return fault(incoming, handle)
+
+    return record
+
+
+def test_a_code_send_takes_scheduled_at_with_every_code_field():
+    posthog = FakePostHog()
+    posthog.send_fields = SEND_FIELDS | {"scheduled_at", "headers", "tags"}
+    bodies: list[dict[str, Any]] = []
+    posthog.inject(
+        "send",
+        records_into(bodies, answers_with(status="scheduled", scheduled_at=DUE)),
     )
 
-    assert sent_body(adapter)["scheduled_at"] == DUE
+    result = send_code(
+        emails_on(posthog),
+        html=HTML,
+        cc="manager@example.com",
+        bcc=["audit@example.com"],
+        attachments=[INVITE_FILE],
+        sensitive=True,
+        tracking={"clicks": True},
+        headers={"X-Entity-Ref-ID": "order-1234"},
+        tags={"plan": "pro"},
+        scheduled_at=datetime(2026, 12, 1, 9, tzinfo=timezone.utc),
+    )
+
+    [body] = bodies
+    assert {name: value for name, value in body.items() if name != "attachments"} == {
+        "to": "user@example.com",
+        "template_key": "password-reset",
+        "subject": "Reset your password",
+        "html": HTML,
+        "cc": ["manager@example.com"],
+        "bcc": ["audit@example.com"],
+        "sensitive": True,
+        "tracking": {"clicks": True},
+        "headers": {"X-Entity-Ref-ID": "order-1234"},
+        "tags": {"plan": "pro"},
+        "scheduled_at": DUE,
+    }
+    [email] = posthog.delivered
+    assert email.attachments == (DeliveredFile("invite.ics", INVITE),)
     assert (result.status, result.scheduled_at) == (
         "scheduled",
         datetime(2026, 12, 1, 9, tzinfo=timezone.utc),
@@ -3033,6 +3129,29 @@ def test_schedules_only_on_posthog_cloud(_name, options):
     assert raised.value.code == "scheduling_requires_cloud"
     assert raised.value.field == "scheduled_at"
     assert options["host"] in raised.value.message
+
+
+def test_a_scheduled_code_send_off_cloud_uploads_no_file():
+    emails, adapter = emails_with([], host="https://posthog.example.com")
+
+    with pytest.raises(EmailError) as raised:
+        send_code(emails, html=HTML, attachments=[INVITE_FILE], scheduled_at=DUE)
+
+    assert adapter.requests == []
+    assert raised.value.code == "scheduling_requires_cloud"
+
+
+def test_a_cloud_host_with_credentials_cannot_schedule_and_never_shows_them():
+    emails, adapter = emails_with([], host="https://ada:pa55word@us.posthog.com")
+
+    with pytest.raises(EmailError) as raised:
+        send(emails, scheduled_at=DUE)
+
+    assert adapter.requests == []
+    assert raised.value.code == "scheduling_requires_cloud"
+    assert "https://us.posthog.com" in raised.value.message
+    shown = [str(raised.value), *map(str, vars(raised.value).values())]
+    assert not [text for text in shown if "pa55word" in text]
 
 
 def test_a_scheduled_send_off_cloud_is_an_application_error():
@@ -3226,6 +3345,29 @@ def test_a_send_now_answer_counts_from_the_first_attempt_not_the_answer():
     )
 
 
+def test_an_upload_does_not_start_the_send_now_window():
+    posthog = FakePostHog()
+    posthog.send_fields = SEND_FIELDS | {"scheduled_at"}
+    with moving_clock() as clock:
+
+        def slow_upload(incoming: Incoming, handle: Handler) -> Answer:
+            clock.advance(2)
+            return handle(incoming)
+
+        posthog.inject("storage", slow_upload)
+        posthog.inject("send", answers_with(status="queued", scheduled_at=None))
+
+        result = send_code(
+            emails_on(posthog),
+            html=HTML,
+            attachments=[INVITE_FILE],
+            scheduled_at=NOW + timedelta(seconds=61),
+        )
+
+    assert posthog.writes == 1
+    assert (result.status, result.scheduled_at) == ("queued", None)
+
+
 def test_a_send_now_answer_after_a_retry_counts_from_the_first_attempt(no_sleep):
     with moving_clock() as clock:
         no_sleep.side_effect = lambda _seconds: clock.advance(30)
@@ -3318,6 +3460,33 @@ def test_raises_when_posthog_does_not_confirm_the_schedule(_name, fields):
     assert error.status_code == 202
     assert error.message_id == "msg_9"
     assert "msg_9" in error.message
+
+
+@parameterized.expand(
+    [
+        ("generated_key", {}, "Don't send the email again", "24 hours"),
+        (
+            "caller_key",
+            {"idempotency_key": "key_1"},
+            "uses idempotency_key 'key_1' and the same request, within 24 hours",
+            "Don't send",
+        ),
+    ]
+)
+def test_an_unconfirmed_schedule_says_how_to_read_it_before_any_resend(
+    _name, options, says, never_says
+):
+    emails, _ = emails_with([accepted("msg_9")])
+
+    with pytest.raises(EmailError) as raised:
+        send(emails, scheduled_at=DUE, **options)
+
+    fix = raised.value.fix or ""
+    assert "emails.get('msg_9')" in fix
+    assert "404" in fix and "a few seconds later" in fix
+    assert says in fix
+    assert never_says not in fix
+    assert "another idempotency_key" not in fix
 
 
 def test_a_refused_scheduled_at_raises_and_never_sends_now():

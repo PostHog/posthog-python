@@ -9,6 +9,17 @@ from posthog import AsyncPosthog
 from posthog.client import Client
 from posthog.types import normalize_flags_response
 
+# This module covers the legacy single-flag getters; warning emission itself is
+# asserted in test_evaluate_flags.py.
+pytestmark = [
+    pytest.mark.filterwarnings(
+        r"ignore:`(feature_enabled|get_feature_flag|get_feature_flag_payload)` is deprecated:DeprecationWarning"
+    ),
+    pytest.mark.filterwarnings(
+        r"ignore:send_feature_flag_events is deprecated in get_feature_flag_payload:DeprecationWarning"
+    ),
+]
+
 
 @pytest.fixture
 def client():
@@ -85,8 +96,15 @@ def test_failed_direct_results_and_events(
             )
             is None
         )
-        assert capture.call_count == 1
-        props = capture.call_args.kwargs["properties"]
+        # With a local definition, a payload read for a match value reads the
+        # definition instead of asking the service, so it reports that value.
+        assert capture.call_count == (2 if local_inconclusive else 1)
+        if local_inconclusive:
+            match_props = capture.call_args.kwargs["properties"]
+            assert match_props["$feature_flag_response"] is True
+            assert match_props["locally_evaluated"] is True
+            assert "$feature_flag_error" not in match_props
+        props = capture.call_args_list[0].kwargs["properties"]
         assert props["$feature_flag_response"] is None
         assert "evaluation_failed" in props["$feature_flag_error"].split(",")
         assert "flag_missing" not in props["$feature_flag_error"]

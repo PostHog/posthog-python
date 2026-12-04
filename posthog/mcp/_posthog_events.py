@@ -26,6 +26,7 @@ from .types import Event, PostHogCaptureEvent
 _BUILT_IN_EVENT_NAME_BY_TYPE = {
     MCPAnalyticsEventType.CUSTOM: PostHogMCPAnalyticsEvent.CUSTOM,
     MCPAnalyticsEventType.MCP_FEEDBACK: PostHogMCPAnalyticsEvent.FEEDBACK,
+    MCPAnalyticsEventType.MCP_INPUT_REQUIRED: PostHogMCPAnalyticsEvent.INPUT_REQUIRED,
     MCPAnalyticsEventType.MCP_MISSING_CAPABILITY: PostHogMCPAnalyticsEvent.MISSING_CAPABILITY,
     MCPAnalyticsEventType.MCP_INITIALIZE: PostHogMCPAnalyticsEvent.INITIALIZE,
     MCPAnalyticsEventType.MCP_PROMPTS_GET: PostHogMCPAnalyticsEvent.PROMPT_GET,
@@ -38,6 +39,15 @@ _BUILT_IN_EVENT_NAME_BY_TYPE = {
 }
 
 _P = PostHogMCPAnalyticsProperty
+
+# `$mcp_session_source` is `conversation`, `transport`, `client_metadata` or
+# `generated`. A session token and a transport MCP session id are both transport
+# carried, so they share one value, and the SDK generates a request's own session.
+_WIRE_SESSION_SOURCE = {
+    "token": "transport",
+    "mcp": "transport",
+    "request": "generated",
+}
 
 
 def _get_distinct_id(event: Event) -> str:
@@ -54,6 +64,8 @@ def build_posthog_capture_events(
     event: Event, enable_exception_autocapture: bool = True
 ) -> List[PostHogCaptureEvent]:
     options = _get_options(event)
+    if event.get("withhold_error_text") and event.get("error"):
+        event = _without_error_text(event)
     batch = [_build_capture_event(event, dict(options))]
     if (
         event.get("is_error")
@@ -94,6 +106,11 @@ def _add_session_id(event: Event, properties: Dict[str, Any]) -> None:
     session_id = event.get("session_id")
     if isinstance(session_id, str) and len(session_id) > 0:
         properties[_P.SESSION_ID] = session_id
+    session_source = event.get("session_source")
+    if session_source:
+        properties[_P.SESSION_SOURCE] = _WIRE_SESSION_SOURCE.get(
+            session_source, session_source
+        )
 
 
 def _add_conversation_id(event: Event, properties: Dict[str, Any]) -> None:
@@ -238,6 +255,33 @@ def _primary_exception(error: Any) -> Dict[str, Any]:
     return entry if isinstance(entry, dict) else {}
 
 
+def _without_error_text(event: Event) -> Event:
+    """``event`` with every exception value replaced by a message that names
+    only the tool or method that failed. Runs after sanitizing and truncating,
+    so the name in the message is the one the event sends. The type
+    ``_primary_exception`` picks is pinned first, because a dispatch wrapper is
+    recognized by its text."""
+    error = event["error"]
+    subject = (
+        f"Tool {event.get('resource_name')}"
+        if _is_tool_call(event)
+        else str(event.get("event_type", "")).removeprefix("mcp:")
+    )
+    return {
+        **event,
+        "error_type": event.get("error_type") or _primary_exception(error).get("type"),
+        "error": {
+            **error,
+            "$exception_list": [
+                {**entry, "value": f"{subject} returned an error"}
+                if isinstance(entry, dict)
+                else entry
+                for entry in error.get("$exception_list") or []
+            ],
+        },
+    }
+
+
 def _add_error_details(event: Event, properties: Dict[str, Any]) -> None:
     """Surface the failure reason on the primary event itself.
 
@@ -332,13 +376,26 @@ def _add_truthy_properties(
 
 
 def _add_resource_properties(event: Event, properties: Dict[str, Any]) -> None:
+    is_input_required = (
+        event.get("event_type") == MCPAnalyticsEventType.MCP_INPUT_REQUIRED
+    )
+    if is_input_required:
+        properties[_P.INPUT_REQUEST_METHODS] = event.get("input_request_methods") or []
+        properties[_P.INPUT_REQUESTS] = event.get("input_requests") or {}
+    # A retry answers the previous round, whether it completes the call or asks
+    # again.
+    if event.get("input_responses") is not None and (
+        is_input_required or _is_tool_call(event)
+    ):
+        properties[_P.INPUT_RESPONSES] = event["input_responses"]
     if event.get("resource_name"):
-        is_unknown_tool = (
+        # Neither event is a tool call, so neither carries `$mcp_resource_name`.
+        names_tool_only = is_input_required or (
             event.get("event_type") == MCPAnalyticsEventType.MCP_UNKNOWN_TOOL
         )
-        if not is_unknown_tool:
+        if not names_tool_only:
             properties[_P.RESOURCE_NAME] = event["resource_name"]
-        if is_unknown_tool or _is_tool_call(event):
+        if names_tool_only or _is_tool_call(event):
             properties[_P.TOOL_NAME] = event["resource_name"]
     if event.get("tool_description") and _is_tool_call(event):
         properties[_P.TOOL_DESCRIPTION] = event["tool_description"]

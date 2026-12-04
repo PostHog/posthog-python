@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import functools
+import json
 import logging
 import re
 import sys
@@ -72,6 +73,14 @@ def _get_tokens_source(
 def _user_distinct_id(distinct_id: Any) -> Any:
     """The caller's distinct id as given, or None when it is missing, empty or whitespace."""
     return distinct_id if _explicit_distinct_id(distinct_id) is not None else None
+
+
+def _resolve_distinct_id(distinct_id: Any) -> Any:
+    """Return the caller's distinct id, active context distinct id, or None."""
+    explicit = _user_distinct_id(distinct_id)
+    if explicit is not None:
+        return explicit
+    return _user_distinct_id(contexts.get_context_distinct_id())
 
 
 def _ai_event_options(value: Any) -> Dict[str, Any]:
@@ -163,7 +172,9 @@ def _capture_processor_event(
         _capture_ai_event(
             ph_client,
             event,
-            distinct_id=distinct_id or "unknown",
+            distinct_id=(
+                distinct_id if _user_distinct_id(distinct_id) is not None else "unknown"
+            ),
             properties={**properties, **(default_properties or {})},
             groups=groups,
             personless=personless,
@@ -1081,6 +1092,44 @@ def _format_ai_error(
     ):
         return _summarize_error_for_privacy(exc)
     return describe(exc)
+
+
+_PRIVACY_SAFE_TOOL_ERROR = "ToolError"
+
+
+def _format_tool_error(
+    ph_client: Any, privacy_mode: Optional[bool], content: Any
+) -> str:
+    """
+    The `$ai_error` value for a tool result the tool reported as an error.
+
+    The result content can echo prompts and user data, so privacy mode keeps
+    only a fixed label.
+    """
+    if _privacy_mode_enabled(ph_client, privacy_mode):
+        return _PRIVACY_SAFE_TOOL_ERROR
+    # The content can carry media (data URLs, base64 blocks). `$ai_error` stays
+    # inline in the event, so media is redacted even with full AI capture on.
+    content = finalize_ai_content(content)
+    if content is None or content == "" or content == []:
+        # No error text: a fixed label rather than "null" or "[]".
+        return _PRIVACY_SAFE_TOOL_ERROR
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        # LangChain content mixes plain strings and dict blocks.
+        texts = [
+            block if isinstance(block, str) else block["text"]
+            for block in content
+            if isinstance(block, str)
+            or (isinstance(block, dict) and isinstance(block.get("text"), str))
+        ]
+        if texts:
+            return "\n".join(texts)
+    try:
+        return json.dumps(content, default=str)
+    except Exception:
+        return str(content)
 
 
 _MCP_TOOL_CREDENTIAL_FIELDS = ("headers", "authorization")

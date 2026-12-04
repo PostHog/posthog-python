@@ -66,9 +66,9 @@ MCPAnalyticsModelSource = Literal["client_metadata", "self_reported"]
 # client_version, conversation_id, duration, error, error_status, error_type,
 # event_name, event_options, event_type, groups, id, identify_actor_data,
 # identify_actor_given_id, is_error, listed_tool_names, parameters, properties,
-# resource_name, response, server_name, server_version, session_id, timestamp,
-# tool_category, tool_description, user_intent, user_intent_source, llm_model,
-# llm_model_source.
+# resource_name, response, server_name, server_version, session_id, session_source,
+# timestamp, tool_category, tool_description, user_intent, user_intent_source,
+# llm_model, llm_model_source.
 Event = Dict[str, Any]
 McpEvent = Dict[str, Any]
 
@@ -261,6 +261,22 @@ class MCPAnalyticsOptions:
     # async, called for the same events as `event_properties`. An event without
     # an identity always sends `process_person_profile: False`.
     event_options: Optional[EventOptionsFn] = None
+    # Send tool arguments as `$mcp_parameters`. On by default. False sends no
+    # `$mcp_parameters` on any event and never reads the argument values.
+    # Argument names (`$mcp_input_keys`) and the injected arguments (intent,
+    # model, conversation id) are still captured.
+    capture_parameters: bool = True
+    # Send tool results as `$mcp_response`. On by default. False sends no
+    # `$mcp_response` on `$mcp_tool_call`, never serializes the result, and
+    # keeps only the method (and an elicitation's mode) of each request in
+    # `$mcp_input_requests`.
+    capture_responses: bool = True
+    # Send a failure's text as `$mcp_error_message` and the `$exception`
+    # value. On by default. False sends `Tool <name> returned an error` in both
+    # (`tools/list` or `resources/read` in place of the tool for those
+    # requests). The failure, its type and its status are still captured.
+    # An `isError` result's content is governed by `capture_responses`.
+    capture_error_messages: bool = True
 
 
 @dataclass
@@ -325,6 +341,9 @@ class PreparedToolResult(Generic[TResult]):
     session_id: Optional[str] = None
     # The conversation handle to capture, set only if it reached the client.
     conversation_id: Optional[str] = None
+    # Set when the result is an `input_required` round: its `inputRequests`, to
+    # pass to `capture_input_required`. `None` for every other result.
+    input_requests: Optional[Dict[str, Any]] = None
 
 
 @dataclass
