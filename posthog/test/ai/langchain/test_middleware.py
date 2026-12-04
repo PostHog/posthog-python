@@ -604,6 +604,44 @@ async def test_tool_wrapper_captures_returned_and_raised_errors(
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_returned_tool_error_media_is_redacted(asynchronous: bool) -> None:
+    client = _client()
+    client.enable_full_ai_capture = False
+    middleware = PostHogMiddleware(client)
+    state = _middleware_state(middleware)
+    request = _tool_request(state)
+    image = "iVBORw0KGgo" + "A" * 3000
+    response = ToolMessage(
+        content=[
+            {
+                "type": "image",
+                "source_type": "base64",
+                "data": image,
+                "mime_type": "image/png",
+            }
+        ],
+        tool_call_id="weather-call",
+        name="weather",
+        status="error",
+    )
+
+    if asynchronous:
+
+        async def handler(inner_request: ToolCallRequest) -> ToolMessage:
+            return response
+
+        await middleware.awrap_tool_call(request, handler)
+    else:
+        middleware.wrap_tool_call(request, lambda _: response)
+
+    span = _event(client, "$ai_span")["properties"]
+    assert span["$ai_is_error"] is True
+    assert image not in str(span["$ai_output_state"])
+    assert image not in span["$ai_error"]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("privacy_source", ["middleware", "client"])
 @pytest.mark.asyncio
 async def test_returned_tool_error_respects_privacy_mode(

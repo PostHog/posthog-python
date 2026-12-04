@@ -598,10 +598,15 @@ class CallbackHandler(BaseCallbackHandler):
             )
 
         elif outputs is not None:
+            # Redaction only walks plain containers, so dump messages first.
+            # The event gets the same dict either way: capture dumps them too.
+            output_state = (
+                outputs.model_dump() if isinstance(outputs, BaseMessage) else outputs
+            )
             event_properties["$ai_output_state"] = with_privacy_mode(
                 self._ph_client,
                 self._privacy_mode,
-                finalize_ai_content(outputs, self._ph_client),
+                finalize_ai_content(output_state, self._ph_client),
             )
             if (
                 run.span_type == "tool"

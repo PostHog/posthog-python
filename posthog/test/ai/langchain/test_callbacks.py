@@ -528,8 +528,8 @@ def test_trace_id_and_inputs_for_multiple_chains(mock_client):
     assert trace_args["event"] == "$ai_trace"
     assert "distinct_id" in trace_args
     assert trace_props["$ai_input_state"] == {"var": "bar"}
-    assert isinstance(trace_props["$ai_output_state"], AIMessage)
-    assert trace_props["$ai_output_state"].content == "Bar"
+    assert trace_props["$ai_output_state"]["type"] == "ai"
+    assert trace_props["$ai_output_state"]["content"] == "Bar"
     assert trace_props["$ai_trace_id"] is not None
     assert trace_props["$ai_span_name"] == "RunnableSequence"
 
@@ -699,8 +699,8 @@ def test_metadata(mock_client):
     assert trace_call_props["$ai_span_name"] == "RunnableSequence"
     assert trace_call_props["foo"] == "bar"
     assert trace_call_props["$ai_input_state"] == {"plan": None}
-    assert isinstance(trace_call_props["$ai_output_state"], AIMessage)
-    assert trace_call_props["$ai_output_state"].content == "Bar"
+    assert trace_call_props["$ai_output_state"]["type"] == "ai"
+    assert trace_call_props["$ai_output_state"]["content"] == "Bar"
 
 
 class FakeGraphState(TypedDict):
@@ -1041,7 +1041,7 @@ def test_openai_captures_multiple_generations(mock_client):
 
     assert trace_args["event"] == "$ai_trace"
     assert trace_props["$ai_input_state"] == {}
-    assert isinstance(trace_props["$ai_output_state"], AIMessage)
+    assert trace_props["$ai_output_state"]["type"] == "ai"
 
 
 @pytest.mark.skipif(not OPENAI_API_KEY, reason="OpenAI API key not set")
@@ -1085,7 +1085,7 @@ def test_openai_streaming(mock_client):
 
     assert trace_args["event"] == "$ai_trace"
     assert trace_props["$ai_input_state"] == {"input": ""}
-    assert isinstance(trace_props["$ai_output_state"], AIMessage)
+    assert trace_props["$ai_output_state"]["type"] == "ai"
 
 
 @pytest.mark.skipif(not OPENAI_API_KEY, reason="OpenAI API key not set")
@@ -1129,7 +1129,7 @@ async def test_async_openai_streaming(mock_client):
 
     assert trace_args["event"] == "$ai_trace"
     assert trace_props["$ai_input_state"] == {"input": ""}
-    assert isinstance(trace_props["$ai_output_state"], AIMessage)
+    assert trace_props["$ai_output_state"]["type"] == "ai"
 
 
 def test_base_url_retrieval(mock_client, unauthorized_http_client):
@@ -1267,7 +1267,7 @@ def test_anthropic_chain(mock_client):
 
     assert trace_args["event"] == "$ai_trace"
     assert trace_props["$ai_input_state"] == {}
-    assert isinstance(trace_props["$ai_output_state"], AIMessage)
+    assert trace_props["$ai_output_state"]["type"] == "ai"
 
 
 @pytest.mark.skipif(not ANTHROPIC_API_KEY, reason="ANTHROPIC_API_KEY is not set")
@@ -1313,7 +1313,7 @@ async def test_async_anthropic_streaming(mock_client):
     assert trace_props["$ai_input_state"] == {
         "input": "",
     }
-    assert isinstance(trace_props["$ai_output_state"], AIMessage)
+    assert trace_props["$ai_output_state"]["type"] == "ai"
 
 
 def test_metadata_tools(mock_client):
