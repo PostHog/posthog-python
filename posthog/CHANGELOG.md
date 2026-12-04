@@ -1,5 +1,91 @@
 # posthog
 
+## 8.11.2 — 2026-12-04
+
+### Patch changes
+
+- [e97c901c](https://github.com/posthog/posthog-python/commit/e97c901c05e393483258b047244979fe754d60ae) Keep remote config flag keys within a single URL path segment in sync and async clients. — Thanks @shuaiyafei for your first contribution 🎉!
+
+## 8.11.1 — 2026-12-03
+
+### Patch changes
+
+- [26a6ab32](https://github.com/posthog/posthog-python/commit/26a6ab32176ebe9da417b433b8a2da82c449200e) fix(ai): OpenAI Agents SDK and Claude Agent SDK processors now use the active context distinct ID instead of falling back to a personless trace ID — Thanks @utkarshpatwa393-sys for your first contribution 🎉!
+
+## 8.11.0 — 2026-12-03
+
+### Minor changes
+
+- [6c5cb73a](https://github.com/posthog/posthog-python/commit/6c5cb73a6cd36cbed9ca6fec4160806312661bc8) `posthog.mcp`: record `input_required` rounds as `$mcp_input_required`, not as tool calls.
+  
+  On the 2026-07-28 MCP revision, a tool can ask the user for input, such as an approval. Each question was counted as a tool call, so one approved call counted twice.
+  
+  - `instrument()` sends `$mcp_input_required` for each question, with what was asked in `$mcp_input_requests`. The call that finishes is the only `$mcp_tool_call`, with the user's choice (`accept`, `decline` or `cancel`) in `$mcp_input_responses`.
+  - Emails, phone numbers, card numbers and credentials in a question's `message` are masked. Pre-filled form values, what the user typed and `requestState` are never sent. Other kinds of requests, such as sampling, keep only their `method`.
+  - A question sent to a client too old to receive it is a failed `$mcp_tool_call` with `$mcp_error_type: "input_required"`.
+  - Custom dispatchers read `PreparedToolResult.input_requests`, record questions with the new `PostHogMCP.capture_input_required()`, and pass `input_responses=` to `capture_tool_call()`.
+  - `capture_tool_call()` logs a warning and sends nothing when its `response` is a question, unless `is_error=True`. — Thanks @gesh!
+
+## 8.10.1 — 2026-12-02
+
+### Patch changes
+
+- [70b45239](https://github.com/posthog/posthog-python/commit/70b45239f67c6c01fae041be9173ffb4446b4b93) Minimal `$feature_flag_called` events now keep the ingestion inputs `$ip`, `$raw_user_agent`, `$host`, `$timezone` and `$cookieless_extra` whenever the full event carries them. Previously the allowlist stripped the visitor `$ip` that a request integration such as the Django middleware attaches, so with GeoIP enabled (`disable_geoip=False`) ingestion resolved the flag call's GeoIP location from the app server's IP, and a cookieless event lost the inputs ingestion needs to keep it. — Thanks @haacked!
+
+## 8.10.0 — 2026-12-02
+
+### Minor changes
+
+- [e930a035](https://github.com/posthog/posthog-python/commit/e930a03521f5de2dc60e2817338158795d85229b) feat(emails): `emails.send` from code takes `headers`, email headers that PostHog puts on the email, and `tags`, names and values that PostHog adds to the email's events as `$email_tags`. A template send refuses both before any request. — Thanks @mayteio!
+
+## 8.9.1 — 2026-12-02
+
+### Patch changes
+
+- [eeb99487](https://github.com/posthog/posthog-python/commit/eeb99487d11854461012d2488127aa3863898095) Local evaluation now reads each property filter from the properties the flags service routes it to. In a group condition, a `person` filter and a person cohort leaf read the person properties and person known-absent keys. A `group` filter whose `group_type_index` names another group type reads that group type's properties and known-absent keys. A `group` filter without `group_type_index` in a person condition is inconclusive (`unsupported_definition`) and falls back to `/flags`. Group properties passed for a group type without a key in `groups` are now kept for local evaluation and sent to `/flags`. — Thanks @marandaneto!
+
+## 8.9.0 — 2026-12-02
+
+### Minor changes
+
+- [e53e7bce](https://github.com/posthog/posthog-python/commit/e53e7bce802ca1698e7d43f072aaf19db1f3fe29) The Django middleware no longer includes the query string in `$current_url`, matching the Flask and ASGI integrations. This is a deliberate privacy-driven change to the default, since query strings can carry sensitive values. `$request_path` is unchanged.
+  
+  Filters, cohorts or transformations that read query parameters from Django `$current_url` (for example "`$current_url` contains `utm_source=`") will no longer see them. To keep the previous value, set `POSTHOG_MW_EXTRA_PROPERTIES = lambda request: {"$current_url": request.build_absolute_uri()}`; to keep specific parameters, add them as their own properties. — Thanks @LukasReschke for your first contribution 🎉!
+- [7a4fe28d](https://github.com/posthog/posthog-python/commit/7a4fe28d996aeb7526c43e1328025d1670f0e01a) Add `person_property_keys_known_absent` and `group_property_keys_known_absent` to flag evaluation. Local evaluation treats a listed key as absent, so `is_not_set` and negated operators match without a `/flags` request, and a listed `$feature_enrollment/<flag key>` means not enrolled. Remote requests send the listed keys. Each list allows at most 1000 keys; a longer list raises `ValueError` and nothing is sent. With these keys in the `send_feature_flags` options of `capture()`, an invalid list is logged and the event is not sent; with `debug=True`, `capture()` raises instead. — Thanks @marandaneto!
+
+### Patch changes
+
+- [7a4fe28d](https://github.com/posthog/posthog-python/commit/7a4fe28d996aeb7526c43e1328025d1670f0e01a) Local evaluation now treats an empty-string, `None`, boolean, list or dict group key as no group key, as the flags service does. Conditions aggregated on that group type are skipped locally without a `/flags` request, so a flag with only such conditions resolves as `false`, directly or as a dependency. Before, an empty string was used as the bucketing key and the other kinds fell back to `/flags`. — Thanks @marandaneto!
+- [7a4fe28d](https://github.com/posthog/posthog-python/commit/7a4fe28d996aeb7526c43e1328025d1670f0e01a) Local evaluation now evaluates a flag dependency as if the referenced flag were evaluated directly with the same inputs. It uses the referenced flag's own aggregation, properties and bucketing value, as the flags service does. Before, a person flag that depended on a group flag evaluated the group flag with the person's properties and distinct ID, and could return a different value than `/flags`. A group dependency whose group isn't passed now skips its group conditions locally instead of falling back to `/flags`, resolving as `false` when it has no matching person condition and no holdout above 0%. — Thanks @marandaneto!
+- [7a4fe28d](https://github.com/posthog/posthog-python/commit/7a4fe28d996aeb7526c43e1328025d1670f0e01a) Local evaluation of a group flag without a usable group key now skips only its group conditions, as the flags service does. Its conditions aggregated on the person still run and can enable the flag, directly or as a dependency. A group flag with a holdout above 0% and no usable group key is inconclusive (`missing_context`) and falls back to `/flags`. — Thanks @marandaneto!
+
+## 8.8.0 — 2026-12-02
+
+### Minor changes
+
+- [fcaabffd](https://github.com/posthog/posthog-python/commit/fcaabffd129d4878f0904e7fcb1bf0e721a6e554) An AI event sent through `capture_ai` that is over the per-event size cap is now sent without its content instead of being dropped. The SDK removes `$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools` (those present), and adds `$ai_content_removal_reason` (`event_too_large`) and `$ai_event_bytes_before_removal`. If the event is still over the cap, or carries none of those properties, it is dropped as before. Events on the analytics lane are never stripped.
+  
+  The AI lane now measures an event by the serialized size of its properties, as capture does, instead of the whole event. `capture_ai_max_event_bytes` defaults to 8 MiB, capture's per-event AI cap, and `$ai_event_bytes_before_removal` is the size of the properties before removal. — Thanks @carlos-marchal-ph!
+
+## 8.7.2 — 2026-12-01
+
+### Patch changes
+
+- [bba57a8c](https://github.com/posthog/posthog-python/commit/bba57a8c44a3341b917641b881ed365fbf2d4f4c) MCP analytics sessions now follow the transport rules of the sdk-specs "Session identity" requirement:
+  
+  - Every sessionless HTTP request gets a `$session_id` of its own. That covers a stateless server without the session middleware, and a request that sends no `Mcp-Session-Id` after another client's request did. Before, these requests shared the process session with every other caller, and an unwired stateless route reported each pod's first request as an `$mcp_initialize`. That fallback is gone, so such a server reports one session per request until the middleware is added. The runtime warning names the fix, and no longer fires for 2026-07-28 requests, which no middleware can group.
+  - A call's events all use the session resolved when the call arrived, so a stdio call longer than 30 minutes no longer changes session midway.
+  - A one-client connection's session rotates once 30 or more minutes pass between the end of one tool call and the arrival of the next. A `tools/list` or resource request no longer keeps the session alive.
+  - The deprecated SSE transport groups a connection's requests by its `session_id` query parameter, read only on a connection that completed a handshake. — Thanks @lucasheriques!
+
+## 8.7.1 — 2026-12-01
+
+### Patch changes
+
+- [1ddfe8b1](https://github.com/posthog/posthog-python/commit/1ddfe8b1521abae07f46250dcb7dac77547494bb) `set()` and `set_once()` no longer add `$context_tags` to the properties dict you pass them when called inside a context. — Thanks @eli-r-ph!
+- [e29419a2](https://github.com/posthog/posthog-python/commit/e29419a2ff42b587d680ec15596ef6a62ddf16a1) The Claude Agent SDK integration now treats a whitespace-only distinct ID as missing, so its events use the trace ID and stay personless instead of each getting a random ID. — Thanks @eli-r-ph!
+- [41c49fa7](https://github.com/posthog/posthog-python/commit/41c49fa7d5cee25d4394b1b533a4e6225ff42e15) The client now reads the OS name and version once per process instead of on every captured event, which saves CPU per event (about 25 µs on macOS). — Thanks @eli-r-ph!
+
 ## 8.7.0 — 2026-12-01
 
 ### Minor changes

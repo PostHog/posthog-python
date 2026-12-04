@@ -15,6 +15,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Iterator, Optional
 
+from ._input_required import input_request_methods
+
 _WRAPPED_FLAG = "__posthog_mcp_wrapped__"
 
 # fastmcp 3+ dispatches tools/call through the public `call_tool`; 2.x has no
@@ -29,12 +31,17 @@ _VALIDATION_PREFIXES = ("Input validation error: ", "Output validation error: ")
 @dataclass
 class RaisedToolError:
     error: Optional[BaseException] = None
+    # The dispatch returned an `input_required` round. Standalone FastMCP 4
+    # rejects one on a legacy connection after dispatch returns, so the handler
+    # only sees the rejection.
+    input_required: bool = False
 
 
 @dataclass
 class _Slot:
     server: Any
     error: Optional[BaseException] = None
+    input_required: bool = False
     open: bool = True
 
 
@@ -59,7 +66,7 @@ def wrap_tool_dispatch(server: Any) -> None:
         except Exception as error:
             _settle(server, error)
             raise
-        _settle(server, None)
+        _settle(server, None, _is_input_required(result))
         return result
 
     setattr(dispatch, _WRAPPED_FLAG, True)
@@ -98,12 +105,22 @@ def _carries_bare_text(error: Exception, error_message: str) -> bool:
         return False
 
 
-def _settle(server: Any, error: Optional[BaseException]) -> None:
+def _settle(
+    server: Any, error: Optional[BaseException], input_required: bool = False
+) -> None:
     # Another server's dispatch, reached from inside a tool, must not write
     # its outcome onto this call, nor may a background task that outlives it.
     slot = _current.get()
     if slot is not None and slot.open and slot.server is server:
         slot.error = error
+        slot.input_required = input_required
+
+
+def _is_input_required(result: Any) -> bool:
+    # FastMCP 4 wraps the round in an `InputRequiredToolResult` that holds it
+    # on `input_required`.
+    round_result = getattr(result, "input_required", result)
+    return input_request_methods(round_result) is not None
 
 
 @contextmanager
@@ -118,4 +135,5 @@ def raised_tool_error(server: Any) -> Iterator[RaisedToolError]:
         # A background task started by the tool keeps a copy of this context,
         # so the slot outlives the call; it must not keep the traceback alive.
         raised.error, slot.error = slot.error, None
+        raised.input_required = slot.input_required
         slot.open = False

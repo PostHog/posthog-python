@@ -34,6 +34,12 @@ from ._conversation_id import (
 )
 from ._event_types import MCPAnalyticsEventType
 from ._exceptions import capture_exception, http_status
+from ._input_required import (
+    input_requests as _round_input_requests,
+    input_responses as _normalize_input_responses,
+    methods_of,
+    normalize_input_requests,
+)
 from ._instrumentation import (
     VIRTUAL_TOOL_FEEDBACK,
     VIRTUAL_TOOL_MISSING_CAPABILITY,
@@ -115,9 +121,11 @@ _NOT_OWNED = _ConversationOwnership(conversation_id=False, output_instructions=F
 class PostHogMCP(Client):
     """A drop-in posthog ``Client`` with ``capture_tool_call`` / ``capture_initialize``
     / ``capture_tools_list`` / ``capture_missing_capability`` / ``capture_feedback``
-    plus ``prepare_tool_list``, ``prepare_tool_call`` and ``prepare_tool_result``
-    helpers. ``capture`` adds the configured server build to custom events.
-    Other inherited methods work unchanged."""
+    / ``capture_input_required`` plus ``prepare_tool_list``, ``prepare_tool_call``
+    and ``prepare_tool_result`` helpers. ``capture`` adds the configured server
+    build to custom events. Other inherited methods work unchanged."""
+
+    _warned_round_as_tool_call = False
 
     def __init__(
         self,
@@ -211,6 +219,7 @@ class PostHogMCP(Client):
         is_error: bool = False,
         error: Any = None,
         error_type: Optional[str] = None,
+        input_responses: Optional[Dict[str, Any]] = None,
         category: Optional[str] = None,
         tool_description: Optional[str] = None,
         llm_model: Optional[str] = None,
@@ -231,6 +240,15 @@ class PostHogMCP(Client):
     ) -> None:
         """Capture a tool invocation. Emits ``$mcp_tool_call`` (+ ``$exception`` on error).
 
+        On a retry that answers an ``input_required`` round, pass the request's
+        ``inputResponses`` as ``input_responses``, as the client sent them. Only
+        each answer's ``action`` is captured, never its content.
+
+        A ``response`` that is an ``input_required`` round is not a tool call:
+        capture it with :meth:`capture_input_required`. Passed here, it logs a
+        warning and sends nothing, or the failed call without it when
+        ``is_error`` is set.
+
         ``request_meta`` is the ``tools/call`` request's ``_meta``. With the
         ``client_user_agent``, the ``_meta`` client name, or ``client_info`` (the
         ``initialize`` ``clientInfo``, as passed to :meth:`prepare_tool_call`)
@@ -240,6 +258,11 @@ class PostHogMCP(Client):
         ``event_options`` sets capture options, such as
         ``process_person_profile``, on the event. Without ``distinct_id`` the
         event always sends ``process_person_profile: False``."""
+        if _round_input_requests(response) is not None:
+            self._warn_round_as_tool_call()
+            if not is_error:
+                return
+            response = None
         event = self._base_event(
             MCPAnalyticsEventType.MCP_TOOLS_CALL,
             distinct_id,
@@ -253,19 +276,7 @@ class PostHogMCP(Client):
             client_user_agent,
             vendor_client,
         )
-        client_conversation = read_client_conversation(
-            recognize_client(
-                client_user_agent,
-                meta_client_name(request_meta) or _client_info_name(client_info),
-            ),
-            request_meta,
-        )
-        if client_conversation is not None:
-            event["session_id"] = derive_session_id_from_client_conversation(
-                *client_conversation
-            )
-            event["session_source"] = "client_metadata"
-            event["conversation_id"] = None
+        _apply_client_conversation(event, client_user_agent, request_meta, client_info)
         event["resource_name"] = tool_name
         event["tool_description"] = tool_description
         event["tool_category"] = category
@@ -275,6 +286,7 @@ class PostHogMCP(Client):
         event["duration"] = duration_ms
         event["is_error"] = is_error
         event["error_type"] = error_type
+        event["input_responses"] = _normalize_input_responses(input_responses)
         _apply_intent(event, intent, intent_source)
         _apply_model(event, llm_model, llm_model_source)
         if is_error:
@@ -282,6 +294,68 @@ class PostHogMCP(Client):
                 error if error is not None else f"Tool {tool_name} returned an error"
             )
             event["error_status"] = http_status(error)
+        self._emit(event)
+
+    def capture_input_required(
+        self,
+        tool_name: str,
+        *,
+        input_requests: Optional[Dict[str, Any]] = None,
+        input_responses: Optional[Dict[str, Any]] = None,
+        parameters: Any = None,
+        duration_ms: Optional[float] = None,
+        protocol_version: Optional[str] = None,
+        distinct_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        client_user_agent: Optional[str] = None,
+        vendor_client: Optional[str] = None,
+        set_properties: Optional[JsonRecord] = None,
+        groups: Optional[Dict[str, str]] = None,
+        properties: Optional[JsonRecord] = None,
+        event_options: Optional[Dict[str, Any]] = None,
+        timestamp: Optional[datetime] = None,
+        request_meta: Optional[JsonRecord] = None,
+        client_info: Any = None,
+    ) -> None:
+        """Capture a round where the tool answered with an ``input_required``
+        result, such as a confirmation form. Emits ``$mcp_input_required``, not
+        ``$mcp_tool_call``: capture the retry that completes the call with
+        :meth:`capture_tool_call`.
+
+        ``input_requests`` is the result's ``inputRequests``, such as
+        :attr:`PreparedToolResult.input_requests`. When this request was itself
+        a retry that asks again, pass its ``inputResponses`` as
+        ``input_responses``.
+
+        ``request_meta`` and ``client_info`` set ``$session_id`` from the
+        client's own conversation id, as in :meth:`capture_tool_call`.
+
+        ``event_options`` sets capture options, such as
+        ``process_person_profile``, on the event. Without ``distinct_id`` the
+        event always sends ``process_person_profile: False``."""
+        event = self._base_event(
+            MCPAnalyticsEventType.MCP_INPUT_REQUIRED,
+            distinct_id,
+            session_id,
+            conversation_id,
+            set_properties,
+            groups,
+            properties,
+            event_options,
+            timestamp,
+            client_user_agent,
+            vendor_client,
+        )
+        _apply_client_conversation(event, client_user_agent, request_meta, client_info)
+        event["resource_name"] = tool_name
+        event["protocol_version"] = protocol_version
+        event["duration"] = duration_ms
+        event["parameters"] = parameters
+        requests = normalize_input_requests(input_requests)
+        event["input_request_methods"] = methods_of(requests)
+        event["input_requests"] = requests
+        event["input_responses"] = _normalize_input_responses(input_responses)
         self._emit(event)
 
     def capture_initialize(
@@ -828,14 +902,17 @@ class PostHogMCP(Client):
         Return the prepared ``result`` to the client, and capture with its
         ``session_id`` and ``conversation_id``. If a new handle could not reach
         the client, ``conversation_id`` is omitted and the input ``session_id``
-        stays unchanged."""
+        stays unchanged. When the result is an ``input_required`` round,
+        ``input_requests`` is set: capture it with
+        :meth:`capture_input_required` instead of :meth:`capture_tool_call`."""
+        requests = _round_input_requests(result)
         conversation_id = prepared_call.conversation_id
         session_id = prepared_call.session_id
         state = prepared_call._conversation_state or PreparedConversationState()
         minted_conversation_id = state.minted_conversation_id
         handle = conversation_id or minted_conversation_id
         if not handle:
-            return PreparedToolResult(result, session_id, None)
+            return PreparedToolResult(result, session_id, None, requests)
 
         prepared: Any = result
         delivered = False
@@ -852,9 +929,20 @@ class PostHogMCP(Client):
             prepared,
             session_id,
             None if minted_conversation_id and not delivered else conversation_id,
+            requests,
         )
 
     # --- internals -----------------------------------------------------------
+
+    def _warn_round_as_tool_call(self) -> None:
+        if self._warned_round_as_tool_call:
+            return
+        self._warned_round_as_tool_call = True
+        warn(
+            "capture_tool_call() received a result that asks the user for input, "
+            "which is not a tool call, so it was not captured. Use "
+            "capture_input_required() for it instead."
+        )
 
     def _base_event(
         self,
@@ -1163,6 +1251,27 @@ def _deliver_minted_handle(
     if injected is not prepared:
         delivered = True
     return injected, delivered
+
+
+def _apply_client_conversation(
+    event: Dict[str, Any],
+    client_user_agent: Optional[str],
+    request_meta: Optional[JsonRecord],
+    client_info: Any,
+) -> None:
+    client_conversation = read_client_conversation(
+        recognize_client(
+            client_user_agent,
+            meta_client_name(request_meta) or _client_info_name(client_info),
+        ),
+        request_meta,
+    )
+    if client_conversation is not None:
+        event["session_id"] = derive_session_id_from_client_conversation(
+            *client_conversation
+        )
+        event["session_source"] = "client_metadata"
+        event["conversation_id"] = None
 
 
 def _client_info_name(client_info: Any) -> Optional[str]:

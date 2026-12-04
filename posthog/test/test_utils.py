@@ -933,6 +933,7 @@ class TestFlagCache(unittest.TestCase):
         class StrictEntry:
             flag_result = "stale-result"
             flag_definition_version = 1
+            _listing_digest = None
 
             def is_stale_but_usable(self, current_time, max_stale_age=3600):
                 assert current_time == 1234
@@ -1035,6 +1036,63 @@ class TestRedisFlagCache(unittest.TestCase):
         assert default_cache.stale_ttl == 3600
         assert default_cache.key_prefix == "posthog:flags:"
         assert default_cache.version_key == "posthog:flags:version"
+
+    def test_listed_cache_key_stays_inside_the_key_prefix(self):
+        for key_prefix in ("test:flags:", "_flags:", "x", ""):
+            cache = utils.RedisFlagCache(self.redis, key_prefix=key_prefix)
+            listed_key = cache._get_cache_key("user", "beta", "digest")
+            assert listed_key.startswith(key_prefix)
+            assert listed_key != cache._get_cache_key("user", "beta")
+            assert cache._key_patterns() == [f"{key_prefix}*"]
+
+    def test_listed_entry_round_trips_with_an_empty_key_prefix(self):
+        cache = utils.RedisFlagCache(self.redis, key_prefix="")
+        cache._set_cached_flag("user", "beta", True, 1, listing_digest="digest")
+        assert (
+            cache._get_stale_cached_flag("user", "beta", listing_digest="digest")
+            is True
+        )
+
+    def test_clearing_one_prefix_keeps_listed_entries_of_another(self):
+        flags = utils.RedisFlagCache(self.redis, key_prefix="flags:")
+        underscored = utils.RedisFlagCache(self.redis, key_prefix="_flags:")
+        flags._set_cached_flag("user", "beta", True, 1, listing_digest="digest")
+        underscored.clear()
+        underscored.invalidate_version(1)
+        assert (
+            flags._get_stale_cached_flag("user", "beta", listing_digest="digest")
+            is True
+        )
+
+    def test_listed_entry_reads_as_a_miss_where_only_unlisted_results_are_read(self):
+        # Released SDKs read entry["flag_result"] and treat a KeyError as a miss,
+        # and a listed key can equal an unlisted one for a crafted distinct_id.
+        self.cache._set_cached_flag("user", "beta", True, 1, listing_digest="digest")
+        [listed_key] = [k for k in self.redis.store if k != self.cache.version_key]
+        entry = json.loads(self.redis.store[listed_key])
+        assert "flag_result" not in entry
+        assert entry["flag_version"] == 1
+        colliding_id = listed_key[len(self.cache.key_prefix) :].rsplit(":", 1)[0]
+        assert self.cache._get_cache_key(colliding_id, "beta") == listed_key
+        assert self.cache.get_cached_flag(colliding_id, "beta", 1) is None
+        assert self.cache.get_stale_cached_flag(colliding_id, "beta") is None
+
+    def test_listed_entries_stay_within_their_own_key_prefix(self):
+        caches = [
+            utils.RedisFlagCache(self.redis, key_prefix=key_prefix)
+            for key_prefix in ("project-1", "project-2", utils.CACHE_KEY_PREFIX)
+        ]
+        for writer in caches:
+            writer._set_cached_flag("user", "beta", True, 1, listing_digest="digest")
+            for reader in caches:
+                expected = True if reader is writer else None
+                assert (
+                    reader._get_stale_cached_flag(
+                        "user", "beta", listing_digest="digest"
+                    )
+                    is expected
+                )
+            writer.clear()
 
     def test_cache_key_and_serialization(self):
         assert self.cache._get_cache_key("user123", "beta") == "test:flags:user123:beta"
@@ -1362,9 +1420,14 @@ class TestRedisFlagCache(unittest.TestCase):
         )
         original_scan = self.redis.scan
 
-        def scan_page(*args, **kwargs):
-            assert len(self.redis.scan_calls) < 2, "scan restarted after final page"
-            return original_scan(*args, **kwargs)
+        def scan_page(cursor, match=None, count=None):
+            unlisted_scans = [
+                call for call in self.redis.scan_calls if call[1] == "test:flags:*"
+            ]
+            assert match != "test:flags:*" or len(unlisted_scans) < 2, (
+                "scan restarted after final page"
+            )
+            return original_scan(cursor, match=match, count=count)
 
         with (
             mock.patch.object(self.redis, "get", wraps=self.redis.get) as get,
