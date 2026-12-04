@@ -1033,6 +1033,33 @@ def test_a_pattern_python_cannot_run_like_the_flags_service_is_inconclusive():
     assert _match("regex", r"(?<=pre)mium", "premium") == "unsupported_definition"
 
 
+@pytest.mark.parametrize("operator", ["regex", "not_regex"])
+@pytest.mark.parametrize(
+    "pattern, property_value",
+    [
+        (r"^\d+$", "١٢٣"),
+        ("^é+$", "é"),
+        (r"\w{210}", "a"),
+        (r"(?:^a)*b", "b"),
+        (r"^(a|a)+$", "aab"),
+    ],
+)
+def test_a_pattern_outside_the_portable_regex_subset_is_inconclusive(
+    operator, pattern, property_value
+):
+    assert _match(operator, pattern, property_value) == "unsupported_definition"
+
+
+def test_a_pattern_too_large_for_the_flags_service_is_inconclusive_without_the_property():
+    # The flags service cannot compile it, so it does not decide the predicate either.
+    filters = _filters(_targeted(_person("plan", "not_regex", r"\w{210}")))
+
+    outcome = _evaluate(filters, {})
+
+    assert isinstance(outcome, v2._Inconclusive)
+    assert outcome.reason is UnresolvedFlagReason.UNSUPPORTED_DEFINITION
+
+
 @pytest.mark.parametrize(
     "operator, filter_value, property_value, expected",
     [
