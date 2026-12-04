@@ -98,7 +98,8 @@ def _context(raw: Dict[str, Any]) -> v2._Context:
         properties=raw["properties"],
         properties_complete=raw["properties_complete"],
         explicit_exact_matching=raw["explicit_exact_matching"],
-        timezone=ZoneInfo(raw["timezone"]),
+        # A null timezone is one the SDK does not know.
+        timezone=None if raw["timezone"] is None else ZoneInfo(raw["timezone"]),
         now=datetime.datetime.fromisoformat(raw["now"].replace("Z", "+00:00")),
     )
 

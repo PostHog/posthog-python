@@ -1568,6 +1568,7 @@ def _evaluate_definition(
     distinct_id: Any,
     properties: Mapping[str, Any],
     property_matching_version: int,
+    timezone: Optional[datetime.tzinfo],
 ) -> FeatureFlag:
     """Evaluate a config version 2 definition for one person.
 
@@ -1578,8 +1579,11 @@ def _evaluate_definition(
 
     The flags service evaluates these flags with the distinct ID only, so experience
     continuity and device bucketing do not apply. The caller never knows that its
-    properties are complete, and dates without an offset are read in UTC, as version
-    1 local evaluation reads them.
+    properties are complete. ``timezone`` is the project's timezone from the loaded
+    definitions: dates without an offset and relative dates are read in it, as the
+    flags service reads them. When it is None, the timezone is unknown, so a date
+    predicate that needs it is inconclusive and the flag falls back; dates with an
+    offset and epoch numbers still decide.
     """
     outcome = _evaluate(
         _config_for(definition, parsed),
@@ -1588,7 +1592,7 @@ def _evaluate_definition(
             properties=properties,
             properties_complete=False,
             explicit_exact_matching=property_matching_version == 2,
-            timezone=datetime.timezone.utc,
+            timezone=timezone,
         ),
         active=bool(definition.get("active")),
     )

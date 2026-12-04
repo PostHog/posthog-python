@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import dataclasses
 import datetime
 import hashlib
 import json
@@ -49,6 +50,7 @@ from posthog.test.test_feature_flags_v2 import (
     REPLAYED,
     _as_expectation,
     _binary64,
+    _context,
     _local_outcome,
     _same_json,
 )
@@ -238,18 +240,27 @@ def client() -> Iterator[Client]:
     client.shutdown()
 
 
+# A field the definitions response leaves out.
+ABSENT: Any = object()
+
+
 def _load(
-    client: Client, *definitions: Dict[str, Any], property_matching_version: int = 2
+    client: Client,
+    *definitions: Dict[str, Any],
+    property_matching_version: int = 2,
+    timezone: Any = "UTC",
 ) -> None:
-    """Install definitions the way a definitions response does."""
-    client._update_flag_state(
-        {
-            "flags": copy.deepcopy(list(definitions)),
-            "group_type_mapping": {"0": "company"},
-            "cohorts": {},
-            "property_matching_version": property_matching_version,
-        }
-    )
+    """Install definitions the way a definitions response does, with ``timezone`` as
+    the project's timezone."""
+    data: Dict[str, Any] = {
+        "flags": copy.deepcopy(list(definitions)),
+        "group_type_mapping": {"0": "company"},
+        "cohorts": {},
+        "property_matching_version": property_matching_version,
+    }
+    if timezone is not ABSENT:
+        data["timezone"] = timezone
+    client._update_flag_state(data)
 
 
 @contextlib.contextmanager
@@ -611,36 +622,6 @@ def test_the_property_matching_version_selects_exact_matching(client):
     assert explicit is not None and explicit.get_value() is False
 
 
-def test_dates_are_read_in_utc(client):
-    definition = _definition(
-        "early-reader",
-        _filters(
-            _targeted(
-                True,
-                properties=(
-                    _person("joined_at", "is_date_before", "2025-06-15 00:30:00"),
-                ),
-            )
-        ),
-    )
-    _load(client, definition)
-    with _no_remote_request():
-        # In any timezone east of UTC, 00:15 UTC is after the boundary.
-        before = _result(
-            client,
-            "early-reader",
-            person_properties={"joined_at": "2025-06-15T00:15:00Z"},
-        )
-        after = _result(
-            client,
-            "early-reader",
-            person_properties={"joined_at": "2025-06-15T00:45:00Z"},
-        )
-
-    assert before is not None and before.get_value() is True
-    assert after is not None and after.get_value() is False
-
-
 def test_the_distinct_id_is_read_as_a_string(client):
     definition = _definition(
         "numbered-reader",
@@ -794,6 +775,107 @@ def test_a_rule_that_needs_a_missing_property_ends_the_evaluation(client):
     assert snapshot.unresolved_flags == {"plan-gate": MISSING_CONTEXT}
 
 
+# --- The project's timezone ---------------------------------------------------------
+
+# In Oslo, 2024-03-31 starts at 23:00 UTC the day before.
+OSLO_MIDNIGHT = "2024-03-30T23:00:00Z"
+LAUNCH_DAY = _definition(
+    "launch-day",
+    _filters(
+        _targeted(
+            True, properties=(_person("joined_at", "is_date_exact", "2024-03-31"),)
+        )
+    ),
+)
+LAUNCH_INSTANT = _definition(
+    "launch-instant",
+    _filters(
+        _targeted(
+            True, properties=(_person("joined_at", "is_date_exact", OSLO_MIDNIGHT),)
+        )
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    "definition, joined_at",
+    [
+        pytest.param(LAUNCH_DAY, OSLO_MIDNIGHT, id="filter_without_offset"),
+        pytest.param(
+            LAUNCH_INSTANT, "2024-03-31T00:00:00", id="property_without_offset"
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "timezone, expected", [("Europe/Oslo", True), ("UTC", False)], ids=str
+)
+def test_a_date_without_an_offset_is_read_in_the_project_timezone(
+    client, definition, joined_at, timezone, expected
+):
+    _load(client, definition, timezone=timezone)
+
+    with _no_remote_request():
+        result = _result(
+            client, definition["key"], person_properties={"joined_at": joined_at}
+        )
+
+    assert result is not None and result.get_value() is expected
+
+
+# Definitions without a usable timezone, which leave it unknown.
+UNKNOWN_TIMEZONES = {
+    "absent": ABSENT,
+    "null": None,
+    "empty": "",
+    "number": 1,
+    # As every name is on a host without the tzdata package, such as Windows.
+    "unknown_name": "Europe/Atlantis",
+    "path": "../zoneinfo/Europe/Oslo",
+}
+
+
+def _assert_the_timezone_is_unknown(client: Client) -> None:
+    """A date that needs the timezone falls back, and a date with an offset decides."""
+    properties = {"joined_at": OSLO_MIDNIGHT}
+    response = _response(_record("targeting_match", "from-remote", key="launch-day"))
+    with _serving(response) as remote:
+        fallback = _result(client, "launch-day", person_properties=properties)
+        local = _result(client, "launch-instant", person_properties=properties)
+    with _no_remote_request():
+        snapshot = client.evaluate_flags(
+            DISTINCT_ID, person_properties=properties, only_evaluate_locally=True
+        )
+
+    assert fallback is not None and fallback.get_value() == "from-remote"
+    assert remote.call_count == 1
+    assert local is not None and local.get_value() is True
+    assert snapshot.unresolved_flags == {"launch-day": MISSING_CONTEXT}
+    assert snapshot.get_flag("launch-instant") is True
+
+
+@pytest.mark.parametrize(
+    "timezone", list(UNKNOWN_TIMEZONES.values()), ids=list(UNKNOWN_TIMEZONES)
+)
+def test_without_a_known_timezone_a_date_that_needs_it_falls_back(client, timezone):
+    _load(client, LAUNCH_DAY, LAUNCH_INSTANT, timezone=timezone)
+
+    _assert_the_timezone_is_unknown(client)
+
+
+def test_a_change_of_timezone_alone_changes_the_definitions(client):
+    # Results cached for the definitions must not outlive a change of timezone.
+    _load(client, LAUNCH_DAY, timezone="UTC")
+    fingerprint = client._flag_definition_fingerprint
+    _load(client, LAUNCH_DAY, timezone="Europe/Oslo")
+
+    assert client._flag_definition_fingerprint != fingerprint
+    with _no_remote_request():
+        result = _result(
+            client, "launch-day", person_properties={"joined_at": OSLO_MIDNIGHT}
+        )
+    assert result is not None and result.get_value() is True
+
+
 # --- The contract's definitions feed -------------------------------------------------
 
 # One whole definitions feed: version 1 and config version 2 flags, active and
@@ -809,14 +891,17 @@ FEED_CONTEXT = FEED["context"]
 
 
 def _load_feed(client: Client) -> None:
-    # The client never knows that a property map is complete, reads dates in UTC and
-    # takes exact matching from the feed, so the fixture's context must be one it uses.
+    # The client never knows that a property map is complete, and takes the timezone
+    # and exact matching from the feed, so the fixture's context must be one it uses.
+    feed = copy.deepcopy(FEED["feed"])
+    # The feed of a release before the timezone field gets the context's.
+    feed.setdefault("timezone", FEED_CONTEXT["timezone"])
     assert FEED_CONTEXT["properties_complete"] is False
-    assert FEED_CONTEXT["timezone"] == "UTC"
+    assert feed["timezone"] == FEED_CONTEXT["timezone"]
     assert FEED_CONTEXT["explicit_exact_matching"] is (
-        FEED["feed"]["property_matching_version"] == 2
+        feed["property_matching_version"] == 2
     )
-    client._update_flag_state(copy.deepcopy(FEED["feed"]))
+    client._update_flag_state(feed)
 
 
 def _record_as_expectation(record: FeatureFlag) -> Dict[str, Any]:
@@ -1371,7 +1456,10 @@ class _Provider:
         pass
 
 
-def _fetch_into(provider: _Provider, flags: List[Dict[str, Any]]) -> Client:
+def _fetch_into(
+    provider: _Provider, flags: List[Dict[str, Any]], **fields: Any
+) -> Client:
+    """A client that fetched ``flags``, and the other ``fields`` of the response."""
     client = Client(
         FAKE_TEST_API_KEY,
         send=False,
@@ -1379,7 +1467,7 @@ def _fetch_into(provider: _Provider, flags: List[Dict[str, Any]]) -> Client:
         flag_definition_cache_provider=provider,
     )
     response = GetResponse(
-        data={"flags": flags, "group_type_mapping": {}, "cohorts": {}}
+        data={"flags": flags, "group_type_mapping": {}, "cohorts": {}, **fields}
     )
     with mock.patch("posthog.client.get", return_value=response):
         client._load_feature_flags()
@@ -1449,6 +1537,62 @@ def test_flags_read_from_the_cache_include_config_version_2_flags():
         )
     finally:
         writer.shutdown()
+        reader.shutdown()
+
+
+@pytest.mark.parametrize(
+    "timezone, stored",
+    [
+        ("Europe/Oslo", "Europe/Oslo"),
+        # Kept for the processes that share the cache, which may resolve it.
+        ("Europe/Atlantis", "Europe/Atlantis"),
+        (None, ABSENT),
+        ("", ABSENT),
+    ],
+    ids=["known", "unresolvable", "null", "empty"],
+)
+def test_the_cache_keeps_the_timezone_name_of_the_definitions(timezone, stored):
+    provider = _Provider()
+    client = _fetch_into(provider, [LAUNCH_DAY], timezone=timezone)
+    client.shutdown()
+
+    [data] = provider.received
+    assert data.get("timezone", ABSENT) == stored
+
+
+def test_definitions_read_from_the_cache_keep_the_project_timezone():
+    writer_provider = _Provider()
+    writer = _fetch_into(writer_provider, [LAUNCH_DAY], timezone="Europe/Oslo")
+    [stored] = writer_provider.received
+
+    reader = _load_from_cache(stored)
+    try:
+        with _no_remote_request():
+            result = _result(
+                reader, "launch-day", person_properties={"joined_at": OSLO_MIDNIGHT}
+            )
+        assert result is not None and result.get_value() is True
+        assert (
+            reader._flag_definition_fingerprint == writer._flag_definition_fingerprint
+        )
+    finally:
+        writer.shutdown()
+        reader.shutdown()
+
+
+def test_a_cache_entry_without_a_timezone_reads_as_unknown():
+    # An entry that an older release wrote, or one of definitions without the field.
+    reader = _load_from_cache(
+        {
+            "flags": [],
+            "flags_v2": [LAUNCH_DAY, LAUNCH_INSTANT],
+            "group_type_mapping": {},
+            "cohorts": {},
+        }
+    )
+    try:
+        _assert_the_timezone_is_unknown(reader)
+    finally:
         reader.shutdown()
 
 
@@ -1734,13 +1878,8 @@ def _reachable(case: Dict[str, Any]) -> bool:
     properties.setdefault("distinct_id", context["identifier"])
     outcome = v2._evaluate_with_hash(
         v2._parse_config(case["config"]),
-        v2._Context(
-            identifier=context["identifier"],
-            properties=properties,
-            properties_complete=False,
-            explicit_exact_matching=context["explicit_exact_matching"],
-            timezone=datetime.timezone.utc,
-            now=datetime.datetime.fromisoformat(context["now"].replace("Z", "+00:00")),
+        dataclasses.replace(
+            _context(context), properties=properties, properties_complete=False
         ),
         _draw_for(case),
         active=case["flag"]["active"],
@@ -1765,10 +1904,6 @@ RULE_REASONS = {
     "holdout",
 }
 
-# The client reads dates in UTC, so a case set in another timezone is replayed only by
-# the evaluator's own tests.
-REPLAYABLE = [case for case in REPLAYED if case["context"]["timezone"] == "UTC"]
-
 
 def _replay_through_client(case: Dict[str, Any]) -> Tuple[Any, Any, List[Any]]:
     context = case["context"]
@@ -1776,10 +1911,12 @@ def _replay_through_client(case: Dict[str, Any]) -> Tuple[Any, Any, List[Any]]:
     definition = _definition(key, case["config"], active=case["flag"]["active"])
     client = Client(FAKE_TEST_API_KEY, send=False, secret_key="secret-key")
     try:
+        # The definitions carry the case's timezone, null when it is unknown.
         _load(
             client,
             definition,
             property_matching_version=2 if context["explicit_exact_matching"] else 1,
+            timezone=context["timezone"],
         )
         recording, events = _record_events(client)
         with (
@@ -1807,7 +1944,7 @@ def _replay_through_client(case: Dict[str, Any]) -> Tuple[Any, Any, List[Any]]:
     return result, snapshot, events
 
 
-@pytest.mark.parametrize("case", REPLAYABLE, ids=lambda case: case["id"])
+@pytest.mark.parametrize("case", REPLAYED, ids=lambda case: case["id"])
 def test_a_corpus_case_gives_its_result_through_the_client(case):
     key = case["flag"]["key"]
     expected = case["expected"]
@@ -1861,16 +1998,17 @@ def test_a_corpus_case_gives_its_result_through_the_client(case):
 
 
 def test_the_client_replay_covers_the_corpora():
-    succeeding = [
-        case for case in REPLAYABLE if case["expected"]["status"] == "success"
-    ]
+    succeeding = [case for case in REPLAYED if case["expected"]["status"] == "success"]
     reachable = [case for case in succeeding if _reachable(case)]
-    other_timezone = [case for case in REPLAYED if case not in REPLAYABLE]
-    # Results through the client; results of a complete property map that the client
-    # cannot reproduce; errors and parse errors; cases in another timezone.
+    other_timezone = [
+        case for case in reachable if case["context"]["timezone"] != "UTC"
+    ]
+    # Results through the client, and those of them in another timezone than UTC;
+    # results of a complete property map that the client cannot reproduce; errors and
+    # parse errors.
     assert (
         len(reachable),
-        len(succeeding) - len(reachable),
-        len(REPLAYABLE) - len(succeeding),
         len(other_timezone),
-    ) == (210, 8, 43, 8)
+        len(succeeding) - len(reachable),
+        len(REPLAYED) - len(succeeding),
+    ) == (218, 8, 8, 43)
