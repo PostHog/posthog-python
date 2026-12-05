@@ -102,38 +102,54 @@ jobs:
           message: "✅ Release approved! Version bump in progress..."
           emoji_reaction: "white_check_mark"
 
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+
+      # The approval can wait for hours, and another release run may consume the
+      # changesets in the meantime, so re-check them on the approved checkout.
+      - name: Check for pending changesets
+        id: pending
+        run: |
+          if find .sampo/changesets -name '*.md' 2>/dev/null | grep -q .; then
+            echo "has-changesets=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has-changesets=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No pending changesets on main; another release already published them. Skipping."
+          fi
+
       - name: Get GitHub App token
+        if: steps.pending.outputs.has-changesets == 'true'
         id: releaser
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ secrets.GH_APP_POSTHOG_PYTHON_RELEASER_APP_ID }}
           private-key: ${{ secrets.GH_APP_POSTHOG_PYTHON_RELEASER_PRIVATE_KEY }}
 
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: main
-          fetch-depth: 0
-          token: ${{ steps.releaser.outputs.token }}
-
       - name: Set up Python
+        if: steps.pending.outputs.has-changesets == 'true'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: 3.11
 
       - name: Install uv
+        if: steps.pending.outputs.has-changesets == 'true'
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.13.4"
           enable-cache: true
 
       - name: Install Rust
+        if: steps.pending.outputs.has-changesets == 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.91.1
           components: cargo
 
       - name: Cache Sampo CLI
+        if: steps.pending.outputs.has-changesets == 'true'
         id: cache-sampo
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -141,10 +157,11 @@ jobs:
           key: sampo-${{ runner.os }}-${{ runner.arch }}
 
       - name: Install Sampo CLI
-        if: steps.cache-sampo.outputs.cache-hit != 'true'
+        if: steps.pending.outputs.has-changesets == 'true' && steps.cache-sampo.outputs.cache-hit != 'true'
         run: cargo install sampo
 
       - name: Install dependencies
+        if: steps.pending.outputs.has-changesets == 'true'
         run: uv sync --extra dev
 
       # `sampo release` bumps every workspace package that has a pending changeset
@@ -152,6 +169,7 @@ jobs:
       # member). new_version is the posthog version, used for the version.py sync
       # and the posthog tag.
       - name: Prepare release with Sampo
+        if: steps.pending.outputs.has-changesets == 'true'
         id: sampo-release
         env:
           GITHUB_TOKEN: ${{ steps.releaser.outputs.token }}
@@ -175,12 +193,14 @@ jobs:
           echo "new_version=$new_version" >> "$GITHUB_OUTPUT"
 
       - name: Sync version to posthog/version.py
+        if: steps.pending.outputs.has-changesets == 'true'
         env:
           NEW_VERSION: ${{ steps.sampo-release.outputs.new_version }}
         run: |
           echo "VERSION = \"$NEW_VERSION\"" > posthog/version.py
 
       - name: Commit release changes
+        if: steps.pending.outputs.has-changesets == 'true'
         id: commit-release
         uses: planetscale/ghcommit-action@a6b150b81dca5dd027baa898604418eec9e11465 # v0.2.22
         with:
