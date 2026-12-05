@@ -102,19 +102,11 @@ jobs:
           message: "✅ Release approved! Version bump in progress..."
           emoji_reaction: "white_check_mark"
 
-      - name: Get GitHub App token
-        id: releaser
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ secrets.GH_APP_POSTHOG_PYTHON_RELEASER_APP_ID }}
-          private-key: ${{ secrets.GH_APP_POSTHOG_PYTHON_RELEASER_PRIVATE_KEY }}
-
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
-          token: ${{ steps.releaser.outputs.token }}
 
       # The approval can wait for hours, and another release run may consume the
       # changesets in the meantime, so re-check them on the approved checkout.
@@ -127,6 +119,14 @@ jobs:
             echo "has-changesets=false" >> "$GITHUB_OUTPUT"
             echo "::notice::No pending changesets on main; another release already published them. Skipping."
           fi
+
+      - name: Get GitHub App token
+        if: steps.pending.outputs.has-changesets == 'true'
+        id: releaser
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.GH_APP_POSTHOG_PYTHON_RELEASER_APP_ID }}
+          private-key: ${{ secrets.GH_APP_POSTHOG_PYTHON_RELEASER_PRIVATE_KEY }}
 
       - name: Set up Python
         if: steps.pending.outputs.has-changesets == 'true'
