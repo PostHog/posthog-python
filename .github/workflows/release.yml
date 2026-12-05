@@ -128,15 +128,6 @@ jobs:
             echo "::notice::No pending changesets on main; another release already published them. Skipping."
           fi
 
-      - name: Notify Slack - Nothing to release
-        if: steps.pending.outputs.has-changesets != 'true' && needs.notify-approval-needed.outputs.slack_ts != ''
-        uses: posthog/.github/.github/actions/slack-thread-reply@cb0979b67dcd585828b61ac45927eef4da8f6287 # main
-        with:
-          slack_bot_token: ${{ secrets.SLACK_CLIENT_LIBRARIES_BOT_TOKEN }}
-          slack_channel_id: ${{ vars.SLACK_APPROVALS_CLIENT_LIBRARIES_CHANNEL_ID }}
-          thread_ts: ${{ needs.notify-approval-needed.outputs.slack_ts }}
-          message: "ℹ️ No pending changesets left; another release run already published them. Skipping."
-
       - name: Set up Python
         if: steps.pending.outputs.has-changesets == 'true'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
