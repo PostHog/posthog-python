@@ -727,6 +727,215 @@ def test_chat_cache_write_tokens(mock_client, mock_openai_response, stream):
     assert props["$ai_cache_creation_input_tokens"] == 50
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_chat_cache_tokens_declare_inclusive_reporting(
+    mock_client, mock_openai_response, stream
+):
+    # A Claude model served through an OpenAI-compatible host (e.g. OpenRouter)
+    # reports OpenAI-shaped usage: prompt_tokens includes the cached tokens.
+    # Without the declaration, ingestion infers Anthropic's exclusive
+    # convention from the model name and bills the cached tokens twice.
+    model = "anthropic/claude-sonnet-4.5"
+    usage = CompletionUsage(
+        prompt_tokens=100,
+        completion_tokens=10,
+        total_tokens=110,
+        prompt_tokens_details={"cached_tokens": 80},
+    )
+    provider_result = (
+        [
+            ChatCompletionChunk(
+                id="chunk",
+                model=model,
+                object="chat.completion.chunk",
+                created=0,
+                choices=[],
+                usage=usage,
+            )
+        ]
+        if stream
+        else mock_openai_response.model_copy(update={"model": model, "usage": usage})
+    )
+    with patch(
+        "openai.resources.chat.completions.Completions.create",
+        return_value=provider_result,
+    ):
+        client = OpenAI(api_key="test-key", posthog_client=mock_client)
+        result = client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": "Hello"}],
+            stream=stream,
+            posthog_distinct_id="test-id",
+        )
+        if stream:
+            list(result)
+
+    props = mock_client.capture_ai.call_args[1]["properties"]
+    assert props["$ai_input_tokens"] == 100
+    assert props["$ai_cache_read_input_tokens"] == 80
+    assert props["$ai_cache_reporting_exclusive"] is False
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_responses_cache_tokens_declare_inclusive_reporting(
+    mock_client, mock_openai_response_with_responses_api, stream
+):
+    response = mock_openai_response_with_responses_api.model_copy(
+        update={
+            "usage": make_response_usage(
+                input_tokens=100,
+                output_tokens=10,
+                total_tokens=110,
+                cached_tokens=80,
+            )
+        }
+    )
+    provider_result = (
+        [
+            ResponseCompletedEvent(
+                type="response.completed", sequence_number=0, response=response
+            )
+        ]
+        if stream
+        else response
+    )
+    with patch(
+        "openai.resources.responses.Responses.create", return_value=provider_result
+    ):
+        client = OpenAI(api_key="test-key", posthog_client=mock_client)
+        result = client.responses.create(
+            model="anthropic/claude-sonnet-4.5",
+            input="Hello",
+            stream=stream,
+            posthog_distinct_id="test-id",
+        )
+        if stream:
+            list(result)
+
+    props = mock_client.capture_ai.call_args[1]["properties"]
+    assert props["$ai_input_tokens"] == 100
+    assert props["$ai_cache_read_input_tokens"] == 80
+    assert props["$ai_cache_reporting_exclusive"] is False
+
+
+def test_usage_without_cache_tokens_leaves_reporting_undeclared(
+    mock_client, mock_openai_response
+):
+    with patch(
+        "openai.resources.chat.completions.Completions.create",
+        return_value=mock_openai_response,
+    ):
+        client = OpenAI(api_key="test-key", posthog_client=mock_client)
+        client.chat.completions.create(
+            model="gpt-4",
+            messages=[{"role": "user", "content": "Hello"}],
+            posthog_distinct_id="test-id",
+        )
+
+    props = mock_client.capture_ai.call_args[1]["properties"]
+    assert "$ai_cache_reporting_exclusive" not in props
+
+
+def _capture_claude_chat(mock_client, mock_openai_response, usage, stream, **kwargs):
+    model = "anthropic/claude-sonnet-4.5"
+    provider_result = (
+        [
+            ChatCompletionChunk(
+                id="chunk",
+                model=model,
+                object="chat.completion.chunk",
+                created=0,
+                choices=[],
+                usage=usage,
+            )
+        ]
+        if stream
+        else mock_openai_response.model_copy(update={"model": model, "usage": usage})
+    )
+    with patch(
+        "openai.resources.chat.completions.Completions.create",
+        return_value=provider_result,
+    ):
+        client = OpenAI(api_key="test-key", posthog_client=mock_client)
+        result = client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": "Hello"}],
+            stream=stream,
+            posthog_distinct_id="test-id",
+            **kwargs,
+        )
+        if stream:
+            list(result)
+    return mock_client.capture_ai.call_args[1]["properties"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_cache_write_tokens_alone_declare_inclusive_reporting(
+    mock_client, mock_openai_response, stream
+):
+    usage = CompletionUsage(
+        prompt_tokens=100,
+        completion_tokens=10,
+        total_tokens=110,
+        prompt_tokens_details={"cached_tokens": 0, "cache_write_tokens": 60},
+    )
+
+    props = _capture_claude_chat(mock_client, mock_openai_response, usage, stream)
+
+    assert props["$ai_cache_creation_input_tokens"] == 60
+    assert props["$ai_cache_reporting_exclusive"] is False
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_caller_cache_reporting_declaration_wins(
+    mock_client, mock_openai_response, stream
+):
+    usage = CompletionUsage(
+        prompt_tokens=100,
+        completion_tokens=10,
+        total_tokens=110,
+        prompt_tokens_details={"cached_tokens": 80},
+    )
+
+    props = _capture_claude_chat(
+        mock_client,
+        mock_openai_response,
+        usage,
+        stream,
+        posthog_properties={"$ai_cache_reporting_exclusive": True},
+    )
+
+    assert props["$ai_cache_reporting_exclusive"] is True
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_caller_token_counts_leave_cache_reporting_undeclared(
+    mock_client, mock_openai_response, stream
+):
+    # A caller passing its own (here exclusive) counts reports them in a
+    # convention the SDK doesn't know, so the SDK must not declare one.
+    usage = CompletionUsage(
+        prompt_tokens=100,
+        completion_tokens=10,
+        total_tokens=110,
+        prompt_tokens_details={"cached_tokens": 80},
+    )
+
+    props = _capture_claude_chat(
+        mock_client,
+        mock_openai_response,
+        usage,
+        stream,
+        posthog_properties={
+            "$ai_input_tokens": 20,
+            "$ai_cache_read_input_tokens": 80,
+        },
+    )
+
+    assert props["$ai_input_tokens"] == 20
+    assert "$ai_cache_reporting_exclusive" not in props
+
+
 def test_null_token_details_do_not_crash(
     mock_client, mock_openai_response_with_null_token_details
 ):
