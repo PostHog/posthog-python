@@ -385,6 +385,20 @@ def _remote_config_path(key: str) -> str:
     return f"/api/projects/@current/feature_flags/{quote(key, safe='')}/remote_config"
 
 
+def _decode_remote_config_payload(data: Any) -> Any:
+    """Decode the second layer of a remote config response.
+
+    The endpoint answers with a JSON string holding the payload's JSON text, so a
+    decoded string is parsed once more. A string that is not JSON is returned as is.
+    """
+    if not isinstance(data, str):
+        return data
+    try:
+        return json.loads(data)
+    except ValueError:
+        return data
+
+
 def remote_config(
     personal_api_key: str,
     project_api_key: str,
@@ -399,7 +413,7 @@ def remote_config(
         host,
         timeout,
     )
-    return response.data
+    return _decode_remote_config_payload(response.data)
 
 
 def get(

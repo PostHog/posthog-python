@@ -13,6 +13,7 @@ from .request import (
     QuotaLimitError,
     USER_AGENT,
     normalize_host,
+    _decode_remote_config_payload,
     _remote_config_path,
 )
 from .utils import remove_trailing_slash
@@ -114,7 +115,7 @@ async def async_flags(
 
 def _process_remote_config_response(response: Any) -> Any:
     _process_response(response)
-    return response.json()
+    return _decode_remote_config_payload(response.json())
 
 
 async def async_remote_config(
