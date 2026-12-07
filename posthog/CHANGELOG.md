@@ -1,5 +1,11 @@
 # posthog
 
+## 8.14.1 — 2026-12-07
+
+### Patch changes
+
+- [614bb21f](https://github.com/posthog/posthog-python/commit/614bb21f85cfc23b3d2cb6cafe3723d4e518dfb4) The last-resort secret detector no longer redacts lowercase identifiers with a number in them, such as `orders_shipped_within_30_days` or `checkout_latency_seconds_p95`. MCP analytics replaced these with `[redacted]` in `$mcp_parameters`, `$mcp_response` and `$mcp_intent`, and error tracking masked them in code variables. A lowercase value of up to 256 characters is now kept when each part is a word of up to 16 letters, one letter and a number (`p95`), a number (`30`), or a number of up to four digits with a short unit (`7d`). Lowercase passphrases and keys whose numbers are separate words, such as `vortex-17-jigsaw-quartz`, have the same shape and are now captured too. Uppercase values, passphrases with digits on their words, mixed-case tokens and capitalized passphrases are redacted as before. — Thanks @lucasheriques!
+
 ## 8.14.0 — 2026-12-07
 
 ### Minor changes
