@@ -23,7 +23,7 @@ from ._request_context import (
     with_request_context,
 )
 from ._privacy import _otel_privacy_mode_enabled, _redacted_spans
-from .spans import DEFAULT_HOST, is_ai_span
+from .spans import _MAX_SPANS_PER_REQUEST, DEFAULT_HOST, is_ai_span
 
 if TYPE_CHECKING:
     from ...client import Client
@@ -114,7 +114,9 @@ class PostHogSpanProcessor(SpanProcessor):
             endpoint=f"{self._host}/i/v0/ai/otel",
             headers={"Authorization": f"Bearer {self._api_key}"},
         )
-        self._processor = BatchSpanProcessor(exporter)
+        self._processor = BatchSpanProcessor(
+            exporter, max_export_batch_size=_MAX_SPANS_PER_REQUEST
+        )
         self._captured: Dict[
             Tuple[int, int], Tuple[RequestContext, weakref.finalize]
         ] = {}

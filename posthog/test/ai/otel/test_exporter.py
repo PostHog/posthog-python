@@ -82,6 +82,36 @@ class TestPostHogTraceExporter(unittest.TestCase):
         inner.export.assert_called_once_with([span])
 
     @patch("posthog.ai.otel.exporter.OTLPSpanExporter")
+    def test_splits_exports_within_endpoint_limit(self, mock_otlp_cls):
+        exporter = PostHogTraceExporter(api_key="phc_test")
+        inner = mock_otlp_cls.return_value
+        inner.export.return_value = SpanExportResult.SUCCESS
+
+        spans = [make_span(f"gen_ai.chat.{i}") for i in range(250)]
+        result = exporter.export(spans)
+
+        self.assertEqual(result, SpanExportResult.SUCCESS)
+        batches = [call.args[0] for call in inner.export.call_args_list]
+        self.assertEqual([len(batch) for batch in batches], [100, 100, 50])
+        self.assertEqual([span for batch in batches for span in batch], spans)
+
+    @patch("posthog.ai.otel.exporter.OTLPSpanExporter")
+    def test_stops_at_first_failed_chunk(self, mock_otlp_cls):
+        exporter = PostHogTraceExporter(api_key="phc_test")
+        inner = mock_otlp_cls.return_value
+        inner.export.side_effect = [
+            SpanExportResult.SUCCESS,
+            SpanExportResult.FAILURE,
+            SpanExportResult.SUCCESS,
+        ]
+
+        spans = [make_span(f"gen_ai.chat.{i}") for i in range(250)]
+        result = exporter.export(spans)
+
+        self.assertEqual(result, SpanExportResult.FAILURE)
+        self.assertEqual(inner.export.call_count, 2)
+
+    @patch("posthog.ai.otel.exporter.OTLPSpanExporter")
     def test_shutdown_delegates(self, mock_otlp_cls):
         exporter = PostHogTraceExporter(api_key="phc_test")
         inner = mock_otlp_cls.return_value
