@@ -1222,6 +1222,8 @@ HIGH_ENTROPY_SECRETS = [
     "xK9mP2vL5nQ8wRtZ",  # strong password, no symbols
     "n8fK2pQ9vX7mL4wR8tY3uZ6bC1dE5gH",  # random mixed-case+digit token
     "dGhpc2lzYVNlY3JldFRva2VuMTIzNA==",  # base64 blob
+    "k3x9_q7m2_z8w4_p1v6_r5t0",  # random token split by underscores
+    "a1b2c3d4e5_f6g7h8i9j0k1",  # random token, digits interleaved
 ]
 
 NON_SECRETS = [
@@ -1240,6 +1242,9 @@ NON_SECRETS = [
     "ExecuteActivityInput(fn=check_status,args=[Input(id=42,name=widget)])",
     # ordinary code values -- must stay readable for debugging
     "user_authentication_handler",  # snake_case identifier
+    "orders_shipped_within_30_days",  # snake_case identifier with a number
+    "checkout_latency_seconds_p95",  # snake_case identifier with a percentile
+    "Get_Organization_Memberships",  # Title_Snake_Case tool name
     "getUserByIdAndOrganization",  # camelCase identifier
     "getUserById2024",  # camelCase with digits
     "ApplicationConfigurationManager",  # PascalCase class name
