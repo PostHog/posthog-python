@@ -1121,6 +1121,15 @@ def test_a_number_operator_reads_numbers_like_the_flags_service(
     assert _match(operator, filter_value, property_value) == expected
 
 
+@pytest.mark.parametrize("property_value", ["\u0131nf", "\u0130nf"])
+def test_a_word_with_a_letter_that_case_folds_to_i_is_not_a_number(property_value):
+    # Python's case-insensitive matching folds a dotless or dotted i to "i", but
+    # ``float`` does not read the word. The ASCII spelling is still infinity.
+    assert _match("gt", 5, property_value) == "invalid_property"
+    assert _match("is_date_after", "2025-06-15", property_value) is False
+    assert _match("gt", 5, "INF") is True
+
+
 # Many digits and then a character that ends the number. A pattern whose digit
 # quantifiers overlap backtracks over this in quadratic time.
 LONG_DIGITS = "1" * 100_000 + "x"

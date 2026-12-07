@@ -1022,9 +1022,13 @@ def _match_number(predicate: _Predicate, value: Any) -> bool:
 
 # The decimal numbers the reference reads from a string. Python's ``float`` also takes
 # surrounding whitespace and underscores. Fraction digits come only after the point:
-# two digit runs that could share digits would backtrack in quadratic time.
+# two digit runs that could share digits would backtrack in quadratic time. Without
+# ``re.ASCII``, a letter that case-folds to "i", such as a dotless i, would match the
+# words and then make ``float`` raise.
 _DECIMAL = r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
-_NUMBER_PATTERN = re.compile(rf"[+-]?(?:inf|infinity|nan|{_DECIMAL})", re.IGNORECASE)
+_NUMBER_PATTERN = re.compile(
+    rf"[+-]?(?:inf|infinity|nan|{_DECIMAL})", re.IGNORECASE | re.ASCII
+)
 # The numeric strings the config schema admits as a number filter value: the same
 # decimals, without the words.
 _NUMERIC_STRING_PATTERN = re.compile(rf"[+-]?{_DECIMAL}")
