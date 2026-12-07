@@ -1231,6 +1231,7 @@ HIGH_ENTROPY_SECRETS = [
     "v2_zqkmtvfjbdnrxwspghycuelaoski",  # version prefix on a random letter run
     "7kqzv-3mxpt-9brnw-2zflq",  # random digit-first chunks
     "ABCDE-12345-FGHIJ-67890",  # uppercase product key
+    "948307qx-260581vm-793214bz-609528wk",  # long digit runs in each chunk
 ]
 
 NON_SECRETS = [
