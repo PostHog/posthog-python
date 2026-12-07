@@ -1440,6 +1440,15 @@ _UUID_RE = re.compile(
 # Lowercase word-like path segment; two around a '/' marks a filesystem path.
 _PATH_WORD_RE = re.compile(r"\A[a-z][a-z.]*\Z")
 
+# Words joined by `_`, `-` or `.`, each word letters with an optional trailing number
+# (`p95`, `v2`) or a number with an optional unit (`30`, `7d`). The separator and the
+# digit give an identifier like `orders_shipped_within_30_days` three character classes,
+# while a random token has a mixed-case or digit-interleaved run in some segment.
+_IDENTIFIER_WORD = r"(?:(?:[A-Z]?[a-z]+|[A-Z]+)[0-9]*|[0-9]+[a-z]*)"
+_DELIMITED_IDENTIFIER_RE = re.compile(
+    rf"\A[_.-]*{_IDENTIFIER_WORD}(?:[_.-]+{_IDENTIFIER_WORD})+[_.-]*\Z"
+)
+
 # Well-known credential formats, matched regardless of entropy. High-confidence,
 # distinctive-prefix patterns adapted from the gitleaks / detect-secrets rule sets.
 _KNOWN_SECRET_PATTERNS = [
@@ -1513,6 +1522,8 @@ def _is_high_entropy_secret(value):
     if _looks_like_path_or_url(value):
         return False
     if _UUID_RE.match(value):
+        return False
+    if _DELIMITED_IDENTIFIER_RE.match(value):
         return False
 
     counts = Counter(value)
