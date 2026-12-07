@@ -1,5 +1,11 @@
 # posthog
 
+## 8.14.0 — 2026-12-07
+
+### Minor changes
+
+- [4f0a82bf](https://github.com/posthog/posthog-python/commit/4f0a82bf4aca6f52c90461a1fec35b6cfb68e028) Local evaluation now asks for flag definitions with `v=2`, on the first load and on every poll, so it receives flags in the newer configuration format and evaluates them locally. A flag it cannot evaluate locally falls back to a remote request in the default mode and has no value with `only_evaluate_locally`, as for any other flag it cannot resolve. For a project without such flags the definitions response does not change. — Thanks @andehen!
+
 ## 8.13.0 — 2026-12-04
 
 ### Minor changes
