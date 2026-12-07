@@ -1253,6 +1253,7 @@ NON_SECRETS = [
     "orders_shipped_within_30_days",  # snake_case identifier with a number
     "checkout_latency_seconds_p95",  # snake_case identifier with a percentile
     "http.server.duration_p99",  # dotted metric name
+    "claude-sonnet-4-20250514",  # dated model id
     "getUserByIdAndOrganization",  # camelCase identifier
     "getUserById2024",  # camelCase with digits
     "ApplicationConfigurationManager",  # PascalCase class name
