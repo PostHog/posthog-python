@@ -458,7 +458,7 @@ class PostHogMCP(Client):
         if is_error:
             _set_error(
                 event,
-                error if error is not None else "tools/list failed",
+                error if error is not None else "tools/list returned an error",
                 self._capture_error_messages,
             )
         self._emit(event)

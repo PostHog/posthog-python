@@ -62,3 +62,21 @@ async def test_error_message_option_decides_whether_failure_text_is_sent(
     if not enabled:
         assert props[P.ERROR_MESSAGE] == placeholder
         assert exception["value"] == placeholder
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_tools_list_failure_without_error_uses_one_message(enabled):
+    events = []
+    client = PostHogMCP(
+        "phc_test",
+        send=False,
+        before_send=lambda event: events.append(event) or event,
+        capture_error_messages=enabled,
+    )
+    client.capture_tools_list(is_error=True)
+    await flush_background()
+
+    exception = events_named(events, "$exception")[0]["properties"]["$exception_list"][
+        0
+    ]
+    assert exception["value"] == "tools/list returned an error"
