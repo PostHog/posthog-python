@@ -949,7 +949,7 @@ def _extract_thinking_tokens(usage: Any) -> Optional[int]:
         if isinstance(details, dict)
         else getattr(details, "thinking_tokens", None)
     )
-    if isinstance(thinking, int) and not isinstance(thinking, bool):
+    if isinstance(thinking, int) and not isinstance(thinking, bool) and thinking > 0:
         return thinking
     return None
 
@@ -1166,7 +1166,7 @@ def _parse_usage(
                 )
                 if chunk_usage:
                     llm_usage = _parse_usage_model(chunk_usage, provider, model)
-                    # langchain-anthropic leaves thinking tokens out of usage_metadata.
+                    # langchain-anthropic before 1.5.5 leaves thinking tokens out of usage_metadata.
                     if llm_usage.reasoning_tokens is None:
                         llm_usage.reasoning_tokens = _extract_thinking_tokens(
                             bedrock_anthropic_usage

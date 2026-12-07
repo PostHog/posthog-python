@@ -1913,11 +1913,23 @@ def test_chat_anthropic_invoke_does_not_subtract_cache_tokens_twice(mock_client)
     assert props["$ai_cache_creation_input_tokens"] == 100
 
 
-@pytest.mark.parametrize("in_llm_output", [False, True])
-def test_anthropic_thinking_tokens_are_reasoning_tokens(mock_client, in_llm_output):
-    """langchain-anthropic leaves thinking tokens out of usage_metadata. The raw
-    Anthropic usage reports them in output_tokens_details, either in the
-    message's response_metadata or in llm_output."""
+@pytest.mark.parametrize(
+    "in_llm_output, thinking_tokens, reported_reasoning, expected",
+    [
+        (False, 700, None, 700),
+        (True, 700, None, 700),
+        (False, 700, 300, 300),
+        (False, 0, None, None),
+    ],
+    ids=["response_metadata", "llm_output", "reported_wins", "zero_omitted"],
+)
+def test_anthropic_thinking_tokens_are_reasoning_tokens(
+    mock_client, in_llm_output, thinking_tokens, reported_reasoning, expected
+):
+    """langchain-anthropic before 1.5.5 leaves thinking tokens out of
+    usage_metadata. The raw Anthropic usage reports them in
+    output_tokens_details, either in the message's response_metadata or in
+    llm_output."""
     from langchain_core.outputs import LLMResult, ChatGeneration
     from langchain_core.messages import AIMessage
     from uuid import uuid4
@@ -1933,20 +1945,19 @@ def test_anthropic_thinking_tokens_are_reasoning_tokens(mock_client, in_llm_outp
     raw_usage = {
         "input_tokens": 20,
         "output_tokens": 900,
-        "output_tokens_details": {"thinking_tokens": 700},
+        "output_tokens_details": {"thinking_tokens": thinking_tokens},
     }
     if in_llm_output:
         message = AIMessage(content="1161")
         llm_output = {"usage": raw_usage}
     else:
+        usage_metadata = {"input_tokens": 20, "output_tokens": 900, "total_tokens": 920}
+        if reported_reasoning is not None:
+            usage_metadata["output_token_details"] = {"reasoning": reported_reasoning}
         message = AIMessage(
             content="1161",
             response_metadata={"usage": raw_usage},
-            usage_metadata={
-                "input_tokens": 20,
-                "output_tokens": 900,
-                "total_tokens": 920,
-            },
+            usage_metadata=usage_metadata,
         )
         llm_output = None
     response = LLMResult(
@@ -1957,7 +1968,7 @@ def test_anthropic_thinking_tokens_are_reasoning_tokens(mock_client, in_llm_outp
 
     props = mock_client.capture_ai.call_args_list[0][1]["properties"]
     assert props["$ai_output_tokens"] == 900
-    assert props["$ai_reasoning_tokens"] == 700
+    assert props.get("$ai_reasoning_tokens") == expected
 
 
 def test_anthropic_thinking_tokens_do_not_override_reported_reasoning(mock_client):
