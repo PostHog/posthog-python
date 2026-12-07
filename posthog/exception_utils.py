@@ -1429,6 +1429,10 @@ _SECRET_MIN_CHAR_CLASSES = 3  # of {lower, upper, digit, symbol}
 
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
+# Word separators in identifiers (`orders_within_30_days`, `cache-ttl`, `http.server`).
+# Counting them as symbols gave every identifier with a digit three classes.
+_SECRET_SEPARATORS = frozenset("_-.")
+
 # Punctuation seen in object reprs / structured strings but never in a bare token; keeps
 # high-entropy reprs like `Thing(id=UUID('...'))` from being redacted.
 _SECRET_REJECT_CHARS = frozenset("()[]{}<>'\"`,;")
@@ -1439,15 +1443,6 @@ _UUID_RE = re.compile(
 
 # Lowercase word-like path segment; two around a '/' marks a filesystem path.
 _PATH_WORD_RE = re.compile(r"\A[a-z][a-z.]*\Z")
-
-# Words joined by `_`, `-` or `.`, each word letters with an optional trailing number
-# (`p95`, `v2`) or a number with an optional unit (`30`, `7d`). The separator and the
-# digit give an identifier like `orders_shipped_within_30_days` three character classes,
-# while a random token has a mixed-case or digit-interleaved run in some segment.
-_IDENTIFIER_WORD = r"(?:(?:[A-Z]?[a-z]+|[A-Z]+)[0-9]*|[0-9]+[a-z]*)"
-_DELIMITED_IDENTIFIER_RE = re.compile(
-    rf"\A[_.-]*{_IDENTIFIER_WORD}(?:[_.-]+{_IDENTIFIER_WORD})+[_.-]*\Z"
-)
 
 # Well-known credential formats, matched regardless of entropy. High-confidence,
 # distinctive-prefix patterns adapted from the gitleaks / detect-secrets rule sets.
@@ -1523,8 +1518,6 @@ def _is_high_entropy_secret(value):
         return False
     if _UUID_RE.match(value):
         return False
-    if _DELIMITED_IDENTIFIER_RE.match(value):
-        return False
 
     counts = Counter(value)
     distinct = counts.keys()
@@ -1559,7 +1552,7 @@ def _secret_character_class_count(distinct):
                 hex_only = False
         elif ch.isdigit():
             has_digit = True
-        else:
+        elif ch not in _SECRET_SEPARATORS:
             has_symbol = True
             hex_only = False
 
