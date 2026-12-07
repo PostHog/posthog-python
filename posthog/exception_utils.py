@@ -1429,22 +1429,20 @@ _SECRET_MIN_CHAR_CLASSES = 3  # of {lower, upper, digit, symbol}
 
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
-# Word separators in identifiers (`orders_within_30_days`, `cache-ttl`, `http.server`).
-# Counting them as symbols gave every identifier with a digit three classes. They are
-# ignored only in a single-case value whose segments are all words, one letter and a
-# number (`p95`, `v2`), or numbers with an optional short unit (`30`, `7d`). A random
-# `k3x9_q7m2_z8w4`, a capitalized passphrase and a passphrase with digits glued to its
-# words (`vortex17-jigsaw4`) still count them.
-_SECRET_SEPARATORS = frozenset("_-.")
+# Single-case identifiers with a number (`orders_within_30_days`, `latency_p95`,
+# `http.server.duration_p99`). Their separators would otherwise count as a symbol class.
+# Each segment is a word, one letter and a number (`p95`, `v2`), or a number with a short
+# unit (`30`, `7d`), so a random `k3x9_q7m2_z8w4` and a passphrase with digits glued to its
+# words (`vortex17-jigsaw4`) don't match.
 _LOWER_SEGMENT = r"(?:[a-z]+|[a-z][0-9]+|[0-9]+[a-z]{0,2})"
 _UPPER_SEGMENT = r"(?:[A-Z]+|[A-Z][0-9]+|[0-9]+[A-Z]{0,2})"
-_WORD_SEGMENTS_RE = re.compile(
+_IDENTIFIER_RE = re.compile(
     rf"\A[_.-]*(?:{_LOWER_SEGMENT}(?:[_.-]+{_LOWER_SEGMENT})*"
     rf"|{_UPPER_SEGMENT}(?:[_.-]+{_UPPER_SEGMENT})*)[_.-]*\Z"
 )
 # `re` keeps state per repeated segment, so a long value costs memory to match. Real
-# identifiers are short; anything longer counts its separators.
-_WORD_SEGMENTS_MAX_LENGTH = 256
+# identifiers are short.
+_IDENTIFIER_MAX_LENGTH = 256
 
 # Punctuation seen in object reprs / structured strings but never in a bare token; keeps
 # high-entropy reprs like `Thing(id=UUID('...'))` from being redacted.
@@ -1537,12 +1535,10 @@ def _is_high_entropy_secret(value):
     if not _SECRET_REJECT_CHARS.isdisjoint(distinct):
         return False
 
-    word_shaped = len(value) <= _WORD_SEGMENTS_MAX_LENGTH and _WORD_SEGMENTS_RE.match(
-        value
-    )
-    ignored = _SECRET_SEPARATORS if word_shaped else frozenset()
-    if _secret_character_class_count(distinct, ignored) < _SECRET_MIN_CHAR_CLASSES:
+    if _secret_character_class_count(distinct) < _SECRET_MIN_CHAR_CLASSES:
         return False  # identifiers, enums, slugs, numbers
+    if len(value) <= _IDENTIFIER_MAX_LENGTH and _IDENTIFIER_RE.match(value):
+        return False
 
     n = len(value)
     entropy = 0.0
@@ -1552,7 +1548,7 @@ def _is_high_entropy_secret(value):
     return entropy >= _SECRET_MIN_ENTROPY_BITS
 
 
-def _secret_character_class_count(distinct, ignored):
+def _secret_character_class_count(distinct):
     """Count token character classes, rejecting whitespace and pure-hex ids."""
     has_lower = has_upper = has_digit = has_symbol = False
     hex_only = True
@@ -1569,7 +1565,7 @@ def _secret_character_class_count(distinct, ignored):
                 hex_only = False
         elif ch.isdigit():
             has_digit = True
-        elif ch not in ignored:
+        else:
             has_symbol = True
             hex_only = False
 
