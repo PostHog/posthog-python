@@ -1228,7 +1228,9 @@ HIGH_ENTROPY_SECRETS = [
     "Trout.Cobalt.Ample.Pivot9",  # generated passphrase
     "Trout-Cobalt-Ample-Pivot",  # generated passphrase, no digit
     "vortex17-jigsaw4-quartz8-nymph29",  # generated passphrase, digits on words
-    "VORTEX17-JIGSAW4-QUARTZ8-NYMPH29",  # uppercase generated passphrase
+    "v2_zqkmtvfjbdnrxwspghycuelaoski",  # version prefix on a random letter run
+    "7kqzv-3mxpt-9brnw-2zflq",  # random digit-first chunks
+    "ABCDE-12345-FGHIJ-67890",  # uppercase product key
 ]
 
 NON_SECRETS = [

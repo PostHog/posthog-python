@@ -1429,16 +1429,14 @@ _SECRET_MIN_CHAR_CLASSES = 3  # of {lower, upper, digit, symbol}
 
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
-# Single-case identifiers with a number (`orders_within_30_days`, `latency_p95`,
+# Lowercase identifiers with a number (`orders_within_30_days`, `latency_p95`,
 # `http.server.duration_p99`). Their separators would otherwise count as a symbol class.
-# Each segment is a word, one letter and a number (`p95`, `v2`), or a number with a short
-# unit (`30`, `7d`), so a random `k3x9_q7m2_z8w4` and a passphrase with digits glued to its
-# words (`vortex17-jigsaw4`) don't match.
-_LOWER_SEGMENT = r"(?:[a-z]+|[a-z][0-9]+|[0-9]+[a-z]{0,2})"
-_UPPER_SEGMENT = r"(?:[A-Z]+|[A-Z][0-9]+|[0-9]+[A-Z]{0,2})"
+# Each segment is a word of up to 16 letters, one letter and a number (`p95`, `v2`), or a
+# number with a short unit (`30`, `7d`), so a random `k3x9_q7m2_z8w4`, a passphrase with
+# digits glued to its words (`vortex17-jigsaw4`) and `v2_<random letters>` don't match.
+_IDENTIFIER_SEGMENT = r"(?:[a-z]{1,16}|[a-z][0-9]+|[0-9]+[a-z]{0,2})"
 _IDENTIFIER_RE = re.compile(
-    rf"\A[_.-]*(?:{_LOWER_SEGMENT}(?:[_.-]+{_LOWER_SEGMENT})*"
-    rf"|{_UPPER_SEGMENT}(?:[_.-]+{_UPPER_SEGMENT})*)[_.-]*\Z"
+    rf"\A[_.-]*{_IDENTIFIER_SEGMENT}(?:[_.-]+{_IDENTIFIER_SEGMENT})*[_.-]*\Z"
 )
 # `re` keeps state per repeated segment, so a long value costs memory to match. Real
 # identifiers are short.
