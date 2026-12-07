@@ -1436,6 +1436,9 @@ _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 _SECRET_SEPARATORS = frozenset("_-.")
 _SEGMENT = r"(?:(?:[A-Z]?[a-z]+|[A-Z]+)[0-9]*|[0-9]+[a-z]*)"
 _WORD_SEGMENTS_RE = re.compile(rf"\A[_.-]*{_SEGMENT}(?:[_.-]+{_SEGMENT})*[_.-]*\Z")
+# `re` keeps state per repeated segment, so a long value costs memory to match. Real
+# identifiers are short; anything longer counts its separators.
+_WORD_SEGMENTS_MAX_LENGTH = 256
 
 # Punctuation seen in object reprs / structured strings but never in a bare token; keeps
 # high-entropy reprs like `Thing(id=UUID('...'))` from being redacted.
@@ -1528,7 +1531,10 @@ def _is_high_entropy_secret(value):
     if not _SECRET_REJECT_CHARS.isdisjoint(distinct):
         return False
 
-    ignored = _SECRET_SEPARATORS if _WORD_SEGMENTS_RE.match(value) else frozenset()
+    word_shaped = len(value) <= _WORD_SEGMENTS_MAX_LENGTH and _WORD_SEGMENTS_RE.match(
+        value
+    )
+    ignored = _SECRET_SEPARATORS if word_shaped else frozenset()
     if _secret_character_class_count(distinct, ignored) < _SECRET_MIN_CHAR_CLASSES:
         return False  # identifiers, enums, slugs, numbers
 
