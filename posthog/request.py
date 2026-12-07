@@ -311,7 +311,7 @@ def _process_response(
 
 
 def _is_connection_refused(exc: BaseException) -> bool:
-    """Return True when a requests transport error wraps a refused connection."""
+    """Return True when a transport error wraps a refused connection."""
     pending: List[Any] = [exc]
     seen = set()
     while pending:

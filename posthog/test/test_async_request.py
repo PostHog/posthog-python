@@ -167,6 +167,64 @@ async def test_async_flags_retries_contract_statuses_until_success(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("owns_client", [False, True])
+async def test_async_flags_does_not_retry_refused_connection(owns_client):
+    transport_error = httpx.ConnectError("All connection attempts failed")
+    transport_error.__cause__ = ConnectionRefusedError("Connection refused")
+    client = FakeAsyncClient([transport_error, FakeResponse(200, {"flags": {}})])
+
+    with (
+        mock.patch("posthog._async_request._build_client", return_value=client),
+        mock.patch("posthog._async_request.asyncio.sleep") as sleep,
+        pytest.raises(httpx.ConnectError) as raised,
+    ):
+        await async_flags(
+            "project-key",
+            "https://example.com",
+            timeout=3,
+            max_retries=2,
+            client=None if owns_client else client,
+            distinct_id="user-1",
+        )
+
+    assert raised.value is transport_error
+    assert len(client.calls) == 1
+    sleep.assert_not_awaited()
+    assert client.closed is owns_client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "transport_error",
+    [
+        httpx.ConnectError("DNS lookup failed"),
+        httpx.ConnectError("TLS handshake failed"),
+        httpx.ReadTimeout("Read timed out"),
+        httpx.ReadError("Connection reset"),
+    ],
+)
+async def test_async_flags_retries_while_handling_unrelated_refusal(transport_error):
+    client = FakeAsyncClient([transport_error, FakeResponse(200, {"flags": {}})])
+
+    with mock.patch("posthog._async_request.asyncio.sleep") as sleep:
+        try:
+            raise ConnectionRefusedError("An unrelated application connection")
+        except ConnectionRefusedError:
+            result = await async_flags(
+                "project-key",
+                "https://example.com",
+                timeout=3,
+                max_retries=1,
+                client=client,
+                distinct_id="user-1",
+            )
+
+    assert result == {"flags": {}}
+    assert len(client.calls) == 2
+    sleep.assert_awaited_once_with(0.3)
+
+
+@pytest.mark.asyncio
 async def test_async_flags_retries_remote_disconnect_then_succeeds():
     client = FakeAsyncClient(
         [
