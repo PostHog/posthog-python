@@ -1227,6 +1227,8 @@ HIGH_ENTROPY_SECRETS = [
     "Xkmp-qrvt-wzab-cdef-7",  # mixed-case token split by dashes
     "Trout.Cobalt.Ample.Pivot9",  # generated passphrase
     "Trout-Cobalt-Ample-Pivot",  # generated passphrase, no digit
+    "vortex17-jigsaw4-quartz8-nymph29",  # generated passphrase, digits on words
+    "VORTEX17-JIGSAW4-QUARTZ8-NYMPH29",  # uppercase generated passphrase
 ]
 
 NON_SECRETS = [

@@ -1431,12 +1431,13 @@ _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
 # Word separators in identifiers (`orders_within_30_days`, `cache-ttl`, `http.server`).
 # Counting them as symbols gave every identifier with a digit three classes. They are
-# ignored only in a single-case value whose segments are all words (letters, then an
-# optional number like `p95`) or numbers (with an optional unit like `7d`), so a random
-# `k3x9_q7m2_z8w4` and a capitalized passphrase still count them.
+# ignored only in a single-case value whose segments are all words, one letter and a
+# number (`p95`, `v2`), or numbers with an optional short unit (`30`, `7d`). A random
+# `k3x9_q7m2_z8w4`, a capitalized passphrase and a passphrase with digits glued to its
+# words (`vortex17-jigsaw4`) still count them.
 _SECRET_SEPARATORS = frozenset("_-.")
-_LOWER_SEGMENT = r"(?:[a-z]+[0-9]*|[0-9]+[a-z]*)"
-_UPPER_SEGMENT = r"(?:[A-Z]+[0-9]*|[0-9]+[A-Z]*)"
+_LOWER_SEGMENT = r"(?:[a-z]+|[a-z][0-9]+|[0-9]+[a-z]{0,2})"
+_UPPER_SEGMENT = r"(?:[A-Z]+|[A-Z][0-9]+|[0-9]+[A-Z]{0,2})"
 _WORD_SEGMENTS_RE = re.compile(
     rf"\A[_.-]*(?:{_LOWER_SEGMENT}(?:[_.-]+{_LOWER_SEGMENT})*"
     rf"|{_UPPER_SEGMENT}(?:[_.-]+{_UPPER_SEGMENT})*)[_.-]*\Z"
