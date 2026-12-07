@@ -25,6 +25,9 @@ from ._request_context import (
 from ._privacy import _otel_privacy_mode_enabled, _redacted_spans
 from .spans import _MAX_SPANS_PER_REQUEST, DEFAULT_HOST, is_ai_span
 
+# Bound before tests patch BatchSpanProcessor; reads OTEL_BSP_MAX_QUEUE_SIZE on each call.
+_default_max_queue_size = BatchSpanProcessor._default_max_queue_size
+
 if TYPE_CHECKING:
     from ...client import Client
 
@@ -114,8 +117,12 @@ class PostHogSpanProcessor(SpanProcessor):
             endpoint=f"{self._host}/i/v0/ai/otel",
             headers={"Authorization": f"Bearer {self._api_key}"},
         )
+        # The SDK rejects a batch larger than the queue, which OTEL_BSP_MAX_QUEUE_SIZE can set below the cap.
         self._processor = BatchSpanProcessor(
-            exporter, max_export_batch_size=_MAX_SPANS_PER_REQUEST
+            exporter,
+            max_export_batch_size=min(
+                _MAX_SPANS_PER_REQUEST, _default_max_queue_size()
+            ),
         )
         self._captured: Dict[
             Tuple[int, int], Tuple[RequestContext, weakref.finalize]

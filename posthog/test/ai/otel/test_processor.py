@@ -1,5 +1,6 @@
 import gc
 import json
+import os
 import threading
 import unittest
 import uuid
@@ -482,3 +483,24 @@ class TestPostHogSpanProcessorBatchLimit(unittest.TestCase):
             sorted(name for batch in exporter.batches for name in batch),
             sorted(names),
         )
+
+    def test_fits_batch_to_smaller_queue_from_env(self):
+        exporter = RecordingExporter()
+        env = {"OTEL_BSP_MAX_QUEUE_SIZE": "50", "OTEL_BSP_MAX_EXPORT_BATCH_SIZE": "50"}
+        with (
+            patch.dict(os.environ, env),
+            patch("posthog.ai.otel.processor.OTLPSpanExporter", return_value=exporter),
+        ):
+            processor = PostHogSpanProcessor(api_key="phc_test")
+        self.addCleanup(processor.shutdown)
+        provider = TracerProvider()
+        provider.add_span_processor(processor)
+        tracer = provider.get_tracer("test")
+
+        for i in range(40):
+            with tracer.start_as_current_span(f"gen_ai.chat.{i}"):
+                pass
+        self.assertTrue(processor.force_flush(timeout_millis=5000))
+
+        self.assertTrue(all(len(batch) <= 50 for batch in exporter.batches))
+        self.assertEqual(sum(len(batch) for batch in exporter.batches), 40)
