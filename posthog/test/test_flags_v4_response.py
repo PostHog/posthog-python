@@ -94,9 +94,9 @@ def _evaluate(client: Client, response: Dict[str, Any]) -> FeatureFlagEvaluation
 
 def test_vendored_fixtures_match_the_recorded_release_digests():
     source = _load("SOURCE.json")
-    assert source["release"] == "1.39.0"
-    assert source["revision"] == "732ce7c12b394225d5770a66ad3947c9ff6bab87"
-    assert source["contract_version"] == "12.0.0"
+    assert source["release"] == "1.42.0"
+    assert source["revision"] == "22e9a090fce78926bc365f3a4f2738b26e2e444c"
+    assert source["contract_version"] == "13.0.0"
     for name, entry in source["files"].items():
         digest = hashlib.sha256((FIXTURES / name).read_bytes()).hexdigest()
         assert digest == entry["sha256"], name

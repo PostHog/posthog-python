@@ -350,7 +350,8 @@ _Rule = Union[_TargetedRelease, _PercentageRollout, _Experiment]
 
 @dataclass(frozen=True)
 class _Config:
-    """A parsed ``filters`` document. ``default_value`` is ``None`` for a null default.
+    """A parsed ``filters`` document. ``default_value`` is ``None`` for a null default,
+    which only a string, number or object flag has.
 
     ``compares_dates`` says whether a rule has a date filter, so that evaluating the
     document can need the current time.
@@ -448,7 +449,9 @@ def _read_config(filters: Any) -> _Config:
             raise _malformed("aggregation_group_type_index")
         raise _unsupported("aggregation_group_type_index")
     default_value = _required(document, "default_value")
-    if default_value is not None and not _VALUE_CHECKS[return_type](default_value):
+    # A null default delegates to the caller default. A boolean flag has none.
+    delegates = default_value is None and return_type != "boolean"
+    if not delegates and not _VALUE_CHECKS[return_type](default_value):
         raise _malformed("default_value")
     rules = _array(document, "rules", _MAX_RULES)
     parsed = tuple(_read_rule(rule, return_type) for rule in rules)
@@ -743,9 +746,11 @@ def _read_operand(name: str, value: Any) -> Any:
     of a number depends on how the document spells it.
     """
     if name in _NUMBER_COMPARISONS:
-        if isinstance(value, str) or _is_number(value):
-            # A string that is not a number is an evaluation error, not a parse error.
-            return _to_number(value)
+        number = (
+            _read_numeric_string(value) if isinstance(value, str) else _to_number(value)
+        )
+        if number is not None:
+            return number
     elif name in _SEMVER_COMPARISONS or name in _SEMVER_RANGE_OPERATORS:
         if isinstance(value, str):
             return _read_semver_filter(name, value)
@@ -1012,20 +1017,17 @@ def _match_number(predicate: _Predicate, value: Any) -> bool:
         raise _invalid_property(
             f"The person property '{predicate.key}' is not a number"
         )
-    if predicate.operand is None:
-        raise _invalid_property(
-            f"The filter value for '{predicate.key}' is not a number"
-        )
     return _NUMBER_COMPARISONS[predicate.operator](number, predicate.operand)
 
 
 # The decimal numbers the reference reads from a string. Python's ``float`` also takes
 # surrounding whitespace and underscores. Fraction digits come only after the point:
 # two digit runs that could share digits would backtrack in quadratic time.
-_NUMBER_PATTERN = re.compile(
-    r"[+-]?(?:inf|infinity|nan|(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[+-]?[0-9]+)?)",
-    re.IGNORECASE,
-)
+_DECIMAL = r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+_NUMBER_PATTERN = re.compile(rf"[+-]?(?:inf|infinity|nan|{_DECIMAL})", re.IGNORECASE)
+# The numeric strings the config schema admits as a number filter value: the same
+# decimals, without the words.
+_NUMERIC_STRING_PATTERN = re.compile(rf"[+-]?{_DECIMAL}")
 
 
 def _to_number(value: Any) -> Optional[float]:
@@ -1034,6 +1036,18 @@ def _to_number(value: Any) -> Optional[float]:
         return float(value) if _NUMBER_PATTERN.fullmatch(value) else None
     # The caller checked that the value is JSON, so a number is finite binary64.
     return float(value) if _is_number(value) else None
+
+
+def _read_numeric_string(text: str) -> Optional[float]:
+    """Read a number filter string as binary64, or ``None`` when the schema rejects it.
+
+    The schema admits a decimal that reads as a finite number, so ``"1e999"`` is not
+    one. ``re.fullmatch`` also rejects a final newline, which ``$`` would let through.
+    """
+    if _NUMERIC_STRING_PATTERN.fullmatch(text) is None:
+        return None
+    number = float(text)
+    return number if math.isfinite(number) else None
 
 
 # --- Semantic versions ---------------------------------------------------------------
