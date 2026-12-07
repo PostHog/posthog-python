@@ -1430,8 +1430,12 @@ _SECRET_MIN_CHAR_CLASSES = 3  # of {lower, upper, digit, symbol}
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
 # Word separators in identifiers (`orders_within_30_days`, `cache-ttl`, `http.server`).
-# Counting them as symbols gave every identifier with a digit three classes.
+# Counting them as symbols gave every identifier with a digit three classes. They are
+# ignored only when every segment is a word (letters, then an optional number like `p95`)
+# or a number (with an optional unit like `7d`), so `k3x9_q7m2_z8w4` still counts them.
 _SECRET_SEPARATORS = frozenset("_-.")
+_SEGMENT = r"(?:(?:[A-Z]?[a-z]+|[A-Z]+)[0-9]*|[0-9]+[a-z]*)"
+_WORD_SEGMENTS_RE = re.compile(rf"\A[_.-]*{_SEGMENT}(?:[_.-]+{_SEGMENT})*[_.-]*\Z")
 
 # Punctuation seen in object reprs / structured strings but never in a bare token; keeps
 # high-entropy reprs like `Thing(id=UUID('...'))` from being redacted.
@@ -1524,7 +1528,8 @@ def _is_high_entropy_secret(value):
     if not _SECRET_REJECT_CHARS.isdisjoint(distinct):
         return False
 
-    if _secret_character_class_count(distinct) < _SECRET_MIN_CHAR_CLASSES:
+    ignored = _SECRET_SEPARATORS if _WORD_SEGMENTS_RE.match(value) else frozenset()
+    if _secret_character_class_count(distinct, ignored) < _SECRET_MIN_CHAR_CLASSES:
         return False  # identifiers, enums, slugs, numbers
 
     n = len(value)
@@ -1535,7 +1540,7 @@ def _is_high_entropy_secret(value):
     return entropy >= _SECRET_MIN_ENTROPY_BITS
 
 
-def _secret_character_class_count(distinct):
+def _secret_character_class_count(distinct, ignored):
     """Count token character classes, rejecting whitespace and pure-hex ids."""
     has_lower = has_upper = has_digit = has_symbol = False
     hex_only = True
@@ -1552,7 +1557,7 @@ def _secret_character_class_count(distinct):
                 hex_only = False
         elif ch.isdigit():
             has_digit = True
-        elif ch not in _SECRET_SEPARATORS:
+        elif ch not in ignored:
             has_symbol = True
             hex_only = False
 
