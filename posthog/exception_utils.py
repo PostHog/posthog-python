@@ -1431,11 +1431,16 @@ _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
 # Word separators in identifiers (`orders_within_30_days`, `cache-ttl`, `http.server`).
 # Counting them as symbols gave every identifier with a digit three classes. They are
-# ignored only when every segment is a word (letters, then an optional number like `p95`)
-# or a number (with an optional unit like `7d`), so `k3x9_q7m2_z8w4` still counts them.
+# ignored only in a single-case value whose segments are all words (letters, then an
+# optional number like `p95`) or numbers (with an optional unit like `7d`), so a random
+# `k3x9_q7m2_z8w4` and a capitalized passphrase still count them.
 _SECRET_SEPARATORS = frozenset("_-.")
-_SEGMENT = r"(?:(?:[A-Z]?[a-z]+|[A-Z]+)[0-9]*|[0-9]+[a-z]*)"
-_WORD_SEGMENTS_RE = re.compile(rf"\A[_.-]*{_SEGMENT}(?:[_.-]+{_SEGMENT})*[_.-]*\Z")
+_LOWER_SEGMENT = r"(?:[a-z]+[0-9]*|[0-9]+[a-z]*)"
+_UPPER_SEGMENT = r"(?:[A-Z]+[0-9]*|[0-9]+[A-Z]*)"
+_WORD_SEGMENTS_RE = re.compile(
+    rf"\A[_.-]*(?:{_LOWER_SEGMENT}(?:[_.-]+{_LOWER_SEGMENT})*"
+    rf"|{_UPPER_SEGMENT}(?:[_.-]+{_UPPER_SEGMENT})*)[_.-]*\Z"
+)
 # `re` keeps state per repeated segment, so a long value costs memory to match. Real
 # identifiers are short; anything longer counts its separators.
 _WORD_SEGMENTS_MAX_LENGTH = 256

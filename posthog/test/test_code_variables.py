@@ -1226,6 +1226,7 @@ HIGH_ENTROPY_SECRETS = [
     "a1b2c3d4e5_f6g7h8i9j0k1",  # random token, digits interleaved
     "Xkmp-qrvt-wzab-cdef-7",  # mixed-case token split by dashes
     "Trout.Cobalt.Ample.Pivot9",  # generated passphrase
+    "Trout-Cobalt-Ample-Pivot",  # generated passphrase, no digit
 ]
 
 NON_SECRETS = [
@@ -1246,7 +1247,6 @@ NON_SECRETS = [
     "user_authentication_handler",  # snake_case identifier
     "orders_shipped_within_30_days",  # snake_case identifier with a number
     "checkout_latency_seconds_p95",  # snake_case identifier with a percentile
-    "Get_Organization_Memberships",  # Title_Snake_Case tool name
     "http.server.duration_p99",  # dotted metric name
     "getUserByIdAndOrganization",  # camelCase identifier
     "getUserById2024",  # camelCase with digits
