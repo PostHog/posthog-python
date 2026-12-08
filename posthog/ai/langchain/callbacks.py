@@ -938,6 +938,22 @@ def _extract_web_search_requests(usage: Union[BaseModel, dict]) -> Optional[int]
     return None
 
 
+def _extract_thinking_tokens(usage: Any) -> Optional[int]:
+    if isinstance(usage, BaseModel):
+        usage = usage.__dict__
+    if not isinstance(usage, dict):
+        return None
+    details = usage.get("output_tokens_details")
+    thinking = (
+        details.get("thinking_tokens")
+        if isinstance(details, dict)
+        else getattr(details, "thinking_tokens", None)
+    )
+    if isinstance(thinking, int) and not isinstance(thinking, bool) and thinking > 0:
+        return thinking
+    return None
+
+
 def _parse_usage_model(
     usage: Union[BaseModel, dict],
     provider: Optional[str] = None,
@@ -1071,6 +1087,10 @@ def _parse_usage_model(
         normalized_usage.output_tokens = max(
             normalized_usage.output_tokens - normalized_usage.reasoning_tokens, 0
         )
+
+    # Anthropic counts thinking inside output_tokens, so it is not subtracted.
+    if normalized_usage.reasoning_tokens is None:
+        normalized_usage.reasoning_tokens = _extract_thinking_tokens(usage)
     return normalized_usage
 
 
@@ -1146,6 +1166,11 @@ def _parse_usage(
                 )
                 if chunk_usage:
                     llm_usage = _parse_usage_model(chunk_usage, provider, model)
+                    # langchain-anthropic before 1.5.5 leaves thinking tokens out of usage_metadata.
+                    if llm_usage.reasoning_tokens is None:
+                        llm_usage.reasoning_tokens = _extract_thinking_tokens(
+                            bedrock_anthropic_usage
+                        )
                     break
 
     if llm_usage.web_search_count is None:
