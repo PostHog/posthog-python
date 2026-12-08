@@ -80,3 +80,27 @@ async def test_tools_list_failure_without_error_uses_one_message(enabled):
         0
     ]
     assert exception["value"] == "tools/list returned an error"
+
+
+@pytest.mark.parametrize(
+    "errno, kept", [(2, True), (SECRET, False)], ids=["numeric", "text"]
+)
+async def test_errno_text_is_withheld_with_error_messages(errno, kept):
+    events = []
+    client = PostHogMCP(
+        "phc_test",
+        send=False,
+        before_send=lambda event: events.append(event) or event,
+        capture_error_messages=False,
+    )
+    try:
+        raise OSError(errno, "failed")
+    except OSError as error:
+        client.capture_tool_call("lookup", is_error=True, error=error)
+    await flush_background()
+
+    exception = events_named(events, "$exception")[0]["properties"]["$exception_list"][
+        0
+    ]
+    assert ("errno" in exception["mechanism"]["meta"]) is kept
+    assert SECRET not in str(events)

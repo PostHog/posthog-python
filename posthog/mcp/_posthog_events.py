@@ -273,13 +273,27 @@ def _without_error_text(event: Event) -> Event:
         "error": {
             **error,
             "$exception_list": [
-                {**entry, "value": f"{subject} returned an error"}
+                _without_text(entry, f"{subject} returned an error")
                 if isinstance(entry, dict)
                 else entry
                 for entry in error.get("$exception_list") or []
             ],
         },
     }
+
+
+def _without_text(entry: Dict[str, Any], placeholder: str) -> Dict[str, Any]:
+    """``entry`` with ``placeholder`` as its value and no non-numeric ``errno``,
+    which an ``OSError`` built from strings carries as text."""
+    meta = (entry.get("mechanism") or {}).get("meta") or {}
+    errno = meta.get("errno") or {}
+    result = {**entry, "value": placeholder}
+    if errno and not isinstance(errno.get("number"), int):
+        result["mechanism"] = {
+            **entry["mechanism"],
+            "meta": {k: v for k, v in meta.items() if k != "errno"},
+        }
+    return result
 
 
 def _add_error_details(event: Event, properties: Dict[str, Any]) -> None:
