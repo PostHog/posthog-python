@@ -332,6 +332,30 @@ async def test_a_long_error_type_is_the_same_with_and_without_its_text():
     assert types[0] == types[1]
 
 
+def _wide_tree(depth):
+    if depth == 0:
+        return "y" * 200
+    return {str(i): _wide_tree(depth - 1) for i in range(12)}
+
+
+async def test_withheld_error_text_survives_a_payload_that_truncation_flattens():
+    data, client = _data(capture_error_messages=False)
+    await record_tool_call(
+        data,
+        SESSION,
+        name="lookup",
+        arguments={},
+        result=_wide_tree(5),
+        error=FileNotFoundError(2, SECRET),
+    )
+    await flush_background()
+
+    exception = events_named(client, "$exception")[0]["properties"]
+    assert _tool_call(client)[P.ERROR_MESSAGE] == "Tool lookup returned an error"
+    assert SECRET not in json.dumps(client.events)
+    assert exception["$exception_list"][0]["value"] == "Tool lookup returned an error"
+
+
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("enabled", [True, False])
 async def test_payload_options_cover_every_event_of_an_instrumented_server(

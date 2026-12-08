@@ -282,11 +282,16 @@ def _without_error_text(event: Event) -> Event:
     }
 
 
+def _dict_or_empty(value: Any) -> Dict[str, Any]:
+    """Truncation flattens nested values past its depth budget to ``"[Object]"``."""
+    return value if isinstance(value, dict) else {}
+
+
 def _without_text(entry: Dict[str, Any], placeholder: str) -> Dict[str, Any]:
     """``entry`` with ``placeholder`` as its value and no non-numeric ``errno``,
     which an ``OSError`` built from strings carries as text."""
-    meta = (entry.get("mechanism") or {}).get("meta") or {}
-    errno = meta.get("errno") or {}
+    meta = _dict_or_empty(_dict_or_empty(entry.get("mechanism")).get("meta"))
+    errno = _dict_or_empty(meta.get("errno"))
     result = {**entry, "value": placeholder}
     if errno and not isinstance(errno.get("number"), int):
         result["mechanism"] = {
