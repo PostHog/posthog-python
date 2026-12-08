@@ -504,3 +504,23 @@ class TestPostHogSpanProcessorBatchLimit(unittest.TestCase):
 
         self.assertTrue(all(len(batch) <= 50 for batch in exporter.batches))
         self.assertEqual(sum(len(batch) for batch in exporter.batches), 40)
+
+    def test_honors_smaller_batch_size_from_env(self):
+        exporter = RecordingExporter()
+        with (
+            patch.dict(os.environ, {"OTEL_BSP_MAX_EXPORT_BATCH_SIZE": "5"}),
+            patch("posthog.ai.otel.processor.OTLPSpanExporter", return_value=exporter),
+        ):
+            processor = PostHogSpanProcessor(api_key="phc_test")
+        self.addCleanup(processor.shutdown)
+        provider = TracerProvider()
+        provider.add_span_processor(processor)
+        tracer = provider.get_tracer("test")
+
+        for i in range(12):
+            with tracer.start_as_current_span(f"gen_ai.chat.{i}"):
+                pass
+        self.assertTrue(processor.force_flush(timeout_millis=5000))
+
+        self.assertTrue(all(len(batch) <= 5 for batch in exporter.batches))
+        self.assertEqual(sum(len(batch) for batch in exporter.batches), 12)
