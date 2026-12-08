@@ -2353,6 +2353,13 @@ def _property_date_in_timezone(value, timezone: datetime.tzinfo) -> datetime.dat
             "The date provided must be a string or date object",
             reason=UnresolvedFlagReason.MISSING_CONTEXT,
         )
+    # The flags service reads a number in a string as Unix seconds, where the parser
+    # would read "20240601" as a date, so the service decides.
+    if isinstance(value, str) and _is_number_text(value):
+        raise InconclusiveMatchError(
+            "The date provided is a number, which the flags service reads as Unix seconds",
+            reason=UnresolvedFlagReason.MISSING_CONTEXT,
+        )
     try:
         if isinstance(value, str):
             value = parse_datetime(value)
@@ -2370,6 +2377,14 @@ def _property_date_in_timezone(value, timezone: datetime.tzinfo) -> datetime.dat
             reason=UnresolvedFlagReason.MISSING_CONTEXT,
         )
     return instant
+
+
+def _is_number_text(value: str) -> bool:
+    try:
+        float(value)
+    except ValueError:
+        return False
+    return True
 
 
 def _instant_in_timezone(

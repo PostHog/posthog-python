@@ -208,6 +208,15 @@ ROWS = {
         MISSING_CONTEXT,
         MISSING_CONTEXT,
     ),
+    # The flags service reads a number in a string as Unix seconds. Without a timezone
+    # the parser reads "20240601" as a date, as before.
+    "property_number_text": (
+        "is_date_before",
+        "2024-03-31",
+        "20240601",
+        MISSING_CONTEXT,
+        False,
+    ),
 }
 
 
