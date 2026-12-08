@@ -1,5 +1,11 @@
 # posthog
 
+## 8.15.0 — 2026-12-08
+
+### Minor changes
+
+- [1c905349](https://github.com/posthog/posthog-python/commit/1c905349e1ec98fc447d8246a6278d9b6d7c66fe) `posthog.mcp`: add `capture_error_messages` to `PostHogMCP`; set to `False`, a failure sends `Tool <name> returned an error` as its text and keeps its type, stack and status. — Thanks @lucasheriques!
+
 ## 8.14.1 — 2026-12-07
 
 ### Patch changes
