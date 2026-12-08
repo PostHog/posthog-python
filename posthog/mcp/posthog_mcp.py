@@ -33,7 +33,7 @@ from ._conversation_id import (
     resolve_conversation_id,
 )
 from ._event_types import MCPAnalyticsEventType
-from ._exceptions import capture_exception, http_status
+from ._exceptions import http_status
 from ._input_required import (
     input_requests as _round_input_requests,
     input_responses as _normalize_input_responses,
@@ -44,6 +44,7 @@ from ._instrumentation import (
     VIRTUAL_TOOL_FEEDBACK,
     VIRTUAL_TOOL_MISSING_CAPABILITY,
     VirtualToolCollisionVariant,
+    _set_error,
     drain_pending_sync,
     fire_and_forget,
     virtual_tool_collision_message,
@@ -136,6 +137,7 @@ class PostHogMCP(Client):
         collect_feedback: Union[bool, CollectFeedbackOptions] = False,
         server_build: Optional[str] = None,
         enable_conversation_id: bool = True,
+        capture_error_messages: bool = True,
         **kwargs: Any,
     ) -> None:
         self._server_build = validate_server_build(server_build)
@@ -170,6 +172,7 @@ class PostHogMCP(Client):
         self._capture_model = capture_model
         self._model_parameter_injected: Dict[str, bool] = {}
         self._enable_conversation_id = enable_conversation_id
+        self._capture_error_messages = capture_error_messages
         self._conversation_ownership: Dict[str, _ConversationOwnership] = {}
         # (kind, name) collision warnings already emitted from prepare_tool_list,
         # so a host that prepares a listing per request logs each once.
@@ -290,8 +293,10 @@ class PostHogMCP(Client):
         _apply_intent(event, intent, intent_source)
         _apply_model(event, llm_model, llm_model_source)
         if is_error:
-            event["error"] = capture_exception(
-                error if error is not None else f"Tool {tool_name} returned an error"
+            _set_error(
+                event,
+                error if error is not None else f"Tool {tool_name} returned an error",
+                self._capture_error_messages,
             )
             event["error_status"] = http_status(error)
         self._emit(event)
@@ -451,8 +456,10 @@ class PostHogMCP(Client):
         event["is_error"] = is_error
         event["error_type"] = error_type
         if is_error:
-            event["error"] = capture_exception(
-                error if error is not None else "tools/list failed"
+            _set_error(
+                event,
+                error if error is not None else "tools/list returned an error",
+                self._capture_error_messages,
             )
         self._emit(event)
 
