@@ -1,5 +1,30 @@
 # posthog
 
+## 8.14.1 — 2026-12-07
+
+### Patch changes
+
+- [614bb21f](https://github.com/posthog/posthog-python/commit/614bb21f85cfc23b3d2cb6cafe3723d4e518dfb4) The last-resort secret detector no longer redacts lowercase identifiers with a number in them, such as `orders_shipped_within_30_days` or `checkout_latency_seconds_p95`. MCP analytics replaced these with `[redacted]` in `$mcp_parameters`, `$mcp_response` and `$mcp_intent`, and error tracking masked them in code variables. A lowercase value of up to 256 characters is now kept when each part is a word of up to 16 letters, one letter and a number (`p95`), a number (`30`), or a number of up to four digits with a short unit (`7d`). Lowercase passphrases and keys whose numbers are separate words, such as `vortex-17-jigsaw-quartz`, have the same shape and are now captured too. Uppercase values, passphrases with digits on their words, mixed-case tokens and capitalized passphrases are redacted as before. — Thanks @lucasheriques!
+
+## 8.14.0 — 2026-12-07
+
+### Minor changes
+
+- [4f0a82bf](https://github.com/posthog/posthog-python/commit/4f0a82bf4aca6f52c90461a1fec35b6cfb68e028) Local evaluation now asks for flag definitions with `v=2`, on the first load and on every poll, so it receives flags in the newer configuration format and evaluates them locally. A flag it cannot evaluate locally falls back to a remote request in the default mode and has no value with `only_evaluate_locally`, as for any other flag it cannot resolve. For a project without such flags the definitions response does not change. — Thanks @andehen!
+
+## 8.13.0 — 2026-12-04
+
+### Minor changes
+
+- [fd7a5d58](https://github.com/posthog/posthog-python/commit/fd7a5d581af7236ee516d4a7c84b1a037657facf) Send the same transactional email to up to 100 recipients in one request with `emails.batch()`, one email each, from a template with `template_data` per recipient or from content in your code. More than 100 recipients raises `ValueError` before anything is sent. The client gives each recipient an idempotency key that every retry reuses, and returns a result per recipient: `queued`, `failed` or `unconfirmed`. A request that fails as a whole, such as a `413` `content_too_large`, raises `EmailBatchError` with every recipient's result. — Thanks @Silthus!
+- [78f3aa29](https://github.com/posthog/posthog-python/commit/78f3aa2902c0a24e14efb573111254abb47b0d79) Schedule a transactional email with `scheduled_at` on `emails.send()`, up to 7 days ahead, on PostHog Cloud. A naive `datetime`, a string without an offset, or a client whose host isn't PostHog Cloud (`scheduling_requires_cloud`) raises before any request. The client rounds the time up to the millisecond and checks that PostHog confirmed it, raising `schedule_not_confirmed` with the email's `message_id` otherwise. Send results now carry `status` and `scheduled_at`. — Thanks @Silthus!
+
+## 8.12.4 — 2026-12-04
+
+### Patch changes
+
+- [8f790c02](https://github.com/posthog/posthog-python/commit/8f790c029d9947d11abde6dbf254eca378851d4d) Tool spans that report an error now always carry `$ai_error`: in privacy mode it is the fixed label `ToolError`, and outside it media is redacted (even with full AI capture on) and empty content gives the same label. Claude Agent SDK tool inputs are redacted when the span is sent, so privacy and media capture settings changed while a tool ran apply. Closing the `query()` stream early now sends tool spans still waiting for a result, LangChain `PostHogMiddleware` tool spans set `$ai_span_type: "tool"` and report a returned error `ToolMessage` the same way as `CallbackHandler`, and Claude Agent SDK `tool_result` blocks in the next generation's `$ai_input` carry `is_error`. — Thanks @DanielVisca!
+
 ## 8.12.3 — 2026-12-04
 
 ### Patch changes

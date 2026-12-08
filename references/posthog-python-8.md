@@ -553,6 +553,7 @@ Retries: a send retries up to `max_retries` times after a network error, a 409 `
 
 Name | Description
 ---- | -----------
+`batch` | Queue the same email for up to 100 recipients, one email each.
 `close` | Close the HTTP connections this client opened. A `session` you passed in stays open.
 `get` | Read what happened to an email that `send` queued.
 `send` | Queue one email, from a template in PostHog or from content in your code.
@@ -567,6 +568,57 @@ Name | Type | Description
 `migrated_from` |  | 
 `secret_key` |  | 
 `timeout` |  | 
+
+#### `posthog.emails.Emails.batch`
+
+```python
+batch(**kwargs: Any) -> SendBatchResult
+```
+
+Queue the same email for up to 100 recipients, one email each.
+
+Pass the template form, with `template_id`, or the code form, with `template_key`: see `TemplateBatchArgs` and `CodeBatchArgs`. The client sends every recipient in one request.
+
+Each recipient has an `idempotency_key`, given or made by the client, that every retry reuses, so a retry never queues an email twice.
+
+**Parameters:**
+
+Name | Description
+---- | -----------
+`recipients` | 1 to 100 recipients, each a `BatchRecipient`.
+`template_id` | The UUID of a template made transactional in PostHog.
+`template_data` | Values for the template, shared by every recipient.
+`template_key` | Names the email of the code form. With it, pass the content as `send` takes it.
+`max_retries` | Overrides the client's maximum number of retries for the request. `0` turns retries off.
+
+**Returns:**
+
+Type | Description
+---- | -----------
+`SendBatchResult` | A result per recipient, in the order of `recipients`. Check each `status`: `queued`, `failed` or `unconfirmed`. Send an `unconfirmed` email again with the same key to make sure it goes out once.
+
+**Raises:**
+
+Type | Description
+---- | -----------
+`EmailBatchError` | The request failed as a whole. `results` holds every recipient. `code` is `content_too_large` on a 413 when the request was larger than PostHog takes at once: split the recipients into smaller batches, or send less shared content or `template_data` when that alone passes the limit. On a 400 the shared content or `template_data` is too large to copy to every recipient, and `message` says what to send less of. `batch_unavailable` means the project can't send batches yet: send each email the batch didn't queue with `send` and its recipient's `idempotency_key`. `client_closed` means the client shut down before a retry.
+`EmailError` | The client sent nothing, such as when it is disabled.
+`(TypeError, ValueError)` | An argument has the wrong type or format, such as more than 100 recipients or two recipients with the same `idempotency_key`.
+
+**Examples:**
+
+```python
+result = emails.batch(
+    template_id="0190f6d2-7c1e-7b3a-9f5e-1c2d3e4f5a6b",
+    recipients=[
+        {"to": "ada@example.com", "template_data": {"name": "Ada"}},
+        {"to": "alan@example.com", "template_data": {"name": "Alan"}},
+    ],
+)
+for email in result.results:
+    if email.status != "queued":
+        print(email.to, email.status, email.error)
+```
 
 #### `posthog.emails.Emails.close`
 
@@ -678,19 +730,20 @@ Name | Description
 `distinct_id` | The recipient's distinct ID in your product. The email's events go to this person. Without it, they go to a person whose distinct ID is the email address.
 `idempotency_key` | 1 to 255 visible ASCII characters. A send with a key that PostHog has already accepted queues nothing and returns the first send's result. Without it, the client makes a key that covers its own retries. Pass a key derived from what the email is for, such as `welcome:user_123`, to cover retries outside this call, too. PostHog keeps a key for 7 days, so finish your own retries within 7 days of the first send.
 `max_retries` | Overrides the client's maximum number of retries for this send. `0` turns retries off.
+`scheduled_at` | When to send the email, up to 7 days ahead: an aware `datetime`, or an ISO 8601 string with an offset, such as `"2026-12-01T09:00:00+02:00"`. The client rounds it up to the next millisecond and sends that time on every retry. A time at or before now sends the email now. Only a client on PostHog Cloud schedules.
 
 **Returns:**
 
 Type | Description
 ---- | -----------
-`SendEmailResult` | The queued email. A result means PostHog queued the email, not that it was delivered.
+`SendEmailResult` | The accepted email. A result means PostHog queued or scheduled the email, not that it was delivered. `status` says which.
 
 **Raises:**
 
 Type | Description
 ---- | -----------
-`EmailError` | PostHog did not queue the email, or the client could not tell whether it did, after the retries that `Emails` describes. Branch on `code`. With attachments, `code` is `too_many_attachments`, `message_too_large` or `invalid_attachment` before any request, `attachment_upload_failed` when the storage refused an upload, and `network_error` with `field` naming the attachment when the storage didn't answer. With `headers` or `tags`, `code` is `invalid_header` or `invalid_tag` when PostHog refuses one, `sandbox_fields_unsupported` from the PostHog test sender, and `field_not_accepted` from a PostHog version that doesn't take them yet.
-`(TypeError, ValueError)` | An argument has the wrong type or format, the call passes both `template_id` and `template_key` or neither, or it passes a field its form doesn't take. Nothing is sent.
+`EmailError` | PostHog did not queue the email, the client could not tell whether it did after the retries that `Emails` describes, or, with `schedule_not_confirmed`, PostHog queued it without confirming the time. Branch on `code`. With attachments, `code` is `too_many_attachments`, `message_too_large` or `invalid_attachment` before any request, `attachment_upload_failed` when the storage refused an upload, and `network_error` with `field` naming the attachment when the storage didn't answer. With `scheduled_at`, `code` is `scheduling_requires_cloud` before any request when the client's host isn't PostHog Cloud, and `schedule_not_confirmed` when PostHog accepted the email without confirming the time, or answered that it goes out now for a time more than 60 seconds ahead of the client's clock at the first attempt. `message_id` then names the email, which may go out at another time. With `headers` or `tags`, `code` is `invalid_header` or `invalid_tag` when PostHog refuses one, `sandbox_fields_unsupported` from the PostHog test sender, and `field_not_accepted` from a PostHog version that doesn't take them yet.
+`(TypeError, ValueError)` | An argument has the wrong type or format, such as a `scheduled_at` without a timezone, the call passes both `template_id` and `template_key` or neither, or it passes a field its form doesn't take. Nothing is sent.
 
 **Examples:**
 
@@ -743,6 +796,7 @@ Pass `http_client` to send through your own `httpx.AsyncClient`, for example one
 Name | Description
 ---- | -----------
 `aclose` | Close the HTTP connections this client opened. An `http_client` you passed in stays open.
+`batch` | Queue the same email for many recipients, one email each.
 `get` | Read what happened to an email that `send` queued.
 `send` | Queue one email, from a template in PostHog or from content in your code.
 
@@ -764,6 +818,16 @@ async aclose() -> None
 ```
 
 Close the HTTP connections this client opened. An `http_client` you passed in stays open.
+
+#### `posthog.emails.AsyncEmails.batch`
+
+```python
+async batch(**kwargs: Any) -> SendBatchResult
+```
+
+Queue the same email for many recipients, one email each.
+
+Takes the same arguments, returns the same result and raises the same errors as `Emails.batch`.
 
 #### `posthog.emails.AsyncEmails.disabled`
 
@@ -835,7 +899,7 @@ timeout = timeout
 ### `EmailError`
 
 ```python
-EmailError(*, name: str, code: str, message: str, status_code: Optional[int] = None, why: Optional[str] = None, fix: Optional[str] = None, docs_url: Optional[str] = None, field: Optional[str] = None, retry_after: Optional[float] = None) -> None
+EmailError(*, name: str, code: str, message: str, status_code: Optional[int] = None, why: Optional[str] = None, fix: Optional[str] = None, docs_url: Optional[str] = None, field: Optional[str] = None, retry_after: Optional[float] = None, message_id: Optional[str] = None) -> None
 ```
 
 Bases: `Exception`
@@ -859,6 +923,7 @@ Name | Type | Description
 `docs_url` |  | A docs page about the error, when PostHog gave one.
 `field` |  | The request field the error is about, when there is one.
 `retry_after` |  | Seconds to wait before retrying, when PostHog said.
+`message_id` |  | The message ID of an email PostHog accepted, when the error is about that email, such as `schedule_not_confirmed`.
 
 #### `posthog.emails.EmailError.code`
 
@@ -890,6 +955,12 @@ fix = fix
 message = message
 ```
 
+#### `posthog.emails.EmailError.message_id`
+
+```python
+message_id = message_id
+```
+
 #### `posthog.emails.EmailError.name`
 
 ```python
@@ -917,10 +988,10 @@ why = why
 ### `SendEmailResult`
 
 ```python
-SendEmailResult(id: str, replayed: bool = False, warnings: tuple[EmailWarning, ...] = ()) -> None
+SendEmailResult(id: str, replayed: bool = False, warnings: tuple[EmailWarning, ...] = (), scheduled_at: Optional[datetime] = None) -> None
 ```
 
-The queued email. `id` is its message ID.
+The accepted email. `id` is its message ID.
 
 **Attributes:**
 
@@ -929,6 +1000,8 @@ Name | Type | Description
 `id` | `str` | The email's message ID.
 `replayed` | `bool` | `True` when the response says PostHog replayed an earlier send for the same `idempotency_key` instead of sending again.
 `warnings` | `tuple[EmailWarning, ...]` | Warnings PostHog returned about the request.
+`status` | `Literal['queued', 'scheduled']` | `"scheduled"` when the email waits for its `scheduled_at`, `"queued"` when it goes out now.
+`scheduled_at` | `Optional[datetime]` | When a scheduled email goes out, in UTC. `None` for an email that goes out now, also when `scheduled_at` had already passed when PostHog accepted it.
 
 #### `posthog.emails.SendEmailResult.id`
 
@@ -940,6 +1013,18 @@ id: str
 
 ```python
 replayed: bool = False
+```
+
+#### `posthog.emails.SendEmailResult.scheduled_at`
+
+```python
+scheduled_at: Optional[datetime] = None
+```
+
+#### `posthog.emails.SendEmailResult.status`
+
+```python
+status: Literal['queued', 'scheduled']
 ```
 
 #### `posthog.emails.SendEmailResult.warnings`
@@ -992,6 +1077,7 @@ What happened to an email that `send()` queued.
 
 `status` is one of:
 
+- `scheduled`: the email waits for its `scheduled_at`.
 - `queued`: the email waits to go out.
 - `sent`: PostHog handed the email to the email provider.
 - `failed`: the email was not sent, and `reason` says why.
@@ -1056,6 +1142,7 @@ Name | Description
 `distinct_id` | The recipient's distinct ID in your product.
 `idempotency_key` | 1 to 255 visible ASCII characters.
 `max_retries` | Overrides the client's maximum number of retries for this send. `0` turns retries off.
+`scheduled_at` | When to send the email, up to 7 days ahead, on PostHog Cloud only. See `Emails.send`.
 
 **Attributes:**
 
@@ -1064,6 +1151,7 @@ Name | Type | Description
 `distinct_id` | `NotRequired[Optional[str]]` | 
 `idempotency_key` | `NotRequired[Optional[str]]` | 
 `max_retries` | `NotRequired[Optional[int]]` | 
+`scheduled_at` | `NotRequired[Optional[Union[datetime, str]]]` | 
 `template_data` | `NotRequired[Optional[Mapping[str, Any]]]` | 
 `template_id` | `Union[str, UUID]` | 
 `to` | `str` | 
@@ -1084,6 +1172,12 @@ idempotency_key: NotRequired[Optional[str]]
 
 ```python
 max_retries: NotRequired[Optional[int]]
+```
+
+#### `posthog.emails.TemplateEmailArgs.scheduled_at`
+
+```python
+scheduled_at: NotRequired[Optional[Union[datetime, str]]]
 ```
 
 #### `posthog.emails.TemplateEmailArgs.template_data`
@@ -1138,6 +1232,7 @@ Name | Description
 `distinct_id` | The recipient's distinct ID in your product.
 `idempotency_key` | 1 to 255 visible ASCII characters. Template sends and code sends share one set of keys: a key already used for another email, or for a `template_id` send, raises `idempotency_key_reused`. A retry with the same key returns the first send's result, also when its workflow was paused since.
 `max_retries` | Overrides the client's maximum number of retries for this send. `0` turns retries off.
+`scheduled_at` | When to send the email, up to 7 days ahead, on PostHog Cloud only. See `Emails.send`.
 
 **Attributes:**
 
@@ -1154,6 +1249,7 @@ Name | Type | Description
 `idempotency_key` | `NotRequired[Optional[str]]` | 
 `max_retries` | `NotRequired[Optional[int]]` | 
 `reply_to` | `NotRequired[Optional[Union[str, Sequence[str]]]]` | 
+`scheduled_at` | `NotRequired[Optional[Union[datetime, str]]]` | 
 `sensitive` | `NotRequired[Optional[bool]]` | 
 `subject` | `str` | 
 `tags` | `NotRequired[Optional[Mapping[str, str]]]` | 
@@ -1226,6 +1322,12 @@ max_retries: NotRequired[Optional[int]]
 
 ```python
 reply_to: NotRequired[Optional[Union[str, Sequence[str]]]]
+```
+
+#### `posthog.emails.CodeEmailArgs.scheduled_at`
+
+```python
+scheduled_at: NotRequired[Optional[Union[datetime, str]]]
 ```
 
 #### `posthog.emails.CodeEmailArgs.sensitive`
