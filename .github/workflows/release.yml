@@ -117,7 +117,7 @@ jobs:
             echo "has-changesets=true" >> "$GITHUB_OUTPUT"
           else
             echo "has-changesets=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::No pending changesets on main; another release already published them. Skipping."
+            echo "::notice::No pending changesets on main; another release run already consumed them. Skipping."
           fi
 
       - name: Get GitHub App token
