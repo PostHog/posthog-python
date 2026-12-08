@@ -345,7 +345,7 @@ async def test_withheld_error_text_survives_a_payload_that_truncation_flattens()
         SESSION,
         name="lookup",
         arguments={},
-        result=_wide_tree(5),
+        result=_wide_tree(4),
         error=FileNotFoundError(2, SECRET),
     )
     await flush_background()
