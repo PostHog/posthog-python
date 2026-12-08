@@ -1,5 +1,11 @@
 # posthog
 
+## 8.15.2 — 2026-12-08
+
+### Patch changes
+
+- [8cb0f3fc](https://github.com/posthog/posthog-python/commit/8cb0f3fc7883eb82635f541e55e785d8ab9ee8f8) The LangChain callback handler now captures Anthropic thinking tokens as `$ai_reasoning_tokens` with langchain-anthropic before 1.5.5. Those versions leave them out of `usage_metadata`, so the handler reads `output_tokens_details.thinking_tokens` from the raw Anthropic usage when no other reasoning count is reported. — Thanks @ioannisj!
+
 ## 8.15.1 — 2026-12-08
 
 ### Patch changes
