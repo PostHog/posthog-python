@@ -1,5 +1,11 @@
 # posthog
 
+## 8.15.1 — 2026-12-08
+
+### Patch changes
+
+- [6174f1d5](https://github.com/posthog/posthog-python/commit/6174f1d58b9f9bc3944352868740dd80e7ca7f01) Local evaluation now leaves a flag in the newer configuration format to the flags service when its boolean default is null, or when a `gt`, `gte`, `lt` or `lte` filter value is a string that is not a finite decimal number, such as `"abc"`, `"Infinity"` or `"1e999"`. Such a flag falls back to a `/flags` request, or is unresolved with `only_evaluate_locally=True` and the reason `unsupported_definition`, as for any other definition the SDK cannot read. — Thanks @andehen!
+
 ## 8.15.0 — 2026-12-08
 
 ### Minor changes
