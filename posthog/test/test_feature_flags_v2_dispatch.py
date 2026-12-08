@@ -2168,4 +2168,4 @@ def test_the_client_replay_covers_the_corpora():
         len(other_timezone),
         len(succeeding) - len(reachable),
         len(REPLAYED) - len(succeeding),
-    ) == (218, 8, 8, 43)
+    ) == (214, 8, 8, 48)

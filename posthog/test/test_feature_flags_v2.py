@@ -243,13 +243,13 @@ def test_the_replay_covers_every_corpus_case():
         (case["corpus"], case["expected"]["status"]) for case in CASES
     )
     assert statuses == {
-        (BOOLEAN_CORPUS, "success"): 121,
+        (BOOLEAN_CORPUS, "success"): 118,
         (BOOLEAN_CORPUS, "error"): 9,
-        (BOOLEAN_CORPUS, "parse_error"): 9,
+        (BOOLEAN_CORPUS, "parse_error"): 14,
         (BOOLEAN_CORPUS, "omitted"): 3,
         (VALUE_CORPUS, "success"): 38,
         (VALUE_CORPUS, "parse_error"): 11,
-        (EXPERIMENT_CORPUS, "success"): 60,
+        (EXPERIMENT_CORPUS, "success"): 59,
         (EXPERIMENT_CORPUS, "parse_error"): 13,
         (LOCAL_CORPUS, "success"): 7,
         (LOCAL_CORPUS, "error"): 1,
@@ -259,9 +259,9 @@ def test_the_replay_covers_every_corpus_case():
         for row in (_local_outcome(case["expected"]) for case in CASES)
     )
     assert local_outcomes == {
-        ("conclusive", None): 226,
+        ("conclusive", None): 222,
         ("inconclusive", "missing_context"): 7,
-        ("inconclusive", "unsupported_definition"): 36,
+        ("inconclusive", "unsupported_definition"): 41,
         (NOT_APPLICABLE, None): 3,
     }
     assert sorted(case["id"] for case in SKIPPED) == [
@@ -273,19 +273,19 @@ def test_the_replay_covers_every_corpus_case():
         (case["corpus"], case["family"]) for case in REPLAYED
     )
     assert families == {
-        (BOOLEAN_CORPUS, "ordering"): 18,
+        (BOOLEAN_CORPUS, "ordering"): 15,
         (BOOLEAN_CORPUS, "properties"): 67,
         (BOOLEAN_CORPUS, "context"): 8,
         (BOOLEAN_CORPUS, "errors"): 6,
         (BOOLEAN_CORPUS, "hashing"): 21,
         (BOOLEAN_CORPUS, "white_box"): 10,
-        (BOOLEAN_CORPUS, "parser"): 9,
+        (BOOLEAN_CORPUS, "parser"): 14,
         (VALUE_CORPUS, "ordering"): 27,
         (VALUE_CORPUS, "values"): 11,
         (VALUE_CORPUS, "parser"): 11,
         (EXPERIMENT_CORPUS, "ordering"): 20,
         (EXPERIMENT_CORPUS, "assignment"): 21,
-        (EXPERIMENT_CORPUS, "values"): 9,
+        (EXPERIMENT_CORPUS, "values"): 8,
         (EXPERIMENT_CORPUS, "white_box"): 10,
         (EXPERIMENT_CORPUS, "parser"): 13,
         (LOCAL_CORPUS, "flag_disabled"): 6,
@@ -469,7 +469,7 @@ def test_the_config_replay_covers_every_config_fixture():
     }
     assert vendored == {VENDORED[fixture["path"]] for fixture in CONFIG_FIXTURES}
     assert {fixture["expected"] for fixture in CONFIG_FIXTURES} == {"valid", "invalid"}
-    assert (len(INVALID_CONFIGS), len(PERSON_CONFIGS), len(GROUP_CONFIGS)) == (45, 8, 2)
+    assert (len(INVALID_CONFIGS), len(PERSON_CONFIGS), len(GROUP_CONFIGS)) == (52, 8, 2)
 
 
 # --- What the corpora do not cover ---------------------------------------------------
@@ -635,6 +635,7 @@ def test_the_document_the_parser_cases_change_is_valid():
         (RULE + ["paused"], 0, "malformed"),
         (RULE + ["rollout_percentage"], True, "malformed"),
         (RULE + ["rollout_percentage"], 100.5, "malformed"),
+        (["default_value"], None, "malformed"),
         (RULE + ["rollout_percentage"], 12.345, "malformed"),
         (RULE + ["rollout_percentage"], float("nan"), "malformed"),
         (RULE + ["seed"], "", "malformed"),
@@ -681,6 +682,19 @@ def test_the_parser_rejects_the_whole_document(path, value, kind):
 )
 def test_the_parser_reads_every_optional_member(path, value):
     assert isinstance(v2._parse_config(_document_with(path, value)), v2._Config)
+
+
+@pytest.mark.parametrize(
+    "return_type, value",
+    [("string", "compact"), ("number", 24), ("object", {"layout": "grid"})],
+)
+def test_a_flag_that_is_not_boolean_may_have_a_null_default(return_type, value):
+    # A boolean flag may not: the parser rejects its document at ``default_value``.
+    filters = _filters(
+        _targeted(value=value), return_type=return_type, default_value=None
+    )
+
+    assert isinstance(v2._parse_config(filters), v2._Config)
 
 
 @pytest.mark.parametrize("filters", [None, [], "{}", 2])
@@ -764,6 +778,20 @@ def _plan(operator: Optional[str], value: Any) -> Dict[str, Any]:
         ("lt", {"value": 5}),
         ("gt", None),
         ("lte", MISSING),
+        # A string that is not a finite decimal number, though ``float`` reads some.
+        ("gt", "abc"),
+        ("gt", ""),
+        ("lt", "Infinity"),
+        ("lt", "-inf"),
+        ("gte", "nan"),
+        ("lt", "1e999"),
+        ("gt", " 7"),
+        ("gt", "7\n"),
+        ("gte", "1_000"),
+        ("lte", "0x10"),
+        # An Arabic-Indic seven, which ``float`` reads, and "inf" with a dotless i.
+        ("lte", "\u0667"),
+        ("lt", "\u0131nf"),
     ],
 )
 def test_a_filter_value_of_a_shape_its_operator_does_not_read_is_malformed(
@@ -790,6 +818,13 @@ def test_a_filter_value_of_a_shape_its_operator_does_not_read_is_malformed(
         ("not_icontains_multi", [], "pro"),
         ("gte", 7, "7"),
         ("lt", "100", 7),
+        ("gt", "7", 8),
+        ("lt", "-1.5", "-2"),
+        ("gte", "+5", 5),
+        ("lte", ".5", "0.5"),
+        ("lte", "5.", 5),
+        ("gte", "07", 7),
+        ("gt", "1E-3", 0.01),
         ("semver_gte", "3.8.0", "3.9.0"),
         ("is_date_after", "2024-01-01", "2025-01-01"),
         # The presence operators ignore the value, so any value or none is valid.
@@ -1001,6 +1036,7 @@ def test_a_text_operator_compares_json_text(
 
 
 FILTER_VALUES = {
+    **dict.fromkeys(v2._NUMBER_COMPARISONS, "5"),
     "icontains_multi": ["pro"],
     "not_icontains_multi": ["pro"],
     "is_date_exact": "2025-06-15",
@@ -1076,13 +1112,22 @@ def test_a_pattern_too_large_for_the_flags_service_is_inconclusive_without_the_p
         ("gt", 5, "6_0", "invalid_property"),
         ("gt", 5, "0x10", "invalid_property"),
         ("gt", 5, [6], "invalid_property"),
-        ("gt", "five", 6, "invalid_property"),
+        ("gt", "five", 6, "malformed"),
     ],
 )
 def test_a_number_operator_reads_numbers_like_the_flags_service(
     operator, filter_value, property_value, expected
 ):
     assert _match(operator, filter_value, property_value) == expected
+
+
+@pytest.mark.parametrize("property_value", ["\u0131nf", "\u0130nf"])
+def test_a_word_with_a_letter_that_case_folds_to_i_is_not_a_number(property_value):
+    # Python's case-insensitive matching folds a dotless or dotted i to "i", but
+    # ``float`` does not read the word. The ASCII spelling is still infinity.
+    assert _match("gt", 5, property_value) == "invalid_property"
+    assert _match("is_date_after", "2025-06-15", property_value) is False
+    assert _match("gt", 5, "INF") is True
 
 
 # Many digits and then a character that ends the number. A pattern whose digit
@@ -1095,7 +1140,7 @@ LONG_DIGITS = "1" * 100_000 + "x"
     "operator, filter_value, property_value, expected",
     [
         pytest.param("gt", 5, LONG_DIGITS, "invalid_property", id="gt-property"),
-        pytest.param("gt", LONG_DIGITS, 6, "invalid_property", id="gt-filter"),
+        pytest.param("gt", LONG_DIGITS, 6, "malformed", id="gt-filter"),
         pytest.param(
             "is_date_after", "2025-06-15", LONG_DIGITS, "missing_context", id="date"
         ),
