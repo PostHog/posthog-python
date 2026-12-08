@@ -9,6 +9,7 @@ that case. Every flag, identity and property here is invented.
 """
 
 import datetime
+import sys
 from typing import Any, Dict, Iterator, List
 from zoneinfo import ZoneInfo
 
@@ -209,13 +210,13 @@ ROWS = {
         MISSING_CONTEXT,
     ),
     # The flags service reads a number in a string as Unix seconds. Without a timezone
-    # the parser reads "20240601" as a date, as before.
+    # it is read as before: as a date from Python 3.11, whose parser takes "20240601".
     "property_number_text": (
         "is_date_before",
         "2024-03-31",
         "20240601",
         MISSING_CONTEXT,
-        False,
+        False if sys.version_info >= (3, 11) else MISSING_CONTEXT,
     ),
 }
 
