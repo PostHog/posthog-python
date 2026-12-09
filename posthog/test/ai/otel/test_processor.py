@@ -1,5 +1,6 @@
 import gc
 import json
+import os
 import threading
 import unittest
 import uuid
@@ -9,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
 
 from opentelemetry.sdk.trace import SpanLimits, TracerProvider
+from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 from opentelemetry.trace import Link
 
 from posthog import contexts
@@ -27,7 +29,9 @@ class TestPostHogSpanProcessor(unittest.TestCase):
             endpoint="https://us.i.posthog.com/i/v0/ai/otel",
             headers={"Authorization": "Bearer phc_test123"},
         )
-        mock_batch_cls.assert_called_once_with(mock_otlp_cls.return_value)
+        mock_batch_cls.assert_called_once_with(
+            mock_otlp_cls.return_value, max_export_batch_size=100
+        )
 
     @patch("posthog.ai.otel.processor.OTLPSpanExporter")
     @patch("posthog.ai.otel.processor.BatchSpanProcessor")
@@ -444,3 +448,79 @@ class TestPostHogSpanProcessorRequestContext(unittest.TestCase):
             sorted(a["posthog.distinct_id"] for a in self._exported_attributes()),
             ["alice", "bob"],
         )
+
+
+class RecordingExporter(SpanExporter):
+    def __init__(self):
+        self.batches = []
+
+    def export(self, spans):
+        self.batches.append([span.name for span in spans])
+        return SpanExportResult.SUCCESS
+
+    def shutdown(self):
+        pass
+
+
+class TestPostHogSpanProcessorBatchLimit(unittest.TestCase):
+    def test_keeps_batches_within_endpoint_limit(self):
+        exporter = RecordingExporter()
+        with patch("posthog.ai.otel.processor.OTLPSpanExporter", return_value=exporter):
+            processor = PostHogSpanProcessor(api_key="phc_test")
+        self.addCleanup(processor.shutdown)
+        provider = TracerProvider()
+        provider.add_span_processor(processor)
+        tracer = provider.get_tracer("test")
+
+        names = [f"gen_ai.chat.{i}" for i in range(150)]
+        for name in names:
+            with tracer.start_as_current_span(name):
+                pass
+        self.assertTrue(processor.force_flush(timeout_millis=5000))
+
+        self.assertTrue(all(len(batch) <= 100 for batch in exporter.batches))
+        self.assertEqual(
+            sorted(name for batch in exporter.batches for name in batch),
+            sorted(names),
+        )
+
+    def test_fits_batch_to_smaller_queue_from_env(self):
+        exporter = RecordingExporter()
+        env = {"OTEL_BSP_MAX_QUEUE_SIZE": "50", "OTEL_BSP_MAX_EXPORT_BATCH_SIZE": "50"}
+        with (
+            patch.dict(os.environ, env),
+            patch("posthog.ai.otel.processor.OTLPSpanExporter", return_value=exporter),
+        ):
+            processor = PostHogSpanProcessor(api_key="phc_test")
+        self.addCleanup(processor.shutdown)
+        provider = TracerProvider()
+        provider.add_span_processor(processor)
+        tracer = provider.get_tracer("test")
+
+        for i in range(40):
+            with tracer.start_as_current_span(f"gen_ai.chat.{i}"):
+                pass
+        self.assertTrue(processor.force_flush(timeout_millis=5000))
+
+        self.assertTrue(all(len(batch) <= 50 for batch in exporter.batches))
+        self.assertEqual(sum(len(batch) for batch in exporter.batches), 40)
+
+    def test_honors_smaller_batch_size_from_env(self):
+        exporter = RecordingExporter()
+        with (
+            patch.dict(os.environ, {"OTEL_BSP_MAX_EXPORT_BATCH_SIZE": "5"}),
+            patch("posthog.ai.otel.processor.OTLPSpanExporter", return_value=exporter),
+        ):
+            processor = PostHogSpanProcessor(api_key="phc_test")
+        self.addCleanup(processor.shutdown)
+        provider = TracerProvider()
+        provider.add_span_processor(processor)
+        tracer = provider.get_tracer("test")
+
+        for i in range(12):
+            with tracer.start_as_current_span(f"gen_ai.chat.{i}"):
+                pass
+        self.assertTrue(processor.force_flush(timeout_millis=5000))
+
+        self.assertTrue(all(len(batch) <= 5 for batch in exporter.batches))
+        self.assertEqual(sum(len(batch) for batch in exporter.batches), 12)
