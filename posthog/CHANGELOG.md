@@ -1,5 +1,11 @@
 # posthog
 
+## 8.15.4 — 2026-12-09
+
+### Patch changes
+
+- [6b174943](https://github.com/posthog/posthog-python/commit/6b174943c1f5bb6eceb921fe3427dec59f3b0ec9) `posthog.ai.openai`, `posthog.ai.anthropic`: `copy()` and `with_options()` on the wrapped clients, including Azure, Bedrock and Vertex, now return a client that captures through the same PostHog client as the original. Before, the copy used the global PostHog client and its settings, and created that client if it did not exist yet. — Thanks @carlos-marchal-ph!
+
 ## 8.15.3 — 2026-12-09
 
 ### Patch changes
