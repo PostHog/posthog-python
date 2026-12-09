@@ -16,7 +16,7 @@ from posthog.mcp._client_capabilities import (
     client_capability_tokens,
 )
 from posthog.mcp._sink import McpCaptureOptions, process_mcp_event
-from posthog.mcp._truncation import truncate_event
+from posthog.mcp._truncation import MAX_EVENT_BYTES, _json_byte_size, truncate_event
 from posthog.mcp.types import MCPAnalyticsOptions
 from posthog.test.mcp._helpers import (
     MCP_MAJOR,
@@ -166,24 +166,37 @@ async def test_an_empty_array_is_sent_and_a_missing_one_is_not():
 
 async def test_host_properties_cannot_set_the_capabilities():
     host = {"properties": {PROPERTY: ["forged"]}}
+    failed = {
+        "is_error": True,
+        "error": {"$exception_list": [{"type": "ValueError", "value": "boom"}]},
+    }
 
-    assert PROPERTY not in (await _payloads(_event(**host)))["$mcp_tool_call"]
+    forged = await _payloads(_event(**host, **failed))
+    assert PROPERTY not in forged["$mcp_tool_call"]
+    assert PROPERTY not in forged["$exception"]
     payloads = await _payloads(_event(client_capabilities=["roots"], **host))
     assert payloads["$mcp_tool_call"][PROPERTY] == ["roots"]
 
 
 def test_an_oversized_event_keeps_the_capabilities_whole_or_drops_them():
     tokens = [f"{i:02d}" + "x" * 126 for i in range(32)]
+    # The shrinker halves the longest strings first and never cuts one of 20
+    # characters or fewer, so these sizes decide which way an event goes.
+    fields = MAX_EVENT_BYTES // 120
 
-    # Long strings the shrinker can cut make room for the tokens.
-    shrinkable = {f"field_{i}": "y" * 400 for i in range(400)}
+    # Strings no longer than the tokens: room is made by cutting them, not the tokens.
+    shrinkable = {f"f{i}": "y" * 120 for i in range(fields)}
     kept = truncate_event({**shrinkable, "client_capabilities": tokens})
     assert kept["client_capabilities"] == tokens
+    assert _json_byte_size(kept) <= MAX_EVENT_BYTES
 
-    # Strings too short to cut leave no room, so the tokens go, never a part.
-    crowded = {f"f{i}": "z" * 15 for i in range(4500)}
-    dropped = truncate_event({**crowded, "client_capabilities": tokens})
+    # Strings too short to cut leave no room: the tokens go whole, never a part.
+    crowded = {f"f{i}": "z" * 15 for i in range(MAX_EVENT_BYTES // 26)}
+    dropped = truncate_event(
+        {**crowded, "big": "q" * 2000, "client_capabilities": tokens}
+    )
     assert "client_capabilities" not in dropped
+    assert _json_byte_size(dropped) <= MAX_EVENT_BYTES
 
 
 # --- instrumented servers, both majors ----------------------------------------
@@ -271,11 +284,16 @@ def _low_level():
 
 @asynccontextmanager
 async def _connected(server):
-    """``(call, list_tools)`` over an in-process client that sends ``_meta``."""
+    """``call`` over an in-process client that sends ``_meta`` as given.
+
+    On mcp 2.x the client runs the legacy revision: on 2026-07-28 it writes its
+    own declaration over the caller's key (the HTTP lane in
+    ``test_v2_wire_dual_era.py`` covers that revision)."""
+    legacy = {"mode": "legacy"} if MCP_MAJOR >= 2 else {}
     if type(server).__module__.startswith("fastmcp"):
         from fastmcp import Client
 
-        async with Client(server) as client:
+        async with Client(server, **legacy) as client:
 
             async def call(name, args, meta):
                 return await client.call_tool(
@@ -286,7 +304,7 @@ async def _connected(server):
     elif MCP_MAJOR >= 2:
         from mcp import Client
 
-        async with Client(server) as client:
+        async with Client(server, **legacy) as client:
 
             async def call(name, args, meta):
                 return await client.call_tool(name, args, meta=meta)
@@ -333,18 +351,13 @@ async def test_each_call_carries_only_its_own_declaration(build):
     await flush_background()
 
     calls = events_named(client, "$mcp_tool_call")
-    if MCP_MAJOR >= 2:
-        # The mcp 2.x client writes its own declaration into every request's
-        # `_meta`, over the caller's: an in-process client declares none.
-        assert [c["properties"][PROPERTY] for c in calls] == [[]] * 4
-    else:
-        assert [c["properties"].get(PROPERTY) for c in calls] == [
-            ["elicitation", "elicitation.form", "sampling"],
-            None,
-            [],
-            ["roots"],
-        ]
-        assert PROPERTY not in calls[1]["properties"]
+    assert [c["properties"].get(PROPERTY) for c in calls] == [
+        ["elicitation", "elicitation.form", "sampling"],
+        None,
+        [],
+        ["roots"],
+    ]
+    assert PROPERTY not in calls[1]["properties"]
     assert all("$mcp_parameters" not in c["properties"] for c in calls)
     for event in events_named(client, "$exception"):
         assert PROPERTY not in event["properties"]

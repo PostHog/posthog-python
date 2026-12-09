@@ -175,7 +175,9 @@ bare `"elicitation": {}` also gives `elicitation.form`, which the revision reads
 empty object gives `[]`: the client declared nothing optional. A request without the key, on any
 revision, sends no property, which does not mean the client lacks a capability. The array is read
 from each request's own `_meta`, never from `initialize` or an earlier request, and is sent whether
-or not parameter capture is on.
+or not parameter capture is on. On MCP SDK 1.x.x over HTTP, `$mcp_initialize` never carries it: the
+SDK answers that handshake outside any request context, and the SDK does not parse the request body
+to find it.
 
 A custom dispatcher passes the request's `_meta` as `request_meta` to every `PostHogMCP.capture_*`
 method, as the client sent it, reserved keys included.
