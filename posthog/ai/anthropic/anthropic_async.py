@@ -18,6 +18,7 @@ from ..types import (
     ToolInProgress as ToolInProgress,
 )
 from ..utils import (
+    _keep_posthog_client,
     _resolve_ai_client,
     call_llm_and_track_usage_async as call_llm_and_track_usage_async,
     merge_usage_stats as merge_usage_stats,
@@ -51,6 +52,9 @@ class AsyncAnthropic(anthropic.AsyncAnthropic):
         super().__init__(**kwargs)
         self._ph_client = _resolve_ai_client(posthog_client)
         self.messages = AsyncWrappedMessages(self)
+
+    copy = _keep_posthog_client(lambda: anthropic.AsyncAnthropic.copy)
+    with_options = copy
 
 
 class AsyncWrappedMessages(AsyncMessages):

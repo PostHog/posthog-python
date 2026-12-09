@@ -7,7 +7,20 @@ import re
 import sys
 import time
 import uuid
-from typing import Any, Callable, Dict, List, Optional, Tuple, cast
+from contextvars import ContextVar
+from typing import (
+    Any,
+    Callable,
+    Concatenate,
+    Dict,
+    List,
+    Optional,
+    ParamSpec,
+    Protocol,
+    Tuple,
+    TypeVar,
+    cast,
+)
 
 from posthog import get_tags, identify_context, new_context, setup, tag, contexts
 from posthog.ai.gateway import warn_if_posthog_ai_gateway
@@ -163,14 +176,22 @@ class _AICaptureDisabled:
         return getattr(self._client, name)
 
 
+_client_being_copied: ContextVar[Optional[PostHogClient]] = ContextVar(
+    "_client_being_copied", default=None
+)
+
+
 def _resolve_ai_client(posthog_client: Optional[PostHogClient]) -> PostHogClient:
     """Return the client an AI integration sends through, or the global client.
+
+    While a wrapped provider client is being copied, the copy gets the
+    original's client instead of the global one.
 
     The check runs when the integration is built, so the error log appears at
     setup. A client object without ``capture_ai`` turns AI capture off for the
     integration, and provider calls still work.
     """
-    client = posthog_client or setup()
+    client = posthog_client or _client_being_copied.get() or setup()
     if not callable(getattr(client, "capture_ai", None)):
         logging.getLogger("posthog").error(
             "The PostHog client for an AI integration must implement capture_ai(). "
@@ -178,6 +199,36 @@ def _resolve_ai_client(posthog_client: Optional[PostHogClient]) -> PostHogClient
         )
         return cast(PostHogClient, _AICaptureDisabled(client))
     return client
+
+
+class _HasPostHogClient(Protocol):
+    _ph_client: PostHogClient
+
+
+_P = ParamSpec("_P")
+_ClientT = TypeVar("_ClientT", bound=_HasPostHogClient)
+
+
+def _keep_posthog_client(
+    provider_copy: Callable[[], Callable[Concatenate[Any, _P], object]],
+) -> Callable[Concatenate[_ClientT, _P], _ClientT]:
+    """Provider SDKs build a copy through the constructor without ``posthog_client``,
+    so without this the copy would capture through the global client.
+
+    ``provider_copy`` is resolved on each call because older SDK versions lack
+    ``copy`` on some clients, and the wrapper modules must still import there.
+    """
+
+    def copy_keeping_posthog_client(
+        self: _ClientT, *args: _P.args, **kwargs: _P.kwargs
+    ) -> _ClientT:
+        token = _client_being_copied.set(self._ph_client)
+        try:
+            return cast(_ClientT, provider_copy()(self, *args, **kwargs))
+        finally:
+            _client_being_copied.reset(token)
+
+    return copy_keeping_posthog_client
 
 
 def _capture_processor_event(

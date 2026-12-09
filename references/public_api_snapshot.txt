@@ -380,12 +380,24 @@ alias posthog.request.VERSION -> posthog.version.VERSION
 alias posthog.request.remove_trailing_slash -> posthog.utils.remove_trailing_slash
 alias posthog.set_socket_options -> posthog.request.set_socket_options
 attribute posthog.__version__ = VERSION
+attribute posthog.ai.anthropic.anthropic.Anthropic.copy = _keep_posthog_client(lambda: anthropic.Anthropic.copy)
 attribute posthog.ai.anthropic.anthropic.Anthropic.messages = WrappedMessages(self)
+attribute posthog.ai.anthropic.anthropic.Anthropic.with_options = copy
+attribute posthog.ai.anthropic.anthropic_async.AsyncAnthropic.copy = _keep_posthog_client(lambda: anthropic.AsyncAnthropic.copy)
 attribute posthog.ai.anthropic.anthropic_async.AsyncAnthropic.messages = AsyncWrappedMessages(self)
+attribute posthog.ai.anthropic.anthropic_async.AsyncAnthropic.with_options = copy
+attribute posthog.ai.anthropic.anthropic_providers.AnthropicBedrock.copy = _keep_posthog_client(lambda: anthropic.AnthropicBedrock.copy)
 attribute posthog.ai.anthropic.anthropic_providers.AnthropicBedrock.messages = WrappedMessages(self)
+attribute posthog.ai.anthropic.anthropic_providers.AnthropicBedrock.with_options = copy
+attribute posthog.ai.anthropic.anthropic_providers.AnthropicVertex.copy = _keep_posthog_client(lambda: anthropic.AnthropicVertex.copy)
 attribute posthog.ai.anthropic.anthropic_providers.AnthropicVertex.messages = WrappedMessages(self)
+attribute posthog.ai.anthropic.anthropic_providers.AnthropicVertex.with_options = copy
+attribute posthog.ai.anthropic.anthropic_providers.AsyncAnthropicBedrock.copy = _keep_posthog_client(lambda: anthropic.AsyncAnthropicBedrock.copy)
 attribute posthog.ai.anthropic.anthropic_providers.AsyncAnthropicBedrock.messages = AsyncWrappedMessages(self)
+attribute posthog.ai.anthropic.anthropic_providers.AsyncAnthropicBedrock.with_options = copy
+attribute posthog.ai.anthropic.anthropic_providers.AsyncAnthropicVertex.copy = _keep_posthog_client(lambda: anthropic.AsyncAnthropicVertex.copy)
 attribute posthog.ai.anthropic.anthropic_providers.AsyncAnthropicVertex.messages = AsyncWrappedMessages(self)
+attribute posthog.ai.anthropic.anthropic_providers.AsyncAnthropicVertex.with_options = copy
 attribute posthog.ai.claude_agent_sdk.client.log = logging.getLogger('posthog')
 attribute posthog.ai.claude_agent_sdk.processor.log = logging.getLogger('posthog')
 attribute posthog.ai.evaluations.AsyncDatasetSnapshot.dataset: Dataset
@@ -648,26 +660,34 @@ attribute posthog.ai.langchain.callbacks.log = logging.getLogger('posthog')
 attribute posthog.ai.langchain.middleware.PostHogMiddleware.state_schema = _PostHogMiddlewareState
 attribute posthog.ai.openai.openai.OpenAI.beta: WrappedBeta
 attribute posthog.ai.openai.openai.OpenAI.chat: WrappedChat
+attribute posthog.ai.openai.openai.OpenAI.copy = _keep_posthog_client(lambda: openai.OpenAI.copy)
 attribute posthog.ai.openai.openai.OpenAI.embeddings: WrappedEmbeddings
 attribute posthog.ai.openai.openai.OpenAI.responses: WrappedResponses
+attribute posthog.ai.openai.openai.OpenAI.with_options = copy
 attribute posthog.ai.openai.openai.WrappedBeta.chat
 attribute posthog.ai.openai.openai.WrappedBetaChat.completions
 attribute posthog.ai.openai.openai.WrappedChat.completions
 attribute posthog.ai.openai.openai_async.AsyncOpenAI.beta: WrappedBeta
 attribute posthog.ai.openai.openai_async.AsyncOpenAI.chat: WrappedChat
+attribute posthog.ai.openai.openai_async.AsyncOpenAI.copy = _keep_posthog_client(lambda: openai.AsyncOpenAI.copy)
 attribute posthog.ai.openai.openai_async.AsyncOpenAI.embeddings: WrappedEmbeddings
 attribute posthog.ai.openai.openai_async.AsyncOpenAI.responses: WrappedResponses
+attribute posthog.ai.openai.openai_async.AsyncOpenAI.with_options = copy
 attribute posthog.ai.openai.openai_async.WrappedBeta.chat
 attribute posthog.ai.openai.openai_async.WrappedBetaChat.completions
 attribute posthog.ai.openai.openai_async.WrappedChat.completions
 attribute posthog.ai.openai.openai_providers.AsyncAzureOpenAI.beta: AsyncWrappedBeta
 attribute posthog.ai.openai.openai_providers.AsyncAzureOpenAI.chat: AsyncWrappedChat
+attribute posthog.ai.openai.openai_providers.AsyncAzureOpenAI.copy = _keep_posthog_client(lambda: openai.AsyncAzureOpenAI.copy)
 attribute posthog.ai.openai.openai_providers.AsyncAzureOpenAI.embeddings: AsyncWrappedEmbeddings
 attribute posthog.ai.openai.openai_providers.AsyncAzureOpenAI.responses: AsyncWrappedResponses
+attribute posthog.ai.openai.openai_providers.AsyncAzureOpenAI.with_options = copy
 attribute posthog.ai.openai.openai_providers.AzureOpenAI.beta: WrappedBeta
 attribute posthog.ai.openai.openai_providers.AzureOpenAI.chat: WrappedChat
+attribute posthog.ai.openai.openai_providers.AzureOpenAI.copy = _keep_posthog_client(lambda: openai.AzureOpenAI.copy)
 attribute posthog.ai.openai.openai_providers.AzureOpenAI.embeddings: WrappedEmbeddings
 attribute posthog.ai.openai.openai_providers.AzureOpenAI.responses: WrappedResponses
+attribute posthog.ai.openai.openai_providers.AzureOpenAI.with_options = copy
 attribute posthog.ai.openai.wrapper_utils.log = logging.getLogger('posthog')
 attribute posthog.ai.openai_agents.processor.log = logging.getLogger('posthog')
 attribute posthog.ai.otel.processor.log = logging.getLogger('posthog')

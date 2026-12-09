@@ -23,7 +23,7 @@ from .openai_async import (
 )
 from .wrapper_utils import _wrap_openai_resources
 
-from posthog.ai.utils import _resolve_ai_client
+from posthog.ai.utils import _keep_posthog_client, _resolve_ai_client
 from posthog.client import Client as PostHogClient
 
 
@@ -53,6 +53,9 @@ class AzureOpenAI(openai.AzureOpenAI):
 
         _wrap_openai_resources(self, _SYNC_RESOURCE_WRAPPERS)
 
+    copy = _keep_posthog_client(lambda: openai.AzureOpenAI.copy)
+    with_options = copy
+
 
 class AsyncAzureOpenAI(openai.AsyncAzureOpenAI):
     """
@@ -79,3 +82,6 @@ class AsyncAzureOpenAI(openai.AsyncAzureOpenAI):
         self._ph_client = _resolve_ai_client(posthog_client)
 
         _wrap_openai_resources(self, _ASYNC_RESOURCE_WRAPPERS)
+
+    copy = _keep_posthog_client(lambda: openai.AsyncAzureOpenAI.copy)
+    with_options = copy

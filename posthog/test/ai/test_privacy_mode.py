@@ -455,10 +455,22 @@ def test_openai_privacy_mode_sends_no_content(
     _assert_no_canary(private_client)
 
 
-def test_anthropic_privacy_mode_sends_no_content(private_client: Client) -> None:
+_ANTHROPIC_CLIENT_COPIES: Dict[str, Callable[[Any], Any]] = {
+    "original": lambda client: client,
+    "copy": lambda client: client.copy(),
+    "with_options": lambda client: client.with_options(timeout=5),
+}
+
+
+@pytest.mark.parametrize(
+    "clone", _ANTHROPIC_CLIENT_COPIES.values(), ids=_ANTHROPIC_CLIENT_COPIES.keys()
+)
+def test_anthropic_privacy_mode_sends_no_content(
+    private_client: Client, clone: Callable[[Any], Any]
+) -> None:
     from posthog.ai.anthropic import Anthropic
 
-    client = Anthropic(api_key="test-key", posthog_client=private_client)
+    client = clone(Anthropic(api_key="test-key", posthog_client=private_client))
 
     with patch(
         "anthropic.resources.Messages.create", side_effect=_anthropic_bad_request()
