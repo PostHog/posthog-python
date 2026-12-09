@@ -171,11 +171,11 @@ jobs:
                 mcp-major: ['v1', 'v1-fastmcp2', 'v2', 'v2-bare']
                 include:
                     - mcp-major: 'v1-fastmcp2'
-                      mcp-packages: "'mcp>=1.28.1,<2' 'fastmcp>=2,<3'"
+                      mcp-packages: "'mcp>=1.30,<2' 'fastmcp>=2,<3'"
                     - mcp-major: 'v2'
-                      mcp-packages: "'mcp>=2,<3' 'fastmcp>=4,<5'"
+                      mcp-packages: "'mcp>=2.2,<3' 'fastmcp>=4,<5'"
                     - mcp-major: 'v2-bare'
-                      mcp-packages: "'mcp>=2,<3'"
+                      mcp-packages: "'mcp>=2.2,<3'"
 
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

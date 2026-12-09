@@ -271,7 +271,7 @@ def test_posthogmcp_usable_without_mcp_sdk():
         "    instrument(object(), c)\n"
         "    print('NO_RAISE')\n"
         "except ModuleNotFoundError as e:\n"
-        "    print('RAISED' if 'mcp>=1.26' in str(e) else 'WRONG')\n"
+        "    print('RAISED' if 'mcp>=1.30' in str(e) else 'WRONG')\n"
     )
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert "IMPORT_OK" in out.stdout, out.stderr
@@ -381,7 +381,7 @@ def test_version_warning_uses_supplied_logger(monkeypatch):
         server, FakeClient(), MCPAnalyticsOptions(logger=lambda m: logs.append(m))
     )
 
-    assert any("tested against mcp>=1.26" in m for m in logs)
+    assert any("tested against mcp>=1.30" in m for m in logs)
 
 
 # --- F: the SDK's tool cache must carry the keys we advertise -----------------

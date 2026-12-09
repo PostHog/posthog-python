@@ -31,6 +31,7 @@ rather than bundled. ``PostHogMCP`` for custom dispatchers needs nothing beyond 
 
 from __future__ import annotations
 
+import re
 import weakref
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
@@ -244,7 +245,8 @@ def _resolve_client(posthog_client: Optional[Client]) -> Optional[Client]:
 def _warn_if_unsupported_mcp_version() -> None:
     """The adapters hook private MCP SDK seams (``_tool_manager``, ``_mcp_server``
     / ``_lowlevel_server``, the request-handler registries) tested against
-    ``mcp>=1.26,<3`` — both the 1.x line and the 2.x line (spec 2026-07-28).
+    ``mcp>=1.30,<2`` and ``mcp>=2.2,<3`` (spec 2026-07-28). Those floors are the
+    first releases fixing the GHSA-qx49-fqc8-xw99 family of advisories.
     Since ``mcp`` is a peer dependency we don't pin, advise at runtime when the
     installed version is outside that range rather than failing hard (older/newer
     may still mostly work)."""
@@ -252,13 +254,27 @@ def _warn_if_unsupported_mcp_version() -> None:
         from importlib.metadata import version
 
         installed = version("mcp")
-        major, minor = (int(p) for p in installed.split(".")[:2])
+        match = re.match(r"(\d+)\.(\d+)(?:\.(\d+))?(.*)", installed)
+        if match is None:
+            return
+        release = (int(match[1]), int(match[2]), int(match[3] or 0))
+        # Pre-releases (2.2.0rc1) sort before their final release (2.2.0).
+        is_prerelease = re.match(
+            r"[-_.]?(a|b|c|rc|alpha|beta|pre|preview|dev)", match[4]
+        )
     except Exception:  # noqa: BLE001 - never let a version probe break instrument()
         return
-    if (major, minor) < (1, 26) or major >= 3:
+    major = release[0]
+    floor = (1, 30, 0) if major < 2 else (2, 2, 0)
+    too_old = major < 3 and (
+        release < floor or (release == floor and is_prerelease is not None)
+    )
+    if too_old or major >= 3:
         log(
-            f"Warning: PostHog MCP analytics is tested against mcp>=1.26,<3; found {installed}. "
-            "Instrumentation hooks private SDK internals and may behave unexpectedly."
+            "Warning: PostHog MCP analytics is tested against mcp>=1.30,<2 or mcp>=2.2,<3; "
+            f"found {installed}. "
+            + ("Older releases have known security advisories. " if too_old else "")
+            + "Instrumentation hooks private SDK internals and may behave unexpectedly."
         )
 
 
@@ -298,7 +314,8 @@ def instrument(
         import mcp  # noqa: F401
     except ImportError:
         raise ModuleNotFoundError(
-            "instrument() needs the MCP SDK. Install it with: pip install 'mcp>=1.26'. "
+            "instrument() needs the MCP SDK. Install it with: pip install 'mcp>=2.2,<3' "
+            "(or 'mcp>=1.30,<2' for the 1.x line). "
             "(PostHogMCP for custom dispatchers works without it.)"
         )
     _warn_if_unsupported_mcp_version()
