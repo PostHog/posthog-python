@@ -1,5 +1,12 @@
 # posthog
 
+## 8.15.5 — 2026-12-09
+
+### Patch changes
+
+- [5b19d596](https://github.com/posthog/posthog-python/commit/5b19d5961fc76a824d36bd99c8e1d87a49942648) `posthog.mcp`: `instrument()` now warns when the installed MCP SDK is older than `mcp` 1.30 on the 1.x line or 2.2 on the 2.x line, because earlier releases have known security advisories. This is only a warning; `mcp` remains an unpinned peer dependency. — Thanks @marandaneto!
+- [a51f772c](https://github.com/posthog/posthog-python/commit/a51f772c78424728d1d0b06be227e640237db160) Raise the minimum `requests` version to 2.32.4 (from 2.7) and declare `urllib3>=1.26`, which the SDK imports directly. Older `requests` releases are affected by known CVEs. — Thanks @marandaneto!
+
 ## 8.15.4 — 2026-12-09
 
 ### Patch changes
