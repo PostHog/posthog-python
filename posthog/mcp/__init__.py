@@ -31,6 +31,7 @@ rather than bundled. ``PostHogMCP`` for custom dispatchers needs nothing beyond 
 
 from __future__ import annotations
 
+import re
 import weakref
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
@@ -253,10 +254,21 @@ def _warn_if_unsupported_mcp_version() -> None:
         from importlib.metadata import version
 
         installed = version("mcp")
-        major, minor = (int(p) for p in installed.split(".")[:2])
+        match = re.match(r"(\d+)\.(\d+)(?:\.(\d+))?(.*)", installed)
+        if match is None:
+            return
+        release = (int(match[1]), int(match[2]), int(match[3] or 0))
+        # Pre-releases (2.2.0rc1) sort before their final release (2.2.0).
+        is_prerelease = re.match(
+            r"[-_.]?(a|b|c|rc|alpha|beta|pre|preview|dev)", match[4]
+        )
     except Exception:  # noqa: BLE001 - never let a version probe break instrument()
         return
-    too_old = (major, minor) < (1, 30) or (2, 0) <= (major, minor) < (2, 2)
+    major = release[0]
+    floor = (1, 30, 0) if major < 2 else (2, 2, 0)
+    too_old = major < 3 and (
+        release < floor or (release == floor and is_prerelease is not None)
+    )
     if too_old or major >= 3:
         log(
             "Warning: PostHog MCP analytics is tested against mcp>=1.30,<2 or mcp>=2.2,<3; "
@@ -302,7 +314,8 @@ def instrument(
         import mcp  # noqa: F401
     except ImportError:
         raise ModuleNotFoundError(
-            "instrument() needs the MCP SDK. Install it with: pip install 'mcp>=1.30'. "
+            "instrument() needs the MCP SDK. Install it with: pip install 'mcp>=2.2,<3' "
+            "(or 'mcp>=1.30,<2' for the 1.x line). "
             "(PostHogMCP for custom dispatchers works without it.)"
         )
     _warn_if_unsupported_mcp_version()
