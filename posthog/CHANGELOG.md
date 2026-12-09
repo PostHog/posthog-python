@@ -1,5 +1,11 @@
 # posthog
 
+## 8.15.3 — 2026-12-09
+
+### Patch changes
+
+- [8d964e2a](https://github.com/posthog/posthog-python/commit/8d964e2abbcf6016c57584bc722f1d164ce41121) `posthog.ai.openai`: declare `$ai_cache_reporting_exclusive: false` on generations that report cache reads or writes. OpenAI-shaped usage counts cached tokens inside `prompt_tokens` / `input_tokens`, but ingestion infers exclusive reporting from Claude model names, so Claude models called through OpenAI-compatible hosts such as OpenRouter had their cached tokens billed twice. A caller-supplied `$ai_cache_reporting_exclusive`, or input and cache token counts passed in `posthog_properties`, still take precedence: the SDK then declares nothing of its own, for streamed generations too (including Gemini's). — Thanks @MaiAditya!
+
 ## 8.15.2 — 2026-12-08
 
 ### Patch changes
