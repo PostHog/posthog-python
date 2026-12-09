@@ -936,6 +936,94 @@ def test_caller_token_counts_leave_cache_reporting_undeclared(
     assert "$ai_cache_reporting_exclusive" not in props
 
 
+async def _capture_claude_chat_async(
+    mock_client, mock_openai_response, usage, stream, **kwargs
+):
+    model = "anthropic/claude-sonnet-4.5"
+
+    async def mock_create(self, **create_kwargs):
+        if not stream:
+            return mock_openai_response.model_copy(
+                update={"model": model, "usage": usage}
+            )
+
+        async def chunk_iterable():
+            yield ChatCompletionChunk(
+                id="chunk",
+                model=model,
+                object="chat.completion.chunk",
+                created=0,
+                choices=[],
+                usage=usage,
+            )
+
+        return chunk_iterable()
+
+    with patch(
+        "openai.resources.chat.completions.AsyncCompletions.create", new=mock_create
+    ):
+        client = AsyncOpenAI(api_key="test-key", posthog_client=mock_client)
+        result = await client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": "Hello"}],
+            stream=stream,
+            posthog_distinct_id="test-id",
+            **kwargs,
+        )
+        if stream:
+            async for _ in result:
+                pass
+    return mock_client.capture_ai.call_args[1]["properties"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_async_chat_cache_tokens_declare_inclusive_reporting(
+    mock_client, mock_openai_response, stream
+):
+    usage = CompletionUsage(
+        prompt_tokens=100,
+        completion_tokens=10,
+        total_tokens=110,
+        prompt_tokens_details={"cached_tokens": 80},
+    )
+
+    props = await _capture_claude_chat_async(
+        mock_client, mock_openai_response, usage, stream
+    )
+
+    assert props["$ai_input_tokens"] == 100
+    assert props["$ai_cache_read_input_tokens"] == 80
+    assert props["$ai_cache_reporting_exclusive"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_async_caller_token_counts_leave_cache_reporting_undeclared(
+    mock_client, mock_openai_response, stream
+):
+    usage = CompletionUsage(
+        prompt_tokens=100,
+        completion_tokens=10,
+        total_tokens=110,
+        prompt_tokens_details={"cached_tokens": 80},
+    )
+
+    props = await _capture_claude_chat_async(
+        mock_client,
+        mock_openai_response,
+        usage,
+        stream,
+        posthog_properties={
+            "$ai_input_tokens": 20,
+            "$ai_cache_read_input_tokens": 80,
+        },
+    )
+
+    assert props["$ai_input_tokens"] == 20
+    assert "$ai_cache_reporting_exclusive" not in props
+
+
 def test_null_token_details_do_not_crash(
     mock_client, mock_openai_response_with_null_token_details
 ):
