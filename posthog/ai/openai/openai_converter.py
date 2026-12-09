@@ -681,6 +681,7 @@ def _extract_openai_response_token_usage(usage: Any) -> TokenUsage:
         if value is not None:
             result[field] = value
     _add_openai_response_details(result, counts)
+    _declare_inclusive_cache_reporting(result)
     return cast(TokenUsage, result)
 
 
@@ -760,7 +761,19 @@ def _extract_openai_stream_token_usage(raw: Any, provider_type: str) -> TokenUsa
             value = getattr(getattr(raw, field), detail)
             if value is not None:
                 usage[output] = value
+    _declare_inclusive_cache_reporting(usage)
     return cast(TokenUsage, usage)
+
+
+def _declare_inclusive_cache_reporting(usage: Dict[str, Any]) -> None:
+    # OpenAI-shaped usage counts cached reads and writes inside the input total.
+    # Say so explicitly: ingestion otherwise infers Anthropic's exclusive
+    # convention from Claude model names served through OpenAI-compatible hosts
+    # (e.g. OpenRouter) and bills the cached tokens twice.
+    if (usage.get("cache_read_input_tokens") or 0) > 0 or (
+        usage.get("cache_creation_input_tokens") or 0
+    ) > 0:
+        usage["cache_reporting_exclusive"] = False
 
 
 def _add_openai_raw_usage(usage: TokenUsage, raw: Any) -> None:

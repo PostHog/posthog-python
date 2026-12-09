@@ -60,6 +60,38 @@ def _extract_cache_creation_ttl_breakdown(
     return breakdown if sum(breakdown) > 0 else None
 
 
+# Caller-supplied counts in these keys may follow either cache convention, so
+# the SDK's declaration of its own usage numbers no longer applies to them.
+_INPUT_OR_CACHE_TOKEN_KEYS = frozenset(
+    {
+        "$ai_input_tokens",
+        "$ai_cache_read_input_tokens",
+        "$ai_cache_creation_input_tokens",
+        "$ai_cache_creation_5m_input_tokens",
+        "$ai_cache_creation_1h_input_tokens",
+    }
+)
+
+
+def _sdk_cache_reporting_exclusive(
+    usage: TokenUsage, posthog_properties: Optional[Dict[str, Any]]
+) -> Optional[bool]:
+    """The SDK's cache convention for an event, or None when it must not be sent.
+
+    A caller's own `$ai_cache_reporting_exclusive` wins, and a caller passing
+    input or cache token counts through `posthog_properties` reports them in a
+    convention the SDK doesn't know, so it declares nothing.
+    """
+    declared = usage.get("cache_reporting_exclusive")
+    if declared is None or not posthog_properties:
+        return declared
+    if "$ai_cache_reporting_exclusive" in posthog_properties or any(
+        key in posthog_properties for key in _INPUT_OR_CACHE_TOKEN_KEYS
+    ):
+        return None
+    return declared
+
+
 def _get_tokens_source(
     sdk_tags: Dict[str, Any], posthog_properties: Optional[Dict[str, Any]]
 ) -> str:
@@ -694,7 +726,9 @@ def call_llm_and_track_usage(
             if cache_creation is not None and cache_creation > 0:
                 tag("$ai_cache_creation_input_tokens", cache_creation)
 
-            cache_reporting_exclusive = usage.get("cache_reporting_exclusive")
+            cache_reporting_exclusive = _sdk_cache_reporting_exclusive(
+                usage, posthog_properties
+            )
             if cache_reporting_exclusive is not None:
                 tag("$ai_cache_reporting_exclusive", cache_reporting_exclusive)
 
@@ -867,7 +901,9 @@ async def call_llm_and_track_usage_async(
             if cache_creation is not None and cache_creation > 0:
                 tag("$ai_cache_creation_input_tokens", cache_creation)
 
-            cache_reporting_exclusive = usage.get("cache_reporting_exclusive")
+            cache_reporting_exclusive = _sdk_cache_reporting_exclusive(
+                usage, posthog_properties
+            )
             if cache_reporting_exclusive is not None:
                 tag("$ai_cache_reporting_exclusive", cache_reporting_exclusive)
 
@@ -1408,8 +1444,8 @@ def capture_streaming_event(
             elif value is not None and isinstance(value, int) and value > 0:
                 event_properties[property_name] = value
 
-    cache_reporting_exclusive = event_data["usage_stats"].get(
-        "cache_reporting_exclusive"
+    cache_reporting_exclusive = _sdk_cache_reporting_exclusive(
+        event_data["usage_stats"], event_data.get("properties")
     )
     if cache_reporting_exclusive is not None:
         event_properties["$ai_cache_reporting_exclusive"] = cache_reporting_exclusive
