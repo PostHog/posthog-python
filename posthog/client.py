@@ -522,7 +522,9 @@ _MINIMAL_FLAG_CALLED_EVENT_PROPERTIES: frozenset[str] = frozenset(
         "$timezone",
         "$cookieless_extra",
         # Static platform/runtime identity: cheap, low-cardinality dimensions kept
-        # for platform/runtime breakdowns on flag-call debugging.
+        # for platform/runtime breakdowns on flag-call debugging. `$release_id`
+        # belongs to this group: it names the deploy the flag was read from.
+        "$release_id",
         "$os",
         "$os_version",
         "$os_distro",
