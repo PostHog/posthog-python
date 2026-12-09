@@ -13,6 +13,7 @@ except ImportError:
     )
 
 from posthog.ai.utils import (
+    _keep_posthog_client,
     _resolve_ai_client,
     call_llm_and_track_usage,
     extract_available_tool_calls as extract_available_tool_calls,
@@ -71,6 +72,9 @@ class OpenAI(openai.OpenAI):
         self._ph_client = _resolve_ai_client(posthog_client)
 
         _wrap_openai_resources(self, _SYNC_RESOURCE_WRAPPERS)
+
+    copy = _keep_posthog_client(lambda: openai.OpenAI.copy)
+    with_options = copy
 
 
 def _parse_and_track(
