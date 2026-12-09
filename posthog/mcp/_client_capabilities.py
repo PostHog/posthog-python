@@ -47,15 +47,24 @@ def client_capability_tokens(capabilities: Any) -> Optional[List[str]]:
         for key, value in capabilities.items():
             if not _is_name(key) or not isinstance(value, dict):
                 continue
-            tokens.add(key)
-            for child, child_value in value.items():
-                if _is_name(child) and isinstance(child_value, dict):
-                    tokens.add(f"{key}.{child}")
             if key == "elicitation" and not value:
                 tokens.add("elicitation.form")
+            # Lengths are checked before a token is built: a long key repeated
+            # in every child token would cost far more memory than the request.
+            # A key too long to be a token has no child short enough either.
+            if len(key) > _MAX_TOKEN_LENGTH:
+                continue
+            tokens.add(key)
+            room = _MAX_TOKEN_LENGTH - len(key) - 1
+            for child, child_value in value.items():
+                if (
+                    _is_name(child)
+                    and len(child) <= room
+                    and isinstance(child_value, dict)
+                ):
+                    tokens.add(f"{key}.{child}")
         # Python compares str by code point, which is the order the spec asks for.
-        kept = sorted(token for token in tokens if len(token) <= _MAX_TOKEN_LENGTH)
-        return kept[:_MAX_TOKENS]
+        return sorted(tokens)[:_MAX_TOKENS]
     except Exception:  # noqa: BLE001 - a hostile _meta must never break a request
         return None
 

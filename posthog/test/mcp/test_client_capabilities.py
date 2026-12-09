@@ -5,6 +5,7 @@ run under both MCP SDK majors over an in-process client that sends ``_meta`` on
 each call; the 2026-07-28 HTTP lane is in ``test_v2_wire_dual_era.py``."""
 
 import importlib.util
+import tracemalloc
 from contextlib import asynccontextmanager
 
 import mcp.types as mcp_types
@@ -123,6 +124,21 @@ def test_long_tokens_are_left_out_then_sorted_by_code_point_and_capped():
     assert tokens[-1] == "k29"
     assert "é" * 128 not in tokens  # sorts after every k.., so past the cap
     assert client_capability_tokens({"é" * 128: {}}) == ["é" * 128]
+
+
+def test_a_long_key_with_many_children_costs_memory_in_proportion_to_the_request():
+    capabilities = {"k" * 16384: {f"c{i}": {} for i in range(4096)}, "roots": {}}
+
+    tracemalloc.start()
+    try:
+        tokens = client_capability_tokens(capabilities)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert tokens == ["roots"]
+    # The request is about 68 KB; building every child token took about 64 MiB.
+    assert peak < 1024 * 1024
 
 
 # --- the event builder -------------------------------------------------------
