@@ -9,6 +9,7 @@ from parameterized import parameterized
 import posthog
 from posthog import CaptureCompression, Posthog
 from posthog.capture_compression import CAPTURE_COMPRESSION_ENV_VAR
+from posthog.consumer import MAX_MSG_SIZE
 from posthog.test.capture_helpers import patch_capture_send, sent_batch
 
 
@@ -76,13 +77,19 @@ CAPTURE_SETTINGS = (
     "timeout",
     "capture_ai_max_queue_size",
     "capture_ai_timeout",
+    "capture_ai_max_event_bytes",
     "compression",
 )
 
 
 def lane_settings(client):
     return {
-        lane.name: (lane.queue.maxsize, lane.timeout, lane.max_retries)
+        lane.name: (
+            lane.queue.maxsize,
+            lane.timeout,
+            lane.max_retries,
+            lane.size_limit.limit(),
+        )
         for lane in (client._analytics_lane, client._ai_lane)
     }
 
@@ -200,12 +207,13 @@ class TestModuleLevelSetup(unittest.TestCase):
         posthog.timeout = 4
         posthog.capture_ai_max_queue_size = 3
         posthog.capture_ai_timeout = 9
+        posthog.capture_ai_max_event_bytes = 2_000_000
 
         client = posthog.setup()
 
         analytics, ai = lane_settings(client).values()
-        self.assertEqual(analytics, (7, 4, 0))
-        self.assertEqual(ai, (3, 9, 0))
+        self.assertEqual(analytics, (7, 4, 0, MAX_MSG_SIZE))
+        self.assertEqual(ai, (3, 9, 0, 2_000_000))
 
     def test_setup_keeps_the_client_defaults_for_unset_capture_settings(self):
         posthog.api_key = "phc_test"

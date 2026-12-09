@@ -19,7 +19,11 @@ from posthog.ai.utils import (
 from posthog.async_client import AsyncPosthog
 from posthog.capture_compression import CAPTURE_COMPRESSION_ENV_VAR, CaptureCompression
 from posthog.client import Client
-from posthog.consumer import AI_MAX_PROPERTIES_SIZE, MAX_MSG_SIZE
+from posthog._event_limit import (
+    AI_MAX_EVENT_BYTES_CEILING,
+    AI_STARTING_MAX_EVENT_BYTES,
+)
+from posthog.consumer import MAX_MSG_SIZE
 from posthog.capture_send import _CAPTURE_AI_V1_PATH, _CAPTURE_V1_PATH
 from posthog.version import VERSION
 from posthog.test.capture_helpers import patch_capture_send, sent_batch, sent_events
@@ -180,8 +184,13 @@ class TestLaneSizeCaps(unittest.TestCase):
 
     @parameterized.expand(
         [
-            ("properties_at_endpoint_ceiling", {}, AI_MAX_PROPERTIES_SIZE, True),
-            ("properties_over_endpoint_ceiling", {}, AI_MAX_PROPERTIES_SIZE + 1, False),
+            ("properties_at_starting_cap", {}, AI_STARTING_MAX_EVENT_BYTES, True),
+            (
+                "properties_over_starting_cap",
+                {},
+                AI_STARTING_MAX_EVENT_BYTES + 1,
+                False,
+            ),
             (
                 "over_lowered_cap",
                 {"capture_ai_max_event_bytes": 1024 * 1024},
@@ -300,7 +309,7 @@ class TestLaneSizeCaps(unittest.TestCase):
             result = client.capture_ai(
                 "$ai_generation",
                 distinct_id="d",
-                properties={"p": "x" * (AI_MAX_PROPERTIES_SIZE - 1024)},
+                properties={"p": "x" * (AI_STARTING_MAX_EVENT_BYTES - 1024)},
             )
 
         self.assertIsNotNone(result)
@@ -325,7 +334,14 @@ class TestAiLaneWireConfig(unittest.TestCase):
 
     @parameterized.expand(
         [
-            ("defaults", {}, CaptureCompression.NONE, 30, 1000, AI_MAX_PROPERTIES_SIZE),
+            (
+                "defaults",
+                {},
+                CaptureCompression.NONE,
+                30,
+                1000,
+                AI_STARTING_MAX_EVENT_BYTES,
+            ),
             (
                 "configured",
                 {
@@ -374,7 +390,7 @@ class TestAiLaneWireConfig(unittest.TestCase):
             (
                 "event_bytes_over_ceiling",
                 "capture_ai_max_event_bytes",
-                AI_MAX_PROPERTIES_SIZE + 1,
+                AI_MAX_EVENT_BYTES_CEILING + 1,
             ),
             ("event_bytes_zero", "capture_ai_max_event_bytes", 0),
             ("event_bytes_float", "capture_ai_max_event_bytes", 1024.5),

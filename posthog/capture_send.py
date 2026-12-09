@@ -15,12 +15,15 @@ events succeed; ``drop`` and retry-exhaustion are carried on the
 existing ``on_error(exc, batch)`` path surfaces them unchanged (no per-event
 logging of its own). Capture keeps the first event for each uuid in a request;
 a result's ``duplicates_dropped`` count reports the later copies as drops with
-reason ``duplicate_event_uuid``.
+reason ``duplicate_event_uuid``. On the AI endpoint, an event refused for size
+is resent once without its content, and the cap capture reports teaches the
+lane's :class:`~posthog._event_limit.AiEventCap`.
 
 Request bodies are optionally compressed per :class:`~posthog.capture_compression.CaptureCompression`
 (``gzip`` or zlib-wrapped ``deflate``), advertised via ``Content-Encoding``.
 """
 
+import itertools
 import json
 import logging
 import random
@@ -38,6 +41,17 @@ from uuid import UUID
 from requests.exceptions import RequestException
 from requests.models import PreparedRequest
 
+from ._ai_content_removal import (
+    log_content_removed_for_resend,
+    remove_ai_content,
+    serialized_properties_size,
+)
+from ._event_limit import (
+    MAX_EVENT_BYTES_HEADER,
+    AiEventCap,
+    EventLimit,
+    parse_max_event_bytes,
+)
 from posthog.capture_compression import CaptureCompression, _zstandard
 from posthog.capture_event import _build_v1_batch_body, _to_v1_event
 from posthog.request import (
@@ -78,6 +92,9 @@ _RESULT_RETRY = "retry"
 
 # Drop reason for a later copy of a uuid that capture discarded in favor of the first.
 _DUPLICATE_EVENT_UUID = "duplicate_event_uuid"
+
+_AI_EVENT_TOO_BIG = "ai_event_too_big"
+_REQUEST_TOO_LARGE = 413
 
 # HTTP status classification. 404 and 429 can come from a proxy in front of capture.
 _RETRYABLE_STATUSES = frozenset({404, 408, 429, 500, 502, 503, 504})
@@ -135,13 +152,18 @@ class _V1ParsedResponse:
     non-2xx, ``error_message`` is the best-effort human-readable detail.
     ``duplicates_dropped`` maps a uuid to the number of its later copies
     capture dropped; it is empty when no result carries the field.
+    ``max_event_bytes`` is the AI cap capture reported in its header, on any
+    status, and ``event_byte_limits`` maps a uuid to the cap its result was
+    refused against.
     """
 
     status_code: int
     is_success: bool
     retry_after: Optional[float] = None
+    max_event_bytes: Optional[int] = None
     results: Optional[dict[str, CaptureEventResult]] = None
     duplicates_dropped: dict[str, int] = field(default_factory=dict)
+    event_byte_limits: dict[str, int] = field(default_factory=dict)
     malformed: bool = False
     error_message: str = ""
 
@@ -414,12 +436,14 @@ def _parse_v1_response(res: "requests.Response") -> _V1ParsedResponse:
     """Read and classify a v1 response without raising."""
     status = res.status_code
     retry_after = _parse_retry_after(res.headers.get("Retry-After"))
+    max_event_bytes = parse_max_event_bytes(res.headers.get(MAX_EVENT_BYTES_HEADER))
 
     if _is_success_status(status):
         try:
             payload = res.json()
             results: dict[str, CaptureEventResult] = {}
             duplicates_dropped: dict[str, int] = {}
+            event_byte_limits: dict[str, int] = {}
             for uid, r in payload["results"].items():
                 r = r or {}
                 results[uid] = CaptureEventResult(
@@ -428,17 +452,24 @@ def _parse_v1_response(res: "requests.Response") -> _V1ParsedResponse:
                 count = r.get("duplicates_dropped")
                 if isinstance(count, int) and not isinstance(count, bool) and count > 0:
                     duplicates_dropped[uid] = count
+                limit = parse_max_event_bytes(r.get("limit"))
+                if limit is not None:
+                    event_byte_limits[uid] = limit
             return _V1ParsedResponse(
                 status,
                 True,
                 retry_after,
+                max_event_bytes,
                 results=results,
                 duplicates_dropped=duplicates_dropped,
+                event_byte_limits=event_byte_limits,
             )
         except (ValueError, KeyError, AttributeError, TypeError):
             # 2xx with a body we can't read as a results map: terminal, so we
             # don't loop forever re-sending against a broken success.
-            return _V1ParsedResponse(status, True, retry_after, malformed=True)
+            return _V1ParsedResponse(
+                status, True, retry_after, max_event_bytes, malformed=True
+            )
 
     message = ""
     try:
@@ -454,7 +485,9 @@ def _parse_v1_response(res: "requests.Response") -> _V1ParsedResponse:
         pass
     if not message:
         message = res.text or f"capture v1 request failed with status {status}"
-    return _V1ParsedResponse(status, False, retry_after, error_message=message)
+    return _V1ParsedResponse(
+        status, False, retry_after, max_event_bytes, error_message=message
+    )
 
 
 def _draw_jitter() -> float:
@@ -517,6 +550,7 @@ def _send_v1_batch(
     sdk_info: str = USER_AGENT,
     session: Optional["requests.Session"] = None,
     path: str = _CAPTURE_V1_PATH,
+    event_limit: Optional[EventLimit] = None,
 ) -> None:
     """Deliver ``batch`` to the v1 endpoint at ``path`` with partial retry.
 
@@ -542,7 +576,16 @@ def _send_v1_batch(
     ``request_id`` and the batch ``created_at`` are stable across attempts;
     ``PostHog-Attempt`` increments. Negative ``max_retries`` values are treated
     as zero, so delivery is always attempted at least once.
+
+    When ``event_limit`` is the AI lane's :class:`AiEventCap`, it learns
+    every cap capture reports, from the response header on any status and
+    from each size refusal. A size refusal is an ``ai_event_too_big`` drop,
+    or a 413 for a request carrying one event. An event refused for size that
+    still has content is resent once without it, on the next attempt with the
+    same uuid, even when the retry budget is spent. It waits only when
+    ``retry`` events go with it.
     """
+    ai_event_cap = event_limit if isinstance(event_limit, AiEventCap) else None
     max_retries = max(0, max_retries)
     request_id = str(_uuid7())
     # Hoisted once so the batch envelope is byte-identical across retry attempts
@@ -556,6 +599,7 @@ def _send_v1_batch(
     all_drops: list[CaptureDroppedEvent] = []
     # Latest 2xx verdict per uuid, across all attempts.
     event_results: dict[str, CaptureEventResult] = {}
+    retry_exhausted: list[str] = []
 
     def capture_error(
         status: int,
@@ -563,7 +607,6 @@ def _send_v1_batch(
         *,
         attempts: int,
         retry_after: Optional[float] = None,
-        retry_exhausted: Optional[list[str]] = None,
     ) -> CaptureError:
         return CaptureError(
             status,
@@ -577,9 +620,24 @@ def _send_v1_batch(
             event_results=event_results,
         )
 
-    for attempt_index in range(max_retries + 1):
+    def without_content(event: dict, limit: Optional[int]) -> Optional[dict]:
+        """``event`` stripped for a size resend, or None when it has no content
+        left to remove, which also stops a second resend."""
+        if ai_event_cap is None:
+            return None
+        size = serialized_properties_size(event)
+        stripped = remove_ai_content(event, size)
+        if stripped is None:
+            return None
+        log_content_removed_for_resend(
+            log, event, size, serialized_properties_size(stripped), limit
+        )
+        return stripped
+
+    for attempt_index in itertools.count():
         attempt = attempt_index + 1
-        last_attempt = attempt_index == max_retries
+        # Attempts past the retry budget carry only size resends.
+        last_attempt = attempt_index >= max_retries
         body = _build_v1_batch_body(
             pending_events, historical_migration, created_at=created_at
         )
@@ -607,6 +665,8 @@ def _send_v1_batch(
             continue
 
         parsed = _parse_v1_response(res)
+        if ai_event_cap is not None:
+            ai_event_cap.observe_cap(parsed.max_event_bytes)
 
         if parsed.is_success:
             if parsed.malformed:
@@ -618,8 +678,9 @@ def _send_v1_batch(
             results = parsed.results or {}
             _log_result_summary(request_id, attempt, results)
 
-            retry_events: list[dict] = []
-            retry_uuids: list[str] = []
+            next_events: list[dict] = []
+            next_uuids: list[str] = []
+            retrying = False
             duplicates_left = dict(parsed.duplicates_dropped)
             seen_duplicated: set[str] = set()
             for event, uid in zip(pending_events, pending_uuids):
@@ -639,15 +700,34 @@ def _send_v1_batch(
                     seen_duplicated.add(uid)
                 event_results[uid] = directive
                 if directive.result == _RESULT_RETRY:
-                    retry_events.append(event)
-                    retry_uuids.append(uid)
+                    if last_attempt:
+                        retry_exhausted.append(uid)
+                    else:
+                        next_events.append(event)
+                        next_uuids.append(uid)
+                        retrying = True
                 elif directive.result == _RESULT_DROP:
+                    if directive.details == _AI_EVENT_TOO_BIG:
+                        limit = parsed.event_byte_limits.get(uid)
+                        if ai_event_cap is not None:
+                            ai_event_cap.observe_cap(limit)
+                        stripped = without_content(event, limit)
+                        if stripped is not None:
+                            next_events.append(stripped)
+                            next_uuids.append(uid)
+                            continue
                     # Terminal per-event rejection; keep it so it is surfaced
                     # even when the rest of the batch succeeds (see below).
                     all_drops.append(CaptureDroppedEvent(uid, directive.details))
                 # ok / warning / unrecognized -> terminal success.
 
-            if not retry_uuids:
+            if not next_uuids:
+                if retry_exhausted:
+                    raise capture_error(
+                        parsed.status_code,
+                        f"{len(retry_exhausted)} event(s) still pending retry after {attempt} attempt(s)",
+                        attempts=attempt,
+                    )
                 # Nothing left to resend. If the server dropped any events,
                 # surface them via on_error even though the request was a 2xx —
                 # a success status does not mean every event was delivered.
@@ -658,16 +738,16 @@ def _send_v1_batch(
                         attempts=attempt,
                     )
                 return
-            if last_attempt:
-                raise capture_error(
-                    parsed.status_code,
-                    f"{len(retry_uuids)} event(s) still pending retry after {attempt} attempt(s)",
-                    attempts=attempt,
-                    retry_exhausted=retry_uuids,
-                )
-            pending_events, pending_uuids = retry_events, retry_uuids
-            _backoff(attempt_index, parsed.retry_after)
+            pending_events, pending_uuids = next_events, next_uuids
+            if retrying:
+                _backoff(attempt_index, parsed.retry_after)
             continue
+
+        if parsed.status_code == _REQUEST_TOO_LARGE and len(pending_events) == 1:
+            stripped = without_content(pending_events[0], None)
+            if stripped is not None:
+                pending_events = [stripped]
+                continue
 
         # Non-2xx. Retryable transient statuses back off; everything else
         # (400/401/402/413/415/...) is terminal. Any drops collected from a

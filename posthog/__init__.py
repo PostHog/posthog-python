@@ -501,6 +501,9 @@ Attributes:
         ``None`` keeps the client default.
     capture_ai_timeout: Seconds allowed for one AI upload request. ``None`` keeps
         the client default.
+    capture_ai_max_event_bytes: Largest serialized size, in bytes, of an AI
+        event's properties to send, lowered to the cap PostHog reports for the
+        project. ``None`` follows the reported cap alone.
     compression: Request-body compression for analytics uploads, passed to the
         client as ``capture_compression``. Accepts the same values: a
         ``CaptureCompression`` member or its string value. ``None`` falls back
@@ -551,6 +554,7 @@ max_retries = None  # type: Optional[int]
 timeout = None  # type: Optional[float]
 capture_ai_max_queue_size = None  # type: Optional[int]
 capture_ai_timeout = None  # type: Optional[float]
+capture_ai_max_event_bytes = None  # type: Optional[int]
 # The client's `capture_compression` option. Named differently because
 # `posthog.capture_compression = ...` would shadow the `posthog.capture_compression`
 # module and break `import posthog.capture_compression`.
@@ -666,12 +670,13 @@ def capture_ai(event: str, **kwargs: Unpack[OptionalCaptureArgs]) -> Optional[st
     dropped by `before_send`). The event is delivered on an isolated queue
     with its own consumer pool and a higher per-event size cap, posting to
     the dedicated AI ingestion endpoint. The payload is sent as given, with
-    one exception: an event over `capture_ai_max_event_bytes` is sent without
-    `$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`,
-    `$ai_output_state` and `$ai_tools`, and with
-    `$ai_content_removal_reason="event_too_large"` and
+    one exception: an event over the AI event limit (see
+    `capture_ai_max_event_bytes`) is sent without `$ai_input`, `$ai_output`,
+    `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and
+    `$ai_tools`, and with `$ai_content_removal_reason="event_too_large"` and
     `$ai_event_bytes_before_removal` added. It is dropped with an error log if
-    it is still too large.
+    it is still too large. An event PostHog refuses as too large is resent
+    once the same way.
 
     Args:
         event: The event name, normally one of the `$ai_*` event names.
@@ -1648,6 +1653,7 @@ def setup() -> Client:
             "timeout": timeout,
             "capture_ai_max_queue_size": capture_ai_max_queue_size,
             "capture_ai_timeout": capture_ai_timeout,
+            "capture_ai_max_event_bytes": capture_ai_max_event_bytes,
         }
         default_client = Client(
             configured_api_key,

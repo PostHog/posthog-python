@@ -5,6 +5,7 @@ import time
 from threading import Thread
 
 from ._ai_content_removal import fit_ai_event, serialized_properties_size
+from ._event_limit import EventLimit, FixedEventLimit
 from posthog._logging import _configure_posthog_logging
 from posthog.capture_compression import CaptureCompression
 from posthog.capture_send import (
@@ -26,11 +27,9 @@ from queue import Empty
 # capture reports an event over its own per-event limit in the response.
 MAX_MSG_SIZE = 10 * 1024 * 1024
 
-# The AI endpoint's per-event ceiling, which it applies to the serialized
-# properties alone. The AI lane's guard measures the same way, and this is the
-# upper bound for `capture_ai_max_event_bytes`.
+# Not used by the SDK; kept so existing imports keep working. The AI lane's
+# limit is its `AiEventCap`.
 AI_MAX_PROPERTIES_SIZE = 8 * 1024 * 1024
-# Not used by the SDK; kept so existing imports keep working.
 AI_ENVELOPE_HEADROOM = 64 * 1024
 AI_MAX_MSG_SIZE = AI_MAX_PROPERTIES_SIZE + AI_ENVELOPE_HEADROOM
 
@@ -138,7 +137,8 @@ class Consumer(Thread):
         self.on_error = on_error
         self.queue = queue
         self.endpoint = endpoint
-        self.max_msg_size = max_msg_size
+        # The AI lane replaces this with its AiEventCap after construction.
+        self._size_limit: EventLimit = FixedEventLimit(max_msg_size)
         self.capture_compression = capture_compression
         self._sdk_info = _USER_AGENT
         self._drain_signal: Optional[_DrainSignal] = None
@@ -151,6 +151,15 @@ class Consumer(Thread):
         self.retries = max(0, retries)
         self.timeout = timeout
         self.historical_migration = historical_migration
+
+    @property
+    def max_msg_size(self) -> int:
+        return self._size_limit.limit()
+
+    @max_msg_size.setter
+    def max_msg_size(self, value: int) -> None:
+        """Pin a fixed limit; on the AI lane this stops learning and size resends for this consumer."""
+        self._size_limit = FixedEventLimit(value)
 
     def run(self):
         """Runs the consumer."""
@@ -267,21 +276,20 @@ class Consumer(Thread):
                         queue.task_done()
                         pending_items -= 1
                         continue
-                    if ai_event and capped_size > self.max_msg_size:
-                        fitted = fit_ai_event(
-                            item, capped_size, self.max_msg_size, self.log
-                        )
+                    max_msg_size = self.max_msg_size
+                    if ai_event and capped_size > max_msg_size:
+                        fitted = fit_ai_event(item, capped_size, max_msg_size, self.log)
                         if fitted is not None:
                             item, capped_size = fitted
                             item_size = _serialized_event_size(item)
-                    if capped_size > self.max_msg_size:
+                    if capped_size > max_msg_size:
                         # Log only name and size: AI events may carry unredacted
                         # multimodal payloads that must not leak into logs.
                         self.log.error(
                             "Event %s (%d bytes) exceeds the %dKiB limit for %s, dropping.",
                             item.get("event") if isinstance(item, dict) else type(item),
                             capped_size,
-                            self.max_msg_size // 1024,
+                            max_msg_size // 1024,
                             self.endpoint,
                         )
                         queue.task_done()
@@ -336,4 +344,5 @@ class Consumer(Thread):
             historical_migration=self.historical_migration,
             sdk_info=self._sdk_info,
             path=self.endpoint,
+            event_limit=self._size_limit,
         )

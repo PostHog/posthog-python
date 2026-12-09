@@ -50,6 +50,22 @@ def log_content_removed(
     )
 
 
+def log_content_removed_for_resend(
+    log: logging.Logger,
+    event: dict[str, Any],
+    bytes_before_removal: int,
+    bytes_after_removal: int,
+    limit: Optional[int],
+) -> None:
+    log.warning(
+        "Capture refused event %s (%d bytes) as too large (limit: %s), resending it without its content (%d bytes).",
+        event.get("event"),
+        bytes_before_removal,
+        f"{limit} bytes" if limit is not None else "not reported",
+        bytes_after_removal,
+    )
+
+
 def serialized_properties_size(event: dict[str, Any]) -> int:
     """PostHog applies its per-event AI cap to the serialized properties alone."""
     return len(

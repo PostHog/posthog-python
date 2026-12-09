@@ -33,6 +33,7 @@ from ._async_request import (
     async_remote_config as _async_remote_config,
 )
 from ._ai_content_removal import fit_ai_event_async, serialized_properties_size_async
+from ._event_limit import AI_MAX_EVENT_BYTES_CEILING, AiEventCap, FixedEventLimit
 from .args import (
     ID_TYPES,
     ExceptionArg,
@@ -93,7 +94,7 @@ from .exception_utils import (
     mark_exception_as_captured,
     try_attach_code_variables_to_frames,
 )
-from .consumer import AI_MAX_PROPERTIES_SIZE, MAX_MSG_SIZE
+from .consumer import MAX_MSG_SIZE
 from .emails import AsyncEmails, _client_emails, _validate_options
 from .feature_flags import _validate_known_absent_keys
 from .feature_flag_evaluations import (
@@ -177,7 +178,7 @@ class AsyncClient:
         capture_ai_compression: Optional[Union[CaptureCompression, str]] = None,
         capture_ai_max_queue_size: int = 1000,
         capture_ai_timeout: float = 30,
-        capture_ai_max_event_bytes: int = AI_MAX_PROPERTIES_SIZE,
+        capture_ai_max_event_bytes: Optional[int] = None,
         privacy_mode: bool = False,
         enable_full_ai_capture: bool = False,
         capture_trace_context: bool = False,
@@ -224,12 +225,13 @@ class AsyncClient:
         capture_ai_timeout = _positive_config_value(
             "capture_ai_timeout", capture_ai_timeout
         )
-        capture_ai_max_event_bytes = _positive_config_value(
-            "capture_ai_max_event_bytes",
-            capture_ai_max_event_bytes,
-            integer=True,
-            maximum=AI_MAX_PROPERTIES_SIZE,
-        )
+        if capture_ai_max_event_bytes is not None:
+            capture_ai_max_event_bytes = _positive_config_value(
+                "capture_ai_max_event_bytes",
+                capture_ai_max_event_bytes,
+                integer=True,
+                maximum=AI_MAX_EVENT_BYTES_CEILING,
+            )
 
         self.api_key = (project_api_key or "").strip()
         self.raw_host = normalize_host(host)
@@ -350,7 +352,7 @@ class AsyncClient:
             name="analytics",
             max_queue_size=max_queue_size,
             endpoint=_CAPTURE_V1_PATH,
-            max_msg_size=MAX_MSG_SIZE,
+            size_limit=FixedEventLimit(MAX_MSG_SIZE),
             timeout=timeout,
             capture_compression=self.capture_compression,
         )
@@ -361,7 +363,7 @@ class AsyncClient:
             name="ai",
             max_queue_size=capture_ai_max_queue_size,
             endpoint=_CAPTURE_AI_V1_PATH,
-            max_msg_size=capture_ai_max_event_bytes,
+            size_limit=AiEventCap(capture_ai_max_event_bytes, self.log),
             timeout=capture_ai_timeout,
             capture_compression=self.capture_ai_compression,
         )
@@ -501,7 +503,7 @@ class AsyncClient:
             historical_migration=self.historical_migration,
             capture_compression=lane.capture_compression,
             endpoint=lane.endpoint,
-            max_msg_size=lane.max_msg_size,
+            size_limit=lane.size_limit,
         )
 
     def _ensure_workers_started(self, lane: _AsyncLane) -> None:
@@ -740,13 +742,14 @@ class AsyncClient:
 
         Takes the same arguments and returns the same value as ``capture()``.
         The event uses a separate queue with a larger per-event size cap. The
-        payload is sent as given, with one exception: an event over
-        ``capture_ai_max_event_bytes`` is sent without ``$ai_input``,
-        ``$ai_output``, ``$ai_output_choices``, ``$ai_input_state``,
-        ``$ai_output_state`` and ``$ai_tools``, and with
+        payload is sent as given, with one exception: an event over the AI
+        event limit (see ``capture_ai_max_event_bytes``) is sent without
+        ``$ai_input``, ``$ai_output``, ``$ai_output_choices``,
+        ``$ai_input_state``, ``$ai_output_state`` and ``$ai_tools``, and with
         ``$ai_content_removal_reason="event_too_large"`` and
         ``$ai_event_bytes_before_removal`` added. It is dropped with an error
-        log if it is still too large.
+        log if it is still too large. An event PostHog refuses as too large
+        is resent once the same way.
         """
         self._log_non_ai_event(event)
         return self._capture(event, self._ai_lane, kwargs)
@@ -842,19 +845,20 @@ class AsyncClient:
                     "unable to serialize immediate event for sizing, dropping"
                 )
                 return None
-            if ai_event and capped_size > lane.max_msg_size:
+            max_msg_size = lane.size_limit.limit()
+            if ai_event and capped_size > max_msg_size:
                 fitted = await fit_ai_event_async(
-                    processed, capped_size, lane.max_msg_size, self.log
+                    processed, capped_size, max_msg_size, self.log
                 )
                 if fitted is not None:
                     processed, capped_size = fitted
                     error_batch = [processed]
-            if capped_size > lane.max_msg_size:
+            if capped_size > max_msg_size:
                 self.log.error(
                     "Event %s (%d bytes) exceeds the %dKiB limit for %s, dropping.",
                     processed.get("event"),
                     capped_size,
-                    lane.max_msg_size // 1024,
+                    max_msg_size // 1024,
                     lane.endpoint,
                 )
                 return None

@@ -12,6 +12,7 @@ from requests.adapters import HTTPAdapter
 from parameterized import parameterized
 
 from posthog import capture_send
+from posthog._event_limit import AiEventCap
 from posthog.capture_compression import CaptureCompression
 from posthog.capture_event import _build_v1_batch_body, _to_v1_event
 from posthog.capture_send import (
@@ -798,6 +799,53 @@ class TestSendV1Batch(unittest.TestCase):
         # First backoff (attempt_index 0) waits 0.1s; second (attempt_index 1)
         # keeps the 0.2s configured backoff rather than the smaller 0.1s header.
         self.assertEqual([c.args[0] for c in self.sleep.call_args_list], [0.1, 0.2])
+
+    def test_size_resend_rides_the_next_attempt_with_retry_events(self) -> None:
+        batch = [_msg("u-retry"), _msg("u-big", properties={"$ai_input": "x"})]
+        stub = self._run(
+            batch,
+            [
+                _too_big_response({"u-retry": "retry"}, too_big=["u-big"]),
+                _results_response({"u-retry": "ok", "u-big": "ok"}),
+            ],
+            event_limit=AiEventCap(None, capture_send.log),
+        )
+        self.assertEqual(stub.calls[1]["uuids"], ["u-retry", "u-big"])
+        self.sleep.assert_called_once()
+
+    def test_size_resend_goes_out_after_the_retry_budget_is_spent(self) -> None:
+        batch = [_msg("u-retry"), _msg("u-big", properties={"$ai_input": "x"})]
+        stub, exc = self._run_expecting_error(
+            batch,
+            [
+                _too_big_response({"u-retry": "retry"}, too_big=["u-big"]),
+                _results_response({"u-big": "ok"}),
+            ],
+            event_limit=AiEventCap(None, capture_send.log),
+            max_retries=0,
+        )
+        self.assertEqual(stub.calls[1]["uuids"], ["u-big"])
+        self.assertEqual(exc.retry_exhausted, ["u-retry"])
+        self.assertEqual(exc.drops, [])
+        self.sleep.assert_not_called()
+
+    def test_single_event_413_without_an_ai_cap_is_not_resent(self) -> None:
+        stub, exc = self._run_expecting_error(
+            [_msg("u-1", properties={"$ai_input": "x"})],
+            [_FakeResponse(413, json_body={"error": "too large"})],
+        )
+        self.assertEqual(len(stub.calls), 1)
+        self.assertEqual(exc.status, 413)
+
+
+def _too_big_response(directives, *, too_big):
+    response = _results_response(directives)
+    for uid in too_big:
+        response._json_body["results"][uid] = {
+            "result": "drop",
+            "details": "ai_event_too_big",
+        }
+    return response
 
 
 class TestCaptureLossMessage(unittest.TestCase):

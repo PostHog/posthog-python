@@ -5,6 +5,7 @@ import json
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+from ._event_limit import EventLimit
 from .capture_compression import CaptureCompression
 from .capture_send import _CAPTURE_V1_PATH, _parse_retry_after, _send_v1_batch
 from .request import (
@@ -154,6 +155,7 @@ async def async_send_v1_batch(
     max_retries: int,
     historical_migration: bool,
     path: str = _CAPTURE_V1_PATH,
+    event_limit: Optional[EventLimit] = None,
 ) -> None:
     """Run the existing capture-v1 submitter off-loop to preserve wire parity."""
     await asyncio.to_thread(
@@ -166,4 +168,5 @@ async def async_send_v1_batch(
         max_retries=max_retries,
         historical_migration=historical_migration,
         path=path,
+        event_limit=event_limit,
     )

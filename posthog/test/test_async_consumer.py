@@ -10,7 +10,9 @@ import pytest
 
 from posthog._async_consumer import _AsyncConsumer, _QueuedEvent
 from posthog.capture_compression import CaptureCompression
+from posthog._event_limit import FixedEventLimit
 from posthog.capture_send import _CAPTURE_AI_V1_PATH
+from posthog.consumer import MAX_MSG_SIZE
 
 
 def make_consumer(*, retries: int) -> _AsyncConsumer:
@@ -26,6 +28,7 @@ def make_consumer(*, retries: int) -> _AsyncConsumer:
         timeout=3,
         historical_migration=False,
         capture_compression=CaptureCompression.NONE,
+        size_limit=FixedEventLimit(MAX_MSG_SIZE),
     )
 
 
@@ -102,7 +105,7 @@ def make_ai_consumer(queue: asyncio.Queue) -> _AsyncConsumer:
         historical_migration=False,
         capture_compression=CaptureCompression.NONE,
         endpoint=_CAPTURE_AI_V1_PATH,
-        max_msg_size=2048,
+        size_limit=FixedEventLimit(2048),
     )
 
 

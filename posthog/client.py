@@ -35,6 +35,12 @@ from uuid import UUID, uuid4
 from typing_extensions import Unpack
 
 from ._ai_content_removal import fit_ai_event, serialized_properties_size
+from ._event_limit import (
+    AI_MAX_EVENT_BYTES_CEILING,
+    AiEventCap,
+    EventLimit,
+    FixedEventLimit,
+)
 from posthog._async_utils import _BackgroundEventLoopRunner
 from posthog._disabled_lane_queue import _DisabledLaneQueue
 from posthog.args import (
@@ -76,7 +82,6 @@ from posthog.capture_send import (
     _send_v1_batch,
 )
 from .consumer import AI_MAX_MSG_SIZE as AI_MAX_MSG_SIZE  # a public name here
-from .consumer import AI_MAX_PROPERTIES_SIZE as _AI_MAX_PROPERTIES_SIZE
 from .consumer import MAX_MSG_SIZE, Consumer, _DrainSignal
 from posthog.contexts import (
     _get_current_context,
@@ -979,10 +984,10 @@ class _Lane:
         timeout,
         historical_migration,
         endpoint,
-        max_msg_size,
         capture_compression,
         sdk_info,
         eager_start,
+        size_limit: EventLimit,
     ):
         self.name = name
         self.api_key = api_key
@@ -995,7 +1000,7 @@ class _Lane:
         self.timeout = timeout
         self.historical_migration = historical_migration
         self.endpoint = endpoint
-        self.max_msg_size = max_msg_size
+        self.size_limit = size_limit
         self.capture_compression = capture_compression
         self.sdk_info = sdk_info
         self._max_queue_size = max_queue_size
@@ -1028,9 +1033,9 @@ class _Lane:
                 timeout=self.timeout,
                 historical_migration=self.historical_migration,
                 endpoint=self.endpoint,
-                max_msg_size=self.max_msg_size,
                 capture_compression=self.capture_compression,
             )
+            consumer._size_limit = self.size_limit
             consumer._sdk_info = self.sdk_info
             consumer._set_drain_signal(self._drain_signal)
             self.consumers.append(consumer)
@@ -1309,7 +1314,7 @@ class Client(object):
         capture_ai_compression: Optional[Union[CaptureCompression, str]] = None,
         capture_ai_max_queue_size: int = 1000,
         capture_ai_timeout: float = 30,
-        capture_ai_max_event_bytes: int = _AI_MAX_PROPERTIES_SIZE,
+        capture_ai_max_event_bytes: Optional[int] = None,
         secret_key=None,
         metrics: Optional[dict] = None,
         enable_full_ai_capture=False,
@@ -1536,11 +1541,14 @@ class Client(object):
             capture_ai_timeout: Seconds allowed for one AI upload request.
                 Defaults to 30, longer than ``timeout`` because AI batches are
                 much larger.
-            capture_ai_max_event_bytes: Largest serialized size of an AI
-                event's properties the SDK sends, measured like PostHog's
-                per-event AI cap. A larger event is sent without its content
-                properties when that fits, and otherwise dropped with an error
-                log. Defaults to that cap, 8 MiB, and may only be lowered.
+            capture_ai_max_event_bytes: Largest serialized size, in bytes, of
+                an AI event's properties you want the SDK to send, measured
+                like PostHog's per-event AI cap. PostHog reports your
+                project's cap on every response, and the SDK uses the smaller
+                of the two. Before the first response, the SDK uses this value,
+                or 12,000,000 when unset. Accepts 1 to 48,000,000. A larger
+                event is sent without its content properties when that fits,
+                and otherwise dropped with an error log.
 
         Examples:
             ```python
@@ -1671,12 +1679,13 @@ class Client(object):
         capture_ai_timeout = _positive_config_value(
             "capture_ai_timeout", capture_ai_timeout
         )
-        capture_ai_max_event_bytes = _positive_config_value(
-            "capture_ai_max_event_bytes",
-            capture_ai_max_event_bytes,
-            integer=True,
-            maximum=_AI_MAX_PROPERTIES_SIZE,
-        )
+        if capture_ai_max_event_bytes is not None:
+            capture_ai_max_event_bytes = _positive_config_value(
+                "capture_ai_max_event_bytes",
+                capture_ai_max_event_bytes,
+                integer=True,
+                maximum=AI_MAX_EVENT_BYTES_CEILING,
+            )
         self.super_properties = super_properties
         self.super_options = super_options
         # Release id from POSTHOG_RELEASE_ID, attached to every event. Resolved
@@ -1815,7 +1824,7 @@ class Client(object):
             max_queue_size=max_queue_size,
             timeout=timeout,
             endpoint=_CAPTURE_V1_PATH,
-            max_msg_size=MAX_MSG_SIZE,
+            size_limit=FixedEventLimit(MAX_MSG_SIZE),
             capture_compression=self.capture_compression,
             eager_start=not sync_mode,
         )
@@ -1827,7 +1836,7 @@ class Client(object):
             max_queue_size=capture_ai_max_queue_size,
             timeout=capture_ai_timeout,
             endpoint=_CAPTURE_AI_V1_PATH,
-            max_msg_size=capture_ai_max_event_bytes,
+            size_limit=AiEventCap(capture_ai_max_event_bytes, self.log),
             capture_compression=self.capture_ai_compression,
             eager_start=False,
         )
@@ -2637,11 +2646,13 @@ class Client(object):
         isolated AI lane with its own consumer pool and a higher per-event
         size cap, posting to the dedicated AI ingestion endpoint. The payload
         is sent as given, with one exception: an event over
-        `capture_ai_max_event_bytes` is sent without `$ai_input`, `$ai_output`,
-        `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and
-        `$ai_tools`, and with `$ai_content_removal_reason="event_too_large"`
-        and `$ai_event_bytes_before_removal` added. It is dropped with an
-        error log if it is still too large.
+        the AI event limit (see `capture_ai_max_event_bytes`) is sent without
+        `$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`,
+        `$ai_output_state` and `$ai_tools`, and with
+        `$ai_content_removal_reason="event_too_large"` and
+        `$ai_event_bytes_before_removal` added. It is dropped with an error
+        log if it is still too large. An event PostHog refuses as too large
+        is resent once the same way.
 
         Category:
             Capture
@@ -3613,18 +3624,19 @@ class Client(object):
             except Exception:
                 self.log.error("Unable to serialize event for sizing, dropping.")
                 return None
-            if ai_event and capped_size > lane.max_msg_size:
-                fitted = fit_ai_event(msg, capped_size, lane.max_msg_size, self.log)
+            max_msg_size = lane.size_limit.limit()
+            if ai_event and capped_size > max_msg_size:
+                fitted = fit_ai_event(msg, capped_size, max_msg_size, self.log)
                 if fitted is not None:
                     msg, capped_size = fitted
-            if capped_size > lane.max_msg_size:
+            if capped_size > max_msg_size:
                 # Log only name and size: AI events may carry unredacted
                 # multimodal payloads that must not leak into logs.
                 self.log.error(
                     "Event %s (%d bytes) exceeds the %dKiB limit for %s, dropping.",
                     msg["event"],
                     capped_size,
-                    lane.max_msg_size // 1024,
+                    max_msg_size // 1024,
                     lane.endpoint,
                 )
                 return None
@@ -3642,6 +3654,7 @@ class Client(object):
                     historical_migration=self.historical_migration,
                     sdk_info=self._sdk_info,
                     path=lane.endpoint,
+                    event_limit=lane.size_limit,
                 )
 
             try:
