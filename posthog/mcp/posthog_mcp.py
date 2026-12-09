@@ -21,6 +21,7 @@ from typing_extensions import Unpack
 from ..args import OptionalCaptureArgs
 from ..client import Client
 
+from ._client_capabilities import client_capabilities_from_meta
 from ._context_parameters import (
     add_context_parameter_to_schema,
     get_context_description,
@@ -257,6 +258,9 @@ class PostHogMCP(Client):
         ``initialize`` ``clientInfo``, as passed to :meth:`prepare_tool_call`)
         recognizing the client, its conversation id (such as ChatGPT's
         ``openai/session``) sets ``$session_id`` in place of ``session_id``.
+        Pass it as the client sent it, reserved keys included: its
+        ``io.modelcontextprotocol/clientCapabilities`` sets
+        ``$mcp_client_capabilities``.
 
         ``event_options`` sets capture options, such as
         ``process_person_profile``, on the event. Without ``distinct_id`` the
@@ -280,6 +284,7 @@ class PostHogMCP(Client):
             vendor_client,
         )
         _apply_client_conversation(event, client_user_agent, request_meta, client_info)
+        _apply_client_capabilities(event, request_meta)
         event["resource_name"] = tool_name
         event["tool_description"] = tool_description
         event["tool_category"] = category
@@ -334,7 +339,8 @@ class PostHogMCP(Client):
         ``input_responses``.
 
         ``request_meta`` and ``client_info`` set ``$session_id`` from the
-        client's own conversation id, as in :meth:`capture_tool_call`.
+        client's own conversation id, and ``request_meta`` sets
+        ``$mcp_client_capabilities``, as in :meth:`capture_tool_call`.
 
         ``event_options`` sets capture options, such as
         ``process_person_profile``, on the event. Without ``distinct_id`` the
@@ -353,6 +359,7 @@ class PostHogMCP(Client):
             vendor_client,
         )
         _apply_client_conversation(event, client_user_agent, request_meta, client_info)
+        _apply_client_capabilities(event, request_meta)
         event["resource_name"] = tool_name
         event["protocol_version"] = protocol_version
         event["duration"] = duration_ms
@@ -381,8 +388,14 @@ class PostHogMCP(Client):
         properties: Optional[JsonRecord] = None,
         event_options: Optional[Dict[str, Any]] = None,
         timestamp: Optional[datetime] = None,
+        request_meta: Optional[JsonRecord] = None,
     ) -> None:
         """Capture the connection handshake. Emits ``$mcp_initialize``.
+
+        ``request_meta`` is the ``initialize`` request's ``_meta`` as the client
+        sent it, reserved keys included, not its ``params.capabilities``. Its
+        ``io.modelcontextprotocol/clientCapabilities`` sets
+        ``$mcp_client_capabilities``.
 
         ``event_options`` sets capture options, such as
         ``process_person_profile``, on the event. Without ``distinct_id`` the
@@ -406,6 +419,7 @@ class PostHogMCP(Client):
         event["parameters"] = parameters
         event["response"] = response
         event["duration"] = duration_ms
+        _apply_client_capabilities(event, request_meta)
         self._emit(event)
 
     def capture_tools_list(
@@ -428,9 +442,14 @@ class PostHogMCP(Client):
         properties: Optional[JsonRecord] = None,
         event_options: Optional[Dict[str, Any]] = None,
         timestamp: Optional[datetime] = None,
+        request_meta: Optional[JsonRecord] = None,
     ) -> None:
         """Capture a ``tools/list`` response. Emits ``$mcp_tools_list`` with the
         advertised tool names (``$mcp_listed_tool_names``).
+
+        ``request_meta`` is the request's ``_meta`` as the client sent it,
+        reserved keys included. Its ``io.modelcontextprotocol/clientCapabilities``
+        sets ``$mcp_client_capabilities``.
 
         ``event_options`` sets capture options, such as
         ``process_person_profile``, on the event. Without ``distinct_id`` the
@@ -461,6 +480,7 @@ class PostHogMCP(Client):
                 error if error is not None else "tools/list returned an error",
                 self._capture_error_messages,
             )
+        _apply_client_capabilities(event, request_meta)
         self._emit(event)
 
     def capture_missing_capability(
@@ -481,11 +501,16 @@ class PostHogMCP(Client):
         properties: Optional[JsonRecord] = None,
         event_options: Optional[Dict[str, Any]] = None,
         timestamp: Optional[datetime] = None,
+        request_meta: Optional[JsonRecord] = None,
     ) -> None:
         """Capture a ``get_more_tools`` call as a missing-capability report. Emits
         ``$mcp_missing_capability`` with the agent's description as ``$mcp_intent``.
         Reply to the agent with ``get_more_tools_result()`` after passing it
         through :meth:`prepare_tool_result`.
+
+        ``request_meta`` is the request's ``_meta`` as the client sent it,
+        reserved keys included. Its ``io.modelcontextprotocol/clientCapabilities``
+        sets ``$mcp_client_capabilities``.
 
         ``event_options`` sets capture options, such as
         ``process_person_profile``, on the event. Without ``distinct_id`` the
@@ -508,6 +533,7 @@ class PostHogMCP(Client):
         event["parameters"] = parameters
         _apply_intent(event, context, "context_parameter")
         _apply_model(event, llm_model, llm_model_source)
+        _apply_client_capabilities(event, request_meta)
         self._emit(event)
 
     def capture_feedback(
@@ -527,6 +553,7 @@ class PostHogMCP(Client):
         properties: Optional[JsonRecord] = None,
         event_options: Optional[Dict[str, Any]] = None,
         timestamp: Optional[datetime] = None,
+        request_meta: Optional[JsonRecord] = None,
     ) -> None:
         """Capture a ``send_feedback`` call as an agent-feedback report. Emits
         ``$mcp_feedback`` with the report's ``$mcp_feedback_*`` properties and its
@@ -534,6 +561,10 @@ class PostHogMCP(Client):
         ``send_feedback_result()`` (or a custom text) after routing the report to
         your own feedback backend and passing the reply through
         :meth:`prepare_tool_result`.
+
+        ``request_meta`` is the request's ``_meta`` as the client sent it,
+        reserved keys included. Its ``io.modelcontextprotocol/clientCapabilities``
+        sets ``$mcp_client_capabilities``.
 
         ``event_options`` sets capture options, such as
         ``process_person_profile``, on the event. Without ``distinct_id`` the
@@ -563,6 +594,7 @@ class PostHogMCP(Client):
         }
         _apply_intent(event, build_feedback_intent(report), "context_parameter")
         _apply_model(event, llm_model, llm_model_source)
+        _apply_client_capabilities(event, request_meta)
         self._emit(event)
 
     # --- prepare helpers -----------------------------------------------------
@@ -1279,6 +1311,16 @@ def _apply_client_conversation(
         )
         event["session_source"] = "client_metadata"
         event["conversation_id"] = None
+
+
+def _apply_client_capabilities(
+    event: Dict[str, Any], request_meta: Optional[JsonRecord]
+) -> None:
+    """Set ``$mcp_client_capabilities`` from the request's ``_meta``, as the
+    client sent it. Absent when the ``_meta`` declares no capabilities object."""
+    tokens = client_capabilities_from_meta(request_meta)
+    if tokens is not None:
+        event["client_capabilities"] = tokens
 
 
 def _client_info_name(client_info: Any) -> Optional[str]:

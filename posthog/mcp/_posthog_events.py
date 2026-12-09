@@ -89,6 +89,7 @@ def _build_capture_event(event: Event, options: Dict[str, Any]) -> PostHogCaptur
     _add_custom_properties(event, properties)
     _add_groups(event, properties)
     _add_server_build(event, properties)
+    _add_client_capabilities(event, properties)
 
     event_name = (
         event.get("event_name") or _BUILT_IN_EVENT_NAME_BY_TYPE[event["event_type"]]
@@ -331,13 +332,24 @@ def _add_custom_properties(event: Event, properties: Dict[str, Any]) -> None:
     custom = event.get("properties")
     if custom:
         for key, value in custom.items():
-            properties[key] = value
+            # Only the request's own `_meta` sets it, and never on `$exception`.
+            if key != _P.CLIENT_CAPABILITIES:
+                properties[key] = value
 
 
 def _add_server_build(event: Event, properties: Dict[str, Any]) -> None:
     """Apply the validated build after custom properties so it cannot be replaced."""
     if event.get("server_build"):
         properties[_P.SERVER_BUILD] = event["server_build"]
+
+
+def _add_client_capabilities(event: Event, properties: Dict[str, Any]) -> None:
+    """Set after custom properties, which cannot replace it. ``[]`` is a real
+    value (the client declared nothing optional), so only ``None`` leaves it out.
+    The ``$exception`` sibling never carries it: the call's own event does."""
+    capabilities = event.get("client_capabilities")
+    if capabilities is not None:
+        properties[_P.CLIENT_CAPABILITIES] = capabilities
 
 
 def _build_exception_event(
