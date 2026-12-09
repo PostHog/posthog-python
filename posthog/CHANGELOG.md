@@ -1,5 +1,11 @@
 # posthog
 
+## 8.15.6 — 2026-12-09
+
+### Patch changes
+
+- [73f92a87](https://github.com/posthog/posthog-python/commit/73f92a87a8a87ed17ff55cfa3eb336822c30d6a2) Keep OpenTelemetry exports to PostHog at 100 AI spans per request, so large flushes are no longer rejected. — Thanks @ioannisj!
+
 ## 8.15.5 — 2026-12-09
 
 ### Patch changes
