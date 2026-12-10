@@ -341,6 +341,7 @@ jobs:
         with:
           ref: ${{ needs.version-bump.outputs.commit-hash }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Configure Git
         run: |
@@ -403,13 +404,14 @@ jobs:
       - name: Tag ${{ matrix.package.name }} release
         if: steps.detect.outputs.has-new-version == 'true' && matrix.package.tag_prefix != ''
         env:
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.detect.outputs.tag }}
           COMMIT_HASH: ${{ needs.version-bump.outputs.commit-hash }}
           PACKAGE_NAME: ${{ matrix.package.name }}
           VERSION: ${{ steps.detect.outputs.version }}
         run: |
           git tag -a "$TAG" -m "$PACKAGE_NAME $VERSION" "$COMMIT_HASH"
-          git push origin "$TAG"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$TAG"
 
       - name: Create ${{ matrix.package.name }} GitHub Release
         if: steps.detect.outputs.has-new-version == 'true' && matrix.package.github_release
