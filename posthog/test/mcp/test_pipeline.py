@@ -867,6 +867,18 @@ def test_sanitize_relative_url_nested_in_a_field_value(
             "?https://a?https://a/p=https://fakeuser:fakepass@b/",
             "?https://a?https://a/p=https://%5Bredacted%5D@b/",
         ),
+        (
+            "?https://a.test/x=1,https://fakeuser:fakepass@b.test/",
+            "?https://a.test/x=1,https://%5Bredacted%5D@b.test/",
+        ),
+        (
+            "see #https://a.test/x=1,//fakeuser:fakepass@b.test/ ok",
+            "see #https://a.test/x=1,//%5Bredacted%5D@b.test/ ok",
+        ),
+        (
+            "https://h.test/?a=x&https://fakeuser:fakepass@b.test/doc",
+            "https://h.test/?a=x&https://%5Bredacted%5D@b.test/doc",
+        ),
         # A key-only field is kept as written, so optional chaining reads as code.
         (
             "foo(session?.token) and user?.password;",
