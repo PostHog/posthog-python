@@ -1087,6 +1087,12 @@ class _Lane:
             while self._active_sync_sends:
                 self._sync_sends_done.wait()
 
+    def _uploads_succeeded(self) -> int:
+        return sum(consumer.uploads_succeeded for consumer in self.consumers)
+
+    def _uploads_failed(self) -> int:
+        return sum(consumer.uploads_failed for consumer in self.consumers)
+
     def flush(self, timeout_seconds: Optional[float]) -> None:
         """Block until this lane's queue drains, or until `timeout_seconds` elapse.
 
@@ -1102,7 +1108,21 @@ class _Lane:
             deadline = (
                 None if timeout_seconds is None else time.monotonic() + timeout_seconds
             )
+            # An on_error callback that captures keeps the queue from draining
+            # while every send fails, so stop once uploads stop making progress.
+            succeeded = self._uploads_succeeded()
+            failed_since_progress = self._uploads_failed()
             while queue.unfinished_tasks:
+                if self._uploads_succeeded() != succeeded:
+                    succeeded = self._uploads_succeeded()
+                    failed_since_progress = self._uploads_failed()
+                elif self._uploads_failed() - failed_since_progress >= 2:
+                    self.log.warning(
+                        "%s lane flush stopped because uploads keep failing; %s items stay queued.",
+                        self.name,
+                        queue.unfinished_tasks,
+                    )
+                    return
                 if deadline is None and not any(
                     consumer.is_alive() for consumer in self.consumers
                 ):
