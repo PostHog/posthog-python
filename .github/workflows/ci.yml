@@ -202,7 +202,7 @@ jobs:
               if: matrix.mcp-major != 'v1'
               shell: bash
               run: |
-                  uv pip uninstall --python "$pythonLocation" fastmcp
+                  uv pip uninstall --python "$pythonLocation" fastmcp fastmcp-slim
                   uv pip install --python "$pythonLocation" ${{ matrix.mcp-packages }}
 
             - name: Run MCP tests against SDK ${{ matrix.mcp-major }}
