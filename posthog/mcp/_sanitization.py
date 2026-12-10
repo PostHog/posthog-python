@@ -133,15 +133,21 @@ _UrlFields = List[Tuple[str, str]]
 _REDACTED_USERINFO = _ENCODED_REDACTED_VALUE + "@"
 _URL_FIELDS_START = re.compile(r"[?#]")
 _FIELD_LIST_SEPARATORS = re.compile(r"[;&]")
+# What ends a URL match besides whitespace: decoded inside a nested value, one cuts
+# the URL short and the rest of it is never read.
+_URL_ENDS = '<>"'
 
 
 def _should_redact_query_key(key: str) -> bool:
     """Whether a URL query/fragment field's value must be dropped: the dict-key
-    rule, plus the two URL-only rules above."""
-    return bool(
-        _should_redact_key(key)
-        or _SENSITIVE_QUERY_SEGMENT_PATTERN.search(key)
-        or _SENSITIVE_QUERY_KEY_PATTERN.match(key)
+    rule, plus the two URL-only rules above. A key that holds a `?` of its own
+    (`?//x.test/cb?token=x`, a bare `//` kept with its field) names the field
+    after it, so that part is checked too."""
+    return any(
+        _should_redact_key(name)
+        or _SENSITIVE_QUERY_SEGMENT_PATTERN.search(name)
+        or _SENSITIVE_QUERY_KEY_PATTERN.match(name)
+        for name in {key, key.rpartition("?")[2]}
     )
 
 
@@ -354,12 +360,22 @@ def _sanitize_url_fields(text: str, *, nested: bool) -> Tuple[_UrlFields, _UrlFi
         keep_blank_values=True,
         max_num_fields=_MAX_URL_QUERY_FIELDS,
     )
+    # `parse_qsl` drops only empty pieces, so the raw pieces line up with the
+    # fields and tell a key-only field (`?.token`) from an empty value (`token=`).
+    pieces = [piece for piece in text.split("&") if piece]
+    key_only = (
+        ["=" not in piece for piece in pieces]
+        if len(pieces) == len(fields)
+        else [False] * len(fields)
+    )
     return fields, [
         (
             _sanitize_url_field_key(key),
-            _sanitize_url_field_value(key, value, nested=nested),
+            value
+            if is_key_only
+            else _sanitize_url_field_value(key, value, nested=nested),
         )
-        for key, value in fields
+        for (key, value), is_key_only in zip(fields, key_only)
     ]
 
 
@@ -372,10 +388,6 @@ def _sanitize_url_field_key(key: str) -> str:
 
 
 def _sanitize_url_field_value(key: str, value: str, *, nested: bool) -> str:
-    # An empty value has nothing to redact, and keeping it as written keeps code
-    # in prose readable: `session?.token)` reads as a field named `token`.
-    if not value:
-        return value
     if _should_redact_query_key(key):
         return _REDACTED_VALUE
     # A `;` is a legacy field separator to some servers and an ordinary character
@@ -396,10 +408,10 @@ def _sanitize_url_field_value(key: str, value: str, *, nested: bool) -> str:
 def _sanitize_nested_url_value(value: str) -> str:
     """Sanitize a decoded field value that carries a URL. Decoding can break the
     URL it holds: a `%2F` or `%3F` decoded inside a password ends the authority
-    before its `@`, and a `+` decoded to a space cuts a signature short. So a
-    value holding whitespace, or still holding userinfo after the pass, goes
-    whole."""
-    if any(char.isspace() for char in value):
+    before its `@`, and a `+` decoded to a space (or a `%22`, `%3C`, `%3E`)
+    cuts a signature short. So a value holding one of those, or still holding
+    userinfo after the pass, goes whole."""
+    if any(char.isspace() or char in _URL_ENDS for char in value):
         return _REDACTED_VALUE
     sanitized = _sanitize_urls(value, nested=False)
     remaining = sanitized.replace(_REDACTED_USERINFO, "")
@@ -411,10 +423,16 @@ def _sanitize_nested_url_value(value: str) -> str:
 
 def _names_a_credential(value: str) -> bool:
     """Whether a field's value reads as a field list with a sensitive name in it
-    (``a=1;token=x``, ``a=1&password=x``). Only the part before its own ``?`` or
-    ``#`` is a field list: past that is a URL's query, which the nested pass
-    reads, and a path such as ``/auth/login`` names no field."""
-    head = _URL_FIELDS_START.split(value, 1)[0]
+    (``a=1;token=x``, ``a=1&password=x``). When a URL match starts at its first
+    ``?`` or ``#``, only the part before it is a field list: the nested pass reads
+    the rest, and a path such as ``/auth/login`` names no field. Otherwise nothing
+    reads the rest, so the whole value is scanned."""
+    fields_start = _URL_FIELDS_START.search(value)
+    head = (
+        value[: fields_start.start()]
+        if fields_start and _URL_PATTERN.match(value, fields_start.start())
+        else value
+    )
     return any(
         _should_redact_query_key(piece.partition("=")[0].strip())
         for piece in _FIELD_LIST_SEPARATORS.split(head)

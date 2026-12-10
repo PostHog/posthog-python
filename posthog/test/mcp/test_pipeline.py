@@ -816,7 +816,42 @@ def test_sanitize_relative_url_nested_in_a_field_value(
             "?redirect_uri=https%3A%2F%2Fapp.test%2Fauth%2Fcallback%3Fstate%3Dxyz",
             "?redirect_uri=https%3A%2F%2Fapp.test%2Fauth%2Fcallback%3Fstate%3Dxyz",
         ),
-        # An empty value is kept as written, so optional chaining reads as code.
+        # A `?` or `#` that starts no URL match does not end the field list.
+        (
+            "see https://h/?next=x?+;password=fakesecret ok",
+            "see https://h/?next=%5Bredacted%5D ok",
+        ),
+        ("https://h/?next=a=1?%3E;token=abc", "https://h/?next=%5Bredacted%5D"),
+        # A decoded `"`, `<` or `>` cuts a nested signature short too.
+        (
+            "/fetch?url=https://h2/?sig=abc%22def",
+            "/fetch?url=%5Bredacted%5D",
+        ),
+        (
+            "https://h/fetch?url=https://h2/?sig=abc%3Cdef",
+            "https://h/fetch?url=%5Bredacted%5D",
+        ),
+        # An empty value is redacted even when prose punctuation was its credential.
+        ("see https://h/?password=!!! ok", "see https://h/?password=%5Bredacted%5D ok"),
+        # A bare `//` kept with its field can hold the field's real name after
+        # its own `?`.
+        (
+            "https://h.test/?//x.test/cb?token=fakesecret",
+            "https://h.test/?%2F%2Fx.test%2Fcb%3Ftoken=%5Bredacted%5D",
+        ),
+        (
+            "/r?//x.test/cb?token=fakesecret",
+            "/r?%2F%2Fx.test%2Fcb%3Ftoken=%5Bredacted%5D",
+        ),
+        (
+            "/r?//x.test/cb?code=fakesecret",
+            "/r?%2F%2Fx.test%2Fcb%3Fcode=%5Bredacted%5D",
+        ),
+        (
+            "/r?//fakeuser:fakepass@x.test/cb?token=fakesecret",
+            "/r?%2F%2F%255Bredacted%255D%40x.test%2Fcb%3Ftoken=%5Bredacted%5D",
+        ),
+        # A key-only field is kept as written, so optional chaining reads as code.
         (
             "foo(session?.token) and user?.password;",
             "foo(session?.token) and user?.password;",
