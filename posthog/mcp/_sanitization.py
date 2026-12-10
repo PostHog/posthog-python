@@ -88,7 +88,9 @@ _NON_SPACE = re.compile(r"\S")
 # quadratic on a long run of `/`. Ported as-is to posthog-go.
 _URL_PATTERN = re.compile(
     r"[a-z][a-z0-9+.-]{0,63}:[^\s<>\"]+"
-    r"|//[^\s<>\"/?#]+[^\s<>\"]*"
+    # One character, then the rest: a `+` before the `*` would overlap it, and
+    # `fullmatch` failing on a trailing space would backtrack quadratically.
+    r"|//[^\s<>\"/?#][^\s<>\"]*"
     r"|[?#][^\s<>\"]+",
     re.IGNORECASE,
 )

@@ -909,6 +909,15 @@ def test_sanitize_relative_url_scan_is_linear(char: str) -> None:
     assert time.perf_counter() - start < 2
 
 
+@pytest.mark.parametrize("opening", ["//", "?", "#", "ab:"])
+def test_sanitize_url_whole_string_check_is_linear(opening: str) -> None:
+    # A trailing space fails `fullmatch`, which must not backtrack quadratically.
+    value = opening + "a" * 50_000 + " "
+    start = time.perf_counter()
+    sanitization._sanitize_urls(value)
+    assert time.perf_counter() - start < 1
+
+
 def test_sanitize_event_replaces_image_and_audio_blocks():
     event = {
         "response": {
