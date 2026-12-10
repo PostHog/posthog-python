@@ -132,13 +132,10 @@ _SENSITIVE_QUERY_KEY_PATTERN = re.compile(
 )
 
 _UrlFields = List[Tuple[str, str]]
-_REDACTED_USERINFO = _ENCODED_REDACTED_VALUE + "@"
-_URL_FIELDS_START = re.compile(r"[?#]")
 _FIELD_LIST_SEPARATORS = re.compile(r"[;&]")
-# What ends a URL match besides whitespace: decoded inside a nested value, one cuts
-# the URL short and the rest of it is never read.
-_URL_ENDS = '<>"'
-_ENCODED_DIVIDER = re.compile(r"%2[36]", re.IGNORECASE)
+# What makes a nested address more than scheme, host and path. See
+# `_sanitize_nested_url_value`.
+_NESTED_URL_STOPS = '"<>?#@;&=%'
 
 
 def _should_redact_query_key(key: str) -> bool:
@@ -146,12 +143,17 @@ def _should_redact_query_key(key: str) -> bool:
     rule, plus the two URL-only rules above. A key that holds a `?` of its own
     (`?//x.test/cb?token=x`, a bare `//` kept with its field) names the field
     after it, so that part is checked too, and the same for a `#`
-    (`#next=#file:/guide#token=x`)."""
+    (`#next=#file:/guide#token=x`) and a `;` (`?download;code=x`)."""
     return any(
         _should_redact_key(name)
         or _SENSITIVE_QUERY_SEGMENT_PATTERN.search(name)
         or _SENSITIVE_QUERY_KEY_PATTERN.match(name)
-        for name in {key, key.rpartition("?")[2], key.rpartition("#")[2]}
+        for name in {
+            key,
+            key.rpartition("?")[2],
+            key.rpartition("#")[2],
+            key.rpartition(";")[2],
+        }
     )
 
 
@@ -378,36 +380,33 @@ def _sanitize_url_fields(text: str, *, nested: bool) -> Tuple[_UrlFields, _UrlFi
     )
     # `parse_qsl` drops only empty pieces, so the raw pieces line up with the
     # fields and tell a key-only field (`?.token`) from an empty value (`token=`).
-    # The raw value also says whether decoding made a `&` or `#` the value did
-    # not have as one; when they do not line up, the whole text stands in for it.
     pieces = [piece for piece in text.split("&") if piece]
-    raws = pieces if len(pieces) == len(fields) else [text] * len(fields)
+    key_only = (
+        ["=" not in piece for piece in pieces]
+        if len(pieces) == len(fields)
+        else [False] * len(fields)
+    )
     return fields, [
         (
-            _sanitize_url_field_key(key, nested=nested),
+            _sanitize_url_field_key(key),
             value
-            if "=" not in raw
-            else _sanitize_url_field_value(
-                key, value, nested=nested, raw=raw.partition("=")[2]
-            ),
+            if is_key_only
+            else _sanitize_url_field_value(key, value, nested=nested),
         )
-        for (key, value), raw in zip(fields, raws)
+        for (key, value), is_key_only in zip(fields, key_only)
     ]
 
 
-def _sanitize_url_field_key(key: str, *, nested: bool) -> str:
-    """A key can hold an address too (`?//user:pw@host/&page=2`); only its
-    userinfo goes, so the key still names the field. It gets the same one-level
-    budget as a value: past it, a key still carrying an address is dropped,
-    which is also what stops a key from re-entering the parse without end."""
-    if "@" not in key or not _URL_PATTERN.search(key):
-        return key
-    return _sanitize_urls(key, nested=False) if nested else _REDACTED_VALUE
+def _sanitize_url_field_key(key: str) -> str:
+    """A key is percent-decoded like a value, so an address in one
+    (`?//user:pw@host/&page=2`) is never parsed again: one with an `@` goes
+    whole. See ``_sanitize_nested_url_value``."""
+    if "@" in key and _URL_PATTERN.search(key):
+        return _REDACTED_VALUE
+    return key
 
 
-def _sanitize_url_field_value(
-    key: str, value: str, *, nested: bool, raw: str = ""
-) -> str:
+def _sanitize_url_field_value(key: str, value: str, *, nested: bool) -> str:
     if _should_redact_query_key(key):
         return _REDACTED_VALUE
     # A `;` is a legacy field separator to some servers and an ordinary character
@@ -417,49 +416,32 @@ def _sanitize_url_field_value(
     # `next=a=1&password=x`, `next=a=1; password=x`).
     if _names_a_credential(value):
         return _REDACTED_VALUE
-    # A retained value can carry a URL of its own (a gateway's `?url=`). The budget
-    # for that is one level: sanitize the first, and drop any value still carrying
-    # a URL past it rather than trusting what we did not look inside.
+    # A retained value can carry a URL of its own (a gateway's `?url=`). Past the
+    # first level, a value still carrying one is dropped rather than trusted.
     if _URL_PATTERN.search(value):
-        return _sanitize_nested_url_value(value, raw) if nested else _REDACTED_VALUE
+        return _sanitize_nested_url_value(value) if nested else _REDACTED_VALUE
     return value
 
 
-def _sanitize_nested_url_value(value: str, raw: str) -> str:
-    """Sanitize a decoded field value that carries a URL. Decoding can break the
-    URL it holds: a `%2F` or `%3F` decoded inside a password ends the authority
-    before its `@`, and a `+` decoded to a space (or a `%22`, `%3C`, `%3E`)
-    cuts a signature short. So a value holding one of those, or still holding
-    userinfo after the pass, goes whole. So does one the pass redacted anything
-    in when its raw text had an encoded `&` or `#`: decoded, that splits a
-    credential (`password=pre%26secret`), and the tail would be published."""
-    if any(char.isspace() or char in _URL_ENDS for char in value):
+def _sanitize_nested_url_value(value: str) -> str:
+    """Keep a decoded field value that carries a URL only when it is a plain
+    address: scheme, host and path. Anything that could hold a credential or
+    change how the address splits (whitespace, `"`, `<`, `>`, `?`, `#`, `@`,
+    `;`, `&`, `=` or `%`) drops it whole. It is never parsed a second time:
+    decoding makes the delimiters ambiguous, so `password=pre%26secret` or a
+    `%2F` in a password would publish the part a second parse got wrong."""
+    if any(char.isspace() or char in _NESTED_URL_STOPS for char in value):
         return _REDACTED_VALUE
-    sanitized = _sanitize_urls(value, nested=False)
-    remaining = sanitized.replace(_REDACTED_USERINFO, "")
-    authority = _URL_AUTHORITY_SEARCH.search(remaining)
-    if authority and "@" in remaining[authority.end() :]:
-        return _REDACTED_VALUE
-    if sanitized != value and _ENCODED_DIVIDER.search(raw):
-        return _REDACTED_VALUE
-    return sanitized
+    return value
 
 
 def _names_a_credential(value: str) -> bool:
     """Whether a field's value reads as a field list with a sensitive name in it
-    (``a=1;token=x``, ``a=1&password=x``). When a URL match starts at its first
-    ``?`` or ``#``, only the part before it is a field list: the nested pass reads
-    the rest, and a path such as ``/auth/login`` names no field. Otherwise nothing
-    reads the rest, so the whole value is scanned."""
-    fields_start = _URL_FIELDS_START.search(value)
-    head = (
-        value[: fields_start.start()]
-        if fields_start and _URL_PATTERN.match(value, fields_start.start())
-        else value
-    )
+    (``a=1;token=x``, ``a=1&password=x``): a piece split on ``&`` or ``;`` that
+    holds a ``=``."""
     return any(
         _should_redact_query_key(piece.partition("=")[0].strip())
-        for piece in _FIELD_LIST_SEPARATORS.split(head)
+        for piece in _FIELD_LIST_SEPARATORS.split(value)
         if "=" in piece
     )
 

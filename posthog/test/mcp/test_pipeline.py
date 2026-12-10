@@ -495,8 +495,7 @@ def test_sanitize_redacts_large_base64():
         ),
         (
             "https://gateway.example.com/fetch?url=https://svc:fakepass@internal.example.com/doc%3Ftoken%3Dfakesecret",
-            "https://gateway.example.com/fetch?url=https%3A%2F%2F%255Bredacted%255D%40internal.example.com"
-            "%2Fdoc%3Ftoken%3D%255Bredacted%255D",
+            "https://gateway.example.com/fetch?url=%5Bredacted%5D",
         ),
         (
             "https://en.wikipedia.org/wiki/Foo_(bar)",
@@ -566,7 +565,7 @@ def test_sanitize_redacts_large_base64():
         ),
         (
             "https://example.com/?q=see,https://fakeuser:fakepass@x.test/doc",
-            "https://example.com/?q=see%2Chttps%3A%2F%2F%255Bredacted%255D%40x.test%2Fdoc",
+            "https://example.com/?q=%5Bredacted%5D",
         ),
         (
             "https://host/a=b/c,https://fakeuser:fakepass@x.test/doc",
@@ -622,13 +621,11 @@ def test_sanitize_redacts_large_base64():
             "https://example.com/login?password=%5Bredacted%5D",
         ),
         ("https://example.com/x?a=b.", "https://example.com/x?a=b."),
-        # One level of nesting is sanitized; a value still carrying a URL past that
-        # is dropped rather than trusted.
+        # A nested URL that is not a plain address is dropped whole.
         (
             "https://gateway.example.com/fetch?url=https%3A%2F%2Fgateway2.example.com%2Ffetch"
             "%3Furl%3Dhttps%253A%252F%252Finternal.test%252Fdoc%253Ftoken%253Dfakesecret",
-            "https://gateway.example.com/fetch?url=https%3A%2F%2Fgateway2.example.com%2Ffetch"
-            "%3Furl%3D%255Bredacted%255D",
+            "https://gateway.example.com/fetch?url=%5Bredacted%5D",
         ),
         # PostHog tokens are redacted before the URL is rewritten: percent-encoding
         # the `/` would put `%2F` where the token pattern's `\bph` boundary needs a
@@ -778,15 +775,14 @@ def test_sanitize_relative_url_nested_in_a_field_value(
             "https://h/#a=1&b%2F%2Fc=&access_token=%5Bredacted%5D",
         ),
         ("/cb?a=1&b//c&token=fakesecret", "/cb?a=1&b%2F%2Fc=&token=%5Bredacted%5D"),
-        # ... and an address in a field's key keeps no userinfo.
+        # ... and a key that is an address with userinfo goes whole.
         (
             "?//fakeuser:fakepass@private.example.com/&page=2",
-            "?%2F%2F%255Bredacted%255D%40private.example.com%2F=&page=2",
+            "?%5Bredacted%5D=&page=2",
         ),
         # Parity with posthog-go: a field value that reads as a credential field.
         ("/login?next=password=x", "/login?next=%5Bredacted%5D"),
-        # Decoding a nested URL can end its authority before the `@` (`%2F`,
-        # `%3F`) or cut a signature at a `+`; such a value goes whole.
+        # A nested URL is kept only as a plain address: scheme, host and path.
         (
             "/fetch?target=https://svc:Zm9v%2FYmFy@db.internal/",
             "/fetch?target=%5Bredacted%5D",
@@ -803,7 +799,8 @@ def test_sanitize_relative_url_nested_in_a_field_value(
             "/login?next=https://app.test/cb?sig=AB+CD+EF",
             "/login?next=%5Bredacted%5D",
         ),
-        # A value is a field list up to its own `?` or `#`, split on `&` and `;`.
+        # A value that reads as a field list, split on `&` and `;`, is checked
+        # for credential names; a nested URL with a query is not plain.
         (
             "/login?next=a%3D1%26password%3Dfakesecret",
             "/login?next=%5Bredacted%5D",
@@ -812,18 +809,18 @@ def test_sanitize_relative_url_nested_in_a_field_value(
             "https://a.test/?next=a%3D1%3B%20password%3Dfakesecret",
             "https://a.test/?next=%5Bredacted%5D",
         ),
-        ("/login?next=/auth/login?r=/home", "/login?next=/auth/login?r=/home"),
+        ("/login?next=/auth/login?r=/home", "/login?next=%5Bredacted%5D"),
         (
             "?redirect_uri=https%3A%2F%2Fapp.test%2Fauth%2Fcallback%3Fstate%3Dxyz",
-            "?redirect_uri=https%3A%2F%2Fapp.test%2Fauth%2Fcallback%3Fstate%3Dxyz",
+            "?redirect_uri=%5Bredacted%5D",
         ),
-        # A `?` or `#` that starts no URL match does not end the field list.
+        # A `?` or `#` in a value does not hide a credential field after it.
         (
             "see https://h/?next=x?+;password=fakesecret ok",
             "see https://h/?next=%5Bredacted%5D ok",
         ),
         ("https://h/?next=a=1?%3E;token=abc", "https://h/?next=%5Bredacted%5D"),
-        # A decoded `"`, `<` or `>` cuts a nested signature short too.
+        # A decoded `"`, `<` or `>` makes a nested URL not plain.
         (
             "/fetch?url=https://h2/?sig=abc%22def",
             "/fetch?url=%5Bredacted%5D",
@@ -850,10 +847,39 @@ def test_sanitize_relative_url_nested_in_a_field_value(
         ),
         (
             "/r?//fakeuser:fakepass@x.test/cb?token=fakesecret",
-            "/r?%2F%2F%255Bredacted%255D%40x.test%2Fcb%3Ftoken=%5Bredacted%5D",
+            "/r?%5Bredacted%5D=%5Bredacted%5D",
         ),
         ("https://h/#next=#file:/guide#token=fakesecret", None),
         # A decoded `&` or `#` would split a nested credential; the value goes.
+        *[
+            (f"/fetch?url=https://h.test/a{char}b", "/fetch?url=%5Bredacted%5D")
+            for char in (
+                "+",
+                "%22",
+                "%3C",
+                "%3E",
+                "%3F",
+                "%23",
+                "%40",
+                "%3B",
+                "%26",
+                "%3D",
+                "%2525",
+            )
+        ],
+        # Plain nested addresses, and keys that are no address with userinfo, stay.
+        (
+            "/fetch?url=https://h.test/docs/intro",
+            "/fetch?url=https://h.test/docs/intro",
+        ),
+        (
+            "?redirect_uri=https%3A%2F%2Fapp.test%2Fauth%2Fcallback",
+            "?redirect_uri=https%3A%2F%2Fapp.test%2Fauth%2Fcallback",
+        ),
+        ("/r?https://h.test/docs=1", "/r?https://h.test/docs=1"),
+        ("/r?user@example.com=1", "/r?user@example.com=1"),
+        # The part of a key after its own `;` names a field too.
+        ("?download;code=fakesecret", "?download%3Bcode=%5Bredacted%5D"),
         (
             "/fetch?url=https://h/?password=pre%26fakesecret",
             "/fetch?url=%5Bredacted%5D",
