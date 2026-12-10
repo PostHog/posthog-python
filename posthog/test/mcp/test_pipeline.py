@@ -784,6 +784,43 @@ def test_sanitize_relative_url_nested_in_a_field_value(
         ),
         # Parity with posthog-go: a field value that reads as a credential field.
         ("/login?next=password=x", "/login?next=%5Bredacted%5D"),
+        # Decoding a nested URL can end its authority before the `@` (`%2F`,
+        # `%3F`) or cut a signature at a `+`; such a value goes whole.
+        (
+            "/fetch?target=https://svc:Zm9v%2FYmFy@db.internal/",
+            "/fetch?target=%5Bredacted%5D",
+        ),
+        (
+            "https://h/fetch?target=https://svc:Zm9v%2FYmFy@db.internal/",
+            "https://h/fetch?target=%5Bredacted%5D",
+        ),
+        (
+            "/fetch?target=//svc:Zm9v%3FYmFy@db.internal/",
+            "/fetch?target=%5Bredacted%5D",
+        ),
+        (
+            "/login?next=https://app.test/cb?sig=AB+CD+EF",
+            "/login?next=%5Bredacted%5D",
+        ),
+        # A value is a field list up to its own `?` or `#`, split on `&` and `;`.
+        (
+            "/login?next=a%3D1%26password%3Dfakesecret",
+            "/login?next=%5Bredacted%5D",
+        ),
+        (
+            "https://a.test/?next=a%3D1%3B%20password%3Dfakesecret",
+            "https://a.test/?next=%5Bredacted%5D",
+        ),
+        ("/login?next=/auth/login?r=/home", "/login?next=/auth/login?r=/home"),
+        (
+            "?redirect_uri=https%3A%2F%2Fapp.test%2Fauth%2Fcallback%3Fstate%3Dxyz",
+            "?redirect_uri=https%3A%2F%2Fapp.test%2Fauth%2Fcallback%3Fstate%3Dxyz",
+        ),
+        # An empty value is kept as written, so optional chaining reads as code.
+        (
+            "foo(session?.token) and user?.password;",
+            "foo(session?.token) and user?.password;",
+        ),
     ],
 )
 def test_sanitize_scheme_relative_address_run_into_another(
