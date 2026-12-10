@@ -127,6 +127,7 @@ jobs:
         with:
           client-id: ${{ secrets.GH_APP_POSTHOG_PYTHON_RELEASER_APP_ID }}
           private-key: ${{ secrets.GH_APP_POSTHOG_PYTHON_RELEASER_PRIVATE_KEY }}
+          permission-contents: write
 
       - name: Set up Python
         if: steps.pending.outputs.has-changesets == 'true'
@@ -172,7 +173,7 @@ jobs:
         if: steps.pending.outputs.has-changesets == 'true'
         id: sampo-release
         env:
-          GITHUB_TOKEN: ${{ steps.releaser.outputs.token }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           # Sampo writes the root package changelog to CHANGELOG.md because the
           # posthog package metadata lives at the repository root. Keep the
