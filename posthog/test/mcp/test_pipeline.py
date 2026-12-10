@@ -853,6 +853,20 @@ def test_sanitize_relative_url_nested_in_a_field_value(
             "/r?%2F%2F%255Bredacted%255D%40x.test%2Fcb%3Ftoken=%5Bredacted%5D",
         ),
         ("https://h/#next=#file:/guide#token=fakesecret", None),
+        # A piece split off is read on its own: the `=` in its path is not a
+        # value of the `?` or `#` in front.
+        (
+            "?https://a/path=https://fakeuser:fakepass@b/",
+            "?https://a/path=https://%5Bredacted%5D@b/",
+        ),
+        (
+            "#https://a/path=https://fakeuser:fakepass@b/",
+            "#https://a/path=https://%5Bredacted%5D@b/",
+        ),
+        (
+            "?https://a?https://a/p=https://fakeuser:fakepass@b/",
+            "?https://a?https://a/p=https://%5Bredacted%5D@b/",
+        ),
         # A key-only field is kept as written, so optional chaining reads as code.
         (
             "foo(session?.token) and user?.password;",
@@ -910,6 +924,20 @@ def test_sanitize_relative_reference_without_credentials_is_unchanged(
 @pytest.mark.parametrize("char", ["/", "?", "#", "//a", "?a", "#a#", "/x?a=1 "])
 def test_sanitize_relative_url_scan_is_linear(char: str) -> None:
     value = char * (200_000 // len(char))
+    start = time.perf_counter()
+    sanitization._sanitize_urls(value)
+    assert time.perf_counter() - start < 2
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "?" + "https://a?https://a/p=" * 10_000,
+        "?" + "https://a/p=" * 20_000,
+        "https://a?x=https://a/p=" * 10_000,
+    ],
+)
+def test_sanitize_url_address_split_is_bounded(value: str) -> None:
     start = time.perf_counter()
     sanitization._sanitize_urls(value)
     assert time.perf_counter() - start < 2

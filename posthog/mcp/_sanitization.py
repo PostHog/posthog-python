@@ -173,6 +173,18 @@ def _sanitize_url(value: str, *, nested: bool, in_prose: bool) -> str:
 
 
 def _split_addresses(value: str) -> List[str]:
+    """``_split_addresses_once``, then once more over each piece it cut off.
+
+    A piece cut off is an address of its own, so its `=` and `?` are its own too:
+    in `?https://a/p=https://u:pw@b/` the first pass reads the first address's
+    `=` as a value of the `?` in front and keeps the second address in its path.
+    Every such piece starts with an authority, the shape the first pass already
+    splits right, so one more pass is enough and the cost stays linear."""
+    first, *rest = _split_addresses_once(value)
+    return [first] + [part for piece in rest for part in _split_addresses_once(piece)]
+
+
+def _split_addresses_once(value: str) -> List[str]:
     """Cut a match into the addresses it runs together.
 
     One match can hold a prose word in front of the address (`URL:https://...`,
