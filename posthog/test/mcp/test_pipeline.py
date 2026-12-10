@@ -853,6 +853,23 @@ def test_sanitize_relative_url_nested_in_a_field_value(
             "/r?%2F%2F%255Bredacted%255D%40x.test%2Fcb%3Ftoken=%5Bredacted%5D",
         ),
         ("https://h/#next=#file:/guide#token=fakesecret", None),
+        # A decoded `&` or `#` would split a nested credential; the value goes.
+        (
+            "/fetch?url=https://h/?password=pre%26fakesecret",
+            "/fetch?url=%5Bredacted%5D",
+        ),
+        (
+            "https://x/fetch?url=https://h/?password=pre%26fakesecret",
+            "https://x/fetch?url=%5Bredacted%5D",
+        ),
+        (
+            "/fetch?url=https://h/?password=pre%23fakesecret",
+            "/fetch?url=%5Bredacted%5D",
+        ),
+        (
+            "/fetch?url=https://h2/?sig=abc%23fakesecret",
+            "/fetch?url=%5Bredacted%5D",
+        ),
         # A piece split off is read on its own: the `=` in its path is not a
         # value of the `?` or `#` in front.
         (
