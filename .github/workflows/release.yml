@@ -127,6 +127,7 @@ jobs:
         with:
           client-id: ${{ secrets.GH_APP_POSTHOG_PYTHON_RELEASER_APP_ID }}
           private-key: ${{ secrets.GH_APP_POSTHOG_PYTHON_RELEASER_PRIVATE_KEY }}
+          permission-contents: write
 
       - name: Set up Python
         if: steps.pending.outputs.has-changesets == 'true'
@@ -154,11 +155,11 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin/sampo
-          key: sampo-${{ runner.os }}-${{ runner.arch }}
+          key: sampo-0.21.0-${{ runner.os }}-${{ runner.arch }}
 
       - name: Install Sampo CLI
         if: steps.pending.outputs.has-changesets == 'true' && steps.cache-sampo.outputs.cache-hit != 'true'
-        run: cargo install sampo
+        run: cargo install sampo --version 0.21.0 --locked
 
       - name: Install dependencies
         if: steps.pending.outputs.has-changesets == 'true'
@@ -172,7 +173,7 @@ jobs:
         if: steps.pending.outputs.has-changesets == 'true'
         id: sampo-release
         env:
-          GITHUB_TOKEN: ${{ steps.releaser.outputs.token }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           # Sampo writes the root package changelog to CHANGELOG.md because the
           # posthog package metadata lives at the repository root. Keep the
@@ -340,6 +341,7 @@ jobs:
         with:
           ref: ${{ needs.version-bump.outputs.commit-hash }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Configure Git
         run: |
@@ -402,13 +404,14 @@ jobs:
       - name: Tag ${{ matrix.package.name }} release
         if: steps.detect.outputs.has-new-version == 'true' && matrix.package.tag_prefix != ''
         env:
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.detect.outputs.tag }}
           COMMIT_HASH: ${{ needs.version-bump.outputs.commit-hash }}
           PACKAGE_NAME: ${{ matrix.package.name }}
           VERSION: ${{ steps.detect.outputs.version }}
         run: |
           git tag -a "$TAG" -m "$PACKAGE_NAME $VERSION" "$COMMIT_HASH"
-          git push origin "$TAG"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$TAG"
 
       - name: Create ${{ matrix.package.name }} GitHub Release
         if: steps.detect.outputs.has-new-version == 'true' && matrix.package.github_release
@@ -528,11 +531,11 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin/sampo
-          key: sampo-${{ runner.os }}-${{ runner.arch }}
+          key: sampo-0.21.0-${{ runner.os }}-${{ runner.arch }}
 
       - name: Install Sampo CLI
         if: steps.cache-sampo.outputs.cache-hit != 'true'
-        run: cargo install sampo
+        run: cargo install sampo --version 0.21.0 --locked
 
       # Apply pending changesets to bump versions in the working tree (no commit).
       # This validates that Sampo discovers the workspace member and bumps it
