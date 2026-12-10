@@ -13,7 +13,7 @@ dependencies = [
 exclude-newer = "7 days"
 # certifi 2026.10.19 and uv 0.13.4 drop the compromised eMudhra root and are newer than the 7-day cooldown.
 exclude-newer-package = { certifi = "1 day", uv = "1 day", meteorjson = "1 day", meteorjson-orjson = "1 day" }
-# Some dependencies still import orjson; the meteorjson[orjson] shim serves those imports.
+# chromadb still requires orjson; the meteorjson[orjson] shim serves its imports.
 exclude-dependencies = ["orjson"]
 
 [tool.uv.sources]
