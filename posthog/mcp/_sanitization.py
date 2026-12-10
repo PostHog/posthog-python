@@ -185,7 +185,14 @@ def _split_addresses(value: str) -> List[str]:
     starts = [
         start
         for start, structural in _authority_starts(value)
-        if start > 0 and (start < fields_start or structural != "=")
+        if start > 0
+        and (
+            start < fields_start
+            # A bare `//` in the fields region stays with its field: split off,
+            # it would read the fields after it as its host and keep their
+            # values. A key that holds one is sanitized as a field instead.
+            or (structural != "=" and not value.startswith("//", start))
+        )
     ]
     if not starts:
         return [value]
@@ -345,9 +352,20 @@ def _sanitize_url_fields(text: str, *, nested: bool) -> Tuple[_UrlFields, _UrlFi
         max_num_fields=_MAX_URL_QUERY_FIELDS,
     )
     return fields, [
-        (key, _sanitize_url_field_value(key, value, nested=nested))
+        (
+            _sanitize_url_field_key(key),
+            _sanitize_url_field_value(key, value, nested=nested),
+        )
         for key, value in fields
     ]
+
+
+def _sanitize_url_field_key(key: str) -> str:
+    """A key can hold an address too (`?//user:pw@host/&page=2`); only its
+    userinfo goes, so the key still names the field."""
+    if "@" not in key or not _URL_PATTERN.search(key):
+        return key
+    return _sanitize_urls(key, nested=False)
 
 
 def _sanitize_url_field_value(key: str, value: str, *, nested: bool) -> str:

@@ -761,6 +761,29 @@ def test_sanitize_relative_url_nested_in_a_field_value(
             "/doc,//fakeuser:fakepass@private.example.com/doc",
             "/doc,//%5Bredacted%5D@private.example.com/doc",
         ),
+        ("https://a.test//b?page=1", "https://a.test//b?page=1"),
+        # A bare `//` in the fields region is not a new address: splitting there
+        # would read the fields after it as a host and keep `token`.
+        (
+            "https://h/?a=1&b//c&token=fakesecret",
+            "https://h/?a=1&b%2F%2Fc=&token=%5Bredacted%5D",
+        ),
+        (
+            "https://h/path?//cdn.example.com&token=fakesecret",
+            "https://h/path?%2F%2Fcdn.example.com=&token=%5Bredacted%5D",
+        ),
+        (
+            "https://h/#a=1&b//c&access_token=fakesecret",
+            "https://h/#a=1&b%2F%2Fc=&access_token=%5Bredacted%5D",
+        ),
+        ("/cb?a=1&b//c&token=fakesecret", "/cb?a=1&b%2F%2Fc=&token=%5Bredacted%5D"),
+        # ... and an address in a field's key keeps no userinfo.
+        (
+            "?//fakeuser:fakepass@private.example.com/&page=2",
+            "?%2F%2F%255Bredacted%255D%40private.example.com%2F=&page=2",
+        ),
+        # Parity with posthog-go: a field value that reads as a credential field.
+        ("/login?next=password=x", "/login?next=%5Bredacted%5D"),
     ],
 )
 def test_sanitize_scheme_relative_address_run_into_another(
