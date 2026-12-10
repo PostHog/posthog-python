@@ -4,16 +4,16 @@ import unittest
 import uuid
 from unittest.mock import patch
 
+import posthog
 from posthog import AsyncPosthog, new_context, tag
 from posthog._ai_trace_sample_rate import (
     AI_TRACE_SAMPLE_RATE_ENV_VAR,
-    _fmix32,
-    _fnv1a_32,
     _should_sample_ai_trace,
 )
 from posthog.async_client import AsyncClient
 from posthog.capture_send import _CAPTURE_AI_V1_PATH, _CAPTURE_V1_PATH
 from posthog.client import Client
+from posthog.feature_flags import _hash
 from posthog.test.capture_helpers import (
     patch_async_capture_send,
     patch_capture_send,
@@ -42,42 +42,42 @@ class TestAiTraceSampleRate(unittest.TestCase):
         self.addCleanup(client.shutdown)
         return client
 
-    def test_fnv1a_32_and_fmix32_matches_specification(self):
-        # Empty string yields FNV offset basis
-        self.assertEqual(_fnv1a_32(""), 0x811C9DC5)
-        # Deterministic 32-bit unsigned integers
-        h1 = _fnv1a_32("trace-uuid-12345")
-        h2 = _fnv1a_32("trace-uuid-12345")
-        self.assertEqual(h1, h2)
-        self.assertGreaterEqual(h1, 0)
-        self.assertLess(h1, 4294967296)
+    def test_hash_matches_flag_bucketing_and_handles_surrogates(self):
+        # Matches _hash("ai_trace", trace_id) < rate across ASCII, UUID, and UTF-8
+        for text in (
+            "",
+            "trace-0",
+            "trace-uuid-12345",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "tracé-🚀",
+        ):
+            expected_score = _hash("ai_trace", text)
+            self.assertEqual(
+                _should_sample_ai_trace(text, expected_score + 1e-12), True
+            )
+            self.assertEqual(
+                _should_sample_ai_trace(text, max(0.0, expected_score - 1e-12)), False
+            )
 
-        # Pinned cross-SDK hash vectors (UTF-8 -> FNV-1a 32-bit -> Murmur3 fmix32)
-        expected_vectors = {
-            "": 0xAB3E7C0B,
-            "trace-0": 0x31CCC93C,
-            "trace-uuid-12345": 0xA095E0D6,
-            "550e8400-e29b-41d4-a716-446655440000": 0x96E49D5D,
-            "tracé-🚀": 0xF26CC0A9,
-        }
-        for text, expected in expected_vectors.items():
-            mixed = _fmix32(_fnv1a_32(text))
-            self.assertEqual(mixed, expected)
-            self.assertGreaterEqual(mixed, 0)
-            self.assertLess(mixed, 4294967296)
+        # Lone surrogates are replaced with U+FFFD (matching JS TextEncoder) instead of raising
+        surrogate_id = "trace-\ud800-id"
+        replacement_id = "trace-\ufffd-id"
+        score = _hash("ai_trace", replacement_id)
+        self.assertTrue(_should_sample_ai_trace(surrogate_id, score + 1e-12))
+        self.assertFalse(_should_sample_ai_trace(surrogate_id, max(0.0, score - 1e-12)))
 
-    def test_sequential_trace_ids_distribution_with_fmix32(self):
-        # Without fmix32, pure 32-bit FNV-1a clusters sequential IDs (0/100 kept at rate 0.1).
-        # With fmix32 finalizer, sequential IDs achieve proper bit avalanche.
+        # Sequential IDs distribute cleanly without clustering under SHA-1
         kept_100 = sum(
             1 for i in range(100) if _should_sample_ai_trace(f"trace-{i}", 0.1)
         )
-        self.assertEqual(kept_100, 12)  # 12% on 100 items (not 0%)
+        self.assertGreater(kept_100, 0)
+        self.assertLess(kept_100, 25)
 
         kept_1000 = sum(
             1 for i in range(1000) if _should_sample_ai_trace(f"trace-{i}", 0.1)
         )
-        self.assertEqual(kept_1000, 108)  # 10.8% on 1000 items (close to target 10%)
+        self.assertGreater(kept_1000, 70)
+        self.assertLess(kept_1000, 130)
 
     def test_should_sample_ai_trace_extremes(self):
         # Rate 0.0 always drops
@@ -236,15 +236,32 @@ class TestAiTraceSampleRate(unittest.TestCase):
         self.assertEqual(len(captured), 1)
         self.assertNotIn("$ai_trace_sample_rate", captured[0].get("properties", {}))
 
-    def test_falsy_zero_trace_id_is_sampled(self):
+    def test_non_string_trace_ids_are_not_sampled(self):
         captured = record_sync_capture_sends(self)
         client = self._create_client(ai_trace_sample_rate=0.0)
 
-        # Numeric 0 trace id should be sampled (dropped at rate 0.0), not treated as None
-        ret = client.capture(
-            "$ai_generation", distinct_id="user-1", properties={"$ai_trace_id": 0}
-        )
+        # Non-string trace ids (0, 1.0, True) avoid cross-SDK stringification drift and are kept
+        for non_str_id in (0, 1.0, True):
+            ret = client.capture(
+                "$ai_generation",
+                distinct_id="user-1",
+                properties={"$ai_trace_id": non_str_id},
+            )
+            self.assertIsNotNone(ret)
 
+        self.assertEqual(len(captured), 3)
+        for ev in captured:
+            self.assertNotIn("$ai_trace_sample_rate", ev.get("properties", {}))
+
+    def test_lone_surrogate_trace_id_sampled_without_raising(self):
+        captured = record_sync_capture_sends(self)
+        client = self._create_client(ai_trace_sample_rate=0.0)
+
+        ret = client.capture_ai(
+            "$ai_generation",
+            distinct_id="user-1",
+            properties={"$ai_trace_id": "trace-\ud800-bad"},
+        )
         self.assertIsNone(ret)
         self.assertEqual(len(captured), 0)
 
@@ -732,3 +749,66 @@ class TestAiTraceSampleRate(unittest.TestCase):
             self.assertNotIn("$ai_trace_sample_rate", sent_zero[0]["properties"])
 
         asyncio.run(run_async())
+
+    def test_sync_client_context_tags_and_super_properties(self):
+        captured = record_sync_capture_sends(self)
+        client = self._create_client(
+            ai_trace_sample_rate=0.0,
+            super_properties={"$ai_trace_id": "trace-from-super"},
+        )
+
+        # Trace id from super_properties is dropped at rate 0.0
+        ret_super = client.capture_ai("$ai_generation", distinct_id="user-1")
+        self.assertIsNone(ret_super)
+
+        # Trace id from context tag() is dropped at rate 0.0
+        with new_context():
+            tag("$ai_trace_id", "trace-from-context")
+            ret_ctx = client.capture_ai("$ai_generation", distinct_id="user-2")
+            self.assertIsNone(ret_ctx)
+
+            # Explicit None overrides both context tag and super_properties
+            ret_none = client.capture_ai(
+                "$ai_generation",
+                distinct_id="user-3",
+                properties={"$ai_trace_id": None},
+            )
+            self.assertIsInstance(ret_none, str)
+
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0]["distinct_id"], "user-3")
+        self.assertIsNone(captured[0]["properties"]["$ai_trace_id"])
+        self.assertNotIn("$ai_trace_sample_rate", captured[0]["properties"])
+
+    def test_module_level_ai_trace_sample_rate_setup(self):
+        orig_client = posthog.default_client
+        orig_api_key = posthog.api_key
+        orig_sync_mode = posthog.sync_mode
+        orig_rate = posthog.ai_trace_sample_rate
+
+        def restore_module_state():
+            if (
+                posthog.default_client is not None
+                and posthog.default_client is not orig_client
+            ):
+                posthog.default_client.shutdown()
+            posthog.default_client = orig_client
+            posthog.api_key = orig_api_key
+            posthog.sync_mode = orig_sync_mode
+            posthog.ai_trace_sample_rate = orig_rate
+
+        self.addCleanup(restore_module_state)
+
+        record_sync_capture_sends(self)
+        posthog.default_client = None
+        posthog.api_key = "test_key"
+        posthog.sync_mode = True
+        posthog.ai_trace_sample_rate = 0.0
+
+        ret_dropped = posthog.capture_ai(
+            "$ai_generation",
+            distinct_id="user-1",
+            properties={"$ai_trace_id": "trace-module-1"},
+        )
+        self.assertIsNone(ret_dropped)
+        self.assertEqual(posthog.setup().ai_trace_sample_rate, 0.0)

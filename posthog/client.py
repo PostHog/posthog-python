@@ -1363,9 +1363,9 @@ class Client(object):
                 ``"resend"``. ``emails`` sends it with every request.
             ai_trace_sample_rate: Optional sample rate between 0.0 and 1.0 for
                 AI observability events (``$ai_*``). Events carrying an
-                ``$ai_trace_id`` are sampled by trace id using 32-bit FNV-1a
-                with Murmur3 fmix32 hashing so that entire traces are either
-                kept or dropped together. Kept events gain an
+                ``$ai_trace_id`` are sampled by trace id using deterministic
+                SHA-1 hashing (matching feature flag bucketing) so that entire
+                traces are either kept or dropped together. Kept events gain an
                 ``$ai_trace_sample_rate`` property. Unset or 1.0 means no
                 sampling. Can also be set via the
                 ``POSTHOG_AI_TRACE_SAMPLE_RATE`` environment variable. Applies

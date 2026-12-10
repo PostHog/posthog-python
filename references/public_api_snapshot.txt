@@ -749,6 +749,7 @@ attribute posthog.ai.types.TokenUsage.reasoning_tokens: Optional[int]
 attribute posthog.ai.types.TokenUsage.web_search_count: Optional[int]
 attribute posthog.ai.types.ToolInProgress.block: StreamingContentBlock
 attribute posthog.ai.types.ToolInProgress.input_string: str
+attribute posthog.ai_trace_sample_rate = None
 attribute posthog.api_key = None
 attribute posthog.args.ExcInfo = Union[Tuple[Type[BaseException], BaseException, Optional[TracebackType]], Tuple[None, None, None]]
 attribute posthog.args.ExceptionArg = Union[BaseException, ExcInfo]

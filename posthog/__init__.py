@@ -551,6 +551,7 @@ max_retries = None  # type: Optional[int]
 timeout = None  # type: Optional[float]
 capture_ai_max_queue_size = None  # type: Optional[int]
 capture_ai_timeout = None  # type: Optional[float]
+ai_trace_sample_rate = None  # type: Optional[float]
 # The client's `capture_compression` option. Named differently because
 # `posthog.capture_compression = ...` would shadow the `posthog.capture_compression`
 # module and break `import posthog.capture_compression`.
@@ -1648,6 +1649,7 @@ def setup() -> Client:
             "timeout": timeout,
             "capture_ai_max_queue_size": capture_ai_max_queue_size,
             "capture_ai_timeout": capture_ai_timeout,
+            "ai_trace_sample_rate": ai_trace_sample_rate,
         }
         default_client = Client(
             configured_api_key,
