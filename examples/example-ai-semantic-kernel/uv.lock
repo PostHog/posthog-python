@@ -11,11 +11,11 @@ resolution-markers = [
 ]
 
 [options]
-exclude-newer = "2026-12-03T12:07:56.959727Z"
+exclude-newer = "2026-12-03T12:13:17.932105Z"
 exclude-newer-span = "P7D"
 
 [options.exclude-newer-package]
-certifi = { timestamp = "2026-12-09T12:07:56.959733Z", span = "P1D" }
+certifi = { timestamp = "2026-12-09T12:13:17.932112Z", span = "P1D" }
 
 [manifest]
 constraints = [{ name = "dnspython", marker = "python_full_version >= '3.11'", specifier = ">=2.9.2" }]
@@ -2072,7 +2072,7 @@ requires-dist = [
     { name = "django-stubs", marker = "extra == 'dev'" },
     { name = "djangorestframework", marker = "extra == 'test'", specifier = ">=3.15,<4" },
     { name = "fastapi", marker = "extra == 'test'", specifier = ">=0.115,<1" },
-    { name = "fastmcp", marker = "extra == 'test'", specifier = ">=2.0" },
+    { name = "fastmcp", marker = "extra == 'test'", specifier = ">=3.4.10" },
     { name = "flask", marker = "extra == 'test'", specifier = ">=2.2" },
     { name = "freezegun", marker = "extra == 'test'", specifier = "==1.5.1" },
     { name = "gevent", marker = "implementation_name == 'cpython' and extra == 'test'", specifier = ">=25.4.1" },

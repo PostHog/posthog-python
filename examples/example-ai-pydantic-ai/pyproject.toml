@@ -12,5 +12,6 @@ dependencies = [
 posthog = { path = "../.." }
 
 [tool.uv]
+exclude-newer = "7 days"
 # dnspython 2.9.x (security fixes) needs Python >=3.11, so Python 3.10 stays on 2.8.0.
 constraint-dependencies = ["dnspython>=2.9.2; python_version >= '3.11'"]

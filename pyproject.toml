@@ -117,7 +117,7 @@ test = [
     "parameterized>=0.8.1",
     "claude-agent-sdk",
     "mcp>=1.30,<2",
-    "fastmcp>=2.0",
+    "fastmcp>=3.4.10",
     "opentelemetry-sdk>=1.20.0",
     "opentelemetry-exporter-otlp-proto-http>=1.20.0",
     "opentelemetry-instrumentation>=0.60b0",
@@ -164,10 +164,7 @@ exclude-newer = "7 days"
 exclude-newer-package = { certifi = "1 day" }
 required-version = ">=0.8.0"
 # dnspython 2.9.x (security fixes) needs Python >=3.11, so Python 3.10 stays on 2.8.0.
-constraint-dependencies = [
-    "dnspython>=2.9.2; python_version >= '3.11'",
-    "fastmcp>=3.4.10",
-]
+constraint-dependencies = ["dnspython>=2.9.2; python_version >= '3.11'"]
 
 # Declares a uv workspace so tooling (incl. Sampo's release flow) discovers the
 # in-repo openfeature-provider-posthog package. The main `posthog` package and
