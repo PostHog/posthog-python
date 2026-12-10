@@ -163,6 +163,11 @@ exclude-newer = "7 days"
 # certifi 2026.10.19 drops the compromised eMudhra root and is newer than the 7-day cooldown.
 exclude-newer-package = { certifi = "1 day" }
 required-version = ">=0.8.0"
+# dnspython 2.9.x (security fixes) needs Python >=3.11, so Python 3.10 stays on 2.8.0.
+constraint-dependencies = [
+    "dnspython>=2.9.2; python_version >= '3.11'",
+    "fastmcp>=3.4.10",
+]
 
 # Declares a uv workspace so tooling (incl. Sampo's release flow) discovers the
 # in-repo openfeature-provider-posthog package. The main `posthog` package and
