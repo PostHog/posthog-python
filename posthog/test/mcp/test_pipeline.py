@@ -1,6 +1,7 @@
 """Unit tests for the MCP analytics core pipeline (Milestone 1, no server)."""
 
 import base64
+from typing import Optional
 import copy
 import json
 import random
@@ -851,6 +852,7 @@ def test_sanitize_relative_url_nested_in_a_field_value(
             "/r?//fakeuser:fakepass@x.test/cb?token=fakesecret",
             "/r?%2F%2F%255Bredacted%255D%40x.test%2Fcb%3Ftoken=%5Bredacted%5D",
         ),
+        ("https://h/#next=#file:/guide#token=fakesecret", None),
         # A key-only field is kept as written, so optional chaining reads as code.
         (
             "foo(session?.token) and user?.password;",
@@ -859,9 +861,13 @@ def test_sanitize_relative_url_nested_in_a_field_value(
     ],
 )
 def test_sanitize_scheme_relative_address_run_into_another(
-    value: str, expected: str
+    value: str, expected: Optional[str]
 ) -> None:
-    assert sanitization._sanitize_urls(value) == expected
+    sanitized = sanitization._sanitize_urls(value)
+    if expected is None:
+        assert "fakesecret" not in sanitized
+    else:
+        assert sanitized == expected
 
 
 def test_sanitize_relative_url_in_response_and_error() -> None:
@@ -907,6 +913,14 @@ def test_sanitize_relative_url_scan_is_linear(char: str) -> None:
     start = time.perf_counter()
     sanitization._sanitize_urls(value)
     assert time.perf_counter() - start < 2
+
+
+def test_sanitize_url_key_parse_is_bounded() -> None:
+    # A key holding an address is sanitized one level deep, like a value.
+    value = "?" * 50 + "a" * 32768 + "@h"
+    start = time.perf_counter()
+    sanitization._sanitize_urls(value)
+    assert time.perf_counter() - start < 0.5
 
 
 @pytest.mark.parametrize("opening", ["//", "?", "#", "ab:"])

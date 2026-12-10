@@ -144,12 +144,13 @@ def _should_redact_query_key(key: str) -> bool:
     """Whether a URL query/fragment field's value must be dropped: the dict-key
     rule, plus the two URL-only rules above. A key that holds a `?` of its own
     (`?//x.test/cb?token=x`, a bare `//` kept with its field) names the field
-    after it, so that part is checked too."""
+    after it, so that part is checked too, and the same for a `#`
+    (`#next=#file:/guide#token=x`)."""
     return any(
         _should_redact_key(name)
         or _SENSITIVE_QUERY_SEGMENT_PATTERN.search(name)
         or _SENSITIVE_QUERY_KEY_PATTERN.match(name)
-        for name in {key, key.rpartition("?")[2]}
+        for name in {key, key.rpartition("?")[2], key.rpartition("#")[2]}
     )
 
 
@@ -372,7 +373,7 @@ def _sanitize_url_fields(text: str, *, nested: bool) -> Tuple[_UrlFields, _UrlFi
     )
     return fields, [
         (
-            _sanitize_url_field_key(key),
+            _sanitize_url_field_key(key, nested=nested),
             value
             if is_key_only
             else _sanitize_url_field_value(key, value, nested=nested),
@@ -381,12 +382,14 @@ def _sanitize_url_fields(text: str, *, nested: bool) -> Tuple[_UrlFields, _UrlFi
     ]
 
 
-def _sanitize_url_field_key(key: str) -> str:
+def _sanitize_url_field_key(key: str, *, nested: bool) -> str:
     """A key can hold an address too (`?//user:pw@host/&page=2`); only its
-    userinfo goes, so the key still names the field."""
+    userinfo goes, so the key still names the field. It gets the same one-level
+    budget as a value: past it, a key still carrying an address is dropped,
+    which is also what stops a key from re-entering the parse without end."""
     if "@" not in key or not _URL_PATTERN.search(key):
         return key
-    return _sanitize_urls(key, nested=False)
+    return _sanitize_urls(key, nested=False) if nested else _REDACTED_VALUE
 
 
 def _sanitize_url_field_value(key: str, value: str, *, nested: bool) -> str:
