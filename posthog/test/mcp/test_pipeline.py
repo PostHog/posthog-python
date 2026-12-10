@@ -336,7 +336,7 @@ def test_sanitize_redacts_large_base64():
         # the first `#`, so this pass is the only one that sees that address.
         (
             "[a](https://public.test/#intro)[b](https://fakeuser:fakepass@private.test/doc)",
-            "[a](https://public.test/#intro)[b](https://%5Bredacted%5D@private.test/doc)",
+            "[a](https://public.test/#intro)[b]([redacted])",
         ),
         (
             "[a](https://public.test/#intro)[b](https://private.test/doc)",
@@ -346,11 +346,11 @@ def test_sanitize_redacts_large_base64():
         # be sanitized too.
         (
             "https://public.test/#https://fakeuser:fakepass@private.test/doc?page=1",
-            "https://public.test/#https://%5Bredacted%5D@private.test/doc?page=1",
+            "https://public.test/#[redacted]",
         ),
         (
             "[a](https://public.test/#intro)[b](https://fakeuser:fakepass@private.test/doc?page=1)",
-            "[a](https://public.test/#intro)[b](https://%5Bredacted%5D@private.test/doc?page=1)",
+            "[a](https://public.test/#intro)[b]([redacted]",
         ),
         # Neither the fragment text pass nor the address split may recurse per URL:
         # both of these are one match, and both used to grow the stack with it.
@@ -453,7 +453,7 @@ def test_sanitize_redacts_large_base64():
         # is its own.
         (
             "https://example.com/?a=1#b?https://fakeuser:fakepass@x.test/doc",
-            "https://example.com/?a=1#b?https://%5Bredacted%5D@x.test/doc",
+            "https://example.com/?a=1#b?[redacted]",
         ),
         (
             "https://example.com/x?jwt=fakejwt&sessionid=fakesession&code=fakecode&country_code=BR",
@@ -547,7 +547,7 @@ def test_sanitize_redacts_large_base64():
         # as readily as a path, and a key is never redacted on its own.
         (
             "[a](https://public.test/?download)[b](https://fakeuser:fakepass@private.test/doc)",
-            "[a](https://public.test/?download)[b](https://%5Bredacted%5D@private.test/doc)",
+            "[a](https://public.test/?download)[b]([redacted])",
         ),
         # ... unless it sits in a field's value, where splitting it off would cut
         # that value in two and publish the tail. The nearest structural character
@@ -579,7 +579,7 @@ def test_sanitize_redacts_large_base64():
         ),
         (
             "https://example.com/?https://fakeuser:fakepass@x.test/doc",
-            "https://example.com/?https://%5Bredacted%5D@x.test/doc",
+            "https://example.com/?[redacted]",
         ),
         # The closing `)` goes with the redacted trailing field, by the rule above:
         # punctuation after a rewritten last field may be the credential's own.
@@ -868,6 +868,7 @@ def test_sanitize_relative_url_nested_in_a_field_value(
             )
         ],
         # Plain nested addresses, and keys that are no address with userinfo, stay.
+        # An address cut off inside the fields is judged like a nested value.
         (
             "/fetch?url=https://h.test/docs/intro",
             "/fetch?url=https://h.test/docs/intro",
@@ -876,7 +877,7 @@ def test_sanitize_relative_url_nested_in_a_field_value(
             "?redirect_uri=https%3A%2F%2Fapp.test%2Fauth%2Fcallback",
             "?redirect_uri=https%3A%2F%2Fapp.test%2Fauth%2Fcallback",
         ),
-        ("/r?https://h.test/docs=1", "/r?https://h.test/docs=1"),
+        ("/r?https://h.test/docs=1", "/r?[redacted]"),
         ("/r?user@example.com=1", "/r?user@example.com=1"),
         # The part of a key after its own `;` names a field too.
         ("?download;code=fakesecret", "?download%3Bcode=%5Bredacted%5D"),
@@ -896,31 +897,40 @@ def test_sanitize_relative_url_nested_in_a_field_value(
             "/fetch?url=https://h2/?sig=abc%23fakesecret",
             "/fetch?url=%5Bredacted%5D",
         ),
-        # A piece split off is read on its own: the `=` in its path is not a
-        # value of the `?` or `#` in front.
+        # An address cut off inside a query or fragment, and every one after it,
+        # is kept only when plain; its `=` is its own, not a value of the `?`.
+        (
+            "https://a.test/?https://b.test/p=x?https://c.test/password=fakesecret",
+            "https://a.test/?[redacted][redacted]",
+        ),
+        (
+            "/r?https://h.test/docs,https://i.test/more",
+            "/r?https://h.test/docs,https://i.test/more",
+        ),
+        ("/r?//h.test/docs=1", "/r?//h.test/docs=1"),
         (
             "?https://a/path=https://fakeuser:fakepass@b/",
-            "?https://a/path=https://%5Bredacted%5D@b/",
+            "?[redacted][redacted]",
         ),
         (
             "#https://a/path=https://fakeuser:fakepass@b/",
-            "#https://a/path=https://%5Bredacted%5D@b/",
+            "#[redacted][redacted]",
         ),
         (
             "?https://a?https://a/p=https://fakeuser:fakepass@b/",
-            "?https://a?https://a/p=https://%5Bredacted%5D@b/",
+            "?[redacted][redacted][redacted]",
         ),
         (
             "?https://a.test/x=1,https://fakeuser:fakepass@b.test/",
-            "?https://a.test/x=1,https://%5Bredacted%5D@b.test/",
+            "?[redacted][redacted]",
         ),
         (
             "see #https://a.test/x=1,//fakeuser:fakepass@b.test/ ok",
-            "see #https://a.test/x=1,//%5Bredacted%5D@b.test/ ok",
+            "see #[redacted][redacted] ok",
         ),
         (
             "https://h.test/?a=x&https://fakeuser:fakepass@b.test/doc",
-            "https://h.test/?a=x&https://%5Bredacted%5D@b.test/doc",
+            "https://h.test/?a=x&[redacted]",
         ),
         # A key-only field is kept as written, so optional chaining reads as code.
         (
