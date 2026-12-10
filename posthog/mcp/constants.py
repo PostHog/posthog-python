@@ -81,6 +81,7 @@ class PostHogMCPAnalyticsEvent:
 class PostHogMCPAnalyticsProperty:
     """PostHog property wire-keys emitted on MCP events."""
 
+    CLIENT_CAPABILITIES = "$mcp_client_capabilities"
     CLIENT_NAME = "$mcp_client_name"
     CLIENT_USER_AGENT = "$mcp_client_user_agent"
     CLIENT_VERSION = "$mcp_client_version"

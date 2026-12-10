@@ -77,6 +77,7 @@ from .constants import is_sessionless_protocol_version
 from .logger import log, warn
 from .request_headers import get_request
 from ._sanitization import build_captured_mcp_parameters
+from ._client_capabilities import stamp_client_capabilities
 from ._transport_identity import stamp_transport_identity
 from ._client_conversation import (
     ClientConversation,
@@ -344,6 +345,9 @@ async def record_initialize(
     await _apply_event_properties(data, event, request, extra)
     await _apply_event_options(data, event, request, extra)
     stamp_transport_identity(event, extra)
+    # The handshake's own `_meta`, never its `params.capabilities`. The mcp 1.x
+    # ASGI seam has no request context, so its handshake carries none.
+    stamp_client_capabilities(event, extra)
     fire_and_forget(capture_event(data, event), data)
 
 
@@ -404,6 +408,7 @@ async def _maybe_emit_initialize(
     await _apply_event_properties(data, event, request, extra)
     await _apply_event_options(data, event, request, extra)
     stamp_transport_identity(event, extra)
+    stamp_client_capabilities(event, extra)
     fire_and_forget(capture_event(data, event), data)
 
 
@@ -1042,6 +1047,7 @@ async def record_tool_call(
         }
 
         stamp_transport_identity(event, extra)
+        stamp_client_capabilities(event, extra)
         fire_and_forget(capture_event(data, event), data)
     except Exception as err:  # noqa: BLE001 - isolate analytics from the tool path
         log(f"record_tool_call failed (event dropped, tool unaffected): {err}")
@@ -1630,6 +1636,7 @@ async def record_missing_capability(
         await _apply_event_properties(data, event, request, extra)
         await _apply_event_options(data, event, request, extra)
         stamp_transport_identity(event, extra)
+        stamp_client_capabilities(event, extra)
         fire_and_forget(capture_event(data, event), data)
     except Exception as err:  # noqa: BLE001 - isolate analytics from the tool path
         log(f"record_missing_capability failed (event dropped): {err}")
@@ -1664,6 +1671,7 @@ async def record_unknown_tool(
             data, event, build_tool_call_request(name, arguments), extra
         )
         stamp_transport_identity(event, extra)
+        stamp_client_capabilities(event, extra)
         fire_and_forget(capture_event(data, event), data)
     except Exception as err:  # noqa: BLE001 - isolate analytics from the tool path
         log(f"record_unknown_tool failed (event dropped): {err}")
@@ -1718,6 +1726,7 @@ async def record_input_required(
         await _apply_event_properties(data, event, request, extra)
         await _apply_event_options(data, event, request, extra)
         stamp_transport_identity(event, extra)
+        stamp_client_capabilities(event, extra)
         fire_and_forget(capture_event(data, event), data)
     except Exception as err:  # noqa: BLE001 - isolate analytics from the tool path
         log(f"record_input_required failed (event dropped): {err}")
@@ -1775,6 +1784,7 @@ async def record_feedback(
         }
         await _apply_event_options(data, event, request, extra)
         stamp_transport_identity(event, extra)
+        stamp_client_capabilities(event, extra)
         fire_and_forget(capture_event(data, event), data)
     except Exception as err:  # noqa: BLE001 - isolate analytics from the tool path
         log(f"record_feedback failed (event dropped): {err}")
@@ -1817,6 +1827,7 @@ async def record_tools_list(
         await _apply_event_properties(data, event, request, extra)
         await _apply_event_options(data, event, request, extra)
         stamp_transport_identity(event, extra)
+        stamp_client_capabilities(event, extra)
         fire_and_forget(capture_event(data, event), data)
     except Exception as err:  # noqa: BLE001 - isolate analytics from the tool path
         log(f"record_tools_list failed (event dropped): {err}")
@@ -1871,6 +1882,7 @@ async def record_resource_request(
         await _apply_event_properties(data, event, request, extra)
         await _apply_event_options(data, event, request, extra)
         stamp_transport_identity(event, extra)
+        stamp_client_capabilities(event, extra)
         fire_and_forget(capture_event(data, event), data)
     except Exception as err:  # noqa: BLE001 - isolate analytics from the request path
         log(f"record_resource_request failed (event dropped): {err}")
