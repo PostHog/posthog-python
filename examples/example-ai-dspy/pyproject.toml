@@ -6,7 +6,15 @@ dependencies = [
     "posthog",
     "dspy>=2.5.0",
     "litellm==1.100.4",
+    "meteorjson[orjson]>=3.13.0",
 ]
+
+[tool.uv]
+exclude-newer = "7 days"
+# certifi 2026.10.19 drops the compromised eMudhra root and is newer than the 7-day cooldown.
+exclude-newer-package = { certifi = "1 day", meteorjson = "2026-12-10T00:00:00Z", meteorjson-orjson = "2026-12-10T00:00:00Z" }
+# Some dependencies still import orjson; the meteorjson[orjson] shim serves those imports.
+exclude-dependencies = ["orjson"]
 
 [tool.uv.sources]
 posthog = { path = "../.." }
