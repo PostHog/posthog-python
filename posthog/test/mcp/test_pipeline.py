@@ -654,6 +654,10 @@ def test_sanitize_url_credentials(value: str, expected: str) -> None:
         pytest.param(
             "https://example.com/" + "a/" * 4086 + "a", True, id="length-over-limit"
         ),
+        pytest.param("//example.com/" + "a/" * 4089, False, id="relative-length-limit"),
+        pytest.param(
+            "//example.com/" + "a/" * 4089 + "a", True, id="relative-length-over-limit"
+        ),
         pytest.param(
             "https://example.com/?" + "&".join(["page=1"] * 128),
             False,
@@ -682,6 +686,132 @@ def test_sanitize_url_bounds(uri: str, oversized: bool) -> None:
     expected = "[redacted]" if oversized else uri
     assert sanitize_captured_value(uri) == expected
     assert sanitize_captured_value(f"Cannot read {uri}") == f"Cannot read {expected}"
+
+
+# A relative reference has no scheme in front, so the credential in its query,
+# fragment or authority must still be found: a path-relative one only when it
+# carries a `?` or `#`, a scheme-relative one by its `//authority`.
+_RELATIVE_URL_CASES = [
+    pytest.param(
+        "/callback?code=fakesecret", "/callback?code=%5Bredacted%5D", id="absolute-path"
+    ),
+    pytest.param("./cb?token=fakesecret", "./cb?token=%5Bredacted%5D", id="dot-path"),
+    pytest.param("../cb?sig=fakesecret", "../cb?sig=%5Bredacted%5D", id="dotdot"),
+    pytest.param(
+        "?access_token=fakesecret", "?access_token=%5Bredacted%5D", id="bare-query"
+    ),
+    pytest.param(
+        "#access_token=fakesecret", "#access_token=%5Bredacted%5D", id="bare-fragment"
+    ),
+    pytest.param(
+        "/cb#id_token=fakesecret",
+        "/cb#id_token=%5Bredacted%5D",
+        id="path-fragment",
+    ),
+    pytest.param(
+        "//fakeuser:fakepass@example.com/doc",
+        "//%5Bredacted%5D@example.com/doc",
+        id="scheme-relative-userinfo",
+    ),
+    pytest.param(
+        "//example.com/doc?token=fakesecret",
+        "//example.com/doc?token=%5Bredacted%5D",
+        id="scheme-relative-query",
+    ),
+]
+
+
+@pytest.mark.parametrize("value, expected", _RELATIVE_URL_CASES)
+def test_sanitize_relative_url_as_whole_string(value: str, expected: str) -> None:
+    assert sanitize_captured_value(value) == expected
+    assert sanitize_captured_value(expected) == expected
+
+
+@pytest.mark.parametrize("value, expected", _RELATIVE_URL_CASES)
+def test_sanitize_relative_url_in_prose(value: str, expected: str) -> None:
+    assert (
+        sanitize_captured_value(f"Redirected to {value} and retried.")
+        == f"Redirected to {expected} and retried."
+    )
+
+
+@pytest.mark.parametrize("value, expected", _RELATIVE_URL_CASES)
+def test_sanitize_relative_url_nested_in_a_field_value(
+    value: str, expected: str
+) -> None:
+    # The URL pass alone: on a short relative outer the entropy detector would
+    # redact the whole word first and hide whether the nested pass ran.
+    secret = "fakesecret" if "fakesecret" in value else "fakepass"
+    for outer in ("https://example.com/login?next=", "/login?next="):
+        sanitized = sanitization._sanitize_urls(
+            outer + urllib.parse.quote(value, safe="")
+        )
+        assert secret not in urllib.parse.unquote(urllib.parse.unquote(sanitized))
+        assert sanitized.startswith(outer)
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (
+            "https://example.com/x,//fakeuser:fakepass@private.example.com/doc",
+            "https://example.com/x,//%5Bredacted%5D@private.example.com/doc",
+        ),
+        (
+            "/doc,//fakeuser:fakepass@private.example.com/doc",
+            "/doc,//%5Bredacted%5D@private.example.com/doc",
+        ),
+    ],
+)
+def test_sanitize_scheme_relative_address_run_into_another(
+    value: str, expected: str
+) -> None:
+    assert sanitization._sanitize_urls(value) == expected
+
+
+def test_sanitize_relative_url_in_response_and_error() -> None:
+    event = sanitize_event(
+        {
+            "response": {
+                "content": [{"type": "text", "text": "Go to /cb?code=fakesecret"}]
+            },
+            "error": {
+                "$exception_list": [
+                    {"value": "redirect to //fakeuser:fakepass@example.com/ failed"}
+                ]
+            },
+        }
+    )
+    assert "fakesecret" not in json.dumps(event)
+    assert "fakepass" not in json.dumps(event)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "/docs/intro",
+        "see /docs/intro and ./README.md",
+        "issue #123",
+        "What? Why?",
+        "x = 1 // note",
+        "src/app.py#L10",
+        "/docs?page=2",
+        "/docs#install",
+        "//example.com/doc",
+    ],
+)
+def test_sanitize_relative_reference_without_credentials_is_unchanged(
+    value: str,
+) -> None:
+    assert sanitize_captured_value(value) == value
+
+
+@pytest.mark.parametrize("char", ["/", "?", "#", "//a", "?a", "#a#", "/x?a=1 "])
+def test_sanitize_relative_url_scan_is_linear(char: str) -> None:
+    value = char * (200_000 // len(char))
+    start = time.perf_counter()
+    sanitization._sanitize_urls(value)
+    assert time.perf_counter() - start < 2
 
 
 def test_sanitize_event_replaces_image_and_audio_blocks():
@@ -1062,6 +1192,30 @@ def _jwt_padded_to(length: int) -> str:
             id="partly encoded nested scheme",
         ),
         pytest.param(
+            "Open //admin:" + "p" * 4000 + "@localhost/x",
+            "p" * 32,
+            "Open ",
+            id="scheme-relative password past both cuts",
+        ),
+        pytest.param(
+            "//ada:hunter2" + "x" * 3080 + "@localhost/",
+            "hunter2",
+            "",
+            id="scheme-relative userinfo at the start",
+        ),
+        pytest.param(
+            "|" * 1900 + "//ada:hunter2" + "x" * 1300 + "@localhost/",
+            "hunter2",
+            "",
+            id="scheme-relative userinfo across the truncation cut",
+        ),
+        pytest.param(
+            "/outer?next=%2F%2Fada%3Ahunter2" + "x" * 3100 + "%40localhost%2F",
+            "hunter2",
+            "",
+            id="encoded scheme-relative userinfo in a relative url",
+        ),
+        pytest.param(
             "Open https://h/?next=password=hunter2" + "p" * 4000 + ";x=1",
             "hunter2",
             "Open ",
@@ -1075,6 +1229,12 @@ def test_intent_scan_fails_closed_on_a_credential_unfinished_at_both_cuts(
     captured = _captured_intent(intent)
     assert secret not in captured
     assert captured.startswith(kept)
+
+
+def test_round_name_fails_closed_on_scheme_relative_userinfo_past_both_cuts():
+    name = sanitization._sanitize_round_name("//hunter2" + "p" * 5000 + "@host")
+    assert "hunter2" not in name
+    assert name.startswith("[redacted]")
 
 
 @pytest.mark.parametrize(

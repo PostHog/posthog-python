@@ -77,7 +77,21 @@ _NON_SPACE = re.compile(r"\S")
 # absorbs a `//host` when there is one. That over-matches prose (`Error:foo`,
 # `at12:30`, `C:\path`), which is harmless: a match with nothing to redact is
 # returned byte-for-byte, never re-serialized.
-_URL_PATTERN = re.compile(r"[a-z][a-z0-9+.-]{0,63}:[^\s<>\"]+", re.IGNORECASE)
+#
+# A relative reference has no scheme, so two more alternatives catch one. A
+# scheme-relative `//authority` matches from its `//`; starting at `user:` instead
+# would read `user` as the scheme and keep the password. A path-relative
+# reference (`/cb?code=x`, `./cb?token=x`, a bare `?token=x` or `#token=x`) only
+# carries a credential in its query or fragment, so it matches from the `?` or
+# `#`: the path in front is never rewritten, a bare path such as `/docs/intro`
+# never matches, and the pattern needs no scan before the `?`, which would be
+# quadratic on a long run of `/`. Ported as-is to posthog-go.
+_URL_PATTERN = re.compile(
+    r"[a-z][a-z0-9+.-]{0,63}:[^\s<>\"]+"
+    r"|//[^\s<>\"/?#]+[^\s<>\"]*"
+    r"|[?#][^\s<>\"]+",
+    re.IGNORECASE,
+)
 # Prose puts URLs in sentences ("see https://x?sig=a, then retry"), in parentheses
 # and in single quotes, and the terminal class above swallows the punctuation that
 # closes them. It is split off before parsing and re-appended to whatever comes
@@ -90,8 +104,8 @@ _URL_TRAILING_PUNCTUATION = ".,;:!?)]}'"
 # it only applies to a match that opens with one. A match this long with no
 # authority is a data uri, which the bound must not eat — the binary-data branch
 # deliberately keeps those, and the field count is already bounded when parsing.
-_URL_AUTHORITY_PATTERN = re.compile(r"^[a-z][a-z0-9+.-]{0,63}://", re.IGNORECASE)
-_URL_AUTHORITY_SEARCH = re.compile(r"[a-z][a-z0-9+.-]{0,63}://", re.IGNORECASE)
+_URL_AUTHORITY_PATTERN = re.compile(r"^(?:[a-z][a-z0-9+.-]{0,63}:)?//", re.IGNORECASE)
+_URL_AUTHORITY_SEARCH = re.compile(r"(?:[a-z][a-z0-9+.-]{0,63}:)?//", re.IGNORECASE)
 # What separates one field from the next inside a query or fragment. `?` and `#`
 # are not here: whether one of those divides a URL depends on where it sits, and
 # `_structural_delimiters` works that out per value. Neither is `;` — fields are
@@ -483,9 +497,10 @@ def _unfinished_credential_start(head: str) -> Optional[int]:
 
 
 def _opens_unfinished_authority(text: str) -> bool:
-    authority = text.rfind("://")
+    # `//`, not `://`: a scheme-relative `//user:pw@host` opens an authority too.
+    authority = text.rfind("//")
     return authority != -1 and not any(
-        char in text[authority + 3 :] for char in _URL_AUTHORITY_ENDS
+        char in text[authority + 2 :] for char in _URL_AUTHORITY_ENDS
     )
 
 
