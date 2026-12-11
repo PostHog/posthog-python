@@ -77,7 +77,23 @@ _NON_SPACE = re.compile(r"\S")
 # absorbs a `//host` when there is one. That over-matches prose (`Error:foo`,
 # `at12:30`, `C:\path`), which is harmless: a match with nothing to redact is
 # returned byte-for-byte, never re-serialized.
-_URL_PATTERN = re.compile(r"[a-z][a-z0-9+.-]{0,63}:[^\s<>\"]+", re.IGNORECASE)
+#
+# A relative reference has no scheme, so two more alternatives catch one. A
+# scheme-relative `//authority` matches from its `//`; starting at `user:` instead
+# would read `user` as the scheme and keep the password. A path-relative
+# reference (`/cb?code=x`, `./cb?token=x`, a bare `?token=x` or `#token=x`) only
+# carries a credential in its query or fragment, so it matches from the `?` or
+# `#`: the path in front is never rewritten, a bare path such as `/docs/intro`
+# never matches, and the pattern needs no scan before the `?`, which would be
+# quadratic on a long run of `/`. Ported as-is to posthog-go.
+_URL_PATTERN = re.compile(
+    r"[a-z][a-z0-9+.-]{0,63}:[^\s<>\"]+"
+    # One character, then the rest: a `+` before the `*` would overlap it, and
+    # `fullmatch` failing on a trailing space would backtrack quadratically.
+    r"|//[^\s<>\"/?#][^\s<>\"]*"
+    r"|[?#][^\s<>\"]+",
+    re.IGNORECASE,
+)
 # Prose puts URLs in sentences ("see https://x?sig=a, then retry"), in parentheses
 # and in single quotes, and the terminal class above swallows the punctuation that
 # closes them. It is split off before parsing and re-appended to whatever comes
@@ -90,11 +106,11 @@ _URL_TRAILING_PUNCTUATION = ".,;:!?)]}'"
 # it only applies to a match that opens with one. A match this long with no
 # authority is a data uri, which the bound must not eat — the binary-data branch
 # deliberately keeps those, and the field count is already bounded when parsing.
-_URL_AUTHORITY_PATTERN = re.compile(r"^[a-z][a-z0-9+.-]{0,63}://", re.IGNORECASE)
-_URL_AUTHORITY_SEARCH = re.compile(r"[a-z][a-z0-9+.-]{0,63}://", re.IGNORECASE)
+_URL_AUTHORITY_PATTERN = re.compile(r"^(?:[a-z][a-z0-9+.-]{0,63}:)?//", re.IGNORECASE)
+_URL_AUTHORITY_SEARCH = re.compile(r"(?:[a-z][a-z0-9+.-]{0,63}:)?//", re.IGNORECASE)
 # What separates one field from the next inside a query or fragment. `?` and `#`
 # are not here: whether one of those divides a URL depends on where it sits, and
-# `_structural_delimiters` works that out per value. Neither is `;` — fields are
+# `_AddressState` works that out as it walks. Neither is `;` — fields are
 # parsed on `&` alone, so a `;` is a character of whatever value holds it.
 _FIELD_SEPARATORS = "=&"
 _MAX_URL_LENGTH = 8192
@@ -116,15 +132,28 @@ _SENSITIVE_QUERY_KEY_PATTERN = re.compile(
 )
 
 _UrlFields = List[Tuple[str, str]]
+_FIELD_LIST_SEPARATORS = re.compile(r"[;&]")
+# What makes a nested address more than scheme, host and path. See
+# `_sanitize_nested_url_value`.
+_NESTED_URL_STOPS = '"<>?#@;&=%'
 
 
 def _should_redact_query_key(key: str) -> bool:
     """Whether a URL query/fragment field's value must be dropped: the dict-key
-    rule, plus the two URL-only rules above."""
-    return bool(
-        _should_redact_key(key)
-        or _SENSITIVE_QUERY_SEGMENT_PATTERN.search(key)
-        or _SENSITIVE_QUERY_KEY_PATTERN.match(key)
+    rule, plus the two URL-only rules above. A key that holds a `?` of its own
+    (`?//x.test/cb?token=x`, a bare `//` kept with its field) names the field
+    after it, so that part is checked too, and the same for a `#`
+    (`#next=#file:/guide#token=x`) and a `;` (`?download;code=x`)."""
+    return any(
+        _should_redact_key(name)
+        or _SENSITIVE_QUERY_SEGMENT_PATTERN.search(name)
+        or _SENSITIVE_QUERY_KEY_PATTERN.match(name)
+        for name in {
+            key,
+            key.rpartition("?")[2],
+            key.rpartition("#")[2],
+            key.rpartition(";")[2],
+        }
     )
 
 
@@ -141,13 +170,16 @@ def _sanitize_urls(text: str, *, nested: bool = True) -> str:
 
 def _sanitize_url(value: str, *, nested: bool, in_prose: bool) -> str:
     return "".join(
-        _sanitize_single_url(piece, nested=nested, in_prose=in_prose)
-        for piece in _split_addresses(value)
+        _sanitize_address_in_fields(piece, in_prose=in_prose)
+        if in_fields
+        else _sanitize_single_url(piece, nested=nested, in_prose=in_prose)
+        for piece, in_fields in _split_addresses(value)
     )
 
 
-def _split_addresses(value: str) -> List[str]:
-    """Cut a match into the addresses it runs together.
+def _split_addresses(value: str) -> List[Tuple[str, bool]]:
+    """Cut a match into the addresses it runs together, each paired with whether
+    it was cut off inside a query or fragment.
 
     One match can hold a prose word in front of the address (`URL:https://...`,
     `a:b:https://...`) or several addresses joined without whitespace
@@ -155,66 +187,90 @@ def _split_addresses(value: str) -> List[str]:
     first begins inside what would parse as its predecessor's path, query key or
     fragment, none of which is redacted.
 
-    The exception is an address in value position (`?url=https://...`,
-    `?token=foo%20https://...`): it belongs to the field that holds it, and the
-    nested pass sanitizes it there — splitting it off would cut the field's value
-    in two and publish the tail. Only the fields region has values, so an address
-    before the first `?` or `#` is always its own, `=` in the path or not
-    (`/redirect=https://user:pw@host/doc`). Inside that region the nearest
-    structural character decides: a `=` puts the authority in a value, a field
-    separator — or nothing at all — starts a new address. One forward pass over
-    the match finds them all.
-    """
-    fields_start = min(
-        (value.index(char) for char in "?#" if char in value), default=len(value)
-    )
-    starts = [
-        start
-        for start, structural in _authority_starts(value)
-        if start > 0 and (start < fields_start or structural != "=")
-    ]
-    if not starts:
-        return [value]
-    return [value[begin:end] for begin, end in zip([0] + starts, starts + [len(value)])]
+    The exception is an address in value position (`?url=https://...`): it
+    belongs to the field that holds it, and the nested pass judges it there.
+    Before the first `?` or `#` an address is always its own, `=` in the path or
+    not (`/redirect=https://user:pw@host/doc`). Inside a query or fragment the
+    nearest structural character decides: a `=` puts the authority in a value,
+    a field separator, or nothing at all, starts a new address. A bare `//`
+    there stays with its field: split off, it would read the fields after it as
+    its host.
 
-
-def _authority_starts(value: str) -> List[Tuple[int, str]]:
-    """Every authority start in ``value``, each paired with the last structural
-    character seen before it. One forward pass: the cursor never moves backwards,
-    so a value carrying thousands of addresses costs the same per character as one
-    carrying a single address."""
-    query, fragment, fragment_tail = _structural_delimiters(value)
-    starts: List[Tuple[int, str]] = []
+    One forward walk finds them all. Each address cut off starts afresh, with no
+    query, fragment or open value of its own, so its `=` and `?` are its own.
+    Once one is cut off inside a query or fragment, it and every later one is a
+    piece of those fields rather than an address of its own, and is judged by
+    ``_sanitize_address_in_fields``."""
+    pieces: List[Tuple[str, bool]] = []
+    begin = 0
+    in_fields = False
+    state = _AddressState()
     cursor = 0
-    structural = ""
     for match in _URL_AUTHORITY_SEARCH.finditer(value):
-        for index in range(cursor, match.start()):
-            # The fragment's own `?` divides it only when a value is not already
-            # open: straight after a `=` that `?` may be a character of the value,
-            # and the address behind it belongs to the field — where the fragment
-            # split and its fail-closed rule can see the whole of it.
-            if (
-                value[index] in _FIELD_SEPARATORS
-                or index in (query, fragment)
-                or (index == fragment_tail and structural != "=")
-            ):
-                structural = value[index]
-        cursor = match.start()
-        starts.append((match.start(), structural))
-    return starts
+        start = match.start()
+        for index in range(cursor, start):
+            state.read(value[index])
+        cursor = start
+        if start == begin:
+            continue
+        if state.in_fields and (
+            state.structural == "=" or value.startswith("//", start)
+        ):
+            continue
+        pieces.append((value[begin:start], in_fields))
+        in_fields = in_fields or state.in_fields
+        begin = start
+        state = _AddressState()
+    pieces.append((value[begin:], in_fields))
+    return pieces
 
 
-def _structural_delimiters(value: str) -> Tuple[int, int, int]:
-    """Where a `?` or `#` can divide the URL: the query's `?`, the fragment's `#`,
-    and the `?` that splits the fragment into head and tail (``-1`` for each one
-    the value does not have). Every other `?` or `#` is a character inside a value
-    — `?token=pre?fix` has one `?` of structure and one of credential."""
-    fragment = value.find("#")
-    query = value.find("?")
-    if fragment != -1 and (query == -1 or query > fragment):
-        query = -1
-    fragment_tail = value.find("?", fragment + 1) if fragment != -1 else -1
-    return query, fragment, fragment_tail
+class _AddressState:
+    """Where a forward walk stands in one address: whether it has passed the
+    query's `?`, the fragment's `#` and the `?` that splits the fragment into
+    head and tail, and the last structural character it read. Every other `?`
+    or `#` is a character inside a value: `?token=pre?fix` has one `?` of
+    structure and one of credential."""
+
+    __slots__ = ("query", "fragment", "fragment_tail", "structural")
+
+    def __init__(self) -> None:
+        self.query = False
+        self.fragment = False
+        self.fragment_tail = False
+        self.structural = ""
+
+    @property
+    def in_fields(self) -> bool:
+        return self.query or self.fragment
+
+    def read(self, char: str) -> None:
+        if char in _FIELD_SEPARATORS:
+            self.structural = char
+        elif char == "?":
+            if not self.query and not self.fragment:
+                self.query = True
+                self.structural = char
+            elif self.fragment and not self.fragment_tail:
+                # The fragment's own `?` divides it only when no value is open:
+                # straight after a `=` it may be a character of the value.
+                self.fragment_tail = True
+                if self.structural != "=":
+                    self.structural = char
+        elif char == "#" and not self.fragment:
+            self.fragment = True
+            self.structural = char
+
+
+def _sanitize_address_in_fields(value: str, *, in_prose: bool) -> str:
+    """An address cut off inside a query or fragment is part of those fields, so
+    it gets the rule a nested value gets: kept only when it is a plain address,
+    dropped whole otherwise. In prose, punctuation after it goes back unless the
+    text held a `=`, where the punctuation may be the end of a value."""
+    text = value.rstrip(_URL_TRAILING_PUNCTUATION) if in_prose else value
+    if _is_plain_address(text):
+        return value
+    return _REDACTED_VALUE + ("" if "=" in text else value[len(text) :])
 
 
 def _sanitize_single_url(value: str, *, nested: bool, in_prose: bool) -> str:
@@ -330,10 +386,32 @@ def _sanitize_url_fields(text: str, *, nested: bool) -> Tuple[_UrlFields, _UrlFi
         keep_blank_values=True,
         max_num_fields=_MAX_URL_QUERY_FIELDS,
     )
+    # `parse_qsl` drops only empty pieces, so the raw pieces line up with the
+    # fields and tell a key-only field (`?.token`) from an empty value (`token=`).
+    pieces = [piece for piece in text.split("&") if piece]
+    key_only = (
+        ["=" not in piece for piece in pieces]
+        if len(pieces) == len(fields)
+        else [False] * len(fields)
+    )
     return fields, [
-        (key, _sanitize_url_field_value(key, value, nested=nested))
-        for key, value in fields
+        (
+            _sanitize_url_field_key(key),
+            value
+            if is_key_only
+            else _sanitize_url_field_value(key, value, nested=nested),
+        )
+        for (key, value), is_key_only in zip(fields, key_only)
     ]
+
+
+def _sanitize_url_field_key(key: str) -> str:
+    """A key is percent-decoded like a value, so an address in one
+    (`?//user:pw@host/&page=2`) is never parsed again: one with an `@` goes
+    whole. See ``_sanitize_nested_url_value``."""
+    if "@" in key and _URL_PATTERN.search(key):
+        return _REDACTED_VALUE
+    return key
 
 
 def _sanitize_url_field_value(key: str, value: str, *, nested: bool) -> str:
@@ -342,25 +420,39 @@ def _sanitize_url_field_value(key: str, value: str, *, nested: bool) -> str:
     # A `;` is a legacy field separator to some servers and an ordinary character
     # to others, and the value alone cannot say which. Splitting on it would cut
     # `password=pre;fix` in two and publish the second half, so instead the whole
-    # value goes whenever any `;`-separated piece of it names a credential.
-    # A `=` makes the value read as a field just as a `;` does (`next=password=x`),
-    # and it sits beside the name it binds, so a scan cut before a far-off `;` still
-    # redacts.
-    if ("=" in value or ";" in value) and _names_a_credential(value):
+    # value goes whenever any piece of it names a credential (`next=password=x`,
+    # `next=a=1&password=x`, `next=a=1; password=x`).
+    if _names_a_credential(value):
         return _REDACTED_VALUE
-    # A retained value can carry a URL of its own (a gateway's `?url=`). The budget
-    # for that is one level: sanitize the first, and drop any value still carrying
-    # a URL past it rather than trusting what we did not look inside.
+    # A retained value can carry a URL of its own (a gateway's `?url=`). Past the
+    # first level, a value still carrying one is dropped rather than trusted.
     if _URL_PATTERN.search(value):
-        return _sanitize_urls(value, nested=False) if nested else _REDACTED_VALUE
+        return _sanitize_nested_url_value(value) if nested else _REDACTED_VALUE
     return value
 
 
+def _sanitize_nested_url_value(value: str) -> str:
+    """Keep a decoded field value that carries a URL only when it is a plain
+    address: scheme, host and path. Anything that could hold a credential or
+    change how the address splits (whitespace, `"`, `<`, `>`, `?`, `#`, `@`,
+    `;`, `&`, `=` or `%`) drops it whole. It is never parsed a second time:
+    decoding makes the delimiters ambiguous, so `password=pre%26secret` or a
+    `%2F` in a password would publish the part a second parse got wrong."""
+    return value if _is_plain_address(value) else _REDACTED_VALUE
+
+
+def _is_plain_address(value: str) -> bool:
+    return not any(char.isspace() or char in _NESTED_URL_STOPS for char in value)
+
+
 def _names_a_credential(value: str) -> bool:
-    """Whether any ``;``-separated piece of a field's value reads as a field of
-    its own with a sensitive name (``a=1;token=x``)."""
+    """Whether a field's value reads as a field list with a sensitive name in it
+    (``a=1;token=x``, ``a=1&password=x``): a piece split on ``&`` or ``;`` that
+    holds a ``=``."""
     return any(
-        _should_redact_query_key(piece.partition("=")[0]) for piece in value.split(";")
+        _should_redact_query_key(piece.partition("=")[0].strip())
+        for piece in _FIELD_LIST_SEPARATORS.split(value)
+        if "=" in piece
     )
 
 
@@ -483,9 +575,10 @@ def _unfinished_credential_start(head: str) -> Optional[int]:
 
 
 def _opens_unfinished_authority(text: str) -> bool:
-    authority = text.rfind("://")
+    # `//`, not `://`: a scheme-relative `//user:pw@host` opens an authority too.
+    authority = text.rfind("//")
     return authority != -1 and not any(
-        char in text[authority + 3 :] for char in _URL_AUTHORITY_ENDS
+        char in text[authority + 2 :] for char in _URL_AUTHORITY_ENDS
     )
 
 

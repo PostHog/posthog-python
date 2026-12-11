@@ -1,6 +1,7 @@
 """Unit tests for the MCP analytics core pipeline (Milestone 1, no server)."""
 
 import base64
+from typing import Optional
 import copy
 import json
 import random
@@ -335,7 +336,7 @@ def test_sanitize_redacts_large_base64():
         # the first `#`, so this pass is the only one that sees that address.
         (
             "[a](https://public.test/#intro)[b](https://fakeuser:fakepass@private.test/doc)",
-            "[a](https://public.test/#intro)[b](https://%5Bredacted%5D@private.test/doc)",
+            "[a](https://public.test/#intro)[b]([redacted])",
         ),
         (
             "[a](https://public.test/#intro)[b](https://private.test/doc)",
@@ -345,11 +346,11 @@ def test_sanitize_redacts_large_base64():
         # be sanitized too.
         (
             "https://public.test/#https://fakeuser:fakepass@private.test/doc?page=1",
-            "https://public.test/#https://%5Bredacted%5D@private.test/doc?page=1",
+            "https://public.test/#[redacted]",
         ),
         (
             "[a](https://public.test/#intro)[b](https://fakeuser:fakepass@private.test/doc?page=1)",
-            "[a](https://public.test/#intro)[b](https://%5Bredacted%5D@private.test/doc?page=1)",
+            "[a](https://public.test/#intro)[b]([redacted]",
         ),
         # Neither the fragment text pass nor the address split may recurse per URL:
         # both of these are one match, and both used to grow the stack with it.
@@ -452,7 +453,7 @@ def test_sanitize_redacts_large_base64():
         # is its own.
         (
             "https://example.com/?a=1#b?https://fakeuser:fakepass@x.test/doc",
-            "https://example.com/?a=1#b?https://%5Bredacted%5D@x.test/doc",
+            "https://example.com/?a=1#b?[redacted]",
         ),
         (
             "https://example.com/x?jwt=fakejwt&sessionid=fakesession&code=fakecode&country_code=BR",
@@ -494,8 +495,7 @@ def test_sanitize_redacts_large_base64():
         ),
         (
             "https://gateway.example.com/fetch?url=https://svc:fakepass@internal.example.com/doc%3Ftoken%3Dfakesecret",
-            "https://gateway.example.com/fetch?url=https%3A%2F%2F%255Bredacted%255D%40internal.example.com"
-            "%2Fdoc%3Ftoken%3D%255Bredacted%255D",
+            "https://gateway.example.com/fetch?url=%5Bredacted%5D",
         ),
         (
             "https://en.wikipedia.org/wiki/Foo_(bar)",
@@ -547,7 +547,7 @@ def test_sanitize_redacts_large_base64():
         # as readily as a path, and a key is never redacted on its own.
         (
             "[a](https://public.test/?download)[b](https://fakeuser:fakepass@private.test/doc)",
-            "[a](https://public.test/?download)[b](https://%5Bredacted%5D@private.test/doc)",
+            "[a](https://public.test/?download)[b]([redacted])",
         ),
         # ... unless it sits in a field's value, where splitting it off would cut
         # that value in two and publish the tail. The nearest structural character
@@ -565,7 +565,7 @@ def test_sanitize_redacts_large_base64():
         ),
         (
             "https://example.com/?q=see,https://fakeuser:fakepass@x.test/doc",
-            "https://example.com/?q=see%2Chttps%3A%2F%2F%255Bredacted%255D%40x.test%2Fdoc",
+            "https://example.com/?q=%5Bredacted%5D",
         ),
         (
             "https://host/a=b/c,https://fakeuser:fakepass@x.test/doc",
@@ -579,7 +579,7 @@ def test_sanitize_redacts_large_base64():
         ),
         (
             "https://example.com/?https://fakeuser:fakepass@x.test/doc",
-            "https://example.com/?https://%5Bredacted%5D@x.test/doc",
+            "https://example.com/?[redacted]",
         ),
         # The closing `)` goes with the redacted trailing field, by the rule above:
         # punctuation after a rewritten last field may be the credential's own.
@@ -621,13 +621,11 @@ def test_sanitize_redacts_large_base64():
             "https://example.com/login?password=%5Bredacted%5D",
         ),
         ("https://example.com/x?a=b.", "https://example.com/x?a=b."),
-        # One level of nesting is sanitized; a value still carrying a URL past that
-        # is dropped rather than trusted.
+        # A nested URL that is not a plain address is dropped whole.
         (
             "https://gateway.example.com/fetch?url=https%3A%2F%2Fgateway2.example.com%2Ffetch"
             "%3Furl%3Dhttps%253A%252F%252Finternal.test%252Fdoc%253Ftoken%253Dfakesecret",
-            "https://gateway.example.com/fetch?url=https%3A%2F%2Fgateway2.example.com%2Ffetch"
-            "%3Furl%3D%255Bredacted%255D",
+            "https://gateway.example.com/fetch?url=%5Bredacted%5D",
         ),
         # PostHog tokens are redacted before the URL is rewritten: percent-encoding
         # the `/` would put `%2F` where the token pattern's `\bph` boundary needs a
@@ -653,6 +651,10 @@ def test_sanitize_url_credentials(value: str, expected: str) -> None:
         pytest.param("https://example.com/" + "a/" * 4086, False, id="length-limit"),
         pytest.param(
             "https://example.com/" + "a/" * 4086 + "a", True, id="length-over-limit"
+        ),
+        pytest.param("//example.com/" + "a/" * 4089, False, id="relative-length-limit"),
+        pytest.param(
+            "//example.com/" + "a/" * 4089 + "a", True, id="relative-length-over-limit"
         ),
         pytest.param(
             "https://example.com/?" + "&".join(["page=1"] * 128),
@@ -682,6 +684,345 @@ def test_sanitize_url_bounds(uri: str, oversized: bool) -> None:
     expected = "[redacted]" if oversized else uri
     assert sanitize_captured_value(uri) == expected
     assert sanitize_captured_value(f"Cannot read {uri}") == f"Cannot read {expected}"
+
+
+# A relative reference has no scheme in front, so the credential in its query,
+# fragment or authority must still be found: a path-relative one only when it
+# carries a `?` or `#`, a scheme-relative one by its `//authority`.
+_RELATIVE_URL_CASES = [
+    pytest.param(
+        "/callback?code=fakesecret", "/callback?code=%5Bredacted%5D", id="absolute-path"
+    ),
+    pytest.param("./cb?token=fakesecret", "./cb?token=%5Bredacted%5D", id="dot-path"),
+    pytest.param("../cb?sig=fakesecret", "../cb?sig=%5Bredacted%5D", id="dotdot"),
+    pytest.param(
+        "?access_token=fakesecret", "?access_token=%5Bredacted%5D", id="bare-query"
+    ),
+    pytest.param(
+        "#access_token=fakesecret", "#access_token=%5Bredacted%5D", id="bare-fragment"
+    ),
+    pytest.param(
+        "/cb#id_token=fakesecret",
+        "/cb#id_token=%5Bredacted%5D",
+        id="path-fragment",
+    ),
+    pytest.param(
+        "//fakeuser:fakepass@example.com/doc",
+        "//%5Bredacted%5D@example.com/doc",
+        id="scheme-relative-userinfo",
+    ),
+    pytest.param(
+        "//example.com/doc?token=fakesecret",
+        "//example.com/doc?token=%5Bredacted%5D",
+        id="scheme-relative-query",
+    ),
+]
+
+
+@pytest.mark.parametrize("value, expected", _RELATIVE_URL_CASES)
+def test_sanitize_relative_url_as_whole_string(value: str, expected: str) -> None:
+    assert sanitize_captured_value(value) == expected
+    assert sanitize_captured_value(expected) == expected
+
+
+@pytest.mark.parametrize("value, expected", _RELATIVE_URL_CASES)
+def test_sanitize_relative_url_in_prose(value: str, expected: str) -> None:
+    assert (
+        sanitize_captured_value(f"Redirected to {value} and retried.")
+        == f"Redirected to {expected} and retried."
+    )
+
+
+@pytest.mark.parametrize("value, expected", _RELATIVE_URL_CASES)
+def test_sanitize_relative_url_nested_in_a_field_value(
+    value: str, expected: str
+) -> None:
+    # The URL pass alone: on a short relative outer the entropy detector would
+    # redact the whole word first and hide whether the nested pass ran.
+    secret = "fakesecret" if "fakesecret" in value else "fakepass"
+    for outer in ("https://example.com/login?next=", "/login?next="):
+        sanitized = sanitization._sanitize_urls(
+            outer + urllib.parse.quote(value, safe="")
+        )
+        assert secret not in urllib.parse.unquote(urllib.parse.unquote(sanitized))
+        assert sanitized.startswith(outer)
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (
+            "https://example.com/x,//fakeuser:fakepass@private.example.com/doc",
+            "https://example.com/x,//%5Bredacted%5D@private.example.com/doc",
+        ),
+        (
+            "/doc,//fakeuser:fakepass@private.example.com/doc",
+            "/doc,//%5Bredacted%5D@private.example.com/doc",
+        ),
+        ("https://a.test//b?page=1", "https://a.test//b?page=1"),
+        # A bare `//` in the fields region is not a new address: splitting there
+        # would read the fields after it as a host and keep `token`.
+        (
+            "https://h/?a=1&b//c&token=fakesecret",
+            "https://h/?a=1&b%2F%2Fc=&token=%5Bredacted%5D",
+        ),
+        (
+            "https://h/path?//cdn.example.com&token=fakesecret",
+            "https://h/path?%2F%2Fcdn.example.com=&token=%5Bredacted%5D",
+        ),
+        (
+            "https://h/#a=1&b//c&access_token=fakesecret",
+            "https://h/#a=1&b%2F%2Fc=&access_token=%5Bredacted%5D",
+        ),
+        ("/cb?a=1&b//c&token=fakesecret", "/cb?a=1&b%2F%2Fc=&token=%5Bredacted%5D"),
+        # ... and a key that is an address with userinfo goes whole.
+        (
+            "?//fakeuser:fakepass@private.example.com/&page=2",
+            "?%5Bredacted%5D=&page=2",
+        ),
+        # Parity with posthog-go: a field value that reads as a credential field.
+        ("/login?next=password=x", "/login?next=%5Bredacted%5D"),
+        # A nested URL is kept only as a plain address: scheme, host and path.
+        (
+            "/fetch?target=https://svc:Zm9v%2FYmFy@db.internal/",
+            "/fetch?target=%5Bredacted%5D",
+        ),
+        (
+            "https://h/fetch?target=https://svc:Zm9v%2FYmFy@db.internal/",
+            "https://h/fetch?target=%5Bredacted%5D",
+        ),
+        (
+            "/fetch?target=//svc:Zm9v%3FYmFy@db.internal/",
+            "/fetch?target=%5Bredacted%5D",
+        ),
+        (
+            "/login?next=https://app.test/cb?sig=AB+CD+EF",
+            "/login?next=%5Bredacted%5D",
+        ),
+        # A value that reads as a field list, split on `&` and `;`, is checked
+        # for credential names; a nested URL with a query is not plain.
+        (
+            "/login?next=a%3D1%26password%3Dfakesecret",
+            "/login?next=%5Bredacted%5D",
+        ),
+        (
+            "https://a.test/?next=a%3D1%3B%20password%3Dfakesecret",
+            "https://a.test/?next=%5Bredacted%5D",
+        ),
+        ("/login?next=/auth/login?r=/home", "/login?next=%5Bredacted%5D"),
+        (
+            "?redirect_uri=https%3A%2F%2Fapp.test%2Fauth%2Fcallback%3Fstate%3Dxyz",
+            "?redirect_uri=%5Bredacted%5D",
+        ),
+        # A `?` or `#` in a value does not hide a credential field after it.
+        (
+            "see https://h/?next=x?+;password=fakesecret ok",
+            "see https://h/?next=%5Bredacted%5D ok",
+        ),
+        ("https://h/?next=a=1?%3E;token=abc", "https://h/?next=%5Bredacted%5D"),
+        # A decoded `"`, `<` or `>` makes a nested URL not plain.
+        (
+            "/fetch?url=https://h2/?sig=abc%22def",
+            "/fetch?url=%5Bredacted%5D",
+        ),
+        (
+            "https://h/fetch?url=https://h2/?sig=abc%3Cdef",
+            "https://h/fetch?url=%5Bredacted%5D",
+        ),
+        # An empty value is redacted even when prose punctuation was its credential.
+        ("see https://h/?password=!!! ok", "see https://h/?password=%5Bredacted%5D ok"),
+        # A bare `//` kept with its field can hold the field's real name after
+        # its own `?`.
+        (
+            "https://h.test/?//x.test/cb?token=fakesecret",
+            "https://h.test/?%2F%2Fx.test%2Fcb%3Ftoken=%5Bredacted%5D",
+        ),
+        (
+            "/r?//x.test/cb?token=fakesecret",
+            "/r?%2F%2Fx.test%2Fcb%3Ftoken=%5Bredacted%5D",
+        ),
+        (
+            "/r?//x.test/cb?code=fakesecret",
+            "/r?%2F%2Fx.test%2Fcb%3Fcode=%5Bredacted%5D",
+        ),
+        (
+            "/r?//fakeuser:fakepass@x.test/cb?token=fakesecret",
+            "/r?%5Bredacted%5D=%5Bredacted%5D",
+        ),
+        ("https://h/#next=#file:/guide#token=fakesecret", None),
+        # A decoded `&` or `#` would split a nested credential; the value goes.
+        *[
+            (f"/fetch?url=https://h.test/a{char}b", "/fetch?url=%5Bredacted%5D")
+            for char in (
+                "+",
+                "%22",
+                "%3C",
+                "%3E",
+                "%3F",
+                "%23",
+                "%40",
+                "%3B",
+                "%26",
+                "%3D",
+                "%2525",
+            )
+        ],
+        # Plain nested addresses, and keys that are no address with userinfo, stay.
+        # An address cut off inside the fields is judged like a nested value.
+        (
+            "/fetch?url=https://h.test/docs/intro",
+            "/fetch?url=https://h.test/docs/intro",
+        ),
+        (
+            "?redirect_uri=https%3A%2F%2Fapp.test%2Fauth%2Fcallback",
+            "?redirect_uri=https%3A%2F%2Fapp.test%2Fauth%2Fcallback",
+        ),
+        ("/r?https://h.test/docs=1", "/r?[redacted]"),
+        ("/r?user@example.com=1", "/r?user@example.com=1"),
+        # The part of a key after its own `;` names a field too.
+        ("?download;code=fakesecret", "?download%3Bcode=%5Bredacted%5D"),
+        (
+            "/fetch?url=https://h/?password=pre%26fakesecret",
+            "/fetch?url=%5Bredacted%5D",
+        ),
+        (
+            "https://x/fetch?url=https://h/?password=pre%26fakesecret",
+            "https://x/fetch?url=%5Bredacted%5D",
+        ),
+        (
+            "/fetch?url=https://h/?password=pre%23fakesecret",
+            "/fetch?url=%5Bredacted%5D",
+        ),
+        (
+            "/fetch?url=https://h2/?sig=abc%23fakesecret",
+            "/fetch?url=%5Bredacted%5D",
+        ),
+        # An address cut off inside a query or fragment, and every one after it,
+        # is kept only when plain; its `=` is its own, not a value of the `?`.
+        (
+            "https://a.test/?https://b.test/p=x?https://c.test/password=fakesecret",
+            "https://a.test/?[redacted][redacted]",
+        ),
+        (
+            "/r?https://h.test/docs,https://i.test/more",
+            "/r?https://h.test/docs,https://i.test/more",
+        ),
+        ("/r?//h.test/docs=1", "/r?//h.test/docs=1"),
+        (
+            "?https://a/path=https://fakeuser:fakepass@b/",
+            "?[redacted][redacted]",
+        ),
+        (
+            "#https://a/path=https://fakeuser:fakepass@b/",
+            "#[redacted][redacted]",
+        ),
+        (
+            "?https://a?https://a/p=https://fakeuser:fakepass@b/",
+            "?[redacted][redacted][redacted]",
+        ),
+        (
+            "?https://a.test/x=1,https://fakeuser:fakepass@b.test/",
+            "?[redacted][redacted]",
+        ),
+        (
+            "see #https://a.test/x=1,//fakeuser:fakepass@b.test/ ok",
+            "see #[redacted][redacted] ok",
+        ),
+        (
+            "https://h.test/?a=x&https://fakeuser:fakepass@b.test/doc",
+            "https://h.test/?a=x&[redacted]",
+        ),
+        # A key-only field is kept as written, so optional chaining reads as code.
+        (
+            "foo(session?.token) and user?.password;",
+            "foo(session?.token) and user?.password;",
+        ),
+    ],
+)
+def test_sanitize_scheme_relative_address_run_into_another(
+    value: str, expected: Optional[str]
+) -> None:
+    sanitized = sanitization._sanitize_urls(value)
+    if expected is None:
+        assert "fakesecret" not in sanitized
+    else:
+        assert sanitized == expected
+
+
+def test_sanitize_relative_url_in_response_and_error() -> None:
+    event = sanitize_event(
+        {
+            "response": {
+                "content": [{"type": "text", "text": "Go to /cb?code=fakesecret"}]
+            },
+            "error": {
+                "$exception_list": [
+                    {"value": "redirect to //fakeuser:fakepass@example.com/ failed"}
+                ]
+            },
+        }
+    )
+    assert "fakesecret" not in json.dumps(event)
+    assert "fakepass" not in json.dumps(event)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "/docs/intro",
+        "see /docs/intro and ./README.md",
+        "issue #123",
+        "What? Why?",
+        "x = 1 // note",
+        "src/app.py#L10",
+        "/docs?page=2",
+        "/docs#install",
+        "//example.com/doc",
+    ],
+)
+def test_sanitize_relative_reference_without_credentials_is_unchanged(
+    value: str,
+) -> None:
+    assert sanitize_captured_value(value) == value
+
+
+@pytest.mark.parametrize("char", ["/", "?", "#", "//a", "?a", "#a#", "/x?a=1 "])
+def test_sanitize_relative_url_scan_is_linear(char: str) -> None:
+    value = char * (200_000 // len(char))
+    start = time.perf_counter()
+    sanitization._sanitize_urls(value)
+    assert time.perf_counter() - start < 2
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "?" + "https://a?https://a/p=" * 10_000,
+        "?" + "https://a/p=" * 20_000,
+        "https://a?x=https://a/p=" * 10_000,
+    ],
+)
+def test_sanitize_url_address_split_is_bounded(value: str) -> None:
+    start = time.perf_counter()
+    sanitization._sanitize_urls(value)
+    assert time.perf_counter() - start < 2
+
+
+def test_sanitize_url_key_parse_is_bounded() -> None:
+    # A key holding an address is sanitized one level deep, like a value.
+    value = "?" * 50 + "a" * 32768 + "@h"
+    start = time.perf_counter()
+    sanitization._sanitize_urls(value)
+    assert time.perf_counter() - start < 0.5
+
+
+@pytest.mark.parametrize("opening", ["//", "?", "#", "ab:"])
+def test_sanitize_url_whole_string_check_is_linear(opening: str) -> None:
+    # A trailing space fails `fullmatch`, which must not backtrack quadratically.
+    value = opening + "a" * 50_000 + " "
+    start = time.perf_counter()
+    sanitization._sanitize_urls(value)
+    assert time.perf_counter() - start < 1
 
 
 def test_sanitize_event_replaces_image_and_audio_blocks():
@@ -1062,6 +1403,30 @@ def _jwt_padded_to(length: int) -> str:
             id="partly encoded nested scheme",
         ),
         pytest.param(
+            "Open //admin:" + "p" * 4000 + "@localhost/x",
+            "p" * 32,
+            "Open ",
+            id="scheme-relative password past both cuts",
+        ),
+        pytest.param(
+            "//ada:hunter2" + "x" * 3080 + "@localhost/",
+            "hunter2",
+            "",
+            id="scheme-relative userinfo at the start",
+        ),
+        pytest.param(
+            "|" * 1900 + "//ada:hunter2" + "x" * 1300 + "@localhost/",
+            "hunter2",
+            "",
+            id="scheme-relative userinfo across the truncation cut",
+        ),
+        pytest.param(
+            "/outer?next=%2F%2Fada%3Ahunter2" + "x" * 3100 + "%40localhost%2F",
+            "hunter2",
+            "",
+            id="encoded scheme-relative userinfo in a relative url",
+        ),
+        pytest.param(
             "Open https://h/?next=password=hunter2" + "p" * 4000 + ";x=1",
             "hunter2",
             "Open ",
@@ -1075,6 +1440,12 @@ def test_intent_scan_fails_closed_on_a_credential_unfinished_at_both_cuts(
     captured = _captured_intent(intent)
     assert secret not in captured
     assert captured.startswith(kept)
+
+
+def test_round_name_fails_closed_on_scheme_relative_userinfo_past_both_cuts():
+    name = sanitization._sanitize_round_name("//hunter2" + "p" * 5000 + "@host")
+    assert "hunter2" not in name
+    assert name.startswith("[redacted]")
 
 
 @pytest.mark.parametrize(
