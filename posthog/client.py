@@ -5010,6 +5010,7 @@ class Client(object):
             cohort_properties=snapshot["cohorts"],
             flags_by_key=snapshot["flags_by_key"],
             property_matching_version=snapshot.get("property_matching_version", 1),
+            timezone=snapshot["project_timezone"],
             evaluation_cache={},
             warn_on_unknown_groups=warn_on_unknown_groups,
         )
