@@ -232,6 +232,25 @@ def _build_event_defaults(
 _TRACE_ID_PROPERTIES = ("$trace_id", "$span_id")
 
 
+def _resolve_default_property(
+    props: Mapping[str, Any],
+    defaults: Optional[_EventDefaults],
+    key: str,
+) -> Any:
+    """Resolve a plain property using the same precedence and allowlist rules as ``_fill_event_defaults``."""
+    if key in props:
+        return props[key]
+    if defaults is None:
+        return None
+    allowlist = defaults.property_allowlist
+    if allowlist is not None and key not in allowlist:
+        return None
+    for property_layer in defaults.property_layers:
+        if key in property_layer:
+            return _clean(property_layer[key])
+    return None
+
+
 def _fill_event_defaults(
     msg: dict[str, Any], defaults: Optional[_EventDefaults]
 ) -> None:
