@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from .capture_event import _resolve_default_property
 from .feature_flags import _hash
+from .utils import clean
 
 if TYPE_CHECKING:
     from .capture_event import _EventDefaults
@@ -95,7 +96,8 @@ def _sample_ai_trace_event(
     if not isinstance(props, dict):
         return True
 
-    trace_id = _resolve_default_property(props, defaults, "$ai_trace_id")
+    # Sync capture samples before clean(msg), so coerce values such as uuid.UUID here.
+    trace_id = clean(_resolve_default_property(props, defaults, "$ai_trace_id"))
     if not isinstance(trace_id, str) or not trace_id.strip():
         return True
 
