@@ -59,6 +59,9 @@ tableOfContents:
   - value: "Is feature enabled"
     url: is-feature-enabled
     depth: 0
+  - value: "Opt in"
+    url: opt-in
+    depth: 0
   - value: "Shutdown"
     url: shutdown
     depth: 0
@@ -189,7 +192,7 @@ Name | Description
 `poll_interval` | Seconds between local feature flag definition refreshes. Default: `30`.
 `secret_key` | A Personal API Key or Project Secret API Key, used to authenticate local feature flag evaluation, remote config payloads, and decrypted flag payloads. `emails` needs a Project Secret API Key with the `transactional_email:write` scope to send, and `transactional_email:read` or `transactional_email:write` for `emails.get`. Keep it on your server. For example, `posthog.Client(project_api_key, secret_key="phs_...")`. Default: `None`.
 `personal_api_key` | Deprecated alias for `secret_key`. Still honored for backwards compatibility; prefer `secret_key`, which also accepts a Project Secret API Key. Default: `None`.
-`disabled` | If True, disable captures and API requests. Useful in tests. Default: `False`.
+`disabled` | If True, disable captures and API requests. Useful in tests. For a consent toggle the application can flip at runtime, use `opt_out_capturing()` / `opt_in_capturing()` instead. Default: `False`.
 `disable_geoip` | Whether to disable server-side GeoIP enrichment. Defaults to True. Events get `$geoip_disable` only when the event, context tags and `super_properties` leave it unset. Set `disable_geoip=False` (or `$geoip_disable: False` on the event) and pass `$ip` in event properties to geolocate from a client IP. Default: `True`.
 `is_server` | Whether events are emitted from a server-side runtime. Defaults to True; set to False when using the SDK as a client/CLI so the device OS is attributed to the person normally. Events get `$is_server` only when the event, context tags and `super_properties` leave it unset. Default: `True`.
 `historical_migration` | Mark events as historical migration imports. Pass past `timestamp` values on those `capture()` calls. Default: `False`.
@@ -1857,6 +1860,61 @@ if is_my_flag_enabled:
     matched_flag_payload = posthog.get_feature_flag_payload('flag-key', 'distinct_id_of_your_user')
 ```
 
+## Opt in
+
+### `Client.opt_out_capturing`
+
+```python
+opt_out_capturing() -> None
+```
+
+Stop capturing events on this client until `opt_in_capturing()` is called.
+
+Use this for a consent toggle the application flips at runtime, as opposed to the constructor-time `disabled` kill switch. While opted out, capture calls return `None` without enqueuing an event or sending a request. Events queued before the opt-out are still delivered, and feature flag evaluation is unaffected. The state lives in memory for the lifetime of this client; it is not persisted.
+
+**Examples:**
+
+```python
+client.opt_out_capturing()
+```
+
+### `Client.opt_in_capturing`
+
+```python
+opt_in_capturing() -> None
+```
+
+Resume capturing events after `opt_out_capturing()`.
+
+Only future calls are affected: events dropped while opted out are not recreated.
+
+**Examples:**
+
+```python
+client.opt_in_capturing()
+```
+
+### `Client.is_opted_out`
+
+```python
+is_opted_out() -> bool
+```
+
+Whether capture is currently opted out on this client.
+
+**Returns:**
+
+Type | Description
+---- | -----------
+`bool` | True when `opt_out_capturing()` is in effect. A client created with `disabled=True` is not reported as opted out: that is a separate switch.
+
+**Examples:**
+
+```python
+if not client.is_opted_out():
+    client.capture('event_name', distinct_id='user_id')
+```
+
 ## Shutdown
 
 ### `Client.join`
@@ -2966,6 +3024,36 @@ Queue a `$groupidentify` event to update group properties.
 
 Don't `await` this method, which requires the Group Analytics add-on. Pass `name` in `properties` for the UI display name, and pass `groups` on `capture()` to link events.
 
+### `AsyncClient.opt_out_capturing`
+
+```python
+opt_out_capturing() -> None
+```
+
+Stop capturing events on this client until `opt_in_capturing()` is called.
+
+Use this for a consent toggle the application flips at runtime, as opposed to the constructor-time `disabled` kill switch. While opted out, capture calls return `None` without enqueuing an event or sending a request. Events queued before the opt-out are still delivered, and feature flag evaluation is unaffected. The state lives in memory for the lifetime of this client; it is not persisted.
+
+### `AsyncClient.opt_in_capturing`
+
+```python
+opt_in_capturing() -> None
+```
+
+Resume capturing events after `opt_out_capturing()`.
+
+Only future calls are affected: events dropped while opted out are not recreated.
+
+### `AsyncClient.is_opted_out`
+
+```python
+is_opted_out() -> bool
+```
+
+Whether capture is currently opted out on this client.
+
+A client created with `disabled=True` is not reported as opted out: that is a separate switch.
+
 ### `AsyncClient.shutdown`
 
 ```python
@@ -4019,6 +4107,62 @@ This normally blocks until queued events have been attempted and cleanup finishe
 ```python
 from posthog import shutdown
 shutdown()
+```
+
+### `posthog.opt_out_capturing`
+
+```python
+opt_out_capturing() -> None
+```
+
+Stop capturing events on the global client until `opt_in_capturing()` is called.
+
+Use this for a consent toggle the application flips at runtime, as opposed to the module-level `disabled` setting. While opted out, capture calls return `None` without enqueuing an event or sending a request. Events queued before the opt-out are still delivered, and feature flag evaluation is unaffected. The state is held in memory and is not persisted.
+
+**Examples:**
+
+```python
+from posthog import opt_out_capturing
+opt_out_capturing()
+```
+
+### `posthog.opt_in_capturing`
+
+```python
+opt_in_capturing() -> None
+```
+
+Resume capturing events on the global client after `opt_out_capturing()`.
+
+Only future calls are affected: events dropped while opted out are not recreated.
+
+**Examples:**
+
+```python
+from posthog import opt_in_capturing
+opt_in_capturing()
+```
+
+### `posthog.is_opted_out`
+
+```python
+is_opted_out() -> bool
+```
+
+Whether capture is currently opted out on the global client.
+
+**Returns:**
+
+Type | Description
+---- | -----------
+`bool` | True when `opt_out_capturing()` is in effect. A client configured with `posthog.disabled = True` is not reported as opted out: that is a separate switch.
+
+**Examples:**
+
+```python
+from posthog import is_opted_out
+if not is_opted_out():
+    posthog.capture('event_name', distinct_id='user_id')
 ```
 
 ### `posthog.setup`

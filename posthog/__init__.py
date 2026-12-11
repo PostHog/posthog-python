@@ -1623,6 +1623,69 @@ def shutdown() -> None:
     _proxy("shutdown")
 
 
+def opt_out_capturing() -> None:
+    """
+    Stop capturing events on the global client until ``opt_in_capturing()`` is called.
+
+    Use this for a consent toggle the application flips at runtime, as opposed to
+    the module-level ``disabled`` setting. While opted out, capture calls return
+    ``None`` without enqueuing an event or sending a request. Events queued before
+    the opt-out are still delivered, and feature flag evaluation is unaffected. The
+    state is held in memory and is not persisted.
+
+    Examples:
+        ```python
+        from posthog import opt_out_capturing
+        opt_out_capturing()
+        ```
+
+    Category:
+        Client management
+    """
+    _proxy("opt_out_capturing")
+
+
+def opt_in_capturing() -> None:
+    """
+    Resume capturing events on the global client after ``opt_out_capturing()``.
+
+    Only future calls are affected: events dropped while opted out are not
+    recreated.
+
+    Examples:
+        ```python
+        from posthog import opt_in_capturing
+        opt_in_capturing()
+        ```
+
+    Category:
+        Client management
+    """
+    _proxy("opt_in_capturing")
+
+
+def is_opted_out() -> bool:
+    """
+    Whether capture is currently opted out on the global client.
+
+    Returns:
+        True when ``opt_out_capturing()`` is in effect. A client configured with
+        ``posthog.disabled = True`` is not reported as opted out: that is a
+        separate switch.
+
+    Examples:
+        ```python
+        from posthog import is_opted_out
+        if not is_opted_out():
+            posthog.capture('event_name', distinct_id='user_id')
+        ```
+
+    Category:
+        Client management
+    """
+    return _proxy("is_opted_out")
+
+
 def setup() -> Client:
     """
     Create or return the global PostHog client configured by module settings.
