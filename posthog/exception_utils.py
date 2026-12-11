@@ -1178,25 +1178,34 @@ def _is_sdk_frame(frame):
     return module == _SDK_PACKAGE or module.startswith(_SDK_PACKAGE + ".")
 
 
-def construct_artificial_traceback(e):
-    # type: (BaseException) -> None
+def construct_artificial_traceback(e, innermost_frame=None):
+    # type: (BaseException, Optional[FrameType]) -> None
     if getattr(e, "__traceback__", None) is not None:
         return
 
-    # Collect the current stack innermost first, leaving out the SDK's own
-    # capture frames so the stack ends where the application called the SDK.
-    depth = 0
     frames = []  # type: List[FrameType]
-    while True:
-        try:
-            frame = sys._getframe(depth)
-            depth += 1
-        except ValueError:
-            break
+    if innermost_frame is not None:
+        # The caller knows where the application code is, for example the
+        # frame that called a logger, so the stack starts there and leaves out
+        # the machinery between that frame and the SDK.
+        frame = innermost_frame  # type: Optional[FrameType]
+        while frame is not None:
+            frames.append(frame)
+            frame = frame.f_back
+    else:
+        # Collect the current stack innermost first, leaving out the SDK's own
+        # capture frames so the stack ends where the application called the SDK.
+        depth = 0
+        while True:
+            try:
+                frame = sys._getframe(depth)
+                depth += 1
+            except ValueError:
+                break
 
-        if not frames and _is_sdk_frame(frame):
-            continue
-        frames.append(frame)
+            if not frames and _is_sdk_frame(frame):
+                continue
+            frames.append(frame)
 
     # Link the traceback from the innermost frame outwards, so that following
     # tb_next walks from the outermost frame to the innermost one, the same
