@@ -11,7 +11,7 @@ from opentelemetry.sdk.util import BoundedList
 from opentelemetry.trace.status import Status
 from opentelemetry.util.types import Attributes, AttributeValue
 
-from ..utils import _redact_mcp_tool, _redact_mcp_tool_credentials
+from ..utils import _redact_mcp_tool_credentials, _redact_mcp_tool_or_stub
 
 if TYPE_CHECKING:
     from ...client import Client
@@ -194,7 +194,7 @@ def _redact_tool_definition_json(value: str, drop_unparseable: bool) -> Optional
     if isinstance(parsed, list):
         redacted = _redact_mcp_tool_credentials(parsed)
     elif isinstance(parsed, dict):
-        redacted = _redact_mcp_tool(parsed)
+        redacted = _redact_mcp_tool_or_stub(parsed)
     else:
         return None if drop_unparseable else value
     return value if redacted is parsed else json.dumps(redacted)
