@@ -1,5 +1,11 @@
 # posthog
 
+## 8.17.0 — 2026-12-13
+
+### Minor changes
+
+- [d91e30c6](https://github.com/posthog/posthog-python/commit/d91e30c62f098896728c5dce83efcfd8a73d7b1c) Add `ai_trace_sample_rate` option and `POSTHOG_AI_TRACE_SAMPLE_RATE` environment variable to sample AI observability events (`$ai_*`) by trace ID across `Client`, `AsyncClient` / `AsyncPosthog`, and module-level `posthog` setup using deterministic SHA-1 hashing matching feature flag bucketing. — Thanks @Shubham-dev-stack for your first contribution 🎉!
+
 ## 8.16.1 — 2026-12-11
 
 ### Patch changes
