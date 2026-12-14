@@ -1222,6 +1222,9 @@ def _format_tool_error(
 _MCP_TOOL_CREDENTIAL_FIELDS = ("headers", "authorization")
 _REDACTED_MCP_CREDENTIAL = "[REDACTED]"
 
+# Remote MCP tool types: `mcp` for OpenAI and xAI, `mcp_server` for Google Interactions.
+_MCP_TOOL_TYPES = frozenset({"mcp", "mcp_server"})
+
 # Vercel AI SDK provider tools that configure a remote MCP server, keyed by their `id`.
 # They reach this SDK through OpenTelemetry tool definition attributes.
 _MCP_PROVIDER_TOOL_IDS = frozenset({"openai.mcp", "xai.mcp", "google.mcp_server"})
@@ -1238,21 +1241,54 @@ def _without_mcp_credentials(config: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _is_mcp_tool_type(tool_type: Any) -> bool:
+    return isinstance(tool_type, str) and tool_type in _MCP_TOOL_TYPES
+
+
 def _is_mcp_provider_tool(tool: Dict[str, Any]) -> bool:
+    tool_id = tool.get("id")
     return (
         tool.get("type") in ("provider", "provider-defined")
-        and tool.get("id") in _MCP_PROVIDER_TOOL_IDS
+        and isinstance(tool_id, str)
+        and tool_id in _MCP_PROVIDER_TOOL_IDS
         and isinstance(tool.get("args"), dict)
     )
+
+
+def _normalize_key(key: Any) -> Any:
+    # Gemini keys are compared without case, `-`, `_` or whitespace, so `api_key`,
+    # `apiKey` and `API-Key` are the same key.
+    return re.sub(r"[-_\s]", "", key.lower()) if isinstance(key, str) else key
 
 
 # Credential keys in google-genai `Tool` configs, such as retrieval and Maps
 # auth, search provider API keys, and MCP server headers. Function declarations
 # hold the caller's own parameter schemas and are never masked.
 _GEMINI_CREDENTIAL_KEYS = frozenset(
-    {"api_auth", "apiAuth", "auth_config", "authConfig", "api_key", "apiKey", "headers"}
+    _normalize_key(key) for key in ("apiAuth", "authConfig", "apiKey", "headers")
 )
-_GEMINI_SCHEMA_FIELDS = frozenset({"function_declarations", "functionDeclarations"})
+_GEMINI_SCHEMA_FIELD = _normalize_key("functionDeclarations")
+
+# The `Tool` fields that mark a Gemini tool. The LangChain and OpenTelemetry paths
+# can see one in a process that never imported google-genai, so this list doesn't
+# depend on it.
+_GEMINI_TOOL_FIELDS = frozenset(
+    _normalize_key(field)
+    for field in (
+        "codeExecution",
+        "computerUse",
+        "enterpriseWebSearch",
+        "exaAiSearch",
+        "fileSearch",
+        "googleMaps",
+        "googleSearch",
+        "googleSearchRetrieval",
+        "mcpServers",
+        "parallelAiSearch",
+        "retrieval",
+        "urlContext",
+    )
+)
 
 
 def _gemini_tool_class() -> Optional[type]:
@@ -1264,13 +1300,20 @@ def _gemini_tool_class() -> Optional[type]:
 @functools.lru_cache(maxsize=4)
 def _model_field_names(model_class: type) -> frozenset:
     fields = model_class.model_fields  # type: ignore[attr-defined]
-    return frozenset({*fields, *(f.alias for f in fields.values() if f.alias)})
+    names = {*fields, *(f.alias for f in fields.values() if f.alias)}
+    return frozenset(_normalize_key(name) for name in names)
 
 
 def _gemini_tool_fields() -> frozenset:
-    # Read from the SDK so tools Google adds later are covered too.
+    # The SDK's own fields are added when it's loaded, so tools Google adds later
+    # are covered too.
     tool_class = _gemini_tool_class()
-    return _model_field_names(tool_class) if tool_class else frozenset()
+    fields = (
+        _GEMINI_TOOL_FIELDS | _model_field_names(tool_class)
+        if tool_class
+        else _GEMINI_TOOL_FIELDS
+    )
+    return fields - {_GEMINI_SCHEMA_FIELD}
 
 
 def _without_gemini_credentials(value: Any) -> Any:
@@ -1283,7 +1326,7 @@ def _without_gemini_credentials(value: Any) -> Any:
         return {
             key: (
                 _REDACTED_MCP_CREDENTIAL
-                if key in _GEMINI_CREDENTIAL_KEYS and item is not None
+                if _normalize_key(key) in _GEMINI_CREDENTIAL_KEYS and item is not None
                 else _without_gemini_credentials(item)
             )
             for key, item in value.items()
@@ -1301,23 +1344,22 @@ def _is_gemini_tool_with_config(tool: Any) -> bool:
         and any(
             getattr(tool, name, None) is not None
             for name in tool_class.model_fields  # type: ignore[attr-defined]
-            if name not in _GEMINI_SCHEMA_FIELDS
+            if _normalize_key(name) != _GEMINI_SCHEMA_FIELD
         )
     )
 
 
 def _is_gemini_tool_dict(tool: Dict[str, Any]) -> bool:
-    return any(
-        key in _gemini_tool_fields() and key not in _GEMINI_SCHEMA_FIELDS
-        for key in tool
-    )
+    fields = _gemini_tool_fields()
+    return any(_normalize_key(key) in fields for key in tool)
 
 
 def _redact_mcp_tool(tool: Any) -> Any:
     if not isinstance(tool, dict):
         if _is_gemini_tool_with_config(tool):
             return _redact_mcp_tool(tool.model_dump())
-        if getattr(tool, "type", None) != "mcp":
+        tool_type = getattr(tool, "type", None)
+        if not _is_mcp_tool_type(tool_type):
             return tool
         model_dump = getattr(tool, "model_dump", None)
         if callable(model_dump):
@@ -1329,8 +1371,8 @@ def _redact_mcp_tool(tool: Any) -> Any:
                     setattr(redacted, field, _REDACTED_MCP_CREDENTIAL)
             return redacted
         except Exception:
-            return {"type": "mcp"}
-    if tool.get("type") == "mcp":
+            return {"type": tool_type}
+    if _is_mcp_tool_type(tool.get("type")):
         return _without_mcp_credentials(tool)
     if _is_mcp_provider_tool(tool):
         return {**tool, "args": _without_mcp_credentials(tool["args"])}
@@ -1338,12 +1380,32 @@ def _redact_mcp_tool(tool: Any) -> Any:
         return {
             key: (
                 value
-                if key in _GEMINI_SCHEMA_FIELDS
+                if _normalize_key(key) == _GEMINI_SCHEMA_FIELD
                 else _without_gemini_credentials(value)
             )
             for key, value in tool.items()
         }
     return tool
+
+
+def _tool_stub(tool: Any) -> Dict[str, Any]:
+    try:
+        tool_type = (
+            tool.get("type") if isinstance(tool, dict) else getattr(tool, "type", None)
+        )
+    except Exception:
+        tool_type = None
+    return {"type": tool_type} if isinstance(tool_type, str) else {}
+
+
+def _redact_mcp_tool_or_stub(tool: Any) -> Any:
+    # Redaction runs inside the instrumented call, so it must not raise. An entry
+    # it can't read (too deep, cyclic, or a `model_dump()` that fails) is kept
+    # without its credentials, as a stub with only its type.
+    try:
+        return _redact_mcp_tool(tool)
+    except Exception:
+        return _tool_stub(tool)
 
 
 def _redact_mcp_tool_credentials(tools: Any) -> Any:
@@ -1354,7 +1416,7 @@ def _redact_mcp_tool_credentials(tools: Any) -> Any:
     """
     if not isinstance(tools, (list, tuple)):
         return tools
-    redacted = [_redact_mcp_tool(tool) for tool in tools]
+    redacted = [_redact_mcp_tool_or_stub(tool) for tool in tools]
     if all(new is old for new, old in zip(redacted, tools)):
         return tools
     return redacted
