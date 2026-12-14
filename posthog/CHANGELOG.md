@@ -1,5 +1,11 @@
 # posthog
 
+## 8.17.1 — 2026-12-14
+
+### Patch changes
+
+- [a29075ad](https://github.com/posthog/posthog-python/commit/a29075ad5f68e34424fcce87f73612fbf7d9ab3e) `ai_trace_sample_rate` now drops a sampled-out AI event before `send_feature_flags` evaluation, so it no longer makes a flag request — Thanks @marandaneto!
+
 ## 8.17.0 — 2026-12-13
 
 ### Minor changes
