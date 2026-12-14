@@ -235,7 +235,11 @@ class TestPosthogContextMiddleware(unittest.TestCase):
     @parameterized.expand(
         [
             ("path", "/items/42/", "http://[1:2]/items/42/"),
-            ("dot_segment_path", "/a/../b/", None),
+            (
+                "dot_segment_path",
+                "/a/../b/",
+                "http://[1:2]/a/../b/" if django.VERSION >= (5, 2, 20) else None,
+            ),
         ]
     )
     @override_settings(ALLOWED_HOSTS=["*"])
