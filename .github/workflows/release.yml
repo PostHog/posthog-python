@@ -220,11 +220,27 @@ jobs:
           git fetch origin main
           git reset --hard "$COMMIT_HASH"
 
+      # Revoke the release token before the reference generator installs and runs third-party code.
+      # The action's post step then only warns that revoking the already-revoked token failed.
+      - name: Revoke GitHub App token
+        id: revoke-token
+        # A failed revoke doesn't fail the release. It skips reference generation instead.
+        continue-on-error: true
+        if: always() && steps.releaser.outputs.token != ''
+        env:
+          GH_APP_TOKEN: ${{ steps.releaser.outputs.token }}
+        run: |
+          curl -fsS --connect-timeout 10 --max-time 30 -X DELETE \
+            -H "Authorization: Bearer $GH_APP_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            https://api.github.com/installation/token
+
       # The reference headings come from the sdk-specs capabilities.
       - name: Check out sdk-specs
         # Best-effort: a failure never blocks the release. Run generate-references.yml to retry.
         continue-on-error: true
-        if: steps.commit-release.outputs.commit-hash != ''
+        if: steps.commit-release.outputs.commit-hash != '' && steps.revoke-token.outcome == 'success'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: PostHog/sdk-specs
@@ -235,9 +251,13 @@ jobs:
         id: reference
         # Best-effort: a failure never blocks the release. Run generate-references.yml to retry.
         continue-on-error: true
-        if: steps.commit-release.outputs.commit-hash != ''
+        if: steps.commit-release.outputs.commit-hash != '' && steps.revoke-token.outcome == 'success'
         run: |
           uv run --locked bin/docs --sdk-specs .sdk-specs
+
+      - name: Warn if the GitHub App token wasn't revoked
+        if: steps.revoke-token.outcome == 'failure'
+        run: echo "::warning::Revoking the GitHub App token failed, so the SDK reference didn't regenerate. Run generate-references.yml to retry."
 
       - name: Warn if the SDK reference didn't regenerate
         if: steps.reference.outcome == 'failure'
@@ -256,8 +276,20 @@ jobs:
             echo "No new references generated in references directory"
           fi
 
-      - name: Commit generated references
+      # A fresh token, minted after the reference generator ran, so its dependencies never run while a token exists.
+      - name: Get GitHub App token for references
+        id: releaser-references
+        # Best-effort: a failure never blocks the release. Run generate-references.yml to retry.
+        continue-on-error: true
         if: steps.commit-release.outputs.commit-hash != '' && steps.references-changes.outputs.changed == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.GH_APP_POSTHOG_PYTHON_RELEASER_APP_ID }}
+          private-key: ${{ secrets.GH_APP_POSTHOG_PYTHON_RELEASER_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Commit generated references
+        if: steps.releaser-references.outputs.token != ''
         uses: planetscale/ghcommit-action@a6b150b81dca5dd027baa898604418eec9e11465 # v0.2.22
         with:
           commit_message: "Update generated references"
@@ -265,7 +297,7 @@ jobs:
           branch: main
           file_pattern: references/
         env:
-          GITHUB_TOKEN: ${{ steps.releaser.outputs.token }}
+          GITHUB_TOKEN: ${{ steps.releaser-references.outputs.token }}
 
       # Notify in case of a failure
       - name: Send failure event to PostHog
