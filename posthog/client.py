@@ -67,6 +67,7 @@ from posthog.capture_compression import (
     _resolve_capture_compression,
 )
 from posthog.capture_event import (
+    _EventDefaults,
     _build_event_defaults,
     _event_options,
     _fill_event_defaults,
@@ -1414,12 +1415,17 @@ class Client(object):
             migrated_from: The email provider you moved from, such as
                 ``"resend"``. ``emails`` sends it with every request.
             ai_trace_sample_rate: Optional sample rate between 0.0 and 1.0 for
-                AI observability events (``$ai_*``). Events carrying an
-                ``$ai_trace_id`` are sampled by trace id using deterministic
-                SHA-1 hashing (matching feature flag bucketing) so that entire
-                traces are either kept or dropped together. Kept events gain an
-                ``$ai_trace_sample_rate`` property. Unset or 1.0 means no
-                sampling. Can also be set via the
+                AI observability events (``$ai_*``). Events carrying a
+                non-blank string ``$ai_trace_id`` (from the event, a context
+                ``tag()`` or ``super_properties``) are sampled by trace id
+                using deterministic SHA-1 hashing (matching feature flag
+                bucketing) so that entire traces are either kept or dropped
+                together. Events whose trace id is a number or boolean are
+                always kept. Sampling runs before
+                ``send_feature_flags`` evaluation and ``before_send``, so a
+                dropped event makes no flag request and the hook never sees
+                it. Kept events gain an ``$ai_trace_sample_rate`` property.
+                Unset or 1.0 means no sampling. Can also be set via the
                 ``POSTHOG_AI_TRACE_SAMPLE_RATE`` environment variable. Applies
                 to events captured through ``Client`` (``capture()``,
                 ``capture_ai()``, and provider wrappers); does not apply to
@@ -2716,6 +2722,18 @@ class Client(object):
         if groups:
             _merge_groups(properties, groups)
 
+        context_properties = _context_tag_defaults()
+        # Sample before send_feature_flags so a dropped trace makes no flag request.
+        if not _sample_ai_trace_event(
+            msg,
+            self.ai_trace_sample_rate,
+            self.log,
+            _EventDefaults(
+                property_layers=(context_properties, self.super_properties or {})
+            ),
+        ):
+            return None
+
         extra_properties: dict[str, Any] = {}
 
         # Precedence: an explicit ``flags`` snapshot always wins, regardless of
@@ -2832,7 +2850,7 @@ class Client(object):
             disable_geoip,
             lane,
             property_allowlist=property_allowlist,
-            context_properties=_context_tag_defaults(),
+            context_properties=context_properties,
             context_options=_context_get_context_options(),
             personless=personless,
             system_properties=system_context(),
@@ -3574,9 +3592,6 @@ class Client(object):
         msg["distinct_id"] = stringify_id(msg.get("distinct_id", None))
 
         msg = clean(msg)
-
-        if not _sample_ai_trace_event(msg, self.ai_trace_sample_rate, self.log):
-            return None
 
         if self.before_send:
             event_name = msg.get("event")

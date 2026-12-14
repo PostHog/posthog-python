@@ -780,6 +780,37 @@ class TestAiTraceSampleRate(unittest.TestCase):
         self.assertIsNone(captured[0]["properties"]["$ai_trace_id"])
         self.assertNotIn("$ai_trace_sample_rate", captured[0]["properties"])
 
+    def test_dropped_trace_skips_send_feature_flags_evaluation(self):
+        captured = record_sync_capture_sends(self)
+        client = self._create_client(
+            ai_trace_sample_rate=0.0,
+            super_properties={"$ai_trace_id": "trace-from-super"},
+        )
+
+        with (
+            patch.object(client, "get_feature_variants") as remote_flags,
+            patch.object(client, "get_all_flags") as local_flags,
+        ):
+            ret_call = client.capture_ai(
+                "$ai_generation",
+                distinct_id="user-1",
+                properties={"$ai_trace_id": "trace-1"},
+                send_feature_flags=True,
+            )
+            ret_super = client.capture(
+                "$ai_span", distinct_id="user-1", send_feature_flags=True
+            )
+            with new_context():
+                tag("$ai_trace_id", "trace-from-context")
+                ret_ctx = client.capture_ai(
+                    "$ai_generation", distinct_id="user-1", send_feature_flags=True
+                )
+
+        self.assertEqual([ret_call, ret_super, ret_ctx], [None, None, None])
+        remote_flags.assert_not_called()
+        local_flags.assert_not_called()
+        self.assertEqual(captured, [])
+
     def test_module_level_ai_trace_sample_rate_setup(self):
         orig_client = posthog.default_client
         orig_api_key = posthog.api_key
