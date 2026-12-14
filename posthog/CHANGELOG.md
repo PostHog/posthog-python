@@ -1,5 +1,11 @@
 # posthog
 
+## 8.17.2 — 2026-12-14
+
+### Patch changes
+
+- [dcf0f9da](https://github.com/posthog/posthog-python/commit/dcf0f9daccc9704cf949879841042c4ef545986e) fix(ai): OpenAI and Gemini embedding events now use the context distinct ID instead of falling back to a personless trace ID — Thanks @pcbeingused33!
+
 ## 8.17.1 — 2026-12-14
 
 ### Patch changes
