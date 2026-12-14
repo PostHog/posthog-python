@@ -14,14 +14,6 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Get GitHub App token
-        id: releaser
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ secrets.GH_APP_POSTHOG_PYTHON_RELEASER_APP_ID }}
-          private-key: ${{ secrets.GH_APP_POSTHOG_PYTHON_RELEASER_PRIVATE_KEY }}
-          permission-contents: write
-
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -49,9 +41,19 @@ jobs:
       - name: Generate references
         id: changes
         run: |
-          uv run --extra dev bin/docs --sdk-specs .sdk-specs
+          uv run --locked --extra dev bin/docs --sdk-specs .sdk-specs
           git add references
           git diff --cached --quiet || echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      # Mint the App token only after installs and generation, right before it is used.
+      - name: Get GitHub App token
+        if: steps.changes.outputs.changed == 'true'
+        id: releaser
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.GH_APP_POSTHOG_PYTHON_RELEASER_APP_ID }}
+          private-key: ${{ secrets.GH_APP_POSTHOG_PYTHON_RELEASER_PRIVATE_KEY }}
+          permission-contents: write
 
       - name: Commit generated references
         if: steps.changes.outputs.changed == 'true'
