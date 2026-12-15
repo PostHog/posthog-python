@@ -379,6 +379,48 @@ class TestClient(unittest.TestCase):
             self.assertEqual(sum(batch_sizes), 30)
             self.assertLessEqual(len(batch_sizes), 5)
 
+    @parameterized.expand([("default_timeout", 10), ("no_timeout", None)])
+    def test_flush_returns_when_on_error_captures_and_sends_keep_failing(
+        self, _name, timeout_seconds
+    ):
+        # on_error runs before the failed batch is marked done, so an event it
+        # captures keeps queue.unfinished_tasks above zero. flush() must stop
+        # once a pass delivers nothing instead of retrying until its deadline.
+        client = None
+
+        def on_error(error, batch):
+            client.capture("send_failed", distinct_id="distinct_id")
+
+        def failing_send(*args, **kwargs):
+            time.sleep(0.01)
+            raise Exception("server down")
+
+        with patch_capture_send("consumer", side_effect=failing_send) as mock_post:
+            client = Client(
+                FAKE_TEST_API_KEY,
+                on_error=on_error,
+                flush_interval=60,
+                max_retries=0,
+            )
+            client.capture("event", distinct_id="distinct_id")
+
+            flusher = threading.Thread(
+                target=client.flush, args=(timeout_seconds,), daemon=True
+            )
+            start = time.monotonic()
+            flusher.start()
+            flusher.join(5)
+
+            self.assertFalse(flusher.is_alive(), "flush() did not return")
+            self.assertLess(time.monotonic() - start, 1)
+            self.assertLessEqual(mock_post.call_count, 10)
+            # Once flush() returns, the consumer goes back to waiting for
+            # flush_interval instead of retrying the re-captured event.
+            sends_after_flush = mock_post.call_count
+            time.sleep(0.3)
+            self.assertLessEqual(mock_post.call_count, sends_after_flush + 1)
+            client.shutdown()
+
     def test_flush_logs_and_returns_on_unexpected_error(self):
         client = Client(FAKE_TEST_API_KEY, send=False, thread=0)
         client.queue.put({"event": "stuck"})

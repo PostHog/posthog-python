@@ -151,6 +151,9 @@ class Consumer(Thread):
         self.retries = max(0, retries)
         self.timeout = timeout
         self.historical_migration = historical_migration
+        # Upload outcomes, read by flush() to stop when sends make no progress.
+        self.uploads_succeeded = 0
+        self.uploads_failed = 0
 
     def run(self):
         """Runs the consumer."""
@@ -186,8 +189,10 @@ class Consumer(Thread):
             try:
                 self.request(batch)
                 success = True
+                self.uploads_succeeded += 1
             except Exception as e:
                 success = False
+                self.uploads_failed += 1
                 if self.on_error:
                     try:
                         self.on_error(e, batch)
