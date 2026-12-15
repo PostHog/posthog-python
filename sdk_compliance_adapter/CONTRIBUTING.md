@@ -4,7 +4,7 @@ This package contains the PostHog Python SDK compliance adapter used with the Po
 
 ## Running tests
 
-Tests run automatically in CI via GitHub Actions against harness **1.43.0**. The compliance job runs once for each capture compression (gzip, deflate and zstd). Each run opts into the local-evaluation suite and fails on compliance regressions.
+Tests run automatically in CI via GitHub Actions against harness **1.43.1**. The compliance job runs once for each capture compression (gzip, deflate and zstd). Each run opts into the local-evaluation suite and fails on compliance regressions.
 
 Run adapter protocol tests from the repository root in an activated virtual environment:
 
@@ -44,7 +44,7 @@ docker run -d --name sdk-adapter --network test-network -p 8080:8080 posthog-pyt
 docker run --rm \
   --name test-harness \
   --network test-network \
-  ghcr.io/posthog/sdk-test-harness:1.43.0@sha256:b2eb0b50d0f82ec514d7110d8e5bc681846186380f6c13ff4728dcef7a14b79a \
+  ghcr.io/posthog/sdk-test-harness:1.43.1@sha256:b36eb4521bc51b25b51815d015b1200fee218e35eb490d4a7c0175050d89b76f \
   run --adapter-url http://sdk-adapter:8080 --mock-url http://test-harness:8081
 
 # Cleanup
