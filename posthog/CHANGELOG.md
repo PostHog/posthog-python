@@ -1,5 +1,12 @@
 # posthog
 
+## 8.17.5 — 2026-12-15
+
+### Patch changes
+
+- [edd5998d](https://github.com/posthog/posthog-python/commit/edd5998dd3a9ebed9a8cff6719ff86a239f29f25) Report the served service tier of a streamed OpenAI Responses call from the terminal response, not the requested tier (such as `auto`) that `response.created` echoes. — Thanks @utsxvrai for your first contribution 🎉!
+- [d0bac1af](https://github.com/posthog/posthog-python/commit/d0bac1afdc24b7076c431967f92a217b1db428d5) fix(ai): the LangChain callback handler now uses the context distinct ID instead of falling back to a personless run ID — Thanks @pcbeingused33!
+
 ## 8.17.4 — 2026-12-15
 
 ### Patch changes
