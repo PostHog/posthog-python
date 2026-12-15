@@ -1094,10 +1094,10 @@ class _Lane:
                 self._sync_sends_done.wait()
 
     def _uploads_succeeded(self) -> int:
-        return sum(consumer.uploads_succeeded for consumer in self.consumers)
+        return sum(consumer._uploads_succeeded for consumer in self.consumers)
 
     def _uploads_failed(self) -> int:
-        return sum(consumer.uploads_failed for consumer in self.consumers)
+        return sum(consumer._uploads_failed for consumer in self.consumers)
 
     def flush(self, timeout_seconds: Optional[float]) -> None:
         """Block until this lane's queue drains, or until `timeout_seconds` elapse.
