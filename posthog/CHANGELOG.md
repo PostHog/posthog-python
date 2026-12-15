@@ -1,5 +1,12 @@
 # posthog
 
+## 8.17.6 — 2026-12-15
+
+### Patch changes
+
+- [0106b7af](https://github.com/posthog/posthog-python/commit/0106b7afb9cdd5f72ec233f6d6aaf53ed78b76b1) `flush()` now returns when two uploads in a row fail without any upload succeeding. Before, an `on_error` callback that called `capture()` kept the queue from draining while the server was down, so `flush()` kept sending until its timeout, and `flush(timeout_seconds=None)` never returned. Events captured during the flush stay queued for the next flush. — Thanks @4evnq for your first contribution 🎉!
+- [485c2635](https://github.com/posthog/posthog-python/commit/485c2635b095b0359c04aed2b79cab517acd8419) Stop dropping whole events when a property is a number that `json` cannot write, such as `numpy.int64`, `numpy.float32` or `fractions.Fraction`. These are now sent as plain integers and floats. — Thanks @Shubham0523 for your first contribution 🎉!
+
 ## 8.17.5 — 2026-12-15
 
 ### Patch changes
