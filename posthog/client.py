@@ -12,8 +12,9 @@ import threading
 import time
 import warnings
 import weakref
+import zoneinfo
 from contextvars import ContextVar
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from typing import (
     Any,
     Callable,
@@ -56,12 +57,17 @@ from posthog.tracing._otlp import host_resource_attributes
 from posthog.tracing._pipeline import PostHogTraces
 from posthog.tracing.span import Span
 from posthog.tracing._span import inert_span as _inert_span
+from ._ai_trace_sample_rate import (
+    _resolve_ai_trace_sample_rate,
+    _sample_ai_trace_event,
+)
 from posthog.capture_compression import (
     CaptureCompression,
     _resolve_capture_ai_compression,
     _resolve_capture_compression,
 )
 from posthog.capture_event import (
+    _EventDefaults,
     _build_event_defaults,
     _event_options,
     _fill_event_defaults,
@@ -206,6 +212,7 @@ from queue import Empty, Full, Queue
 
 _configure_posthog_logging()
 
+
 MAX_DICT_SIZE = 50_000
 _ATEXIT_FLUSH_TIMEOUT_SECONDS = 1.0
 # The final span flush shutdown() allows; a request already in flight may
@@ -223,6 +230,8 @@ class _LocalEvaluationSnapshot(FlagDefinitionCacheData):
     flag_definition_version: int
     # The config version 2 definitions of ``flags``, parsed when they loaded.
     parsed_v2_definitions: Dict[str, _ParsedDefinition]
+    # The project's timezone, or None when it is unknown.
+    project_timezone: Optional[tzinfo]
 
 
 # The field of the external definition cache that holds the definitions whose config
@@ -247,6 +256,44 @@ def _with_cached_v2_flags(data: FlagDefinitionCacheData) -> FlagDefinitionCacheD
     if not isinstance(v2_flags, list) or not v2_flags:
         return data
     return cast(FlagDefinitionCacheData, {**data, "flags": [*data["flags"], *v2_flags]})
+
+
+class _ProjectTimezone(NamedTuple):
+    """The project's timezone that loaded definitions carry."""
+
+    # The IANA name the definitions give, kept for the definition cache.
+    name: Optional[str]
+    # The timezone that name resolves to here, or None when it is unknown.
+    zone: Optional[tzinfo]
+
+
+_UNKNOWN_TIMEZONE = _ProjectTimezone(None, None)
+
+
+def _timezone_name(data: Mapping[str, Any]) -> Optional[str]:
+    """The name in the ``timezone`` field of definitions, or None when it has none.
+
+    A missing or empty name, or one that is not a string, is no name.
+    """
+    name = data.get("timezone")
+    return name if isinstance(name, str) and name else None
+
+
+def _read_project_timezone(data: Mapping[str, Any]) -> _ProjectTimezone:
+    """The project's timezone that definitions carry in their ``timezone`` field.
+
+    Without a name the timezone is unknown. So it is with a name that this host cannot
+    resolve, for example without the ``tzdata`` package on Windows; such a name is
+    kept for the definition cache, where another host may resolve it.
+    """
+    name = _timezone_name(data)
+    if name is None:
+        return _UNKNOWN_TIMEZONE
+    try:
+        zone: Optional[tzinfo] = zoneinfo.ZoneInfo(name)
+    except Exception:
+        zone = None
+    return _ProjectTimezone(name, zone)
 
 
 def _supports_lane_synchronization(queue) -> bool:
@@ -1280,6 +1327,7 @@ class Client(object):
         email_request_timeout_seconds: float = 15,
         email_request_max_retries: int = 2,
         migrated_from: Optional[str] = None,
+        ai_trace_sample_rate: Optional[float] = None,
     ):
         """
         Initialize a new PostHog client instance.
@@ -1366,6 +1414,22 @@ class Client(object):
                 ``posthog.emails.Emails`` for which errors retry and the backoff.
             migrated_from: The email provider you moved from, such as
                 ``"resend"``. ``emails`` sends it with every request.
+            ai_trace_sample_rate: Optional sample rate between 0.0 and 1.0 for
+                AI observability events (``$ai_*``). Events carrying a
+                non-blank string ``$ai_trace_id`` (from the event, a context
+                ``tag()`` or ``super_properties``) are sampled by trace id
+                using deterministic SHA-1 hashing (matching feature flag
+                bucketing) so that entire traces are either kept or dropped
+                together. Events whose trace id is a number or boolean are
+                always kept. Sampling runs before
+                ``send_feature_flags`` evaluation and ``before_send``, so a
+                dropped event makes no flag request and the hook never sees
+                it. Kept events gain an ``$ai_trace_sample_rate`` property.
+                Unset or 1.0 means no sampling. Can also be set via the
+                ``POSTHOG_AI_TRACE_SAMPLE_RATE`` environment variable. Applies
+                to events captured through ``Client`` (``capture()``,
+                ``capture_ai()``, and provider wrappers); does not apply to
+                ``posthog.ai.otel``, which exports spans directly via OTLP.
             super_properties: Properties for every captured event. They fill
                 only keys the event leaves unset, before ``before_send`` runs.
                 ``$set``, ``$set_once``, ``$groups`` and ``$group_set`` fill
@@ -1556,6 +1620,7 @@ class Client(object):
         self.group_type_mapping: Optional[dict[str, str]] = None
         self.cohorts: Optional[dict[str, Any]] = None
         self._property_matching_version = 1
+        self._project_timezone = _UNKNOWN_TIMEZONE
         self.poll_interval = poll_interval
         self.feature_flags_request_timeout_seconds = (
             feature_flags_request_timeout_seconds
@@ -1683,6 +1748,9 @@ class Client(object):
             else DEFAULT_CODE_VARIABLES_DETECT_SECRETS
         )
         self.in_app_modules = in_app_modules
+        self.ai_trace_sample_rate = _resolve_ai_trace_sample_rate(
+            ai_trace_sample_rate, self.log
+        )
 
         if project_root is None:
             try:
@@ -2591,8 +2659,8 @@ class Client(object):
 
         Takes the same arguments and returns the same value as `capture()`:
         the event UUID, or None when the event was not admitted (disabled
-        client, or dropped by `before_send`). The event is queued on an
-        isolated AI lane with its own consumer pool and a higher per-event
+        client, dropped by `ai_trace_sample_rate`, or dropped by `before_send`).
+        The event is queued on an isolated AI lane with its own consumer pool and a higher per-event
         size cap, posting to the dedicated AI ingestion endpoint. The payload
         is sent as given, with one exception: an event over
         `capture_ai_max_event_bytes` is sent without `$ai_input`, `$ai_output`,
@@ -2653,6 +2721,18 @@ class Client(object):
 
         if groups:
             _merge_groups(properties, groups)
+
+        context_properties = _context_tag_defaults()
+        # Sample before send_feature_flags so a dropped trace makes no flag request.
+        if not _sample_ai_trace_event(
+            msg,
+            self.ai_trace_sample_rate,
+            self.log,
+            _EventDefaults(
+                property_layers=(context_properties, self.super_properties or {})
+            ),
+        ):
+            return None
 
         extra_properties: dict[str, Any] = {}
 
@@ -2770,7 +2850,7 @@ class Client(object):
             disable_geoip,
             lane,
             property_allowlist=property_allowlist,
-            context_properties=_context_tag_defaults(),
+            context_properties=context_properties,
             context_options=_context_get_context_options(),
             personless=personless,
             system_properties=system_context(),
@@ -4427,6 +4507,9 @@ class Client(object):
         if v2_flags:
             # Left out without such flags, so the data stays as before for them.
             data[_V2_FLAGS_CACHE_FIELD] = v2_flags
+        if self._project_timezone.name is not None:
+            # Left out when the definitions had none, as the field is then unknown.
+            data["timezone"] = self._project_timezone.name
         return cast(FlagDefinitionCacheData, data)
 
     @staticmethod
@@ -4438,13 +4521,19 @@ class Client(object):
             # them from the cache gives the same hash.
             v1_flags, v2_flags = _split_by_config_version(flags)
             flags = [*v1_flags, *v2_flags]
+        inputs: Dict[str, Any] = {
+            "flags": flags,
+            "cohorts": data["cohorts"],
+            "group_type_mapping": data["group_type_mapping"],
+            "property_matching_version": data.get("property_matching_version", 1),
+        }
+        timezone_name = _timezone_name(data)
+        if timezone_name is not None:
+            # Left out without one, so definitions without a timezone keep the hash
+            # that older releases give them.
+            inputs["timezone"] = timezone_name
         serialized = json.dumps(
-            {
-                "flags": flags,
-                "cohorts": data["cohorts"],
-                "group_type_mapping": data["group_type_mapping"],
-                "property_matching_version": data.get("property_matching_version", 1),
-            },
+            inputs,
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=True,
@@ -4457,16 +4546,20 @@ class Client(object):
         *,
         _fingerprint: Optional[str] = None,
         _parsed_v2_definitions: Optional[Dict[str, _ParsedDefinition]] = None,
+        _project_timezone: Optional[_ProjectTimezone] = None,
         _from_cache: bool = False,
     ) -> Optional[str]:
         """Publish definitions and return the old cache identity for unlocked cleanup.
 
-        The fingerprint and the parsed config version 2 documents are prepared before
-        taking the publication lock; a caller that already holds it passes both."""
+        The fingerprint, the parsed config version 2 documents and the project's
+        timezone are prepared before taking the publication lock; a caller that
+        already holds it passes all three."""
         fingerprint = _fingerprint or self._hash_flag_definitions(data)
         flags = data["flags"] or []
         if _parsed_v2_definitions is None:
             _parsed_v2_definitions = _parse_definitions(flags)
+        if _project_timezone is None:
+            _project_timezone = _read_project_timezone(data)
         with self._flag_definition_publication_lock:
             if _from_cache and fingerprint != self._flag_definition_fingerprint:
                 # The ETag validates the definitions this client fetched. A 304 for it
@@ -4478,6 +4571,7 @@ class Client(object):
             self.group_type_mapping = data["group_type_mapping"]
             self.cohorts = data["cohorts"]
             self._property_matching_version = data.get("property_matching_version", 1)
+            self._project_timezone = _project_timezone
             # Absent server-controlled metadata resets to its legacy default.
             self._minimal_flag_called_events = (
                 data.get("minimal_flag_called_events") is True
@@ -4610,6 +4704,7 @@ class Client(object):
                 "minimal_flag_called_events": self._minimal_flag_called_events,
                 "flag_definition_version": self.flag_definition_version,
                 "parsed_v2_definitions": self._parsed_v2_definitions,
+                "project_timezone": self._project_timezone.zone,
             }
 
     def _load_feature_flags(self):
@@ -4677,9 +4772,11 @@ class Client(object):
         cache_data_to_store: Optional[FlagDefinitionCacheData] = None
         old_fingerprint: Optional[str] = None
         try:
+            # v=2 selects the feed with config version 2 definitions. For a project
+            # without them, and on a server that ignores v, the body is the same.
             response = get(
                 personal_api_key,
-                f"/flags/definitions?token={self.api_key}&send_cohorts",
+                f"/flags/definitions?token={self.api_key}&send_cohorts&v=2",
                 self.host,
                 timeout=10,
                 etag=request_etag,
@@ -4689,9 +4786,11 @@ class Client(object):
             # publication.
             fingerprint: Optional[str] = None
             parsed_v2_definitions: Optional[Dict[str, _ParsedDefinition]] = None
+            project_timezone: Optional[_ProjectTimezone] = None
             if response.data is not None and not response.not_modified:
                 fingerprint = self._hash_flag_definitions(response.data)
                 parsed_v2_definitions = _parse_definitions(response.data["flags"] or [])
+                project_timezone = _read_project_timezone(response.data)
 
             with self._flag_definition_publication_lock:
                 if fetch_generation <= self._flag_definition_published_generation:
@@ -4730,6 +4829,7 @@ class Client(object):
                     response.data,
                     _fingerprint=fingerprint,
                     _parsed_v2_definitions=parsed_v2_definitions,
+                    _project_timezone=project_timezone,
                 )
 
                 if self._flag_definition_cache_provider:
@@ -4779,6 +4879,7 @@ class Client(object):
                     self.group_type_mapping = {}
                     self.cohorts = {}
                     self._property_matching_version = 1
+                    self._project_timezone = _UNKNOWN_TIMEZONE
                     old_fingerprint = self._flag_definition_fingerprint
                     self._flag_definition_fingerprint = ""
                     self._flags_etag = None
@@ -4803,6 +4904,7 @@ class Client(object):
                     self.group_type_mapping = {}
                     self.cohorts = {}
                     self._property_matching_version = 1
+                    self._project_timezone = _UNKNOWN_TIMEZONE
                     old_fingerprint = self._flag_definition_fingerprint
                     self._flag_definition_fingerprint = ""
                     self._flags_etag = None
@@ -4858,6 +4960,7 @@ class Client(object):
             with self._flag_definition_publication_lock:
                 self.feature_flags = []
                 self._property_matching_version = 1
+                self._project_timezone = _UNKNOWN_TIMEZONE
             return
 
         if not self.personal_api_key:
@@ -4867,6 +4970,7 @@ class Client(object):
             with self._flag_definition_publication_lock:
                 self.feature_flags = []
                 self._property_matching_version = 1
+                self._project_timezone = _UNKNOWN_TIMEZONE
             return
 
         self._load_feature_flags()
@@ -4935,6 +5039,7 @@ class Client(object):
                     evaluation_context.person_properties
                 ),
                 property_matching_version=snapshot.get("property_matching_version", 1),
+                timezone=snapshot["project_timezone"],
             )
 
         return _compute_flag_locally(
@@ -4943,6 +5048,7 @@ class Client(object):
             cohort_properties=snapshot["cohorts"],
             flags_by_key=snapshot["flags_by_key"],
             property_matching_version=snapshot.get("property_matching_version", 1),
+            timezone=snapshot["project_timezone"],
             evaluation_cache={},
             warn_on_unknown_groups=warn_on_unknown_groups,
         )
@@ -5131,8 +5237,9 @@ class Client(object):
         )
 
         if isinstance(flag_value, FeatureFlagResult):
-            # A config version 2 flag read for a match value that has no payload.
-            # Nothing was evaluated, so nothing is cached.
+            # A payload read for a match value that needs no evaluation: any value of
+            # a version 1 flag, or a value without a payload in a config version 2
+            # flag. Nothing was evaluated, so nothing is cached.
             flag_result = flag_value
         elif isinstance(flag_value, FeatureFlag):
             # A config version 2 flag: read its record as a remote one is read.
@@ -5499,8 +5606,10 @@ class Client(object):
         """Return the local value, or the record of a config version 2 flag, and the
         definitions it came from, for consistent payload lookup.
 
-        A payload read passes ``match_value``. When it has no payload in a config version
-        2 flag, return its result with no payload, without evaluating the flag.
+        A payload read passes ``match_value``. A version 1 flag stores the payload of each
+        value, so return the result with the payload of ``match_value``, without
+        evaluating the flag. When the value has no payload in a config version 2 flag,
+        return its result with no payload, without evaluating the flag.
         """
         if self.feature_flags is None and self.personal_api_key:
             self.load_feature_flags()
@@ -5509,10 +5618,16 @@ class Client(object):
         snapshot = self._local_evaluation_snapshot()
         if snapshot["flags"]:
             flag = snapshot["flags_by_key"].get(key)
+            if flag and match_value is not None and _is_config_version_1(flag):
+                payload = self._compute_payload_locally(
+                    key, match_value, _definition_snapshot=snapshot
+                )
+                return FeatureFlagResult.from_value_and_payload(
+                    key, match_value, payload
+                ), snapshot
             if (
                 flag
                 and match_value is not None
-                and not _is_config_version_1(flag)
                 and _v2_match_value_has_no_payload(
                     flag, snapshot["parsed_v2_definitions"], match_value
                 )
@@ -5850,9 +5965,12 @@ class Client(object):
             else self._local_evaluation_snapshot()
         )
         flag_definition = snapshot["flags_by_key"].get(key)
-        if flag_definition:
-            flag_filters = flag_definition.get("filters") or {}
-            flag_payloads = flag_filters.get("payloads") or {}
+        flag_filters = flag_definition.get("filters") if flag_definition else None
+        flag_payloads = (
+            flag_filters.get("payloads") if isinstance(flag_filters, dict) else None
+        )
+        # Filters or payloads that are not objects hold no payload.
+        if isinstance(flag_payloads, dict):
             # For boolean flags, use lowercase keys ("true" or "false")
             # For multivariate flags, use the variant string as-is
             lookup_value = (

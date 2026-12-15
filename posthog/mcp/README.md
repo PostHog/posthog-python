@@ -85,6 +85,45 @@ The value must contain 1 to 256 characters. The SDK records it as
 `$mcp_server_build` on all MCP events. `PostHogMCP.capture()` also adds it to
 custom events unless the event provides its own value.
 
+## Turn off payload capture
+
+Tool arguments, results and error messages are captured by default. A server
+whose tools carry data it must not send turns each one off:
+
+```python
+instrument(
+    server,
+    posthog,
+    MCPAnalyticsOptions(
+        capture_parameters=False,
+        capture_responses=False,
+        capture_error_messages=False,
+    ),
+)
+```
+
+| Option | When `False` |
+|--------|--------------|
+| `capture_parameters` | No event carries `$mcp_parameters`. Argument names (`$mcp_input_keys`), intent, model and conversation id are still captured. |
+| `capture_responses` | `$mcp_tool_call` carries no `$mcp_response`, and each request in `$mcp_input_requests` keeps only its `method` and, for an elicitation, its `mode`. |
+| `capture_error_messages` | `$mcp_error_message` and the `$exception` value are `Tool <name> returned an error`, or `tools/list returned an error` and the like for a failed listing or resource read. The failure and `$mcp_error_type` are still captured, and so is `$mcp_error_status` on a tool call. |
+
+An option that is off skips the work, not only the property: the SDK does not
+serialize, sanitize or truncate that payload, so a large result adds nothing to
+the call. `before_send` runs after that work, so use it to edit a payload you
+still want and these options to leave one out.
+
+A tool error often repeats its arguments, and an `isError` result's content is
+part of `$mcp_response`. To keep argument values out of failures, turn all three
+off.
+
+These options apply to `instrument()`. `PostHogMCP` sends what you pass it:
+leave out `parameters=` and `response=`, and reduce `input_requests=` yourself.
+Error text has its own switch, `PostHogMCP(..., capture_error_messages=False)`.
+With it off, `capture_tool_call(error=exc)` and `capture_tools_list(error=exc)`
+send the same placeholder as above and keep the exception's type and stack.
+`capture_tool_call` also keeps `$mcp_error_status`.
+
 ## When the SDK sends `$mcp_initialize`
 
 One `$mcp_initialize` per `initialize` request the client sends, in the session
@@ -124,6 +163,24 @@ keep their injected arguments, and the virtual tools stay listed.
 `identify` and `event_properties` run for the handshake too. On MCP SDK 1.x.x the
 SDK has no request context for it, so `extra["ctx"]` carries only `.request`.
 `get_request_headers(extra)` works the same as for any other request.
+
+## Client capabilities
+
+On the 2026-07-28 revision a client declares its optional capabilities on every request, in
+`_meta["io.modelcontextprotocol/clientCapabilities"]`. Every MCP event for that request, except
+`$exception`, carries them as `$mcp_client_capabilities`: a sorted array of tokens built from the
+object's keys, one per capability and one per sub-capability, such as
+`["elicitation", "elicitation.form", "sampling", "sampling.tools"]`. Values are never read. A
+bare `"elicitation": {}` also gives `elicitation.form`, which the revision reads as form mode. An
+empty object gives `[]`: the client declared nothing optional. A request without the key, on any
+revision, sends no property, which does not mean the client lacks a capability. The array is read
+from each request's own `_meta`, never from `initialize` or an earlier request, and is sent whether
+or not parameter capture is on. On MCP SDK 1.x.x over HTTP, `$mcp_initialize` never carries it: the
+SDK answers that handshake outside any request context, and the SDK does not parse the request body
+to find it.
+
+A custom dispatcher passes the request's `_meta` as `request_meta` to every `PostHogMCP.capture_*`
+method, as the client sent it, reserved keys included.
 
 ## Event options
 
@@ -289,6 +346,7 @@ posthog.capture_tool_call(
     llm_model_source=call.llm_model_source,
     session_id=prepared.session_id,
     conversation_id=prepared.conversation_id,
+    request_meta=request.get("params", {}).get("_meta"),
 )
 return prepared.result
 ```

@@ -314,6 +314,23 @@ class RequiresServerEvaluation(Exception):
             self.reason = reason
 
 
+class _DeferredRegex(InconclusiveMatchError):
+    """An unchecked regex may select a different value in an ordered condition."""
+
+
+class _DeferredDependency(NamedTuple):
+    """The evaluation cache entry of a dependency that deferred to the server, so a
+    later reference raises the same error type without evaluating it again."""
+
+    error_type: type[RequiresServerEvaluation | _DeferredRegex]
+    message: str
+
+    def error(self) -> RequiresServerEvaluation | _DeferredRegex:
+        return self.error_type(
+            self.message, reason=UnresolvedFlagReason.UNRESOLVED_DEPENDENCY
+        )
+
+
 # When several causes apply to one flag, the spec reports the first reason in this
 # order, so every SDK picks the same reason whatever order it inspects filters in.
 _UNRESOLVED_REASON_PRECEDENCE = (
@@ -460,6 +477,7 @@ def evaluate_flag_dependency(
     cohort_properties,
     device_id=None,
     property_matching_version: int = 1,
+    timezone: Optional[datetime.tzinfo] = None,
     *,
     _evaluation_context=None,
 ):
@@ -540,12 +558,15 @@ def evaluate_flag_dependency(
         _evaluation_context,
         cohort_properties,
         property_matching_version,
+        timezone,
     )
 
     # The condition matches iff the referenced flag's value matches the expected
     # value. None means inconclusive or not evaluated — distinct from a
     # definitive False, which must be allowed to match `expected_value=False`.
     actual_value = evaluation_cache.get(flag_key)
+    if isinstance(actual_value, _DeferredDependency):
+        raise actual_value.error()
     if actual_value is None:
         # A referenced flag that has no loaded definition or is missing from the
         # chain is a definition problem, not an unresolved dependency.
@@ -634,11 +655,15 @@ def _evaluate_dependency_chain(
     _evaluation_context: "_FlagEvaluationContext",
     cohort_properties,
     property_matching_version,
+    timezone,
 ):
     # Evaluate and cache each flag in the chain; members already cached are
     # skipped. This does not decide the outcome — it only populates the cache.
     for dep_flag_key in dependency_chain:
         if dep_flag_key in evaluation_cache:
+            cached = evaluation_cache[dep_flag_key]
+            if isinstance(cached, _DeferredDependency):
+                raise cached.error()
             continue
         _evaluate_dependency(
             dep_flag_key,
@@ -647,6 +672,7 @@ def _evaluate_dependency_chain(
             _evaluation_context,
             cohort_properties,
             property_matching_version,
+            timezone,
         )
 
 
@@ -657,6 +683,7 @@ def _evaluate_dependency(
     _evaluation_context: "_FlagEvaluationContext",
     cohort_properties,
     property_matching_version,
+    timezone,
 ):
     dep_flag = flags_by_key[dep_flag_key]
 
@@ -682,18 +709,19 @@ def _evaluate_dependency(
             cohort_properties=cohort_properties,
             flags_by_key=flags_by_key,
             property_matching_version=property_matching_version,
+            timezone=timezone,
             evaluation_cache=evaluation_cache,
             warn_on_unknown_groups=False,
         )
         evaluation_cache[dep_flag_key] = dep_result
-    except RequiresServerEvaluation as e:
-        # The dependent flag needs the server too, so its later conditions must
-        # not resolve it locally. Nothing is cached, so another filter on this
-        # dependency also raises this error.
-        raise RequiresServerEvaluation(
-            f"Cannot evaluate flag dependency '{dep_flag_key}': {e}",
-            reason=UnresolvedFlagReason.UNRESOLVED_DEPENDENCY,
-        ) from e
+    except (RequiresServerEvaluation, _DeferredRegex) as e:
+        # Cache how the dependency deferred. None would turn the next lookup into
+        # an ordinary inconclusive match and lose that information.
+        deferred = _DeferredDependency(
+            type(e), f"Cannot evaluate flag dependency '{dep_flag_key}': {e}"
+        )
+        evaluation_cache[dep_flag_key] = deferred
+        raise deferred.error() from e
     except InconclusiveMatchError as e:
         # If we can't evaluate a dependency, store None and propagate the error
         evaluation_cache[dep_flag_key] = None
@@ -779,7 +807,8 @@ def _compute_flag_locally(
     cohort_properties,
     flags_by_key,
     property_matching_version: int,
-    evaluation_cache: dict[str, Optional[FlagValue]],
+    timezone: Optional[datetime.tzinfo] = None,
+    evaluation_cache: dict[str, FlagValue | _DeferredDependency | None],
     warn_on_unknown_groups: bool,
 ) -> FlagValue:
     """Evaluate ``flag`` locally with its own aggregation, property context and
@@ -840,6 +869,7 @@ def _compute_flag_locally(
                 cohort_properties=cohort_properties,
                 flags_by_key=flags_by_key,
                 property_matching_version=property_matching_version,
+                timezone=timezone,
                 evaluation_cache=evaluation_cache,
                 device_id=device_id,
                 bucketing_value="",
@@ -862,6 +892,7 @@ def _compute_flag_locally(
             cohort_properties=cohort_properties,
             flags_by_key=flags_by_key,
             property_matching_version=property_matching_version,
+            timezone=timezone,
             evaluation_cache=evaluation_cache,
             device_id=device_id,
             bucketing_value=group_key,
@@ -890,6 +921,7 @@ def _compute_flag_locally(
         cohort_properties=cohort_properties,
         flags_by_key=flags_by_key,
         property_matching_version=property_matching_version,
+        timezone=timezone,
         evaluation_cache=evaluation_cache,
         device_id=device_id,
         bucketing_value=bucketing_value,
@@ -914,6 +946,7 @@ def match_feature_flag_properties(
     groups=None,
     group_properties=None,
     property_matching_version: int = 1,
+    timezone: Optional[datetime.tzinfo] = None,
     _evaluation_context=None,
 ) -> FlagValue:
     if bucketing_value is None:
@@ -962,6 +995,7 @@ def match_feature_flag_properties(
         groups,
         group_properties or {},
         property_matching_version,
+        timezone,
         _evaluation_context,
     )
 
@@ -980,6 +1014,7 @@ def _match_flag_conditions(
     groups,
     group_properties,
     property_matching_version,
+    timezone,
     _evaluation_context,
 ) -> FlagValue:
     flag_conditions = flag_filters.get("groups") or []
@@ -987,10 +1022,11 @@ def _match_flag_conditions(
     early_exit_enabled = flag_filters.get("early_exit")
     inconclusive_reason: Optional[UnresolvedFlagReason] = None
     valid_variant_keys = _get_valid_variant_keys(flag_filters)
+    deferred_values: set[FlagValue] = set()
 
     for condition in flag_conditions:
         try:
-            match_result, value = _match_flag_condition(
+            match_result, value, deferred_reason = _match_flag_condition(
                 flag,
                 distinct_id,
                 condition,
@@ -1004,6 +1040,7 @@ def _match_flag_conditions(
                 groups,
                 group_properties,
                 property_matching_version,
+                timezone,
                 flag_aggregation,
                 valid_variant_keys,
                 _evaluation_context,
@@ -1023,20 +1060,30 @@ def _match_flag_conditions(
             # Track that we had an inconclusive match, but try other conditions
             inconclusive_reason = _pick_unresolved_reason(inconclusive_reason, e.reason)
             continue
+        if deferred_reason is not None:
+            # If the server matches the regex, this condition can win before any
+            # later match. A rollout miss can win only via early_exit.
+            inconclusive_reason = _pick_unresolved_reason(
+                inconclusive_reason, deferred_reason
+            )
+            if match_result == ConditionMatch.MATCH:
+                deferred_values.add(value)
+            elif early_exit_enabled:
+                deferred_values.add(False)
+            continue
         if match_result == ConditionMatch.MATCH:
+            if deferred_values and deferred_values != {value}:
+                break
             return value
         elif early_exit_enabled and match_result == ConditionMatch.OUT_OF_ROLLOUT_BOUND:
             # The condition's property filters (if any) matched and only the rollout check
             # failed, so re-evaluating later groups can't change the outcome. If an earlier
             # condition was inconclusive, stop here but preserve that result for fallback.
-            return _unmatched_flag_result(inconclusive_reason)
+            break
 
-    return _unmatched_flag_result(inconclusive_reason)
-
-
-def _unmatched_flag_result(inconclusive_reason) -> bool:
     if inconclusive_reason is not None:
-        raise InconclusiveMatchError(
+        error = _DeferredRegex if deferred_values else InconclusiveMatchError
+        raise error(
             "Can't determine if feature flag is enabled or not with given properties",
             reason=inconclusive_reason,
         )
@@ -1127,6 +1174,7 @@ def _match_flag_condition(
     groups,
     group_properties,
     property_matching_version,
+    timezone,
     flag_aggregation,
     valid_variant_keys,
     _evaluation_context,
@@ -1143,30 +1191,37 @@ def _match_flag_condition(
         _evaluation_context,
     )
     if context is None:
-        return ConditionMatch.NO_MATCH, None
+        return ConditionMatch.NO_MATCH, None, None
     effective_properties, effective_bucketing, condition_aggregation = context
-    match_result = is_condition_match(
-        flag,
-        distinct_id,
-        condition,
-        effective_properties,
-        cohort_properties,
-        flags_by_key,
-        evaluation_cache,
-        bucketing_value=effective_bucketing,
-        device_id=device_id,
-        property_matching_version=property_matching_version,
-        _evaluation_context=_evaluation_context,
-        _condition_aggregation=condition_aggregation,
-    )
+    deferred_reason = None
+    try:
+        match_result = is_condition_match(
+            flag,
+            distinct_id,
+            condition,
+            effective_properties,
+            cohort_properties,
+            flags_by_key,
+            evaluation_cache,
+            bucketing_value=effective_bucketing,
+            device_id=device_id,
+            property_matching_version=property_matching_version,
+            timezone=timezone,
+            _evaluation_context=_evaluation_context,
+            _condition_aggregation=condition_aggregation,
+        )
+    except _DeferredRegex as e:
+        deferred_reason = e.reason
+        # Compute the outcome this group would have if its filters matched.
+        match_result = _match_rollout(flag, condition, effective_bucketing)
     if match_result == ConditionMatch.MATCH:
         variant_override = condition.get("variant")
         if variant_override and variant_override in valid_variant_keys:
             variant = variant_override
         else:
             variant = get_matching_variant(flag, effective_bucketing)
-        return match_result, variant or True
-    return match_result, None
+        return match_result, variant or True, deferred_reason
+    return match_result, None, deferred_reason
 
 
 def _enrich_server_evaluation_reason(
@@ -1307,6 +1362,7 @@ def _match_condition_filter(
     *,
     device_id,
     property_matching_version: int,
+    timezone: Optional[datetime.tzinfo],
     _evaluation_context,
     _condition_aggregation=_NOT_SUPPLIED,
     _routes_filter=False,
@@ -1322,6 +1378,7 @@ def _match_condition_filter(
             distinct_id,
             device_id=device_id,
             property_matching_version=property_matching_version,
+            timezone=timezone,
             _evaluation_context=_evaluation_context,
             _condition_aggregation=_condition_aggregation,
         )
@@ -1335,6 +1392,7 @@ def _match_condition_filter(
             cohort_properties,
             device_id=device_id,
             property_matching_version=property_matching_version,
+            timezone=timezone,
             _evaluation_context=_evaluation_context,
         )
     if (
@@ -1351,7 +1409,7 @@ def _match_condition_filter(
         if properties is None:
             return False
     _assert_property_filter_type_supported(prop)
-    return match_property(prop, properties, property_matching_version)
+    return match_property(prop, properties, property_matching_version, timezone)
 
 
 def is_condition_match(
@@ -1366,10 +1424,10 @@ def is_condition_match(
     bucketing_value,
     device_id=None,
     property_matching_version: int = 1,
+    timezone: Optional[datetime.tzinfo] = None,
     _evaluation_context=None,
     _condition_aggregation=_NOT_SUPPLIED,
 ) -> ConditionMatch:
-    rollout_percentage = condition.get("rollout_percentage")
     if len(condition.get("properties") or []) > 0:
         if not _match_condition_properties(
             feature_flag,
@@ -1381,16 +1439,19 @@ def is_condition_match(
             evaluation_cache,
             device_id,
             property_matching_version,
+            timezone,
             _evaluation_context,
             _condition_aggregation,
         ):
             return ConditionMatch.NO_MATCH
 
-        if rollout_percentage is None:
-            return ConditionMatch.MATCH
+    return _match_rollout(feature_flag, condition, bucketing_value)
 
+
+def _match_rollout(feature_flag, condition, bucketing_value) -> ConditionMatch:
     # Property filters (if any) matched; only the rollout check remains. A failure here means
     # the user was targeted but excluded by rollout — the server-side engine's OutOfRolloutBound.
+    rollout_percentage = condition.get("rollout_percentage")
     if rollout_percentage is not None and _hash(
         feature_flag["key"], bucketing_value
     ) > (rollout_percentage / 100):
@@ -1409,6 +1470,7 @@ def _match_condition_properties(
     evaluation_cache,
     device_id,
     property_matching_version,
+    timezone,
     _evaluation_context,
     condition_aggregation=_NOT_SUPPLIED,
 ) -> bool:
@@ -1416,7 +1478,7 @@ def _match_condition_properties(
     # not stop the loop: a later filter can still rule the condition out or carry a
     # higher-precedence reason.
     inconclusive_reason: Optional[UnresolvedFlagReason] = None
-    server_evaluation_error: Optional[RequiresServerEvaluation] = None
+    condition_error: Optional[RequiresServerEvaluation | _DeferredRegex] = None
     for prop in condition.get("properties"):
         try:
             matches = _match_condition_filter(
@@ -1428,6 +1490,7 @@ def _match_condition_properties(
                 distinct_id,
                 device_id=device_id,
                 property_matching_version=property_matching_version,
+                timezone=timezone,
                 _evaluation_context=_evaluation_context,
                 _condition_aggregation=condition_aggregation,
                 _routes_filter=True,
@@ -1438,10 +1501,12 @@ def _match_condition_properties(
             # inconclusive filter, later conditions must still be able to resolve
             # the flag locally.
             if inconclusive_reason is None:
-                server_evaluation_error = e
+                condition_error = e
             inconclusive_reason = _pick_unresolved_reason(inconclusive_reason, e.reason)
             continue
         except InconclusiveMatchError as e:
+            if isinstance(e, _DeferredRegex) and condition_error is None:
+                condition_error = e
             inconclusive_reason = _pick_unresolved_reason(inconclusive_reason, e.reason)
             continue
         except Exception:
@@ -1453,16 +1518,14 @@ def _match_condition_properties(
         if not matches:
             return False
 
-    _raise_condition_errors(feature_flag, server_evaluation_error, inconclusive_reason)
+    _raise_condition_errors(feature_flag, condition_error, inconclusive_reason)
     return True
 
 
-def _raise_condition_errors(feature_flag, server_evaluation_error, inconclusive_reason):
-    # Re-raise the original error type: match_feature_flag_properties stops at it
-    # and falls back to the server instead of trying later conditions.
-    if server_evaluation_error is not None:
-        server_evaluation_error.reason = inconclusive_reason
-        raise server_evaluation_error
+def _raise_condition_errors(feature_flag, condition_error, inconclusive_reason):
+    if condition_error is not None:
+        condition_error.reason = inconclusive_reason
+        raise condition_error
     if inconclusive_reason is not None:
         raise InconclusiveMatchError(
             f"Can't determine if a condition of flag {feature_flag.get('key')} matches",
@@ -1613,14 +1676,27 @@ def _parse_numeric_value(value) -> float | None:
 
 class _RegexMetadata(NamedTuple):
     regex: re.Pattern[str]
-    uses_word_class: bool
+    uses_shorthand_class: bool
     uses_space_class: bool
     uses_end_anchor: bool
     uses_quantifier_or_alternation: bool
 
 
+# The flags service rejects a pattern whose compiled program exceeds its regex engine's
+# size limit, as `\w{210}` does. It accepts 208 copies of `[\w\s]`, the largest class
+# kept local, and over 87,000 of an ASCII class such as `[a-zA-Z0-9._%+-]`. So a class
+# that can match a non-ASCII character (`.`, a shorthand class or a negated class)
+# costs 100, any other atom costs 1, and a pattern stays local while its atoms,
+# multiplied out by counted repetitions and summed over alternatives, cost at most
+# 10,000. Any mix then stays under half of the limit.
+_REGEX_UNICODE_CLASS_COST = 100
+_REGEX_EXPANSION_BUDGET = 10_000
+# The service's fancy-regex parser rejects the 64th nested group.
+_REGEX_MAX_GROUP_DEPTH = 63
+
+
 def _defer_regex() -> NoReturn:
-    raise InconclusiveMatchError(
+    raise _DeferredRegex(
         "Regex requires server evaluation",
         reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
     )
@@ -1633,10 +1709,17 @@ class _RegexTranslator:
         self.pattern = pattern
         self.translated: list[str] = []
         self.class_start: Optional[int] = None
+        self.class_cost = 1
         self.previous = ""
-        self.group_has_quantifier: list[bool] = []
-        self.closed_group_has_quantifier = False
-        self.uses_word_class = False
+        # What each open group, and the group closed last, holds at any depth:
+        # "quantifier", "assertion" or "alternation".
+        self.open_groups: list[set[str]] = []
+        self.closed_group: set[str] = set()
+        # The expansion cost of the pattern and of each open group, and of the atom
+        # or group that a quantifier would repeat.
+        self.costs = [0]
+        self.last_cost = 0
+        self.uses_shorthand_class = False
         self.uses_space_class = False
         self.uses_end_anchor = False
         self.uses_quantifier_or_alternation = False
@@ -1645,7 +1728,8 @@ class _RegexTranslator:
     def translate(self) -> str:
         while self.index < len(self.pattern):
             character = self.pattern[self.index]
-            if 0xD800 <= ord(character) <= 0xDFFF:
+            # Each engine reads non-ASCII pattern text with its own Unicode tables.
+            if not character.isascii():
                 _defer_regex()
             if self.class_start is None:
                 self._scan_group(character)
@@ -1657,19 +1741,34 @@ class _RegexTranslator:
         self.uses_end_anchor |= character == "$"
         self.uses_quantifier_or_alternation |= character in "*+?{|"
         if character == "(":
-            self.group_has_quantifier.append(False)
-        elif character == ")":
-            self.closed_group_has_quantifier = (
-                self.group_has_quantifier.pop() if self.group_has_quantifier else False
-            )
-            if self.group_has_quantifier:
-                self.group_has_quantifier[-1] |= self.closed_group_has_quantifier
-        elif character in "*+?{":
-            # Strict anchors can turn nested repetition into expensive backtracking.
-            if self.previous == ")" and self.closed_group_has_quantifier:
+            if len(self.open_groups) >= _REGEX_MAX_GROUP_DEPTH:
                 _defer_regex()
-            if self.group_has_quantifier:
-                self.group_has_quantifier[-1] = True
+            self.open_groups.append(set())
+        elif character == ")":
+            self.closed_group = self.open_groups.pop() if self.open_groups else set()
+            if self.open_groups:
+                self.open_groups[-1] |= self.closed_group
+        elif character in "*+?{":
+            if self.previous == ")":
+                self._assert_group_repeatable(character)
+            self._mark_open_group("quantifier")
+        elif character in "^$":
+            self._mark_open_group("assertion")
+        elif character == "|":
+            self._mark_open_group("alternation")
+
+    def _mark_open_group(self, holds: str) -> None:
+        if self.open_groups:
+            self.open_groups[-1].add(holds)
+
+    def _assert_group_repeatable(self, quantifier: str) -> None:
+        # Strict anchors can turn nested repetition into expensive backtracking, and a
+        # repeated assertion is evaluated differently. Python's backtracking also takes
+        # exponential time on a repeated alternation whose alternatives overlap.
+        if self.closed_group & {"quantifier", "assertion"} or (
+            "alternation" in self.closed_group and quantifier != "?"
+        ):
+            _defer_regex()
 
     def _translate_character(self, character: str) -> None:
         if character == "\\":
@@ -1678,6 +1777,9 @@ class _RegexTranslator:
             if self.class_start is not None:
                 _defer_regex()
             self.class_start = self.index
+            # A negated class also holds every non-ASCII character.
+            negated = self.pattern[self.index + 1 : self.index + 2] == "^"
+            self.class_cost = _REGEX_UNICODE_CLASS_COST if negated else 1
             self.translated.append(character)
         elif character == "]" and self.class_start is not None:
             self._close_class()
@@ -1699,18 +1801,30 @@ class _RegexTranslator:
             # Even short ASCII word-boundary searches can exceed the service's step limit.
             _defer_regex()
         self._assert_escape_supported(escaped)
-        self.uses_word_class |= escaped in "wW"
+        shorthand = escaped in "dDsSwW"
+        self.uses_shorthand_class |= shorthand
         self.uses_space_class |= escaped in "sS"
         self.translated.append("\\" + escaped)
+        cost = _REGEX_UNICODE_CLASS_COST if shorthand else 1
+        if self.class_start is None:
+            self._add_atom(cost)
+        else:
+            self.class_cost = max(self.class_cost, cost)
         self.previous = "literal"
 
     def _translate_hex_escape(self) -> None:
         digits = self.pattern[self.index + 1 : self.index + 3]
-        if len(digits) != 2 or any(c not in "0123456789abcdefABCDEF" for c in digits):
+        if (
+            len(digits) != 2
+            or any(c not in "0123456789abcdefABCDEF" for c in digits)
+            or int(digits, 16) > 0x7F
+        ):
             _defer_regex()
         self.translated.append("\\x" + digits)
         # The outer scan advances the last character of the escape.
         self.index += 2
+        if self.class_start is None:
+            self._add_atom(1)
         self.previous = "literal"
 
     def _assert_escape_supported(self, escaped: str) -> None:
@@ -1728,6 +1842,7 @@ class _RegexTranslator:
         if self.index == content_start:
             _defer_regex()
         self.class_start = None
+        self._add_atom(self.class_cost)
         self.previous = "literal"
         self.translated.append("]")
 
@@ -1765,6 +1880,7 @@ class _RegexTranslator:
             self.translated.append("(?:")
             self.index += 2
             self.previous = "("
+            self.costs.append(0)
         elif character == "{":
             self._translate_repetition()
         else:
@@ -1784,6 +1900,10 @@ class _RegexTranslator:
             _defer_regex()
         if any(len(n) > 10 or int(n) > 0xFFFFFFFF for n in repetition.groups() if n):
             _defer_regex()
+        low, high = repetition.groups()
+        # `{n,}` compiles n copies and a loop, and `{n,m}` up to m copies.
+        copies = int(low) + 1 if high == "" else max(int(low), int(high or 0))
+        self._add_cost(self.last_cost * max(copies - 1, 0))
         self.translated.append(repetition.group())
         self.index += len(repetition.group()) - 1
         if self.pattern[self.index + 1 : self.index + 2] in ("+", "{"):
@@ -1803,33 +1923,71 @@ class _RegexTranslator:
                 if character == ")" and self.previous in ("(", "empty group")
                 else character
             )
+            self._count_atom(character)
         # Python's $ also matches before a final newline; Rust's default $ is strict.
         self.translated.append(r"\Z" if character == "$" else character)
 
+    def _count_atom(self, character: str) -> None:
+        if character == "(":
+            self.costs.append(0)
+        elif character == ")":
+            # An unbalanced parenthesis is invalid in both engines.
+            self._add_atom(self.costs.pop() + 1 if len(self.costs) > 1 else 0)
+        elif character in "|^$":
+            self.last_cost = 0
+        else:
+            self._add_atom(_REGEX_UNICODE_CLASS_COST if character == "." else 1)
+
+    def _add_atom(self, cost: int) -> None:
+        self.last_cost = cost
+        self._add_cost(cost)
+
+    def _add_cost(self, cost: int) -> None:
+        self.costs[-1] += cost
+        if self.costs[-1] > _REGEX_EXPANSION_BUDGET:
+            _defer_regex()
+
+
+class _RegexStatus(Enum):
+    INVALID = "invalid"
+    DEFERRED = "deferred"
+
 
 @_lru_cache(maxsize=256)
-def _compile_regex(pattern: str) -> Optional[_RegexMetadata]:
-    """Cache only pattern metadata; exceptions are not retained by lru_cache."""
+def _classify_regex(pattern: str) -> _RegexMetadata | _RegexStatus:
+    """Cache deterministic pattern classifications, including translator limits."""
     # Successful re compilation alone does not establish Rust/fancy-regex compatibility.
     translator = _RegexTranslator(pattern)
-    translated = translator.translate()
+    try:
+        translated = translator.translate()
+    except _DeferredRegex:
+        return _RegexStatus.DEFERRED
     try:
         regex = re.compile(translated)
     except re.error:
-        return None
+        return _RegexStatus.INVALID
     except Exception as error:
-        raise InconclusiveMatchError(
+        raise _DeferredRegex(
             "Regex compilation requires server evaluation",
             reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
         ) from error
 
     return _RegexMetadata(
         regex,
-        translator.uses_word_class,
+        translator.uses_shorthand_class,
         translator.uses_space_class,
         translator.uses_end_anchor,
         translator.uses_quantifier_or_alternation,
     )
+
+
+def _compile_regex(pattern: str) -> Optional[_RegexMetadata]:
+    result = _classify_regex(pattern)
+    if result is _RegexStatus.DEFERRED:
+        _defer_regex()
+    if result is _RegexStatus.INVALID:
+        return None
+    return result
 
 
 def _match_regex(pattern: str, value: str) -> Optional[bool]:
@@ -1845,7 +2003,7 @@ def _match_regex(pattern: str, value: str) -> Optional[bool]:
     try:
         return regex.search(value) is not None
     except Exception as error:
-        raise InconclusiveMatchError(
+        raise _DeferredRegex(
             "Regex execution requires server evaluation",
             reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
         ) from error
@@ -1860,8 +2018,8 @@ def _assert_regex_value_supported(metadata: _RegexMetadata, value: str) -> None:
     ):
         _defer_regex()
 
-    # Unicode letters/decimal digits agree, but Rust's word class also includes marks and
-    # joiners, while Python includes other numbers. Python's whitespace adds U+001C..U+001F.
+    # Each engine reads the shorthand class membership of a non-ASCII character from
+    # its own Unicode tables. Python's whitespace also adds U+001C..U+001F.
     if not value.isascii():
         _assert_regex_unicode_supported(metadata, value)
     if metadata.uses_space_class and any(c in value for c in "\x1c\x1d\x1e\x1f"):
@@ -1869,11 +2027,7 @@ def _assert_regex_value_supported(metadata: _RegexMetadata, value: str) -> None:
 
 
 def _assert_regex_unicode_supported(metadata: _RegexMetadata, value: str) -> None:
-    if any(0xD800 <= ord(c) <= 0xDFFF for c in value):
-        _defer_regex()
-    if metadata.uses_word_class and any(
-        not c.isascii() and not (c.isalpha() or c.isdecimal()) for c in value
-    ):
+    if metadata.uses_shorthand_class or any(0xD800 <= ord(c) <= 0xDFFF for c in value):
         _defer_regex()
 
 
@@ -1943,10 +2097,10 @@ def _parse_semver_filter(operator, value) -> tuple:
         )
 
 
-def _assert_filter_supported(property) -> None:
+def _assert_filter_supported(property, timezone: Optional[datetime.tzinfo]) -> None:
     """Raise an unsupported_definition error when local evaluation can't use a
     property filter, whatever the call passes: an unknown operator, or a filter
-    value the operator can't parse."""
+    value the operator can't parse in the project's timezone."""
     operator = property.get("operator") or "exact"
     value = property.get("value")
     if operator not in PROPERTY_OPERATORS:
@@ -1960,16 +2114,20 @@ def _assert_filter_supported(property) -> None:
     elif operator in _TEXT_OPERATORS:
         _value_to_string(value, UnresolvedFlagReason.UNSUPPORTED_DEFINITION)
     else:
-        _assert_parsed_filter_supported(operator, value)
+        _assert_parsed_filter_supported(operator, value, timezone)
 
 
-def _assert_parsed_filter_supported(operator, value) -> None:
+def _assert_parsed_filter_supported(
+    operator, value, timezone: Optional[datetime.tzinfo]
+) -> None:
     if operator in ("regex", "not_regex"):
         pattern = str(value)
         if pattern:
             _compile_regex(pattern)
     elif operator in NUMERIC_OPERATORS:
         _parse_numeric_filter(value)
+    elif operator in DATE_OPERATORS and timezone is not None:
+        _parse_date_filter_in_timezone(value, timezone)
     elif operator in DATE_OPERATORS:
         _assert_date_filter_supported(str(value))
     elif operator in SEMVER_OPERATORS:
@@ -1977,22 +2135,28 @@ def _assert_parsed_filter_supported(operator, value) -> None:
 
 
 def match_property(
-    property, property_values, property_matching_version: int = 1
+    property,
+    property_values,
+    property_matching_version: int = 1,
+    timezone: Optional[datetime.tzinfo] = None,
 ) -> bool:
     try:
         return _match_property_value(
-            property, property_values, property_matching_version
+            property, property_values, property_matching_version, timezone
         )
     except InconclusiveMatchError as e:
         # An unusable filter outranks missing context, so check the filter before
         # blaming the context.
         if e.reason == UnresolvedFlagReason.MISSING_CONTEXT:
-            _assert_filter_supported(property)
+            _assert_filter_supported(property, timezone)
         raise
 
 
 def _match_property_value(
-    property, property_values, property_matching_version: int
+    property,
+    property_values,
+    property_matching_version: int,
+    timezone: Optional[datetime.tzinfo],
 ) -> bool:
     # only looks for matches where key exists in override_property_values
     key = property.get("key")
@@ -2039,7 +2203,7 @@ def _match_property_value(
         )
         return matched if operator == "exact" else not matched
 
-    return _match_scalar_property(operator, value, override_value)
+    return _match_scalar_property(operator, value, override_value, timezone)
 
 
 def _is_unmatchable_null(operator, override_value) -> bool:
@@ -2145,6 +2309,101 @@ def _compare_dates(operator, override_date, parsed_date) -> bool:
     return override_date > parsed_date
 
 
+def _match_date_property_in_timezone(
+    operator, value, override_value, timezone: datetime.tzinfo
+) -> bool:
+    """Compare dates as instants, with the dates without an offset and the relative
+    dates of both sides read in the project's timezone."""
+    parsed_date = _parse_date_filter_in_timezone(value, timezone)
+    override_date = _property_date_in_timezone(override_value, timezone)
+    return _compare_dates(operator, override_date, parsed_date)
+
+
+def _parse_date_filter_in_timezone(
+    value, timezone: datetime.tzinfo
+) -> datetime.datetime:
+    text = str(value)
+    try:
+        now = datetime.datetime.now(timezone).replace(tzinfo=None)
+        instant = _instant_in_timezone(
+            _count_back(text, now) or parse_datetime(text), timezone
+        )
+    except Exception as e:
+        raise InconclusiveMatchError(
+            "The date set on the flag is not a valid format",
+            reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+        ) from e
+    if instant is None:
+        raise InconclusiveMatchError(
+            "The date set on the flag is a time that the project's timezone skips",
+            reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+        )
+    return instant
+
+
+def _property_date_in_timezone(value, timezone: datetime.tzinfo) -> datetime.datetime:
+    """The instant a date property holds, when the project's timezone is known.
+
+    A remote evaluation sends a ``date`` or ``datetime`` as its ISO 8601 text, so one
+    without a timezone is read as that text is: as a wall clock in the project's
+    timezone, a ``date`` at midnight.
+    """
+    if not isinstance(value, (str, datetime.date)):
+        raise InconclusiveMatchError(
+            "The date provided must be a string or date object",
+            reason=UnresolvedFlagReason.MISSING_CONTEXT,
+        )
+    # The flags service reads a number in a string as Unix seconds, where the parser
+    # would read "20240601" as a date, so the service decides.
+    if isinstance(value, str) and _is_number_text(value):
+        raise InconclusiveMatchError(
+            "The date provided is a number, which the flags service reads as Unix seconds",
+            reason=UnresolvedFlagReason.MISSING_CONTEXT,
+        )
+    try:
+        if isinstance(value, str):
+            value = parse_datetime(value)
+        elif not isinstance(value, datetime.datetime):
+            value = datetime.datetime.combine(value, datetime.time())
+        instant = _instant_in_timezone(value, timezone)
+    except Exception:
+        raise InconclusiveMatchError(
+            "The date provided is not a valid format",
+            reason=UnresolvedFlagReason.MISSING_CONTEXT,
+        )
+    if instant is None:
+        raise InconclusiveMatchError(
+            "The date provided is a time that the project's timezone skips",
+            reason=UnresolvedFlagReason.MISSING_CONTEXT,
+        )
+    return instant
+
+
+def _is_number_text(value: str) -> bool:
+    try:
+        float(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _instant_in_timezone(
+    value: datetime.datetime, timezone: datetime.tzinfo
+) -> Optional[datetime.datetime]:
+    """A datetime with a timezone as it is, and one without as a wall clock in
+    ``timezone``. A wall clock that occurs twice there is its earlier instant, and
+    one that does not occur there, in a spring-forward gap, gives None."""
+    if value.tzinfo is not None:
+        return value
+    # In UTC, so that a comparison with a datetime in the same zone uses the instant.
+    instant = value.replace(tzinfo=timezone, fold=0).astimezone(datetime.timezone.utc)
+    # A wall clock in a gap does not come back from its instant. This holds for a
+    # tzinfo that ignores fold too.
+    if instant.astimezone(timezone).replace(tzinfo=None) != value:
+        return None
+    return instant
+
+
 def _match_semver_property(operator, value, override_value) -> bool:
     flag_semver = _parse_semver_filter(operator, value)
     try:
@@ -2173,11 +2432,15 @@ def _match_semver_property(operator, value, override_value) -> bool:
     return _raise_unhandled_operator(operator)
 
 
-def _match_scalar_property(operator, value, override_value) -> bool:
+def _match_scalar_property(operator, value, override_value, timezone) -> bool:
     if operator in _TEXT_OPERATORS:
         return _match_text_property(operator, value, override_value)
     if operator in ("regex", "not_regex"):
         return _match_regex_property(operator, value, override_value)
+    if operator in DATE_OPERATORS and timezone is not None:
+        return _match_date_property_in_timezone(
+            operator, value, override_value, timezone
+        )
     if operator in DATE_OPERATORS:
         return _match_date_property(operator, value, override_value)
     if operator in SEMVER_OPERATORS:
@@ -2206,6 +2469,7 @@ def match_cohort(
     distinct_id=None,
     device_id=None,
     property_matching_version: int = 1,
+    timezone: Optional[datetime.tzinfo] = None,
     *,
     _evaluation_context=None,
     _condition_aggregation=_NOT_SUPPLIED,
@@ -2244,6 +2508,7 @@ def match_cohort(
         distinct_id,
         device_id=device_id,
         property_matching_version=property_matching_version,
+        timezone=timezone,
         _evaluation_context=_evaluation_context,
         _condition_aggregation=_condition_aggregation,
     )
@@ -2264,6 +2529,7 @@ def match_property_group(
     distinct_id=None,
     device_id=None,
     property_matching_version: int = 1,
+    timezone: Optional[datetime.tzinfo] = None,
     *,
     _evaluation_context=None,
     _condition_aggregation=_NOT_SUPPLIED,
@@ -2274,6 +2540,7 @@ def match_property_group(
 
     decisive_result = None
     inconclusive_reason: Optional[UnresolvedFlagReason] = None
+    error = InconclusiveMatchError
 
     for prop in properties:
         try:
@@ -2286,6 +2553,7 @@ def match_property_group(
                 distinct_id,
                 device_id,
                 property_matching_version,
+                timezone,
                 _evaluation_context,
                 _condition_aggregation,
             )
@@ -2298,12 +2566,14 @@ def match_property_group(
             raise
         except InconclusiveMatchError as e:
             log.debug(f"Failed to compute property {prop} locally: {e}")
+            if isinstance(e, _DeferredRegex):
+                error = _DeferredRegex
             inconclusive_reason = _pick_unresolved_reason(inconclusive_reason, e.reason)
 
     if decisive_result is not None:
         return decisive_result
     if inconclusive_reason is not None:
-        raise InconclusiveMatchError(
+        raise error(
             "Can't match cohort without a given cohort property value",
             reason=inconclusive_reason,
         )
@@ -2338,6 +2608,7 @@ def _match_property_group_entry(
     distinct_id,
     device_id,
     property_matching_version,
+    timezone,
     _evaluation_context,
     _condition_aggregation=_NOT_SUPPLIED,
 ):
@@ -2353,6 +2624,7 @@ def _match_property_group_entry(
             distinct_id,
             device_id=device_id,
             property_matching_version=property_matching_version,
+            timezone=timezone,
             _evaluation_context=_evaluation_context,
             _condition_aggregation=_condition_aggregation,
         )
@@ -2375,6 +2647,7 @@ def _match_property_group_entry(
             distinct_id,
             device_id=device_id,
             property_matching_version=property_matching_version,
+            timezone=timezone,
             _evaluation_context=_evaluation_context,
             _condition_aggregation=_condition_aggregation,
         )
@@ -2426,7 +2699,9 @@ def _is_unsupported_property(
     if property_type != "cohort":
         try:
             _assert_property_filter_type_supported(prop)
-            _assert_filter_supported(prop)
+            # Checked in UTC: a wall clock that the project's timezone skips is
+            # found when the flag is evaluated.
+            _assert_filter_supported(prop, None)
         except InconclusiveMatchError:
             return True
         return False
@@ -2530,9 +2805,15 @@ def _subtract_years(dt: datetime.datetime, years: int) -> Optional[datetime.date
 def relative_date_parse_for_feature_flag_matching(
     value: str,
 ) -> Optional[datetime.datetime]:
+    return _count_back(value, datetime.datetime.now(datetime.timezone.utc))
+
+
+def _count_back(value: str, now: datetime.datetime) -> Optional[datetime.datetime]:
+    """The time a relative date such as ``-7d`` names, counted back from ``now`` on
+    its clock, or None when ``value`` is not one."""
     regex = r"^-?(?P<number>[0-9]+)(?P<interval>[a-z])$"
     match = re.search(regex, value)
-    parsed_dt = datetime.datetime.now(datetime.timezone.utc)
+    parsed_dt = now
     if match:
         number = int(match.group("number"))
 

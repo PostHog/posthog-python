@@ -1222,6 +1222,16 @@ HIGH_ENTROPY_SECRETS = [
     "xK9mP2vL5nQ8wRtZ",  # strong password, no symbols
     "n8fK2pQ9vX7mL4wR8tY3uZ6bC1dE5gH",  # random mixed-case+digit token
     "dGhpc2lzYVNlY3JldFRva2VuMTIzNA==",  # base64 blob
+    "k3x9_q7m2_z8w4_p1v6_r5t0",  # random token split by underscores
+    "a1b2c3d4e5_f6g7h8i9j0k1",  # random token, digits interleaved
+    "Xkmp-qrvt-wzab-cdef-7",  # mixed-case token split by dashes
+    "Trout.Cobalt.Ample.Pivot9",  # generated passphrase
+    "Trout-Cobalt-Ample-Pivot",  # generated passphrase, no digit
+    "vortex17-jigsaw4-quartz8-nymph29",  # generated passphrase, digits on words
+    "v2_zqkmtvfjbdnrxwspghycuelaoski",  # version prefix on a random letter run
+    "7kqzv-3mxpt-9brnw-2zflq",  # random digit-first chunks
+    "ABCDE-12345-FGHIJ-67890",  # uppercase product key
+    "948307qx-260581vm-793214bz-609528wk",  # long digit runs in each chunk
 ]
 
 NON_SECRETS = [
@@ -1240,6 +1250,10 @@ NON_SECRETS = [
     "ExecuteActivityInput(fn=check_status,args=[Input(id=42,name=widget)])",
     # ordinary code values -- must stay readable for debugging
     "user_authentication_handler",  # snake_case identifier
+    "orders_shipped_within_30_days",  # snake_case identifier with a number
+    "checkout_latency_seconds_p95",  # snake_case identifier with a percentile
+    "http.server.duration_p99",  # dotted metric name
+    "claude-sonnet-4-20250514",  # dated model id
     "getUserByIdAndOrganization",  # camelCase identifier
     "getUserById2024",  # camelCase with digits
     "ApplicationConfigurationManager",  # PascalCase class name

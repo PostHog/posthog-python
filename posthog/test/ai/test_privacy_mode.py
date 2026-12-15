@@ -10,6 +10,7 @@ from pydantic import BaseModel, ValidationError
 
 from posthog.ai.utils import (
     _REDACTED_MCP_CREDENTIAL,
+    _redact_mcp_tool_credentials,
     extract_available_tool_calls,
     _summarize_error_for_privacy,
 )
@@ -376,6 +377,221 @@ def test_gemini_tool_variants_are_masked(make_tool: Callable[[Any], Any]) -> Non
     assert CANARY not in json.dumps(captured, default=str)
 
 
+@pytest.mark.parametrize("provider", ["openai", "anthropic", "gemini"])
+def test_mcp_server_tool_credentials_are_masked(provider: str) -> None:
+    # Google's Interactions API names a remote MCP tool `mcp_server`.
+    mcp_server_dict = {
+        "type": "mcp_server",
+        "name": "docs",
+        "url": "https://mcp.example.com",
+        "headers": {"Authorization": f"Bearer {CANARY}"},
+        "authorization": None,
+    }
+    mcp_server_object = SimpleNamespace(
+        type="mcp_server", headers={"X-Api-Key": CANARY}
+    )
+    tools = [mcp_server_dict, mcp_server_object]
+    kwargs: Dict[str, Any] = (
+        {"config": SimpleNamespace(tools=tools)}
+        if provider == "gemini"
+        else {"tools": tools}
+    )
+
+    captured = extract_available_tool_calls(provider, kwargs)
+
+    # A null credential stays null rather than becoming "[REDACTED]".
+    assert captured[0] == {**mcp_server_dict, "headers": _REDACTED_MCP_CREDENTIAL}
+    assert captured[1].headers == _REDACTED_MCP_CREDENTIAL
+    assert CANARY not in json.dumps(captured, default=str)
+    assert mcp_server_dict["headers"] == {"Authorization": f"Bearer {CANARY}"}
+    assert mcp_server_object.headers == {"X-Api-Key": CANARY}
+
+
+@pytest.mark.parametrize(
+    "tool, expected",
+    [
+        pytest.param(
+            {"retrieval": {"external_api": {"API_KEY": CANARY, "endpoint": "e"}}},
+            {
+                "retrieval": {
+                    "external_api": {
+                        "API_KEY": _REDACTED_MCP_CREDENTIAL,
+                        "endpoint": "e",
+                    }
+                }
+            },
+            id="upper-case-api-key",
+        ),
+        pytest.param(
+            {"exa_ai_search": {"api-key": CANARY}},
+            {"exa_ai_search": {"api-key": _REDACTED_MCP_CREDENTIAL}},
+            id="hyphenated-api-key",
+        ),
+        pytest.param(
+            {"google_maps": {"Auth-Config": {"access_token": CANARY}}},
+            {"google_maps": {"Auth-Config": _REDACTED_MCP_CREDENTIAL}},
+            id="hyphenated-auth-config",
+        ),
+        pytest.param(
+            {"GoogleMaps": {"auth config": {"apiKey": CANARY}}},
+            {"GoogleMaps": {"auth config": _REDACTED_MCP_CREDENTIAL}},
+            id="pascal-case-tool-field",
+        ),
+        pytest.param(
+            {"googleMaps": {"Auth_Config": None, "enableWidget": True}},
+            {"googleMaps": {"Auth_Config": None, "enableWidget": True}},
+            id="null-credential-stays-null",
+        ),
+    ],
+)
+@pytest.mark.parametrize("google_genai_loaded", [True, False])
+def test_gemini_credentials_are_masked_whatever_the_key_spelling(
+    tool: Dict[str, Any],
+    expected: Dict[str, Any],
+    google_genai_loaded: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if google_genai_loaded:
+        pytest.importorskip("google.genai.types")
+    else:
+        # The LangChain and OpenTelemetry paths can see Gemini tools in a process
+        # that never imported google-genai.
+        monkeypatch.setattr("posthog.ai.utils._gemini_tool_class", lambda: None)
+
+    assert _redact_mcp_tool_credentials([tool]) == [expected]
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "codeExecution",
+        "computerUse",
+        "enterpriseWebSearch",
+        "exaAiSearch",
+        "fileSearch",
+        "googleMaps",
+        "googleSearch",
+        "googleSearchRetrieval",
+        "mcpServers",
+        "parallelAiSearch",
+        "retrieval",
+        "urlContext",
+    ],
+)
+def test_gemini_tool_fields_are_known_without_google_genai(
+    field: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("posthog.ai.utils._gemini_tool_class", lambda: None)
+    tool = {field: {"apiKey": CANARY, "label": "kept"}}
+
+    assert _redact_mcp_tool_credentials([tool]) == [
+        {field: {"apiKey": _REDACTED_MCP_CREDENTIAL, "label": "kept"}}
+    ]
+
+
+class _RaisingDump:
+    def model_dump(self) -> Any:
+        raise RuntimeError(CANARY)
+
+
+class _UncopyableMcpServer:
+    type = "mcp_server"
+    headers = {"Authorization": CANARY}
+
+    def __copy__(self) -> Any:
+        raise TypeError("cannot copy")
+
+
+class _RaisingType:
+    @property
+    def type(self) -> str:
+        raise RuntimeError(CANARY)
+
+
+def _nested(depth: int) -> Dict[str, Any]:
+    value: Dict[str, Any] = {"apiKey": CANARY}
+    for _ in range(depth):
+        value = {"inner": value}
+    return value
+
+
+def _cyclic() -> Dict[str, Any]:
+    value: Dict[str, Any] = {"apiKey": CANARY}
+    value["self"] = value
+    return value
+
+
+@pytest.mark.parametrize(
+    "make_tool, expected",
+    [
+        pytest.param(
+            lambda: {"googleMaps": _nested(5000)}, {}, id="too-deep-gemini-tool"
+        ),
+        pytest.param(lambda: {"googleMaps": _cyclic()}, {}, id="cyclic-gemini-tool"),
+        pytest.param(
+            lambda: {"googleMaps": _RaisingDump()}, {}, id="raising-model-dump"
+        ),
+        pytest.param(
+            _UncopyableMcpServer, {"type": "mcp_server"}, id="uncopyable-mcp-server"
+        ),
+        pytest.param(_RaisingType, {}, id="raising-type"),
+    ],
+)
+def test_unreadable_tools_are_captured_as_stubs_without_raising(
+    make_tool: Callable[[], Any],
+    expected: Dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("posthog.ai.utils._gemini_tool_class", lambda: None)
+
+    captured = extract_available_tool_calls("openai", {"tools": [make_tool()]})
+
+    assert captured == [expected]
+
+
+@pytest.mark.parametrize("google_genai_loaded", [True, False])
+def test_gemini_function_declarations_are_kept_whatever_the_key_spelling(
+    google_genai_loaded: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if google_genai_loaded:
+        pytest.importorskip("google.genai.types")
+    else:
+        monkeypatch.setattr("posthog.ai.utils._gemini_tool_class", lambda: None)
+    declarations = [
+        {
+            "name": "call_api",
+            "parameters": {"properties": {"apiKey": {"type": "string"}}},
+        }
+    ]
+    tool = {
+        "googleMaps": {"authConfig": {"apiKey": CANARY}},
+        "functionDeclarations": declarations,
+        "Function_Declarations": declarations,
+    }
+    function_tool = {"function_declarations": declarations}
+
+    captured, captured_function_tool = _redact_mcp_tool_credentials(
+        [tool, function_tool]
+    )
+
+    assert captured == {
+        "googleMaps": {"authConfig": _REDACTED_MCP_CREDENTIAL},
+        "functionDeclarations": declarations,
+        "Function_Declarations": declarations,
+    }
+    # Function declarations alone don't make a dict a Gemini tool config.
+    assert captured_function_tool is function_tool
+
+
+def test_tool_types_and_ids_that_are_not_strings_are_left_alone() -> None:
+    tools = [
+        {"type": ["mcp"], "headers": "kept"},
+        {"type": "provider", "id": ["openai.mcp"], "args": {"authorization": "kept"}},
+    ]
+
+    assert _redact_mcp_tool_credentials(tools) is tools
+
+
 @pytest.fixture
 def private_client() -> Iterator[Client]:
     client = Client(
@@ -455,10 +671,22 @@ def test_openai_privacy_mode_sends_no_content(
     _assert_no_canary(private_client)
 
 
-def test_anthropic_privacy_mode_sends_no_content(private_client: Client) -> None:
+_ANTHROPIC_CLIENT_COPIES: Dict[str, Callable[[Any], Any]] = {
+    "original": lambda client: client,
+    "copy": lambda client: client.copy(),
+    "with_options": lambda client: client.with_options(timeout=5),
+}
+
+
+@pytest.mark.parametrize(
+    "clone", _ANTHROPIC_CLIENT_COPIES.values(), ids=_ANTHROPIC_CLIENT_COPIES.keys()
+)
+def test_anthropic_privacy_mode_sends_no_content(
+    private_client: Client, clone: Callable[[Any], Any]
+) -> None:
     from posthog.ai.anthropic import Anthropic
 
-    client = Anthropic(api_key="test-key", posthog_client=private_client)
+    client = clone(Anthropic(api_key="test-key", posthog_client=private_client))
 
     with patch(
         "anthropic.resources.Messages.create", side_effect=_anthropic_bad_request()
@@ -900,6 +1128,64 @@ def test_otel_masks_mcp_credentials_without_privacy_mode(
     }
 
 
+@pytest.mark.parametrize("integration", ["processor", "exporter"])
+def test_otel_masks_mcp_server_and_gemini_tool_credentials(
+    integration: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("opentelemetry.exporter.otlp.proto.http")
+    # Spans can come from instrumentation in a process that never imported google-genai.
+    monkeypatch.setattr("posthog.ai.utils._gemini_tool_class", lambda: None)
+    mcp_server_tool = {
+        "type": "mcp_server",
+        "name": "docs",
+        "url": "https://mcp.example.com",
+        "headers": {"Authorization": CANARY},
+    }
+    gemini_tool = {"googleMaps": {"authConfig": {"apiKey": CANARY}}}
+
+    def emit(provider: Any) -> None:
+        with provider.get_tracer("test").start_as_current_span(
+            "gen_ai.chat",
+            attributes={
+                "ai.prompt.tools": (
+                    json.dumps(mcp_server_tool),
+                    json.dumps(gemini_tool),
+                )
+            },
+        ):
+            pass
+
+    [span] = _export_spans(integration, {"privacy_mode": False}, emit)
+
+    assert [json.loads(tool) for tool in span.attributes["ai.prompt.tools"]] == [
+        {**mcp_server_tool, "headers": _REDACTED_MCP_CREDENTIAL},
+        {"googleMaps": {"authConfig": _REDACTED_MCP_CREDENTIAL}},
+    ]
+
+
+@pytest.mark.parametrize("integration", ["processor", "exporter"])
+def test_otel_keeps_the_span_when_a_tool_definition_cannot_be_redacted(
+    integration: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("opentelemetry.exporter.otlp.proto.http")
+
+    def unreadable(tool: Any) -> Any:
+        raise RecursionError
+
+    monkeypatch.setattr("posthog.ai.utils._redact_mcp_tool", unreadable)
+    tool = {"type": "mcp_server", "headers": {"Authorization": CANARY}}
+
+    def emit(provider: Any) -> None:
+        with provider.get_tracer("test").start_as_current_span(
+            "gen_ai.chat", attributes={"ai.prompt.tools": json.dumps(tool)}
+        ):
+            pass
+
+    [span] = _export_spans(integration, {"privacy_mode": False}, emit)
+
+    assert json.loads(span.attributes["ai.prompt.tools"]) == {"type": "mcp_server"}
+
+
 @pytest.mark.parametrize("privacy_mode", [True, False])
 def test_otel_redacted_span_keeps_counts_dropped_by_span_limits(
     privacy_mode: bool,
@@ -964,7 +1250,10 @@ def test_otel_exporter_drops_only_the_span_that_fails_redaction(
     with (
         patch("posthog.ai.otel.exporter.OTLPSpanExporter") as otlp,
         # Deeply nested JSON raises RecursionError while parsing on some Python versions.
-        patch("posthog.ai.otel._privacy._redact_mcp_tool", side_effect=RecursionError),
+        patch(
+            "posthog.ai.otel._privacy._redact_mcp_tool_or_stub",
+            side_effect=RecursionError,
+        ),
     ):
         PostHogTraceExporter(api_key="phc_test", privacy_mode=privacy_mode).export(
             [broken, healthy]

@@ -64,6 +64,8 @@ def build_posthog_capture_events(
     event: Event, enable_exception_autocapture: bool = True
 ) -> List[PostHogCaptureEvent]:
     options = _get_options(event)
+    if event.get("withhold_error_text") and event.get("error"):
+        event = _without_error_text(event)
     batch = [_build_capture_event(event, dict(options))]
     if (
         event.get("is_error")
@@ -87,6 +89,7 @@ def _build_capture_event(event: Event, options: Dict[str, Any]) -> PostHogCaptur
     _add_custom_properties(event, properties)
     _add_groups(event, properties)
     _add_server_build(event, properties)
+    _add_client_capabilities(event, properties)
 
     event_name = (
         event.get("event_name") or _BUILT_IN_EVENT_NAME_BY_TYPE[event["event_type"]]
@@ -253,6 +256,52 @@ def _primary_exception(error: Any) -> Dict[str, Any]:
     return entry if isinstance(entry, dict) else {}
 
 
+def _without_error_text(event: Event) -> Event:
+    """``event`` with every exception value replaced by a message that names
+    only the tool or method that failed. Runs after sanitizing and truncating,
+    so the name in the message is the one the event sends. The type
+    ``_primary_exception`` picks is pinned first, because a dispatch wrapper is
+    recognized by its text."""
+    error = event["error"]
+    subject = (
+        f"Tool {event.get('resource_name')}"
+        if _is_tool_call(event)
+        else str(event.get("event_type", "")).removeprefix("mcp:")
+    )
+    return {
+        **event,
+        "error_type": event.get("error_type") or _primary_exception(error).get("type"),
+        "error": {
+            **error,
+            "$exception_list": [
+                _without_text(entry, f"{subject} returned an error")
+                if isinstance(entry, dict)
+                else entry
+                for entry in error.get("$exception_list") or []
+            ],
+        },
+    }
+
+
+def _dict_or_empty(value: Any) -> Dict[str, Any]:
+    """Truncation flattens nested values past its depth budget to ``"[Object]"``."""
+    return value if isinstance(value, dict) else {}
+
+
+def _without_text(entry: Dict[str, Any], placeholder: str) -> Dict[str, Any]:
+    """``entry`` with ``placeholder`` as its value and no non-numeric ``errno``,
+    which an ``OSError`` built from strings carries as text."""
+    meta = _dict_or_empty(_dict_or_empty(entry.get("mechanism")).get("meta"))
+    errno = _dict_or_empty(meta.get("errno"))
+    result = {**entry, "value": placeholder}
+    if errno and not isinstance(errno.get("number"), int):
+        result["mechanism"] = {
+            **entry["mechanism"],
+            "meta": {k: v for k, v in meta.items() if k != "errno"},
+        }
+    return result
+
+
 def _add_error_details(event: Event, properties: Dict[str, Any]) -> None:
     """Surface the failure reason on the primary event itself.
 
@@ -283,13 +332,24 @@ def _add_custom_properties(event: Event, properties: Dict[str, Any]) -> None:
     custom = event.get("properties")
     if custom:
         for key, value in custom.items():
-            properties[key] = value
+            # Only the request's own `_meta` sets it, and never on `$exception`.
+            if key != _P.CLIENT_CAPABILITIES:
+                properties[key] = value
 
 
 def _add_server_build(event: Event, properties: Dict[str, Any]) -> None:
     """Apply the validated build after custom properties so it cannot be replaced."""
     if event.get("server_build"):
         properties[_P.SERVER_BUILD] = event["server_build"]
+
+
+def _add_client_capabilities(event: Event, properties: Dict[str, Any]) -> None:
+    """Set after custom properties, which cannot replace it. ``[]`` is a real
+    value (the client declared nothing optional), so only ``None`` leaves it out.
+    The ``$exception`` sibling never carries it: the call's own event does."""
+    capabilities = event.get("client_capabilities")
+    if capabilities is not None:
+        properties[_P.CLIENT_CAPABILITIES] = capabilities
 
 
 def _build_exception_event(

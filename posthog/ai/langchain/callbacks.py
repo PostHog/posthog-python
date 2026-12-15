@@ -43,6 +43,7 @@ from pydantic import BaseModel
 
 from posthog.ai.gateway import warn_if_posthog_ai_gateway
 from posthog.ai.utils import (
+    _format_tool_error,
     _ai_event_options,
     _capture_ai_event,
     _extract_cache_creation_ttl_breakdown,
@@ -600,10 +601,15 @@ class CallbackHandler(BaseCallbackHandler):
             )
 
         elif outputs is not None:
+            # Redaction only walks plain containers, so dump messages first.
+            # The event gets the same dict either way: capture dumps them too.
+            output_state = (
+                outputs.model_dump() if isinstance(outputs, BaseMessage) else outputs
+            )
             event_properties["$ai_output_state"] = with_privacy_mode(
                 self._ph_client,
                 self._privacy_mode,
-                finalize_ai_content(outputs, self._ph_client),
+                finalize_ai_content(output_state, self._ph_client),
             )
             if (
                 run.span_type == "tool"
@@ -614,10 +620,8 @@ class CallbackHandler(BaseCallbackHandler):
                 # normally, with the error as a ToolMessage. Only the tool's own
                 # span is the error, not a chain that returns the message.
                 event_properties["$ai_is_error"] = True
-                event_properties["$ai_error"] = with_privacy_mode(
-                    self._ph_client,
-                    self._privacy_mode,
-                    _tool_message_text(outputs),
+                event_properties["$ai_error"] = _format_tool_error(
+                    self._ph_client, self._privacy_mode, outputs.content
                 )
 
         resolved_distinct_id = _resolve_distinct_id(self._distinct_id)
@@ -882,19 +886,6 @@ def _convert_lc_tool_calls_to_oai(
         return tool_calls
 
 
-def _tool_message_text(message: ToolMessage) -> str:
-    """The text of a ToolMessage, for `$ai_error`."""
-    content = message.content
-    if isinstance(content, str):
-        return content
-    texts = [
-        item if isinstance(item, str) else item.get("text", "")
-        for item in content
-        if isinstance(item, str) or isinstance(item, dict)
-    ]
-    return "\n".join(text for text in texts if text)
-
-
 def _convert_message_to_dict(message: BaseMessage) -> dict[str, Any]:
     # assistant message
     if isinstance(message, HumanMessage):
@@ -956,6 +947,22 @@ def _extract_web_search_requests(usage: Union[BaseModel, dict]) -> Optional[int]
         web_search_requests, bool
     ):
         return web_search_requests
+    return None
+
+
+def _extract_thinking_tokens(usage: Any) -> Optional[int]:
+    if isinstance(usage, BaseModel):
+        usage = usage.__dict__
+    if not isinstance(usage, dict):
+        return None
+    details = usage.get("output_tokens_details")
+    thinking = (
+        details.get("thinking_tokens")
+        if isinstance(details, dict)
+        else getattr(details, "thinking_tokens", None)
+    )
+    if isinstance(thinking, int) and not isinstance(thinking, bool) and thinking > 0:
+        return thinking
     return None
 
 
@@ -1092,6 +1099,10 @@ def _parse_usage_model(
         normalized_usage.output_tokens = max(
             normalized_usage.output_tokens - normalized_usage.reasoning_tokens, 0
         )
+
+    # Anthropic counts thinking inside output_tokens, so it is not subtracted.
+    if normalized_usage.reasoning_tokens is None:
+        normalized_usage.reasoning_tokens = _extract_thinking_tokens(usage)
     return normalized_usage
 
 
@@ -1167,6 +1178,11 @@ def _parse_usage(
                 )
                 if chunk_usage:
                     llm_usage = _parse_usage_model(chunk_usage, provider, model)
+                    # langchain-anthropic before 1.5.5 leaves thinking tokens out of usage_metadata.
+                    if llm_usage.reasoning_tokens is None:
+                        llm_usage.reasoning_tokens = _extract_thinking_tokens(
+                            bedrock_anthropic_usage
+                        )
                     break
 
     if llm_usage.web_search_count is None:

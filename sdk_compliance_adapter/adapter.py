@@ -319,6 +319,9 @@ def health():
         "encoding_" + compression_name(),
         "feature_flags_local_evaluation_v1",
         "feature_flags_known_absent_v1",
+        # Definitions requests send v=2, and config version 2 flags evaluate locally.
+        # /get_feature_flag honors allow_remote_fallback.
+        "feature_flags_local_evaluation_v2",
         # Remote /flags requests send ?v=4 and read the v4 flag record.
         "flags_response_v4",
         # The legacy payload accessor is exposed on /get_feature_flag_payload.
@@ -731,7 +734,8 @@ def get_feature_flag():
 def get_feature_flag_payload():
     """Read a flag's payload with the legacy payload accessor.
 
-    Takes the same evaluation modes as /get_feature_flag; remote by default.
+    Takes only_evaluate_locally and force_remote as /get_feature_flag does, but not
+    allow_remote_fallback; remote by default.
     """
     try:
         if not state.client:

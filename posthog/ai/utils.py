@@ -1,12 +1,26 @@
 import asyncio
 import copy
 import functools
+import json
 import logging
 import re
 import sys
 import time
 import uuid
-from typing import Any, Callable, Dict, List, Optional, Tuple, cast
+from contextvars import ContextVar
+from typing import (
+    Any,
+    Callable,
+    Concatenate,
+    Dict,
+    List,
+    Optional,
+    ParamSpec,
+    Protocol,
+    Tuple,
+    TypeVar,
+    cast,
+)
 
 from posthog import get_tags, identify_context, new_context, setup, tag, contexts
 from posthog.ai.gateway import warn_if_posthog_ai_gateway
@@ -57,6 +71,38 @@ def _extract_cache_creation_ttl_breakdown(
 
     breakdown = (values[0] or 0, values[1] or 0)
     return breakdown if sum(breakdown) > 0 else None
+
+
+# Caller-supplied counts in these keys may follow either cache convention, so
+# the SDK's declaration of its own usage numbers no longer applies to them.
+_INPUT_OR_CACHE_TOKEN_KEYS = frozenset(
+    {
+        "$ai_input_tokens",
+        "$ai_cache_read_input_tokens",
+        "$ai_cache_creation_input_tokens",
+        "$ai_cache_creation_5m_input_tokens",
+        "$ai_cache_creation_1h_input_tokens",
+    }
+)
+
+
+def _sdk_cache_reporting_exclusive(
+    usage: TokenUsage, posthog_properties: Optional[Dict[str, Any]]
+) -> Optional[bool]:
+    """The SDK's cache convention for an event, or None when it must not be sent.
+
+    A caller's own `$ai_cache_reporting_exclusive` wins, and a caller passing
+    input or cache token counts through `posthog_properties` reports them in a
+    convention the SDK doesn't know, so it declares nothing.
+    """
+    declared = usage.get("cache_reporting_exclusive")
+    if declared is None or not posthog_properties:
+        return declared
+    if "$ai_cache_reporting_exclusive" in posthog_properties or any(
+        key in posthog_properties for key in _INPUT_OR_CACHE_TOKEN_KEYS
+    ):
+        return None
+    return declared
 
 
 def _get_tokens_source(
@@ -130,14 +176,22 @@ class _AICaptureDisabled:
         return getattr(self._client, name)
 
 
+_client_being_copied: ContextVar[Optional[PostHogClient]] = ContextVar(
+    "_client_being_copied", default=None
+)
+
+
 def _resolve_ai_client(posthog_client: Optional[PostHogClient]) -> PostHogClient:
     """Return the client an AI integration sends through, or the global client.
+
+    While a wrapped provider client is being copied, the copy gets the
+    original's client instead of the global one.
 
     The check runs when the integration is built, so the error log appears at
     setup. A client object without ``capture_ai`` turns AI capture off for the
     integration, and provider calls still work.
     """
-    client = posthog_client or setup()
+    client = posthog_client or _client_being_copied.get() or setup()
     if not callable(getattr(client, "capture_ai", None)):
         logging.getLogger("posthog").error(
             "The PostHog client for an AI integration must implement capture_ai(). "
@@ -145,6 +199,36 @@ def _resolve_ai_client(posthog_client: Optional[PostHogClient]) -> PostHogClient
         )
         return cast(PostHogClient, _AICaptureDisabled(client))
     return client
+
+
+class _HasPostHogClient(Protocol):
+    _ph_client: PostHogClient
+
+
+_P = ParamSpec("_P")
+_ClientT = TypeVar("_ClientT", bound=_HasPostHogClient)
+
+
+def _keep_posthog_client(
+    provider_copy: Callable[[], Callable[Concatenate[Any, _P], object]],
+) -> Callable[Concatenate[_ClientT, _P], _ClientT]:
+    """Provider SDKs build a copy through the constructor without ``posthog_client``,
+    so without this the copy would capture through the global client.
+
+    ``provider_copy`` is resolved on each call because older SDK versions lack
+    ``copy`` on some clients, and the wrapper modules must still import there.
+    """
+
+    def copy_keeping_posthog_client(
+        self: _ClientT, *args: _P.args, **kwargs: _P.kwargs
+    ) -> _ClientT:
+        token = _client_being_copied.set(self._ph_client)
+        try:
+            return cast(_ClientT, provider_copy()(self, *args, **kwargs))
+        finally:
+            _client_being_copied.reset(token)
+
+    return copy_keeping_posthog_client
 
 
 def _capture_processor_event(
@@ -693,7 +777,9 @@ def call_llm_and_track_usage(
             if cache_creation is not None and cache_creation > 0:
                 tag("$ai_cache_creation_input_tokens", cache_creation)
 
-            cache_reporting_exclusive = usage.get("cache_reporting_exclusive")
+            cache_reporting_exclusive = _sdk_cache_reporting_exclusive(
+                usage, posthog_properties
+            )
             if cache_reporting_exclusive is not None:
                 tag("$ai_cache_reporting_exclusive", cache_reporting_exclusive)
 
@@ -866,7 +952,9 @@ async def call_llm_and_track_usage_async(
             if cache_creation is not None and cache_creation > 0:
                 tag("$ai_cache_creation_input_tokens", cache_creation)
 
-            cache_reporting_exclusive = usage.get("cache_reporting_exclusive")
+            cache_reporting_exclusive = _sdk_cache_reporting_exclusive(
+                usage, posthog_properties
+            )
             if cache_reporting_exclusive is not None:
                 tag("$ai_cache_reporting_exclusive", cache_reporting_exclusive)
 
@@ -1093,8 +1181,49 @@ def _format_ai_error(
     return describe(exc)
 
 
+_PRIVACY_SAFE_TOOL_ERROR = "ToolError"
+
+
+def _format_tool_error(
+    ph_client: Any, privacy_mode: Optional[bool], content: Any
+) -> str:
+    """
+    The `$ai_error` value for a tool result the tool reported as an error.
+
+    The result content can echo prompts and user data, so privacy mode keeps
+    only a fixed label.
+    """
+    if _privacy_mode_enabled(ph_client, privacy_mode):
+        return _PRIVACY_SAFE_TOOL_ERROR
+    # The content can carry media (data URLs, base64 blocks). `$ai_error` stays
+    # inline in the event, so media is redacted even with full AI capture on.
+    content = finalize_ai_content(content)
+    if content is None or content == "" or content == []:
+        # No error text: a fixed label rather than "null" or "[]".
+        return _PRIVACY_SAFE_TOOL_ERROR
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        # LangChain content mixes plain strings and dict blocks.
+        texts = [
+            block if isinstance(block, str) else block["text"]
+            for block in content
+            if isinstance(block, str)
+            or (isinstance(block, dict) and isinstance(block.get("text"), str))
+        ]
+        if texts:
+            return "\n".join(texts)
+    try:
+        return json.dumps(content, default=str)
+    except Exception:
+        return str(content)
+
+
 _MCP_TOOL_CREDENTIAL_FIELDS = ("headers", "authorization")
 _REDACTED_MCP_CREDENTIAL = "[REDACTED]"
+
+# Remote MCP tool types: `mcp` for OpenAI and xAI, `mcp_server` for Google Interactions.
+_MCP_TOOL_TYPES = frozenset({"mcp", "mcp_server"})
 
 # Vercel AI SDK provider tools that configure a remote MCP server, keyed by their `id`.
 # They reach this SDK through OpenTelemetry tool definition attributes.
@@ -1112,21 +1241,54 @@ def _without_mcp_credentials(config: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _is_mcp_tool_type(tool_type: Any) -> bool:
+    return isinstance(tool_type, str) and tool_type in _MCP_TOOL_TYPES
+
+
 def _is_mcp_provider_tool(tool: Dict[str, Any]) -> bool:
+    tool_id = tool.get("id")
     return (
         tool.get("type") in ("provider", "provider-defined")
-        and tool.get("id") in _MCP_PROVIDER_TOOL_IDS
+        and isinstance(tool_id, str)
+        and tool_id in _MCP_PROVIDER_TOOL_IDS
         and isinstance(tool.get("args"), dict)
     )
+
+
+def _normalize_key(key: Any) -> Any:
+    # Gemini keys are compared without case, `-`, `_` or whitespace, so `api_key`,
+    # `apiKey` and `API-Key` are the same key.
+    return re.sub(r"[-_\s]", "", key.lower()) if isinstance(key, str) else key
 
 
 # Credential keys in google-genai `Tool` configs, such as retrieval and Maps
 # auth, search provider API keys, and MCP server headers. Function declarations
 # hold the caller's own parameter schemas and are never masked.
 _GEMINI_CREDENTIAL_KEYS = frozenset(
-    {"api_auth", "apiAuth", "auth_config", "authConfig", "api_key", "apiKey", "headers"}
+    _normalize_key(key) for key in ("apiAuth", "authConfig", "apiKey", "headers")
 )
-_GEMINI_SCHEMA_FIELDS = frozenset({"function_declarations", "functionDeclarations"})
+_GEMINI_SCHEMA_FIELD = _normalize_key("functionDeclarations")
+
+# The `Tool` fields that mark a Gemini tool. The LangChain and OpenTelemetry paths
+# can see one in a process that never imported google-genai, so this list doesn't
+# depend on it.
+_GEMINI_TOOL_FIELDS = frozenset(
+    _normalize_key(field)
+    for field in (
+        "codeExecution",
+        "computerUse",
+        "enterpriseWebSearch",
+        "exaAiSearch",
+        "fileSearch",
+        "googleMaps",
+        "googleSearch",
+        "googleSearchRetrieval",
+        "mcpServers",
+        "parallelAiSearch",
+        "retrieval",
+        "urlContext",
+    )
+)
 
 
 def _gemini_tool_class() -> Optional[type]:
@@ -1138,13 +1300,20 @@ def _gemini_tool_class() -> Optional[type]:
 @functools.lru_cache(maxsize=4)
 def _model_field_names(model_class: type) -> frozenset:
     fields = model_class.model_fields  # type: ignore[attr-defined]
-    return frozenset({*fields, *(f.alias for f in fields.values() if f.alias)})
+    names = {*fields, *(f.alias for f in fields.values() if f.alias)}
+    return frozenset(_normalize_key(name) for name in names)
 
 
 def _gemini_tool_fields() -> frozenset:
-    # Read from the SDK so tools Google adds later are covered too.
+    # The SDK's own fields are added when it's loaded, so tools Google adds later
+    # are covered too.
     tool_class = _gemini_tool_class()
-    return _model_field_names(tool_class) if tool_class else frozenset()
+    fields = (
+        _GEMINI_TOOL_FIELDS | _model_field_names(tool_class)
+        if tool_class
+        else _GEMINI_TOOL_FIELDS
+    )
+    return fields - {_GEMINI_SCHEMA_FIELD}
 
 
 def _without_gemini_credentials(value: Any) -> Any:
@@ -1157,7 +1326,7 @@ def _without_gemini_credentials(value: Any) -> Any:
         return {
             key: (
                 _REDACTED_MCP_CREDENTIAL
-                if key in _GEMINI_CREDENTIAL_KEYS and item is not None
+                if _normalize_key(key) in _GEMINI_CREDENTIAL_KEYS and item is not None
                 else _without_gemini_credentials(item)
             )
             for key, item in value.items()
@@ -1175,23 +1344,22 @@ def _is_gemini_tool_with_config(tool: Any) -> bool:
         and any(
             getattr(tool, name, None) is not None
             for name in tool_class.model_fields  # type: ignore[attr-defined]
-            if name not in _GEMINI_SCHEMA_FIELDS
+            if _normalize_key(name) != _GEMINI_SCHEMA_FIELD
         )
     )
 
 
 def _is_gemini_tool_dict(tool: Dict[str, Any]) -> bool:
-    return any(
-        key in _gemini_tool_fields() and key not in _GEMINI_SCHEMA_FIELDS
-        for key in tool
-    )
+    fields = _gemini_tool_fields()
+    return any(_normalize_key(key) in fields for key in tool)
 
 
 def _redact_mcp_tool(tool: Any) -> Any:
     if not isinstance(tool, dict):
         if _is_gemini_tool_with_config(tool):
             return _redact_mcp_tool(tool.model_dump())
-        if getattr(tool, "type", None) != "mcp":
+        tool_type = getattr(tool, "type", None)
+        if not _is_mcp_tool_type(tool_type):
             return tool
         model_dump = getattr(tool, "model_dump", None)
         if callable(model_dump):
@@ -1203,8 +1371,8 @@ def _redact_mcp_tool(tool: Any) -> Any:
                     setattr(redacted, field, _REDACTED_MCP_CREDENTIAL)
             return redacted
         except Exception:
-            return {"type": "mcp"}
-    if tool.get("type") == "mcp":
+            return {"type": tool_type}
+    if _is_mcp_tool_type(tool.get("type")):
         return _without_mcp_credentials(tool)
     if _is_mcp_provider_tool(tool):
         return {**tool, "args": _without_mcp_credentials(tool["args"])}
@@ -1212,12 +1380,32 @@ def _redact_mcp_tool(tool: Any) -> Any:
         return {
             key: (
                 value
-                if key in _GEMINI_SCHEMA_FIELDS
+                if _normalize_key(key) == _GEMINI_SCHEMA_FIELD
                 else _without_gemini_credentials(value)
             )
             for key, value in tool.items()
         }
     return tool
+
+
+def _tool_stub(tool: Any) -> Dict[str, Any]:
+    try:
+        tool_type = (
+            tool.get("type") if isinstance(tool, dict) else getattr(tool, "type", None)
+        )
+    except Exception:
+        tool_type = None
+    return {"type": tool_type} if isinstance(tool_type, str) else {}
+
+
+def _redact_mcp_tool_or_stub(tool: Any) -> Any:
+    # Redaction runs inside the instrumented call, so it must not raise. An entry
+    # it can't read (too deep, cyclic, or a `model_dump()` that fails) is kept
+    # without its credentials, as a stub with only its type.
+    try:
+        return _redact_mcp_tool(tool)
+    except Exception:
+        return _tool_stub(tool)
 
 
 def _redact_mcp_tool_credentials(tools: Any) -> Any:
@@ -1228,7 +1416,7 @@ def _redact_mcp_tool_credentials(tools: Any) -> Any:
     """
     if not isinstance(tools, (list, tuple)):
         return tools
-    redacted = [_redact_mcp_tool(tool) for tool in tools]
+    redacted = [_redact_mcp_tool_or_stub(tool) for tool in tools]
     if all(new is old for new, old in zip(redacted, tools)):
         return tools
     return redacted
@@ -1369,8 +1557,8 @@ def capture_streaming_event(
             elif value is not None and isinstance(value, int) and value > 0:
                 event_properties[property_name] = value
 
-    cache_reporting_exclusive = event_data["usage_stats"].get(
-        "cache_reporting_exclusive"
+    cache_reporting_exclusive = _sdk_cache_reporting_exclusive(
+        event_data["usage_stats"], event_data.get("properties")
     )
     if cache_reporting_exclusive is not None:
         event_properties["$ai_cache_reporting_exclusive"] = cache_reporting_exclusive

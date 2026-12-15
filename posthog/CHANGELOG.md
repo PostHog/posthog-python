@@ -1,5 +1,149 @@
 # posthog
 
+## 8.17.4 — 2026-12-15
+
+### Patch changes
+
+- [124a7974](https://github.com/posthog/posthog-python/commit/124a7974e43edeb0533ac84aae9563986bcebdd0) Local evaluation of version 1 flags reads dates as the flags service does when the flag definitions give the project's timezone. A date, or a date and time without a UTC offset, in a filter or in a person or group property is read as a wall clock in that timezone, and a relative date such as `-7d` counts back on its wall clock. A `date` property value is midnight there, and a `datetime` without a timezone is a wall clock there, as in a remote evaluation. A wall clock that a daylight saving transition repeats is its earlier instant, and one that a transition skips makes the condition inconclusive, so the flag falls back to remote evaluation. So does a number in a string, such as `20240601`, which the flags service reads as Unix seconds. Without a timezone, or with one that does not resolve here, dates are read in UTC as before. — Thanks @andehen!
+
+## 8.17.3 — 2026-12-14
+
+### Patch changes
+
+- [76e7f3b2](https://github.com/posthog/posthog-python/commit/76e7f3b28e9b9137cb5b00ddf43598cfd4236f91) `posthog.ai`: more tool credentials are replaced with `[REDACTED]` in `$ai_tools` and in OpenTelemetry tool definitions. A Google Interactions MCP tool (`"type": "mcp_server"`) now has its `headers` and `authorization` masked, like an `mcp` tool. Gemini credential keys and tool fields are matched whatever their case or separators, so `API_KEY`, `api-key` and `Auth-Config` are masked like `api_key` and `authConfig`. A tool dict with one of the Gemini tool fields the capture-ai spec lists (`googleMaps`, `retrieval`, ...) is now treated as a Gemini tool even when google-genai isn't imported, which the LangChain and OpenTelemetry paths can hit. Function declarations are still left as sent. A tool entry that can't be read (too deeply nested, cyclic, or whose `model_dump()` fails) is captured as a stub with only its `type` instead of raising into the provider call. — Thanks @https-shubhamsahu for your first contribution 🎉!
+
+## 8.17.2 — 2026-12-14
+
+### Patch changes
+
+- [dcf0f9da](https://github.com/posthog/posthog-python/commit/dcf0f9daccc9704cf949879841042c4ef545986e) fix(ai): OpenAI and Gemini embedding events now use the context distinct ID instead of falling back to a personless trace ID — Thanks @pcbeingused33!
+
+## 8.17.1 — 2026-12-14
+
+### Patch changes
+
+- [a29075ad](https://github.com/posthog/posthog-python/commit/a29075ad5f68e34424fcce87f73612fbf7d9ab3e) `ai_trace_sample_rate` now drops a sampled-out AI event before `send_feature_flags` evaluation, so it no longer makes a flag request — Thanks @marandaneto!
+
+## 8.17.0 — 2026-12-13
+
+### Minor changes
+
+- [d91e30c6](https://github.com/posthog/posthog-python/commit/d91e30c62f098896728c5dce83efcfd8a73d7b1c) Add `ai_trace_sample_rate` option and `POSTHOG_AI_TRACE_SAMPLE_RATE` environment variable to sample AI observability events (`$ai_*`) by trace ID across `Client`, `AsyncClient` / `AsyncPosthog`, and module-level `posthog` setup using deterministic SHA-1 hashing matching feature flag bucketing. — Thanks @Shubham-dev-stack for your first contribution 🎉!
+
+## 8.16.1 — 2026-12-11
+
+### Patch changes
+
+- [1792a06d](https://github.com/posthog/posthog-python/commit/1792a06d5b58720682f680fb4c5ad26c391f8d4d) `posthog.mcp`: credentials in relative URLs are now redacted from captured MCP events, the same way as in absolute URLs. This covers a scheme-relative `//user:pass@host/` and a path-relative reference with a query or fragment, such as `/callback?code=…`, `./cb?token=…`, `?access_token=…` or `#access_token=…`, whether it appears in prose, as a whole string, or nested in a URL field value. Bare paths such as `/docs/intro` are unchanged.
+  
+  A URL nested in a query or fragment field value is now kept only when it is a plain address (scheme, host and path). One with a query, fragment, userinfo, `;`, `&`, `=`, `%` or whitespace is redacted whole, so a redirect value such as `?next=https://app/cb?state=x` becomes `[redacted]`. A field value that reads as a field list (`a=1&password=x`, `a=1; password=x`) is redacted. Key-only fields are kept as written, so code such as `session?.token` is not redacted. — Thanks @lucasheriques!
+
+## 8.16.0 — 2026-12-10
+
+### Minor changes
+
+- [be8fb0be](https://github.com/posthog/posthog-python/commit/be8fb0bebe32cf987384cd4f762ea542b93acafc) `posthog.mcp`: record the optional capabilities a request declares in `_meta["io.modelcontextprotocol/clientCapabilities"]` (MCP revision 2026-07-28) as `$mcp_client_capabilities`, a sorted array of tokens such as `["elicitation", "elicitation.form", "sampling"]` built from the object's keys, never its values. It is read from each request's own `_meta` on every instrumented server and is sent on every MCP event for that request except `$exception`, including `[]` when the client declared nothing optional. Requests without the key are unchanged. `PostHogMCP.capture_tools_list`, `capture_initialize`, `capture_missing_capability` and `capture_feedback` take a new `request_meta` argument, and `capture_tool_call` and `capture_input_required` set the property from the `request_meta` they already accept. — Thanks @gesh!
+
+## 8.15.6 — 2026-12-09
+
+### Patch changes
+
+- [73f92a87](https://github.com/posthog/posthog-python/commit/73f92a87a8a87ed17ff55cfa3eb336822c30d6a2) Keep OpenTelemetry exports to PostHog at 100 AI spans per request, so large flushes are no longer rejected. — Thanks @ioannisj!
+
+## 8.15.5 — 2026-12-09
+
+### Patch changes
+
+- [5b19d596](https://github.com/posthog/posthog-python/commit/5b19d5961fc76a824d36bd99c8e1d87a49942648) `posthog.mcp`: `instrument()` now warns when the installed MCP SDK is older than `mcp` 1.30 on the 1.x line or 2.2 on the 2.x line, because earlier releases have known security advisories. This is only a warning; `mcp` remains an unpinned peer dependency. — Thanks @marandaneto!
+- [a51f772c](https://github.com/posthog/posthog-python/commit/a51f772c78424728d1d0b06be227e640237db160) Raise the minimum `requests` version to 2.32.4 (from 2.7) and declare `urllib3>=1.26`, which the SDK imports directly. Older `requests` releases are affected by known CVEs. — Thanks @marandaneto!
+
+## 8.15.4 — 2026-12-09
+
+### Patch changes
+
+- [6b174943](https://github.com/posthog/posthog-python/commit/6b174943c1f5bb6eceb921fe3427dec59f3b0ec9) `posthog.ai.openai`, `posthog.ai.anthropic`: `copy()` and `with_options()` on the wrapped clients, including Azure, Bedrock and Vertex, now return a client that captures through the same PostHog client as the original. Before, the copy used the global PostHog client and its settings, and created that client if it did not exist yet. — Thanks @carlos-marchal-ph!
+
+## 8.15.3 — 2026-12-09
+
+### Patch changes
+
+- [8d964e2a](https://github.com/posthog/posthog-python/commit/8d964e2abbcf6016c57584bc722f1d164ce41121) `posthog.ai.openai`: declare `$ai_cache_reporting_exclusive: false` on generations that report cache reads or writes. OpenAI-shaped usage counts cached tokens inside `prompt_tokens` / `input_tokens`, but ingestion infers exclusive reporting from Claude model names, so Claude models called through OpenAI-compatible hosts such as OpenRouter had their cached tokens billed twice. A caller-supplied `$ai_cache_reporting_exclusive`, or input and cache token counts passed in `posthog_properties`, still take precedence: the SDK then declares nothing of its own, for streamed generations too (including Gemini's). — Thanks @MaiAditya!
+
+## 8.15.2 — 2026-12-08
+
+### Patch changes
+
+- [8cb0f3fc](https://github.com/posthog/posthog-python/commit/8cb0f3fc7883eb82635f541e55e785d8ab9ee8f8) The LangChain callback handler now captures Anthropic thinking tokens as `$ai_reasoning_tokens` with langchain-anthropic before 1.5.5. Those versions leave them out of `usage_metadata`, so the handler reads `output_tokens_details.thinking_tokens` from the raw Anthropic usage when no other reasoning count is reported. — Thanks @ioannisj!
+
+## 8.15.1 — 2026-12-08
+
+### Patch changes
+
+- [6174f1d5](https://github.com/posthog/posthog-python/commit/6174f1d58b9f9bc3944352868740dd80e7ca7f01) Local evaluation now leaves a flag in the newer configuration format to the flags service when its boolean default is null, or when a `gt`, `gte`, `lt` or `lte` filter value is a string that is not a finite decimal number, such as `"abc"`, `"Infinity"` or `"1e999"`. Such a flag falls back to a `/flags` request, or is unresolved with `only_evaluate_locally=True` and the reason `unsupported_definition`, as for any other definition the SDK cannot read. — Thanks @andehen!
+
+## 8.15.0 — 2026-12-08
+
+### Minor changes
+
+- [1c905349](https://github.com/posthog/posthog-python/commit/1c905349e1ec98fc447d8246a6278d9b6d7c66fe) `posthog.mcp`: add `capture_error_messages` to `PostHogMCP`; set to `False`, a failure sends `Tool <name> returned an error` as its text and keeps its type, stack and status. — Thanks @lucasheriques!
+
+## 8.14.1 — 2026-12-07
+
+### Patch changes
+
+- [614bb21f](https://github.com/posthog/posthog-python/commit/614bb21f85cfc23b3d2cb6cafe3723d4e518dfb4) The last-resort secret detector no longer redacts lowercase identifiers with a number in them, such as `orders_shipped_within_30_days` or `checkout_latency_seconds_p95`. MCP analytics replaced these with `[redacted]` in `$mcp_parameters`, `$mcp_response` and `$mcp_intent`, and error tracking masked them in code variables. A lowercase value of up to 256 characters is now kept when each part is a word of up to 16 letters, one letter and a number (`p95`), a number (`30`), or a number of up to four digits with a short unit (`7d`). Lowercase passphrases and keys whose numbers are separate words, such as `vortex-17-jigsaw-quartz`, have the same shape and are now captured too. Uppercase values, passphrases with digits on their words, mixed-case tokens and capitalized passphrases are redacted as before. — Thanks @lucasheriques!
+
+## 8.14.0 — 2026-12-07
+
+### Minor changes
+
+- [4f0a82bf](https://github.com/posthog/posthog-python/commit/4f0a82bf4aca6f52c90461a1fec35b6cfb68e028) Local evaluation now asks for flag definitions with `v=2`, on the first load and on every poll, so it receives flags in the newer configuration format and evaluates them locally. A flag it cannot evaluate locally falls back to a remote request in the default mode and has no value with `only_evaluate_locally`, as for any other flag it cannot resolve. For a project without such flags the definitions response does not change. — Thanks @andehen!
+
+## 8.13.0 — 2026-12-04
+
+### Minor changes
+
+- [fd7a5d58](https://github.com/posthog/posthog-python/commit/fd7a5d581af7236ee516d4a7c84b1a037657facf) Send the same transactional email to up to 100 recipients in one request with `emails.batch()`, one email each, from a template with `template_data` per recipient or from content in your code. More than 100 recipients raises `ValueError` before anything is sent. The client gives each recipient an idempotency key that every retry reuses, and returns a result per recipient: `queued`, `failed` or `unconfirmed`. A request that fails as a whole, such as a `413` `content_too_large`, raises `EmailBatchError` with every recipient's result. — Thanks @Silthus!
+- [78f3aa29](https://github.com/posthog/posthog-python/commit/78f3aa2902c0a24e14efb573111254abb47b0d79) Schedule a transactional email with `scheduled_at` on `emails.send()`, up to 7 days ahead, on PostHog Cloud. A naive `datetime`, a string without an offset, or a client whose host isn't PostHog Cloud (`scheduling_requires_cloud`) raises before any request. The client rounds the time up to the millisecond and checks that PostHog confirmed it, raising `schedule_not_confirmed` with the email's `message_id` otherwise. Send results now carry `status` and `scheduled_at`. — Thanks @Silthus!
+
+## 8.12.4 — 2026-12-04
+
+### Patch changes
+
+- [8f790c02](https://github.com/posthog/posthog-python/commit/8f790c029d9947d11abde6dbf254eca378851d4d) Tool spans that report an error now always carry `$ai_error`: in privacy mode it is the fixed label `ToolError`, and outside it media is redacted (even with full AI capture on) and empty content gives the same label. Claude Agent SDK tool inputs are redacted when the span is sent, so privacy and media capture settings changed while a tool ran apply. Closing the `query()` stream early now sends tool spans still waiting for a result, LangChain `PostHogMiddleware` tool spans set `$ai_span_type: "tool"` and report a returned error `ToolMessage` the same way as `CallbackHandler`, and Claude Agent SDK `tool_result` blocks in the next generation's `$ai_input` carry `is_error`. — Thanks @DanielVisca!
+
+## 8.12.3 — 2026-12-04
+
+### Patch changes
+
+- [d25050cf](https://github.com/posthog/posthog-python/commit/d25050cf7d78e65b4a7cabe7f6b5b56c8464d1a7) `get_feature_flag_payload(key, distinct_id, match_value=...)` now returns the payload stored for `match_value` without evaluating the flag when the flag's definition is loaded for local evaluation, as it already did for config version 2 flags. Before, it evaluated the flag first: when local evaluation could not decide the flag, for example because a person property was not passed, the read sent a `/flags` request, or returned `None` with `only_evaluate_locally=True`, although the definition holds the payload. Such a read no longer writes an evaluated value to the flag fallback cache. A flag without a local definition is still read with a `/flags` request. — Thanks @andehen!
+
+## 8.12.2 — 2026-12-04
+
+### Patch changes
+
+- [b6e8568b](https://github.com/posthog/posthog-python/commit/b6e8568bb7d7d03513b351aa16d6415fdbe729f7) Local evaluation now leaves more `regex` and `not_regex` filters to the flags service, so that it no longer returns a result the service could contradict. Such a flag is now evaluated by a `/flags` request, or is unresolved with `only_evaluate_locally=True`, when the pattern has a non-ASCII character, when the pattern uses `\d`, `\w`, `\s` or their negations and the property value is not ASCII (`^\d+$` against `"١٢٣"`), when a repeated group holds `^`, `$` or an alternation (`^(a|aa)+$`), or when its counted repetitions expand beyond a fixed budget (`\w{210}`, which the flags service rejects as too large to compile). Before, these were decided locally: `not_regex` could match where the service rejects the pattern, and a repeated alternation could make Python's regex engine backtrack for seconds.
+  
+  Patterns with 64 nested groups also defer. In ordered conditions, a later match can resolve the flag locally when an earlier deferred regex would give the same value. If the earlier condition could select another variant or disable the flag through `early_exit`, the SDK uses the flags service or leaves the flag unresolved in local-only mode. — Thanks @andehen!
+
+## 8.12.1 — 2026-12-04
+
+### Patch changes
+
+- [ad8f597a](https://github.com/posthog/posthog-python/commit/ad8f597a127d4a02fa80bf583f8e3ca11876b370) Local evaluation of config version 2 flags reads dates without a UTC offset and relative dates in the project's timezone, from the new `timezone` field of the flag definitions. When the definitions have no timezone, or one that does not resolve here (for example without the `tzdata` package on Windows), a rule that needs it no longer reads such a date in UTC: the flag falls back to a remote evaluation, or is unresolved with `only_evaluate_locally=True`. Dates with an offset and epoch numbers still evaluate locally. A `flag_definition_cache_provider` receives the field as `timezone`. — Thanks @andehen!
+
+## 8.12.0 — 2026-12-04
+
+### Minor changes
+
+- [92e5724c](https://github.com/posthog/posthog-python/commit/92e5724cbb96da82c9d6cf4566cc718ee51fa2b7) `posthog.mcp`: add `capture_parameters`, `capture_responses` and `capture_error_messages` to `MCPAnalyticsOptions`. All three default to `True`; one set to `False` skips building that payload, not only sending it. — Thanks @lucasheriques!
+
+## 8.11.2 — 2026-12-04
+
+### Patch changes
+
+- [e97c901c](https://github.com/posthog/posthog-python/commit/e97c901c05e393483258b047244979fe754d60ae) Keep remote config flag keys within a single URL path segment in sync and async clients. — Thanks @shuaiyafei for your first contribution 🎉!
+
 ## 8.11.1 — 2026-12-03
 
 ### Patch changes

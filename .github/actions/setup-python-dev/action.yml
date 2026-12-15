@@ -24,4 +24,4 @@ runs:
         - name: Install dev dependencies
           shell: bash
           run: |
-              UV_PROJECT_ENVIRONMENT=$pythonLocation uv sync --extra dev
+              UV_PROJECT_ENVIRONMENT=$pythonLocation uv sync --locked --extra dev

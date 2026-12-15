@@ -68,6 +68,10 @@ explicit property matching; it does not change the SDK's default matching mode.
   evaluates locally and falls back to `/flags` when inconclusive. That mode
   conflicts with `force_remote: true` and `only_evaluate_locally: true` (HTTP 400).
 
+The adapter also advertises `feature_flags_local_evaluation_v2`: the SDK asks for
+definitions with `v=2` and evaluates config version 2 flags locally. A read with
+`allow_remote_fallback: true` (above) sends its flag-called events.
+
 The adapter is sequential (it does not advertise parallel-test support).
 
 ## Documentation

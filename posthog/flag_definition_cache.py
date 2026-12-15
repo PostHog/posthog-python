@@ -44,6 +44,10 @@ class FlagDefinitionCacheData(TypedDict):
             legacy; only version 2 enables explicit matching.
         minimal_flag_called_events: Server-controlled gate for minimal
             ``$feature_flag_called`` events. Treated as False when absent.
+        timezone: The project's timezone as an IANA name, such as
+            ``"Europe/Oslo"``, as the definitions response gives it. Absent when
+            the response has none. Without it, or when the name does not resolve
+            to a timezone, the timezone is unknown.
     """
 
     flags: Required[List[Dict[str, Any]]]
@@ -51,6 +55,7 @@ class FlagDefinitionCacheData(TypedDict):
     cohorts: Required[Dict[str, Any]]
     minimal_flag_called_events: NotRequired[bool]
     property_matching_version: NotRequired[int]
+    timezone: NotRequired[str]
 
 
 @runtime_checkable

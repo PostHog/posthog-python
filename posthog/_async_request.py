@@ -4,7 +4,6 @@ import asyncio
 import json
 from datetime import datetime, timezone
 from typing import Any, Optional
-from urllib.parse import quote
 
 from .capture_compression import CaptureCompression
 from .capture_send import _CAPTURE_V1_PATH, _parse_retry_after, _send_v1_batch
@@ -14,6 +13,7 @@ from .request import (
     QuotaLimitError,
     USER_AGENT,
     normalize_host,
+    _remote_config_path,
 )
 from .utils import remove_trailing_slash
 
@@ -127,9 +127,9 @@ async def async_remote_config(
     client: Optional[Any] = None,
 ) -> Any:
     """Fetch and decrypt one remote-config payload."""
+    path = _remote_config_path(key)
     owns_client = client is None
     http_client = client or _build_client(host)
-    path = f"/api/projects/@current/feature_flags/{quote(key, safe='')}/remote_config"
     headers = {"Authorization": f"Bearer {secret_key}", "User-Agent": USER_AGENT}
     try:
         response = await http_client.get(

@@ -9,6 +9,10 @@ DEFAULT_HOST = "https://us.i.posthog.com"
 
 AI_SPAN_PREFIXES = ("gen_ai.", "llm.", "ai.", "traceloop.")
 
+# The PostHog AI OTLP endpoint rejects requests with more than 100 spans with a
+# non-retryable HTTP 400, losing the whole batch.
+_MAX_SPANS_PER_REQUEST = 100
+
 
 def is_ai_span(span: "ReadableSpan") -> bool:
     """Check if a span is AI-related by examining its name and attribute keys.

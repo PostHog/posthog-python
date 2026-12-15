@@ -15,7 +15,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Iterator, Optional
 
-from ._input_required import input_request_methods
+from ._input_required import is_input_required
 
 _WRAPPED_FLAG = "__posthog_mcp_wrapped__"
 
@@ -120,7 +120,7 @@ def _is_input_required(result: Any) -> bool:
     # FastMCP 4 wraps the round in an `InputRequiredToolResult` that holds it
     # on `input_required`.
     round_result = getattr(result, "input_required", result)
-    return input_request_methods(round_result) is not None
+    return is_input_required(round_result)
 
 
 @contextmanager

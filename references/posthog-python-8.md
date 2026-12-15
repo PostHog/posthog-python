@@ -165,7 +165,7 @@ app.add_middleware(PosthogASGIMiddleware)
 ### `Client(...)`
 
 ```python
-Client(project_api_key: str, host=None, *, debug=False, max_queue_size=10000, send=True, on_error=None, flush_at=100, flush_interval=5.0, max_retries=3, sync_mode=False, timeout: float = 15, thread=1, poll_interval=30, personal_api_key=None, disabled=False, disable_geoip=True, is_server=True, historical_migration=False, feature_flags_request_timeout_seconds: float = 3, feature_flags_request_max_retries=1, super_properties=None, super_options=None, enable_exception_autocapture=False, log_captured_exceptions=False, project_root=None, privacy_mode=False, before_send=None, flag_fallback_cache_url=None, enable_local_evaluation=True, flag_definition_cache_provider: Optional[FlagDefinitionCacheProvider] = None, capture_exception_code_variables=False, code_variables_mask_patterns=None, code_variables_ignore_patterns=None, code_variables_mask_url_credentials=None, code_variables_detect_secrets=None, in_app_modules: list[str] | None = None, enable_exception_autocapture_rate_limiting=False, exception_autocapture_bucket_size=ExceptionCapture.DEFAULT_BUCKET_SIZE, exception_autocapture_refill_rate=ExceptionCapture.DEFAULT_REFILL_RATE, exception_autocapture_refill_interval_seconds=ExceptionCapture.DEFAULT_REFILL_INTERVAL_SECONDS, capture_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_max_queue_size: int = 1000, capture_ai_timeout: float = 30, capture_ai_max_event_bytes: int = _AI_MAX_PROPERTIES_SIZE, secret_key=None, metrics: Optional[dict] = None, enable_full_ai_capture=False, capture_trace_context=False, traces: Optional[dict] = None, app_host: Optional[str] = None, email_request_timeout_seconds: float = 15, email_request_max_retries: int = 2, migrated_from: Optional[str] = None)
+Client(project_api_key: str, host=None, *, debug=False, max_queue_size=10000, send=True, on_error=None, flush_at=100, flush_interval=5.0, max_retries=3, sync_mode=False, timeout: float = 15, thread=1, poll_interval=30, personal_api_key=None, disabled=False, disable_geoip=True, is_server=True, historical_migration=False, feature_flags_request_timeout_seconds: float = 3, feature_flags_request_max_retries=1, super_properties=None, super_options=None, enable_exception_autocapture=False, log_captured_exceptions=False, project_root=None, privacy_mode=False, before_send=None, flag_fallback_cache_url=None, enable_local_evaluation=True, flag_definition_cache_provider: Optional[FlagDefinitionCacheProvider] = None, capture_exception_code_variables=False, code_variables_mask_patterns=None, code_variables_ignore_patterns=None, code_variables_mask_url_credentials=None, code_variables_detect_secrets=None, in_app_modules: list[str] | None = None, enable_exception_autocapture_rate_limiting=False, exception_autocapture_bucket_size=ExceptionCapture.DEFAULT_BUCKET_SIZE, exception_autocapture_refill_rate=ExceptionCapture.DEFAULT_REFILL_RATE, exception_autocapture_refill_interval_seconds=ExceptionCapture.DEFAULT_REFILL_INTERVAL_SECONDS, capture_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_max_queue_size: int = 1000, capture_ai_timeout: float = 30, capture_ai_max_event_bytes: int = _AI_MAX_PROPERTIES_SIZE, secret_key=None, metrics: Optional[dict] = None, enable_full_ai_capture=False, capture_trace_context=False, traces: Optional[dict] = None, app_host: Optional[str] = None, email_request_timeout_seconds: float = 15, email_request_max_retries: int = 2, migrated_from: Optional[str] = None, ai_trace_sample_rate: Optional[float] = None)
 ```
 
 Initialize a new PostHog client instance.
@@ -199,6 +199,7 @@ Name | Description
 `email_request_timeout_seconds` | `float`. Timeout in seconds for each email send request. Defaults to 15. Default: `15`.
 `email_request_max_retries` | `int`. Number of retries for an email send after a network error, a rate limit, or an unavailable service. Defaults to 2. Set to 0 when a job runner already retries the send. See `posthog.emails.Emails` for which errors retry and the backoff. Default: `2`.
 `migrated_from` | `Optional[str]`. The email provider you moved from, such as `"resend"`. `emails` sends it with every request. Default: `None`.
+`ai_trace_sample_rate` | `Optional[float]`. Optional sample rate between 0.0 and 1.0 for AI observability events (`$ai_*`). Events carrying a non-blank string `$ai_trace_id` (from the event, a context `tag()` or `super_properties`) are sampled by trace id using deterministic SHA-1 hashing (matching feature flag bucketing) so that entire traces are either kept or dropped together. Events whose trace id is a number or boolean are always kept. Sampling runs before `send_feature_flags` evaluation and `before_send`, so a dropped event makes no flag request and the hook never sees it. Kept events gain an `$ai_trace_sample_rate` property. Unset or 1.0 means no sampling. Can also be set via the `POSTHOG_AI_TRACE_SAMPLE_RATE` environment variable. Applies to events captured through `Client` (`capture()`, `capture_ai()`, and provider wrappers); does not apply to `posthog.ai.otel`, which exports spans directly via OTLP. Default: `None`.
 `super_properties` | Properties for every captured event. They fill only keys the event leaves unset, before `before_send` runs. `$set`, `$set_once`, `$groups` and `$group_set` fill one level deep. An event's own properties and context tags override them, and `before_send` can change or remove them. Default: `None`.
 `super_options` | Capture options for every captured event, such as `{"cookieless_mode": True}`. They fill only options the event leaves unset, before `before_send` runs. An event's own `options` and context options override them, and `before_send` can change them. They never set `process_person_profile` on identify-style events, such as `$identify` or `$set`, whose distinct ID the SDK did not generate: those default it to `True`. Default: `None`.
 `enable_exception_autocapture` | Automatically capture uncaught exceptions. Default: `False`.
@@ -462,7 +463,7 @@ Beta: the signature is stable; operational limits (per-event size cap, batching,
 
 Use the `posthog.ai` wrappers for OpenAI, Anthropic, Gemini, LangChain, and OpenTelemetry rather than building `$ai_*` payloads by hand.
 
-Takes the same arguments and returns the same value as `capture()`: the event UUID, or None when the event was not admitted (disabled client, or dropped by `before_send`). The event is queued on an isolated AI lane with its own consumer pool and a higher per-event size cap, posting to the dedicated AI ingestion endpoint. The payload is sent as given, with one exception: an event over `capture_ai_max_event_bytes` is sent without `$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools`, and with `$ai_content_removal_reason="event_too_large"` and `$ai_event_bytes_before_removal` added. It is dropped with an error log if it is still too large.
+Takes the same arguments and returns the same value as `capture()`: the event UUID, or None when the event was not admitted (disabled client, dropped by `ai_trace_sample_rate`, or dropped by `before_send`). The event is queued on an isolated AI lane with its own consumer pool and a higher per-event size cap, posting to the dedicated AI ingestion endpoint. The payload is sent as given, with one exception: an event over `capture_ai_max_event_bytes` is sent without `$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools`, and with `$ai_content_removal_reason="event_too_large"` and `$ai_event_bytes_before_removal` added. It is dropped with an error log if it is still too large.
 
 ## Capture exception
 
@@ -553,6 +554,7 @@ Retries: a send retries up to `max_retries` times after a network error, a 409 `
 
 Name | Description
 ---- | -----------
+`batch` | Queue the same email for up to 100 recipients, one email each.
 `close` | Close the HTTP connections this client opened. A `session` you passed in stays open.
 `get` | Read what happened to an email that `send` queued.
 `send` | Queue one email, from a template in PostHog or from content in your code.
@@ -567,6 +569,57 @@ Name | Type | Description
 `migrated_from` |  | 
 `secret_key` |  | 
 `timeout` |  | 
+
+#### `posthog.emails.Emails.batch`
+
+```python
+batch(**kwargs: Any) -> SendBatchResult
+```
+
+Queue the same email for up to 100 recipients, one email each.
+
+Pass the template form, with `template_id`, or the code form, with `template_key`: see `TemplateBatchArgs` and `CodeBatchArgs`. The client sends every recipient in one request.
+
+Each recipient has an `idempotency_key`, given or made by the client, that every retry reuses, so a retry never queues an email twice.
+
+**Parameters:**
+
+Name | Description
+---- | -----------
+`recipients` | 1 to 100 recipients, each a `BatchRecipient`.
+`template_id` | The UUID of a template made transactional in PostHog.
+`template_data` | Values for the template, shared by every recipient.
+`template_key` | Names the email of the code form. With it, pass the content as `send` takes it.
+`max_retries` | Overrides the client's maximum number of retries for the request. `0` turns retries off.
+
+**Returns:**
+
+Type | Description
+---- | -----------
+`SendBatchResult` | A result per recipient, in the order of `recipients`. Check each `status`: `queued`, `failed` or `unconfirmed`. Send an `unconfirmed` email again with the same key to make sure it goes out once.
+
+**Raises:**
+
+Type | Description
+---- | -----------
+`EmailBatchError` | The request failed as a whole. `results` holds every recipient. `code` is `content_too_large` on a 413 when the request was larger than PostHog takes at once: split the recipients into smaller batches, or send less shared content or `template_data` when that alone passes the limit. On a 400 the shared content or `template_data` is too large to copy to every recipient, and `message` says what to send less of. `batch_unavailable` means the project can't send batches yet: send each email the batch didn't queue with `send` and its recipient's `idempotency_key`. `client_closed` means the client shut down before a retry.
+`EmailError` | The client sent nothing, such as when it is disabled.
+`(TypeError, ValueError)` | An argument has the wrong type or format, such as more than 100 recipients or two recipients with the same `idempotency_key`.
+
+**Examples:**
+
+```python
+result = emails.batch(
+    template_id="0190f6d2-7c1e-7b3a-9f5e-1c2d3e4f5a6b",
+    recipients=[
+        {"to": "ada@example.com", "template_data": {"name": "Ada"}},
+        {"to": "alan@example.com", "template_data": {"name": "Alan"}},
+    ],
+)
+for email in result.results:
+    if email.status != "queued":
+        print(email.to, email.status, email.error)
+```
 
 #### `posthog.emails.Emails.close`
 
@@ -678,19 +731,20 @@ Name | Description
 `distinct_id` | The recipient's distinct ID in your product. The email's events go to this person. Without it, they go to a person whose distinct ID is the email address.
 `idempotency_key` | 1 to 255 visible ASCII characters. A send with a key that PostHog has already accepted queues nothing and returns the first send's result. Without it, the client makes a key that covers its own retries. Pass a key derived from what the email is for, such as `welcome:user_123`, to cover retries outside this call, too. PostHog keeps a key for 7 days, so finish your own retries within 7 days of the first send.
 `max_retries` | Overrides the client's maximum number of retries for this send. `0` turns retries off.
+`scheduled_at` | When to send the email, up to 7 days ahead: an aware `datetime`, or an ISO 8601 string with an offset, such as `"2026-12-01T09:00:00+02:00"`. The client rounds it up to the next millisecond and sends that time on every retry. A time at or before now sends the email now. Only a client on PostHog Cloud schedules.
 
 **Returns:**
 
 Type | Description
 ---- | -----------
-`SendEmailResult` | The queued email. A result means PostHog queued the email, not that it was delivered.
+`SendEmailResult` | The accepted email. A result means PostHog queued or scheduled the email, not that it was delivered. `status` says which.
 
 **Raises:**
 
 Type | Description
 ---- | -----------
-`EmailError` | PostHog did not queue the email, or the client could not tell whether it did, after the retries that `Emails` describes. Branch on `code`. With attachments, `code` is `too_many_attachments`, `message_too_large` or `invalid_attachment` before any request, `attachment_upload_failed` when the storage refused an upload, and `network_error` with `field` naming the attachment when the storage didn't answer. With `headers` or `tags`, `code` is `invalid_header` or `invalid_tag` when PostHog refuses one, `sandbox_fields_unsupported` from the PostHog test sender, and `field_not_accepted` from a PostHog version that doesn't take them yet.
-`(TypeError, ValueError)` | An argument has the wrong type or format, the call passes both `template_id` and `template_key` or neither, or it passes a field its form doesn't take. Nothing is sent.
+`EmailError` | PostHog did not queue the email, the client could not tell whether it did after the retries that `Emails` describes, or, with `schedule_not_confirmed`, PostHog queued it without confirming the time. Branch on `code`. With attachments, `code` is `too_many_attachments`, `message_too_large` or `invalid_attachment` before any request, `attachment_upload_failed` when the storage refused an upload, and `network_error` with `field` naming the attachment when the storage didn't answer. With `scheduled_at`, `code` is `scheduling_requires_cloud` before any request when the client's host isn't PostHog Cloud, and `schedule_not_confirmed` when PostHog accepted the email without confirming the time, or answered that it goes out now for a time more than 60 seconds ahead of the client's clock at the first attempt. `message_id` then names the email, which may go out at another time. With `headers` or `tags`, `code` is `invalid_header` or `invalid_tag` when PostHog refuses one, `sandbox_fields_unsupported` from the PostHog test sender, and `field_not_accepted` from a PostHog version that doesn't take them yet.
+`(TypeError, ValueError)` | An argument has the wrong type or format, such as a `scheduled_at` without a timezone, the call passes both `template_id` and `template_key` or neither, or it passes a field its form doesn't take. Nothing is sent.
 
 **Examples:**
 
@@ -743,6 +797,7 @@ Pass `http_client` to send through your own `httpx.AsyncClient`, for example one
 Name | Description
 ---- | -----------
 `aclose` | Close the HTTP connections this client opened. An `http_client` you passed in stays open.
+`batch` | Queue the same email for many recipients, one email each.
 `get` | Read what happened to an email that `send` queued.
 `send` | Queue one email, from a template in PostHog or from content in your code.
 
@@ -764,6 +819,16 @@ async aclose() -> None
 ```
 
 Close the HTTP connections this client opened. An `http_client` you passed in stays open.
+
+#### `posthog.emails.AsyncEmails.batch`
+
+```python
+async batch(**kwargs: Any) -> SendBatchResult
+```
+
+Queue the same email for many recipients, one email each.
+
+Takes the same arguments, returns the same result and raises the same errors as `Emails.batch`.
 
 #### `posthog.emails.AsyncEmails.disabled`
 
@@ -835,7 +900,7 @@ timeout = timeout
 ### `EmailError`
 
 ```python
-EmailError(*, name: str, code: str, message: str, status_code: Optional[int] = None, why: Optional[str] = None, fix: Optional[str] = None, docs_url: Optional[str] = None, field: Optional[str] = None, retry_after: Optional[float] = None) -> None
+EmailError(*, name: str, code: str, message: str, status_code: Optional[int] = None, why: Optional[str] = None, fix: Optional[str] = None, docs_url: Optional[str] = None, field: Optional[str] = None, retry_after: Optional[float] = None, message_id: Optional[str] = None) -> None
 ```
 
 Bases: `Exception`
@@ -859,6 +924,7 @@ Name | Type | Description
 `docs_url` |  | A docs page about the error, when PostHog gave one.
 `field` |  | The request field the error is about, when there is one.
 `retry_after` |  | Seconds to wait before retrying, when PostHog said.
+`message_id` |  | The message ID of an email PostHog accepted, when the error is about that email, such as `schedule_not_confirmed`.
 
 #### `posthog.emails.EmailError.code`
 
@@ -890,6 +956,12 @@ fix = fix
 message = message
 ```
 
+#### `posthog.emails.EmailError.message_id`
+
+```python
+message_id = message_id
+```
+
 #### `posthog.emails.EmailError.name`
 
 ```python
@@ -917,10 +989,10 @@ why = why
 ### `SendEmailResult`
 
 ```python
-SendEmailResult(id: str, replayed: bool = False, warnings: tuple[EmailWarning, ...] = ()) -> None
+SendEmailResult(id: str, replayed: bool = False, warnings: tuple[EmailWarning, ...] = (), scheduled_at: Optional[datetime] = None) -> None
 ```
 
-The queued email. `id` is its message ID.
+The accepted email. `id` is its message ID.
 
 **Attributes:**
 
@@ -929,6 +1001,8 @@ Name | Type | Description
 `id` | `str` | The email's message ID.
 `replayed` | `bool` | `True` when the response says PostHog replayed an earlier send for the same `idempotency_key` instead of sending again.
 `warnings` | `tuple[EmailWarning, ...]` | Warnings PostHog returned about the request.
+`status` | `Literal['queued', 'scheduled']` | `"scheduled"` when the email waits for its `scheduled_at`, `"queued"` when it goes out now.
+`scheduled_at` | `Optional[datetime]` | When a scheduled email goes out, in UTC. `None` for an email that goes out now, also when `scheduled_at` had already passed when PostHog accepted it.
 
 #### `posthog.emails.SendEmailResult.id`
 
@@ -940,6 +1014,18 @@ id: str
 
 ```python
 replayed: bool = False
+```
+
+#### `posthog.emails.SendEmailResult.scheduled_at`
+
+```python
+scheduled_at: Optional[datetime] = None
+```
+
+#### `posthog.emails.SendEmailResult.status`
+
+```python
+status: Literal['queued', 'scheduled']
 ```
 
 #### `posthog.emails.SendEmailResult.warnings`
@@ -992,6 +1078,7 @@ What happened to an email that `send()` queued.
 
 `status` is one of:
 
+- `scheduled`: the email waits for its `scheduled_at`.
 - `queued`: the email waits to go out.
 - `sent`: PostHog handed the email to the email provider.
 - `failed`: the email was not sent, and `reason` says why.
@@ -1056,6 +1143,7 @@ Name | Description
 `distinct_id` | The recipient's distinct ID in your product.
 `idempotency_key` | 1 to 255 visible ASCII characters.
 `max_retries` | Overrides the client's maximum number of retries for this send. `0` turns retries off.
+`scheduled_at` | When to send the email, up to 7 days ahead, on PostHog Cloud only. See `Emails.send`.
 
 **Attributes:**
 
@@ -1064,6 +1152,7 @@ Name | Type | Description
 `distinct_id` | `NotRequired[Optional[str]]` | 
 `idempotency_key` | `NotRequired[Optional[str]]` | 
 `max_retries` | `NotRequired[Optional[int]]` | 
+`scheduled_at` | `NotRequired[Optional[Union[datetime, str]]]` | 
 `template_data` | `NotRequired[Optional[Mapping[str, Any]]]` | 
 `template_id` | `Union[str, UUID]` | 
 `to` | `str` | 
@@ -1084,6 +1173,12 @@ idempotency_key: NotRequired[Optional[str]]
 
 ```python
 max_retries: NotRequired[Optional[int]]
+```
+
+#### `posthog.emails.TemplateEmailArgs.scheduled_at`
+
+```python
+scheduled_at: NotRequired[Optional[Union[datetime, str]]]
 ```
 
 #### `posthog.emails.TemplateEmailArgs.template_data`
@@ -1138,6 +1233,7 @@ Name | Description
 `distinct_id` | The recipient's distinct ID in your product.
 `idempotency_key` | 1 to 255 visible ASCII characters. Template sends and code sends share one set of keys: a key already used for another email, or for a `template_id` send, raises `idempotency_key_reused`. A retry with the same key returns the first send's result, also when its workflow was paused since.
 `max_retries` | Overrides the client's maximum number of retries for this send. `0` turns retries off.
+`scheduled_at` | When to send the email, up to 7 days ahead, on PostHog Cloud only. See `Emails.send`.
 
 **Attributes:**
 
@@ -1154,6 +1250,7 @@ Name | Type | Description
 `idempotency_key` | `NotRequired[Optional[str]]` | 
 `max_retries` | `NotRequired[Optional[int]]` | 
 `reply_to` | `NotRequired[Optional[Union[str, Sequence[str]]]]` | 
+`scheduled_at` | `NotRequired[Optional[Union[datetime, str]]]` | 
 `sensitive` | `NotRequired[Optional[bool]]` | 
 `subject` | `str` | 
 `tags` | `NotRequired[Optional[Mapping[str, str]]]` | 
@@ -1226,6 +1323,12 @@ max_retries: NotRequired[Optional[int]]
 
 ```python
 reply_to: NotRequired[Optional[Union[str, Sequence[str]]]]
+```
+
+#### `posthog.emails.CodeEmailArgs.scheduled_at`
+
+```python
+scheduled_at: NotRequired[Optional[Union[datetime, str]]]
 ```
 
 #### `posthog.emails.CodeEmailArgs.sensitive`
@@ -2722,7 +2825,7 @@ Needs the `async` extra, `posthog[async]`.
 ### `AsyncClient(...)`
 
 ```python
-AsyncClient(project_api_key: str, host: Optional[str] = None, *, debug: bool = False, max_queue_size: int = 10000, send: bool = True, on_error=None, flush_at: int = 100, flush_interval: float = 5.0, max_retries: int = 3, timeout: float = 15, thread: int = 1, disabled: bool = False, disable_geoip: bool = True, is_server: bool = True, historical_migration: bool = False, super_properties: Optional[dict[str, Any]] = None, super_options: Optional[dict[str, Any]] = None, before_send=None, log_captured_exceptions: bool = False, project_root: Optional[str] = None, capture_exception_code_variables: bool = False, code_variables_mask_patterns=None, code_variables_ignore_patterns=None, code_variables_mask_url_credentials=None, code_variables_detect_secrets=None, in_app_modules: Optional[list[str]] = None, capture_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_max_queue_size: int = 1000, capture_ai_timeout: float = 30, capture_ai_max_event_bytes: int = AI_MAX_PROPERTIES_SIZE, privacy_mode: bool = False, enable_full_ai_capture: bool = False, capture_trace_context: bool = False, secret_key: Optional[str] = None, personal_api_key: Optional[str] = None, feature_flags_request_timeout_seconds: float = 3, feature_flags_request_max_retries: int = 1, app_host: Optional[str] = None, email_request_timeout_seconds: float = 15, email_request_max_retries: int = 2, migrated_from: Optional[str] = None) -> None
+AsyncClient(project_api_key: str, host: Optional[str] = None, *, debug: bool = False, max_queue_size: int = 10000, send: bool = True, on_error=None, flush_at: int = 100, flush_interval: float = 5.0, max_retries: int = 3, timeout: float = 15, thread: int = 1, disabled: bool = False, disable_geoip: bool = True, is_server: bool = True, historical_migration: bool = False, super_properties: Optional[dict[str, Any]] = None, super_options: Optional[dict[str, Any]] = None, before_send=None, log_captured_exceptions: bool = False, project_root: Optional[str] = None, capture_exception_code_variables: bool = False, code_variables_mask_patterns=None, code_variables_ignore_patterns=None, code_variables_mask_url_credentials=None, code_variables_detect_secrets=None, in_app_modules: Optional[list[str]] = None, capture_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_max_queue_size: int = 1000, capture_ai_timeout: float = 30, capture_ai_max_event_bytes: int = AI_MAX_PROPERTIES_SIZE, privacy_mode: bool = False, enable_full_ai_capture: bool = False, capture_trace_context: bool = False, secret_key: Optional[str] = None, personal_api_key: Optional[str] = None, feature_flags_request_timeout_seconds: float = 3, feature_flags_request_max_retries: int = 1, app_host: Optional[str] = None, email_request_timeout_seconds: float = 15, email_request_max_retries: int = 2, migrated_from: Optional[str] = None, ai_trace_sample_rate: Optional[float] = None) -> None
 ```
 
 Create an async PostHog client. Import it as `AsyncPosthog` from `posthog`.
@@ -2890,7 +2993,7 @@ capture_ai(event: str, **kwargs: Unpack[OptionalCaptureArgs]) -> Optional[str]
 
 Queue an AI event for the AI capture endpoint without blocking.
 
-Takes the same arguments and returns the same value as `capture()`. The event uses a separate queue with a larger per-event size cap. The payload is sent as given, with one exception: an event over `capture_ai_max_event_bytes` is sent without `$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools`, and with `$ai_content_removal_reason="event_too_large"` and `$ai_event_bytes_before_removal` added. It is dropped with an error log if it is still too large.
+Takes the same arguments and returns the same value as `capture()`: the event UUID, or None when the event was not admitted (disabled or shut-down client, full queue, or dropped by `ai_trace_sample_rate`). `before_send` runs asynchronously in the background consumer worker; use `capture_ai_immediate()` if you need `before_send` drops reflected in the return value. The event uses a separate queue with a larger per-event size cap. The payload is sent as given, with one exception: an event over `capture_ai_max_event_bytes` is sent without `$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools`, and with `$ai_content_removal_reason="event_too_large"` and `$ai_event_bytes_before_removal` added. It is dropped with an error log if it is still too large.
 
 ### `AsyncClient.capture_ai_immediate`
 
@@ -2900,7 +3003,7 @@ async capture_ai_immediate(event: str, **kwargs: Unpack[OptionalCaptureArgs]) ->
 
 Capture one AI event and wait until its delivery attempt completes.
 
-Uses the AI capture endpoint and the `capture_ai_*` settings.
+Uses the AI capture endpoint and the `capture_ai_*` settings. Returns the event UUID, or None when dropped by `ai_trace_sample_rate` or `before_send`.
 
 ### `AsyncClient.get_remote_config_payload`
 
@@ -3255,7 +3358,7 @@ Capture an AI event on the dedicated AI capture endpoint.
 
 Beta: the signature is stable; operational limits (per-event size cap, batching, endpoint) may change without notice.
 
-Takes the same arguments and returns the same value as `capture()`: the event UUID, or None when the event was not admitted (disabled client, or dropped by `before_send`). The event is delivered on an isolated queue with its own consumer pool and a higher per-event size cap, posting to the dedicated AI ingestion endpoint. The payload is sent as given, with one exception: an event over `capture_ai_max_event_bytes` is sent without `$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools`, and with `$ai_content_removal_reason="event_too_large"` and `$ai_event_bytes_before_removal` added. It is dropped with an error log if it is still too large.
+Takes the same arguments and returns the same value as `capture()`: the event UUID, or None when the event was not admitted (disabled client, dropped by `ai_trace_sample_rate`, or dropped by `before_send`). The event is delivered on an isolated queue with its own consumer pool and a higher per-event size cap, posting to the dedicated AI ingestion endpoint. The payload is sent as given, with one exception: an event over `capture_ai_max_event_bytes` is sent without `$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools`, and with `$ai_content_removal_reason="event_too_large"` and `$ai_event_bytes_before_removal` added. It is dropped with an error log if it is still too large.
 
 **Parameters:**
 
