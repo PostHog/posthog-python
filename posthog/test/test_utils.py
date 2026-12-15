@@ -1,4 +1,5 @@
 import json
+import numbers
 import os
 import sys
 import time
@@ -9,6 +10,7 @@ from unittest import mock
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from decimal import Decimal
+from fractions import Fraction
 from typing import Iterator, Optional
 from uuid import UUID
 
@@ -17,10 +19,37 @@ from pydantic import BaseModel
 from pydantic.v1 import BaseModel as BaseModelV1
 
 from posthog import utils
+from posthog.client import Client
+from posthog.test.capture_helpers import record_sync_capture_sends
 from posthog.types import FeatureFlagResult
 
 TEST_API_KEY = "kOOlRy2QlMY9jHZQv0bKz0FZyazBUoY8Arj0lFVNjs4"
 FAKE_TEST_API_KEY = "random_key"
+
+
+class _NumpyLikeScalar:
+    """Like ``numpy.int64``: a registered number that subclasses neither int nor float."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def __int__(self):
+        return int(self.value)
+
+    def __float__(self):
+        return float(self.value)
+
+
+class _NumpyLikeInt(_NumpyLikeScalar):
+    pass
+
+
+class _NumpyLikeFloat(_NumpyLikeScalar):
+    pass
+
+
+numbers.Integral.register(_NumpyLikeInt)
+numbers.Real.register(_NumpyLikeFloat)
 
 
 @contextmanager
@@ -258,6 +287,28 @@ class TestUtils(unittest.TestCase):
             utils.clean(UUID("12345678123456781234567812345678"))
             == "12345678-1234-5678-1234-567812345678"
         )
+
+    @parameterized.expand(
+        [
+            ("registered_integral", _NumpyLikeInt(3), 3, int),
+            ("registered_real", _NumpyLikeFloat(1.5), 1.5, float),
+            ("fraction", Fraction(1, 4), 0.25, float),
+        ]
+    )
+    def test_capture_keeps_event_with_non_builtin_number(
+        self, _name, value, expected, expected_type
+    ):
+        sent = record_sync_capture_sends(self)
+        client = Client(FAKE_TEST_API_KEY, sync_mode=True)
+
+        event_uuid = client.capture(
+            "event", distinct_id="user", properties={"nested": [value]}
+        )
+
+        self.assertIsNotNone(event_uuid)
+        [sent_value] = sent[0]["properties"]["nested"]
+        self.assertEqual(sent_value, expected)
+        self.assertIs(type(sent_value), expected_type)
 
     def test_clean_with_dates(self):
         dict_with_dates = {

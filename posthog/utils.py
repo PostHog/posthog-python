@@ -107,11 +107,11 @@ def remove_trailing_slash(host: str) -> str:
 
 
 def clean(item):
-    if isinstance(item, Decimal):
-        return float(item)
+    if isinstance(item, numbers.Number):
+        return _clean_number(item)
     if isinstance(item, UUID):
         return str(item)
-    if isinstance(item, (str, bool, numbers.Number, datetime, date, type(None))):
+    if isinstance(item, (str, datetime, date, type(None))):
         return item
     if isinstance(item, (set, frozenset, list, tuple, deque)):
         return _clean_list(item)
@@ -122,6 +122,18 @@ def clean(item):
     if is_dataclass(item) and not isinstance(item, type):
         return _clean_dataclass(item)
     return _coerce_unicode(item)
+
+
+def _clean_number(item):
+    if isinstance(item, (int, float)):
+        return item
+    # json writes only int and float, so other real numbers (numpy.int64,
+    # numpy.float32, Fraction) are converted rather than costing the whole event.
+    if isinstance(item, numbers.Integral):
+        return int(item)
+    if isinstance(item, (Decimal, numbers.Real)):
+        return float(item)
+    return item
 
 
 def _clean_pydantic_model(item):
