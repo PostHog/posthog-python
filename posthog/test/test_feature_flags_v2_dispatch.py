@@ -904,8 +904,6 @@ def _load_feed(client: Client) -> None:
     # The client never knows that a property map is complete, and takes the timezone
     # and exact matching from the feed, so the fixture's context must be one it uses.
     feed = copy.deepcopy(FEED["feed"])
-    # The feed of a release before the timezone field gets the context's.
-    feed.setdefault("timezone", FEED_CONTEXT["timezone"])
     assert FEED_CONTEXT["properties_complete"] is False
     assert feed["timezone"] == FEED_CONTEXT["timezone"]
     assert FEED_CONTEXT["explicit_exact_matching"] is (
@@ -2158,14 +2156,18 @@ def test_the_client_replay_covers_the_corpora():
     succeeding = [case for case in REPLAYED if case["expected"]["status"] == "success"]
     reachable = [case for case in succeeding if _reachable(case)]
     other_timezone = [
-        case for case in reachable if case["context"]["timezone"] != "UTC"
+        case for case in reachable if case["context"]["timezone"] not in ("UTC", None)
     ]
-    # Results through the client, and those of them in another timezone than UTC;
-    # results of a complete property map that the client cannot reproduce; errors and
-    # parse errors.
+    unknown_timezone = [
+        case for case in reachable if case["context"]["timezone"] is None
+    ]
+    # Results through the client, those of them in another timezone than UTC and those
+    # of them without a known timezone; results of a complete property map that the
+    # client cannot reproduce; errors and parse errors.
     assert (
         len(reachable),
         len(other_timezone),
+        len(unknown_timezone),
         len(succeeding) - len(reachable),
         len(REPLAYED) - len(succeeding),
-    ) == (214, 8, 8, 48)
+    ) == (218, 8, 4, 8, 51)
