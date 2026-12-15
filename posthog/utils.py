@@ -111,7 +111,15 @@ def clean(item):
         return float(item)
     if isinstance(item, UUID):
         return str(item)
-    if isinstance(item, (str, bool, numbers.Number, datetime, date, type(None))):
+    if isinstance(item, (str, bool, int, float, datetime, date, type(None))):
+        return item
+    # json writes only int and float, so other real numbers (numpy.int64,
+    # numpy.float32, Fraction) are converted rather than costing the whole event.
+    if isinstance(item, numbers.Integral):
+        return int(item)
+    if isinstance(item, numbers.Real):
+        return float(item)
+    if isinstance(item, numbers.Number):
         return item
     if isinstance(item, (set, frozenset, list, tuple, deque)):
         return _clean_list(item)
