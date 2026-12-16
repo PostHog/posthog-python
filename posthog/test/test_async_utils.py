@@ -405,6 +405,25 @@ class TestBackgroundEventLoopRunner(unittest.TestCase):
         finally:
             runner.close()
 
+    def test_run_shares_its_timeout_with_waiting_for_an_earlier_awaitable(self):
+        runner = _BackgroundEventLoopRunner()
+
+        async def slow_cleanup():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0.2)
+
+        try:
+            with self.assertRaises(TimeoutError):
+                runner.run(slow_cleanup(), timeout=0.05)
+            started = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                runner.run(asyncio.Event().wait(), timeout=0.3)
+            self.assertLess(time.monotonic() - started, 0.45)
+        finally:
+            runner.close()
+
     def test_run_after_a_cooperative_timeout_runs_the_next_awaitable(self):
         runner = _BackgroundEventLoopRunner()
 

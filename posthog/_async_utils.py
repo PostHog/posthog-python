@@ -3,6 +3,7 @@ import concurrent.futures
 import inspect
 import sys
 import threading
+import time
 from collections.abc import Awaitable
 from contextvars import Context, copy_context
 from typing import Any, Optional
@@ -80,6 +81,7 @@ class _BackgroundEventLoopRunner:
             self._close_awaitable(awaitable)
             raise RuntimeError("cannot synchronously run from the runner thread")
 
+        deadline = None if timeout is None else time.monotonic() + timeout
         abandoned = self._abandoned
         if abandoned is not None and abandoned[0] is self._loop:
             # Within this call's own time budget, let the earlier awaitable finish
@@ -106,7 +108,9 @@ class _BackgroundEventLoopRunner:
             raise
         timed_out = False
         try:
-            return future.result(timeout)
+            return future.result(
+                None if deadline is None else max(0.0, deadline - time.monotonic())
+            )
         except concurrent.futures.TimeoutError:
             if future.done():
                 # On Python 3.11+ this is the builtin TimeoutError, which the
