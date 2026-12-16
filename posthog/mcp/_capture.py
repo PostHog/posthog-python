@@ -55,6 +55,7 @@ def capture_event(
         "protocol_version": event_input.get("protocol_version"),
         "client_user_agent": event_input.get("client_user_agent"),
         "vendor_client": event_input.get("vendor_client"),
+        "client_capabilities": event_input.get("client_capabilities"),
         **_actor_fields(actor),
         "resource_name": event_input.get("resource_name"),
         "tool_category": event_input.get("tool_category"),

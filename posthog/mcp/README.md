@@ -164,6 +164,24 @@ keep their injected arguments, and the virtual tools stay listed.
 SDK has no request context for it, so `extra["ctx"]` carries only `.request`.
 `get_request_headers(extra)` works the same as for any other request.
 
+## Client capabilities
+
+On the 2026-07-28 revision a client declares its optional capabilities on every request, in
+`_meta["io.modelcontextprotocol/clientCapabilities"]`. Every MCP event for that request, except
+`$exception`, carries them as `$mcp_client_capabilities`: a sorted array of tokens built from the
+object's keys, one per capability and one per sub-capability, such as
+`["elicitation", "elicitation.form", "sampling", "sampling.tools"]`. Values are never read. A
+bare `"elicitation": {}` also gives `elicitation.form`, which the revision reads as form mode. An
+empty object gives `[]`: the client declared nothing optional. A request without the key, on any
+revision, sends no property, which does not mean the client lacks a capability. The array is read
+from each request's own `_meta`, never from `initialize` or an earlier request, and is sent whether
+or not parameter capture is on. On MCP SDK 1.x.x over HTTP, `$mcp_initialize` never carries it: the
+SDK answers that handshake outside any request context, and the SDK does not parse the request body
+to find it.
+
+A custom dispatcher passes the request's `_meta` as `request_meta` to every `PostHogMCP.capture_*`
+method, as the client sent it, reserved keys included.
+
 ## Event options
 
 Set capture options, such as `cookieless_mode` or `process_person_profile`, on
@@ -328,6 +346,7 @@ posthog.capture_tool_call(
     llm_model_source=call.llm_model_source,
     session_id=prepared.session_id,
     conversation_id=prepared.conversation_id,
+    request_meta=request.get("params", {}).get("_meta"),
 )
 return prepared.result
 ```

@@ -74,7 +74,7 @@ jobs:
 
             - name: Check public API snapshot
               run: |
-                  UV_PROJECT_ENVIRONMENT=$pythonLocation uv run --extra dev --with pytest --with pytest-timeout --with pytest-asyncio python .github/scripts/test_check_public_api.py
+                  UV_PROJECT_ENVIRONMENT=$pythonLocation uv run --locked --extra dev --with pytest --with pytest-timeout --with pytest-asyncio python .github/scripts/test_check_public_api.py
                   make public_api_check
 
     strict-type-smoke:
@@ -109,7 +109,7 @@ jobs:
                   python-version: 3.11
 
             - name: Install uv
-              uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+              uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
               with:
                   version: "0.13.4"
                   enable-cache: true
@@ -117,7 +117,7 @@ jobs:
             - name: Build and verify distributions
               run: |
                   uv build
-                  uv run --with twine twine check dist/*
+                  uv run --locked --with twine twine check dist/*
 
     tests:
         name: Python ${{ matrix.python-version }} tests
@@ -137,7 +137,7 @@ jobs:
                   python-version: ${{ matrix.python-version }}
 
             - name: Install uv
-              uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+              uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
               with:
                   version: "0.13.4"
                   enable-cache: true
@@ -145,7 +145,7 @@ jobs:
             - name: Install test dependencies
               shell: bash
               run: |
-                  UV_PROJECT_ENVIRONMENT=$pythonLocation uv sync --extra test
+                  UV_PROJECT_ENVIRONMENT=$pythonLocation uv sync --locked --extra test
 
             - name: Run posthog tests
               run: |
@@ -188,7 +188,7 @@ jobs:
                   python-version: ${{ matrix.python-version }}
 
             - name: Install uv
-              uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+              uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
               with:
                   version: "0.13.4"
                   enable-cache: true
@@ -196,13 +196,13 @@ jobs:
             - name: Install test dependencies
               shell: bash
               run: |
-                  UV_PROJECT_ENVIRONMENT=$pythonLocation uv sync --extra test
+                  UV_PROJECT_ENVIRONMENT=$pythonLocation uv sync --locked --extra test
 
             - name: Swap in MCP packages
               if: matrix.mcp-major != 'v1'
               shell: bash
               run: |
-                  uv pip uninstall --python "$pythonLocation" fastmcp
+                  uv pip uninstall --python "$pythonLocation" fastmcp fastmcp-slim
                   uv pip install --python "$pythonLocation" ${{ matrix.mcp-packages }}
 
             - name: Run MCP tests against SDK ${{ matrix.mcp-major }}
@@ -259,7 +259,7 @@ jobs:
 
             - name: Install uv
               if: steps.changes.outputs.changed == 'true'
-              uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+              uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
               with:
                   version: "0.13.4"
                   enable-cache: true
@@ -269,9 +269,9 @@ jobs:
               shell: bash
               run: |
                   set -euo pipefail
-                  UV_PROJECT_ENVIRONMENT=$pythonLocation uv run --extra test --with pytest-crap --with pytest-cov pytest .github/scripts/test_check_crap_threshold.py --timeout=30 -q
-                  UV_PROJECT_ENVIRONMENT=$pythonLocation uv run --extra test --with pytest-crap --with pytest-cov pytest posthog/test/test_utils.py posthog/test/test_size_limited_dict.py --timeout=30 --cov=posthog.utils -q
-                  UV_PROJECT_ENVIRONMENT=$pythonLocation uv run --extra test --with pytest-crap --with pytest-cov python .github/scripts/check_crap_threshold.py posthog/utils.py --max-crap 10
+                  UV_PROJECT_ENVIRONMENT=$pythonLocation uv run --locked --extra test --with pytest-crap --with pytest-cov pytest .github/scripts/test_check_crap_threshold.py --timeout=30 -q
+                  UV_PROJECT_ENVIRONMENT=$pythonLocation uv run --locked --extra test --with pytest-crap --with pytest-cov pytest posthog/test/test_utils.py posthog/test/test_size_limited_dict.py --timeout=30 --cov=posthog.utils -q
+                  UV_PROJECT_ENVIRONMENT=$pythonLocation uv run --locked --extra test --with pytest-crap --with pytest-cov python .github/scripts/check_crap_threshold.py posthog/utils.py --max-crap 10
 
     import-check:
         name: Python ${{ matrix.python-version }} import check
@@ -314,7 +314,7 @@ jobs:
                   python-version: ${{ matrix.python-version }}
 
             - name: Install uv
-              uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+              uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
               with:
                   version: "0.13.4"
                   enable-cache: true
@@ -326,25 +326,25 @@ jobs:
               shell: bash
               working-directory: openfeature-provider
               run: |
-                  UV_PROJECT_ENVIRONMENT=$pythonLocation uv sync --package openfeature-provider-posthog --extra dev
+                  UV_PROJECT_ENVIRONMENT=$pythonLocation uv sync --locked --package openfeature-provider-posthog --extra dev
 
             - name: Run provider tests
               working-directory: openfeature-provider
               run: |
-                  uv run --package openfeature-provider-posthog pytest --verbose
+                  uv run --locked --package openfeature-provider-posthog pytest --verbose
 
             - name: Lint and type-check provider
               working-directory: openfeature-provider
               run: |
-                  uv run --package openfeature-provider-posthog ruff format --check .
-                  uv run --package openfeature-provider-posthog ruff check .
-                  uv run --package openfeature-provider-posthog mypy .
+                  uv run --locked --package openfeature-provider-posthog ruff format --check .
+                  uv run --locked --package openfeature-provider-posthog ruff check .
+                  uv run --locked --package openfeature-provider-posthog mypy .
 
             - name: Build and verify provider distribution
               working-directory: openfeature-provider
               run: |
                   uv build --package openfeature-provider-posthog --out-dir dist
-                  uv run --with twine twine check dist/*
+                  uv run --locked --with twine twine check dist/*
 
             - name: Smoke test built wheel in a clean environment
               working-directory: openfeature-provider
@@ -369,7 +369,7 @@ jobs:
                   python-version: 3.12
 
             - name: Install uv
-              uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+              uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
               with:
                   version: "0.13.4"
                   enable-cache: true

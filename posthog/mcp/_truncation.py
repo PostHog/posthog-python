@@ -362,6 +362,20 @@ def _truncate_to_size(event: Dict[str, Any]) -> Dict[str, Any]:
     for field in _NORMALIZED_FIELDS:
         if minimal.get(field) is not None:
             minimal[field] = _normalize_field(field, minimal[field], 1)
+    # The capability tokens are kept whole or dropped whole, never shortened: a
+    # cut token would name a capability no client declared. Shrink the rest to
+    # leave room for them first, and drop them only when that is not enough.
+    # Like the rest of this pass it is best effort: an event of many strings too
+    # short to cut can still end over the bound.
+    capabilities = minimal.pop("client_capabilities", None)
+    if capabilities is not None:
+        room = _json_byte_size({"client_capabilities": capabilities})
+        kept = {
+            **_truncate_largest_fields(minimal, MAX_EVENT_BYTES - room),
+            "client_capabilities": capabilities,
+        }
+        if _json_byte_size(kept) <= MAX_EVENT_BYTES:
+            return kept
     return _truncate_largest_fields(minimal, MAX_EVENT_BYTES)
 
 

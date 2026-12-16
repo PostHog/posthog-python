@@ -777,3 +777,86 @@ async def test_a_fresh_lowlevel_server_strips_injected_arguments_from_a_strict_t
 
     assert "error" not in response.json(), response.text
     assert received == [{"query": "flags"}]
+
+
+CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities"
+
+
+@pytest.mark.parametrize(
+    "make", [make_server, make_lowlevel_server], ids=["mcpserver", "lowlevel"]
+)
+async def test_each_request_carries_its_own_capabilities(make):
+    """2026-07-28 requires the key, so the request without it is a legacy one.
+    The legacy request that carries it is recorded too: there is no version check."""
+    server = make()
+    client = FakeClient()
+    instrument(server, client, MCPAnalyticsOptions())
+    declared = {
+        "sampling": {"tools": {}},
+        "elicitation": {"form": {}, "url": {}},
+        "extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": ["text/html"]}},
+        "roots": {"listChanged": True},
+    }
+
+    def legacy_call(request_id, meta):
+        params = {"name": "add", "arguments": {"a": 1, "b": 2}}
+        if meta is not None:
+            params["_meta"] = meta
+        return http.post(
+            "/mcp", json=rpc("tools/call", params, request_id), headers=legacy_headers()
+        )
+
+    async with wire(server) as http:
+        await http.post(
+            "/mcp",
+            json=rpc(
+                "tools/list",
+                {"_meta": {**modern_meta(), CAPABILITIES_KEY: {"elicitation": {}}}},
+            ),
+            headers=modern_headers("tools/list"),
+        )
+        await modern_call(
+            http, "add", {"a": 1, "b": 2}, 2, meta={CAPABILITIES_KEY: declared}
+        )
+        await legacy_call(3, None)
+        await legacy_call(4, {CAPABILITIES_KEY: {"futureThing": {"mode": {}}}})
+    await _flush()
+
+    [listing] = _events(client, "$mcp_tools_list")
+    assert listing["properties"]["$mcp_client_capabilities"] == [
+        "elicitation",
+        "elicitation.form",
+    ]
+    modern, without_key, legacy_with_key = _events(client, "$mcp_tool_call")
+    assert modern["properties"]["$mcp_client_capabilities"] == [
+        "elicitation",
+        "elicitation.form",
+        "elicitation.url",
+        "extensions",
+        "extensions.io.modelcontextprotocol/ui",
+        "roots",
+        "sampling",
+        "sampling.tools",
+    ]
+    assert "$mcp_client_capabilities" not in without_key["properties"]
+    assert legacy_with_key["properties"]["$mcp_client_capabilities"] == [
+        "futureThing",
+        "futureThing.mode",
+    ]
+
+
+async def test_modern_failed_call_keeps_capabilities_off_the_exception():
+    server = make_server()
+    client = FakeClient()
+    instrument(server, client, MCPAnalyticsOptions(capture_parameters=False))
+
+    async with wire(server) as http:
+        await modern_call(http, "boom", {}, meta={CAPABILITIES_KEY: {"sampling": {}}})
+    await _flush()
+
+    [call] = _events(client, "$mcp_tool_call")
+    assert call["properties"]["$mcp_is_error"] is True
+    assert call["properties"]["$mcp_client_capabilities"] == ["sampling"]
+    assert "$mcp_parameters" not in call["properties"]
+    [exception] = _events(client, "$exception")
+    assert "$mcp_client_capabilities" not in exception["properties"]

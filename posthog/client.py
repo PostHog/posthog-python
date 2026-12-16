@@ -63,12 +63,17 @@ from posthog.tracing._otlp import host_resource_attributes
 from posthog.tracing._pipeline import PostHogTraces
 from posthog.tracing.span import Span
 from posthog.tracing._span import inert_span as _inert_span
+from ._ai_trace_sample_rate import (
+    _resolve_ai_trace_sample_rate,
+    _sample_ai_trace_event,
+)
 from posthog.capture_compression import (
     CaptureCompression,
     _resolve_capture_ai_compression,
     _resolve_capture_compression,
 )
 from posthog.capture_event import (
+    _EventDefaults,
     _build_event_defaults,
     _event_options,
     _fill_event_defaults,
@@ -211,6 +216,7 @@ from queue import Empty, Full, Queue
 
 
 _configure_posthog_logging()
+
 
 MAX_DICT_SIZE = 50_000
 _ATEXIT_FLUSH_TIMEOUT_SECONDS = 1.0
@@ -1092,6 +1098,12 @@ class _Lane:
             while self._active_sync_sends:
                 self._sync_sends_done.wait()
 
+    def _uploads_succeeded(self) -> int:
+        return sum(consumer._uploads_succeeded for consumer in self.consumers)
+
+    def _uploads_failed(self) -> int:
+        return sum(consumer._uploads_failed for consumer in self.consumers)
+
     def flush(self, timeout_seconds: Optional[float]) -> None:
         """Block until this lane's queue drains, or until `timeout_seconds` elapse.
 
@@ -1107,7 +1119,21 @@ class _Lane:
             deadline = (
                 None if timeout_seconds is None else time.monotonic() + timeout_seconds
             )
+            # An on_error callback that captures keeps the queue from draining
+            # while every send fails, so stop once uploads stop making progress.
+            succeeded = self._uploads_succeeded()
+            failed_since_progress = self._uploads_failed()
             while queue.unfinished_tasks:
+                if self._uploads_succeeded() != succeeded:
+                    succeeded = self._uploads_succeeded()
+                    failed_since_progress = self._uploads_failed()
+                elif self._uploads_failed() - failed_since_progress >= 2:
+                    self.log.warning(
+                        "%s lane flush stopped because uploads keep failing; %s items stay queued.",
+                        self.name,
+                        queue.unfinished_tasks,
+                    )
+                    return
                 if deadline is None and not any(
                     consumer.is_alive() for consumer in self.consumers
                 ):
@@ -1326,6 +1352,7 @@ class Client(object):
         email_request_timeout_seconds: float = 15,
         email_request_max_retries: int = 2,
         migrated_from: Optional[str] = None,
+        ai_trace_sample_rate: Optional[float] = None,
     ):
         """
         Initialize a new PostHog client instance.
@@ -1412,6 +1439,22 @@ class Client(object):
                 ``posthog.emails.Emails`` for which errors retry and the backoff.
             migrated_from: The email provider you moved from, such as
                 ``"resend"``. ``emails`` sends it with every request.
+            ai_trace_sample_rate: Optional sample rate between 0.0 and 1.0 for
+                AI observability events (``$ai_*``). Events carrying a
+                non-blank string ``$ai_trace_id`` (from the event, a context
+                ``tag()`` or ``super_properties``) are sampled by trace id
+                using deterministic SHA-1 hashing (matching feature flag
+                bucketing) so that entire traces are either kept or dropped
+                together. Events whose trace id is a number or boolean are
+                always kept. Sampling runs before
+                ``send_feature_flags`` evaluation and ``before_send``, so a
+                dropped event makes no flag request and the hook never sees
+                it. Kept events gain an ``$ai_trace_sample_rate`` property.
+                Unset or 1.0 means no sampling. Can also be set via the
+                ``POSTHOG_AI_TRACE_SAMPLE_RATE`` environment variable. Applies
+                to events captured through ``Client`` (``capture()``,
+                ``capture_ai()``, and provider wrappers); does not apply to
+                ``posthog.ai.otel``, which exports spans directly via OTLP.
             super_properties: Properties for every captured event. They fill
                 only keys the event leaves unset, before ``before_send`` runs.
                 ``$set``, ``$set_once``, ``$groups`` and ``$group_set`` fill
@@ -1734,6 +1777,9 @@ class Client(object):
             else DEFAULT_CODE_VARIABLES_DETECT_SECRETS
         )
         self.in_app_modules = in_app_modules
+        self.ai_trace_sample_rate = _resolve_ai_trace_sample_rate(
+            ai_trace_sample_rate, self.log
+        )
 
         if project_root is None:
             try:
@@ -2642,8 +2688,8 @@ class Client(object):
 
         Takes the same arguments and returns the same value as `capture()`:
         the event UUID, or None when the event was not admitted (disabled
-        client, or dropped by `before_send`). The event is queued on an
-        isolated AI lane with its own consumer pool and a higher per-event
+        client, dropped by `ai_trace_sample_rate`, or dropped by `before_send`).
+        The event is queued on an isolated AI lane with its own consumer pool and a higher per-event
         size cap, posting to the dedicated AI ingestion endpoint. The payload
         is sent as given, with one exception: an event over
         the AI event limit (see `capture_ai_max_event_bytes`) is sent without
@@ -2706,6 +2752,18 @@ class Client(object):
 
         if groups:
             _merge_groups(properties, groups)
+
+        context_properties = _context_tag_defaults()
+        # Sample before send_feature_flags so a dropped trace makes no flag request.
+        if not _sample_ai_trace_event(
+            msg,
+            self.ai_trace_sample_rate,
+            self.log,
+            _EventDefaults(
+                property_layers=(context_properties, self.super_properties or {})
+            ),
+        ):
+            return None
 
         extra_properties: dict[str, Any] = {}
 
@@ -2823,7 +2881,7 @@ class Client(object):
             disable_geoip,
             lane,
             property_allowlist=property_allowlist,
-            context_properties=_context_tag_defaults(),
+            context_properties=context_properties,
             context_options=_context_get_context_options(),
             personless=personless,
             system_properties=system_context(),
@@ -5023,6 +5081,7 @@ class Client(object):
             cohort_properties=snapshot["cohorts"],
             flags_by_key=snapshot["flags_by_key"],
             property_matching_version=snapshot.get("property_matching_version", 1),
+            timezone=snapshot["project_timezone"],
             evaluation_cache={},
             warn_on_unknown_groups=warn_on_unknown_groups,
         )

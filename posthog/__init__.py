@@ -555,6 +555,7 @@ timeout = None  # type: Optional[float]
 capture_ai_max_queue_size = None  # type: Optional[int]
 capture_ai_timeout = None  # type: Optional[float]
 capture_ai_max_event_bytes = None  # type: Optional[int]
+ai_trace_sample_rate = None  # type: Optional[float]
 # The client's `capture_compression` option. Named differently because
 # `posthog.capture_compression = ...` would shadow the `posthog.capture_compression`
 # module and break `import posthog.capture_compression`.
@@ -666,8 +667,8 @@ def capture_ai(event: str, **kwargs: Unpack[OptionalCaptureArgs]) -> Optional[st
     batching, endpoint) may change without notice.
 
     Takes the same arguments and returns the same value as `capture()`: the
-    event UUID, or None when the event was not admitted (disabled client, or
-    dropped by `before_send`). The event is delivered on an isolated queue
+    event UUID, or None when the event was not admitted (disabled client,
+    dropped by `ai_trace_sample_rate`, or dropped by `before_send`). The event is delivered on an isolated queue
     with its own consumer pool and a higher per-event size cap, posting to
     the dedicated AI ingestion endpoint. The payload is sent as given, with
     one exception: an event over the AI event limit (see
@@ -1654,6 +1655,7 @@ def setup() -> Client:
             "capture_ai_max_queue_size": capture_ai_max_queue_size,
             "capture_ai_timeout": capture_ai_timeout,
             "capture_ai_max_event_bytes": capture_ai_max_event_bytes,
+            "ai_trace_sample_rate": ai_trace_sample_rate,
         }
         default_client = Client(
             configured_api_key,

@@ -1,5 +1,82 @@
 # posthog
 
+## 8.17.7 — 2026-12-16
+
+### Patch changes
+
+- [e78387a4](https://github.com/posthog/posthog-python/commit/e78387a4785b027fdc749d87a268e6ad20743457) `posthog.mcp`: read `$mcp_tool_description` and `$mcp_tool_category` on `$mcp_tool_call` events from the server's registered tool when the tool is called, instead of only from an earlier `tools/list`. A call that arrives before any listing, or after the registered tool changed, now reports the registered values, and a server that varies its listing no longer changes them depending on which listing came last. A raw low-level server has no registry, so it keeps using the last listing. — Thanks @soleroa for your first contribution 🎉!
+
+## 8.17.6 — 2026-12-15
+
+### Patch changes
+
+- [0106b7af](https://github.com/posthog/posthog-python/commit/0106b7afb9cdd5f72ec233f6d6aaf53ed78b76b1) `flush()` now returns when two uploads in a row fail without any upload succeeding. Before, an `on_error` callback that called `capture()` kept the queue from draining while the server was down, so `flush()` kept sending until its timeout, and `flush(timeout_seconds=None)` never returned. Events captured during the flush stay queued for the next flush. — Thanks @4evnq for your first contribution 🎉!
+- [485c2635](https://github.com/posthog/posthog-python/commit/485c2635b095b0359c04aed2b79cab517acd8419) Stop dropping whole events when a property is a number that `json` cannot write, such as `numpy.int64`, `numpy.float32` or `fractions.Fraction`. These are now sent as plain integers and floats. — Thanks @Shubham0523 for your first contribution 🎉!
+
+## 8.17.5 — 2026-12-15
+
+### Patch changes
+
+- [edd5998d](https://github.com/posthog/posthog-python/commit/edd5998dd3a9ebed9a8cff6719ff86a239f29f25) Report the served service tier of a streamed OpenAI Responses call from the terminal response, not the requested tier (such as `auto`) that `response.created` echoes. — Thanks @utsxvrai for your first contribution 🎉!
+- [d0bac1af](https://github.com/posthog/posthog-python/commit/d0bac1afdc24b7076c431967f92a217b1db428d5) fix(ai): the LangChain callback handler now uses the context distinct ID instead of falling back to a personless run ID — Thanks @pcbeingused33!
+
+## 8.17.4 — 2026-12-15
+
+### Patch changes
+
+- [124a7974](https://github.com/posthog/posthog-python/commit/124a7974e43edeb0533ac84aae9563986bcebdd0) Local evaluation of version 1 flags reads dates as the flags service does when the flag definitions give the project's timezone. A date, or a date and time without a UTC offset, in a filter or in a person or group property is read as a wall clock in that timezone, and a relative date such as `-7d` counts back on its wall clock. A `date` property value is midnight there, and a `datetime` without a timezone is a wall clock there, as in a remote evaluation. A wall clock that a daylight saving transition repeats is its earlier instant, and one that a transition skips makes the condition inconclusive, so the flag falls back to remote evaluation. So does a number in a string, such as `20240601`, which the flags service reads as Unix seconds. Without a timezone, or with one that does not resolve here, dates are read in UTC as before. — Thanks @andehen!
+
+## 8.17.3 — 2026-12-14
+
+### Patch changes
+
+- [76e7f3b2](https://github.com/posthog/posthog-python/commit/76e7f3b28e9b9137cb5b00ddf43598cfd4236f91) `posthog.ai`: more tool credentials are replaced with `[REDACTED]` in `$ai_tools` and in OpenTelemetry tool definitions. A Google Interactions MCP tool (`"type": "mcp_server"`) now has its `headers` and `authorization` masked, like an `mcp` tool. Gemini credential keys and tool fields are matched whatever their case or separators, so `API_KEY`, `api-key` and `Auth-Config` are masked like `api_key` and `authConfig`. A tool dict with one of the Gemini tool fields the capture-ai spec lists (`googleMaps`, `retrieval`, ...) is now treated as a Gemini tool even when google-genai isn't imported, which the LangChain and OpenTelemetry paths can hit. Function declarations are still left as sent. A tool entry that can't be read (too deeply nested, cyclic, or whose `model_dump()` fails) is captured as a stub with only its `type` instead of raising into the provider call. — Thanks @https-shubhamsahu for your first contribution 🎉!
+
+## 8.17.2 — 2026-12-14
+
+### Patch changes
+
+- [dcf0f9da](https://github.com/posthog/posthog-python/commit/dcf0f9daccc9704cf949879841042c4ef545986e) fix(ai): OpenAI and Gemini embedding events now use the context distinct ID instead of falling back to a personless trace ID — Thanks @pcbeingused33!
+
+## 8.17.1 — 2026-12-14
+
+### Patch changes
+
+- [a29075ad](https://github.com/posthog/posthog-python/commit/a29075ad5f68e34424fcce87f73612fbf7d9ab3e) `ai_trace_sample_rate` now drops a sampled-out AI event before `send_feature_flags` evaluation, so it no longer makes a flag request — Thanks @marandaneto!
+
+## 8.17.0 — 2026-12-13
+
+### Minor changes
+
+- [d91e30c6](https://github.com/posthog/posthog-python/commit/d91e30c62f098896728c5dce83efcfd8a73d7b1c) Add `ai_trace_sample_rate` option and `POSTHOG_AI_TRACE_SAMPLE_RATE` environment variable to sample AI observability events (`$ai_*`) by trace ID across `Client`, `AsyncClient` / `AsyncPosthog`, and module-level `posthog` setup using deterministic SHA-1 hashing matching feature flag bucketing. — Thanks @Shubham-dev-stack for your first contribution 🎉!
+
+## 8.16.1 — 2026-12-11
+
+### Patch changes
+
+- [1792a06d](https://github.com/posthog/posthog-python/commit/1792a06d5b58720682f680fb4c5ad26c391f8d4d) `posthog.mcp`: credentials in relative URLs are now redacted from captured MCP events, the same way as in absolute URLs. This covers a scheme-relative `//user:pass@host/` and a path-relative reference with a query or fragment, such as `/callback?code=…`, `./cb?token=…`, `?access_token=…` or `#access_token=…`, whether it appears in prose, as a whole string, or nested in a URL field value. Bare paths such as `/docs/intro` are unchanged.
+  
+  A URL nested in a query or fragment field value is now kept only when it is a plain address (scheme, host and path). One with a query, fragment, userinfo, `;`, `&`, `=`, `%` or whitespace is redacted whole, so a redirect value such as `?next=https://app/cb?state=x` becomes `[redacted]`. A field value that reads as a field list (`a=1&password=x`, `a=1; password=x`) is redacted. Key-only fields are kept as written, so code such as `session?.token` is not redacted. — Thanks @lucasheriques!
+
+## 8.16.0 — 2026-12-10
+
+### Minor changes
+
+- [be8fb0be](https://github.com/posthog/posthog-python/commit/be8fb0bebe32cf987384cd4f762ea542b93acafc) `posthog.mcp`: record the optional capabilities a request declares in `_meta["io.modelcontextprotocol/clientCapabilities"]` (MCP revision 2026-07-28) as `$mcp_client_capabilities`, a sorted array of tokens such as `["elicitation", "elicitation.form", "sampling"]` built from the object's keys, never its values. It is read from each request's own `_meta` on every instrumented server and is sent on every MCP event for that request except `$exception`, including `[]` when the client declared nothing optional. Requests without the key are unchanged. `PostHogMCP.capture_tools_list`, `capture_initialize`, `capture_missing_capability` and `capture_feedback` take a new `request_meta` argument, and `capture_tool_call` and `capture_input_required` set the property from the `request_meta` they already accept. — Thanks @gesh!
+
+## 8.15.6 — 2026-12-09
+
+### Patch changes
+
+- [73f92a87](https://github.com/posthog/posthog-python/commit/73f92a87a8a87ed17ff55cfa3eb336822c30d6a2) Keep OpenTelemetry exports to PostHog at 100 AI spans per request, so large flushes are no longer rejected. — Thanks @ioannisj!
+
+## 8.15.5 — 2026-12-09
+
+### Patch changes
+
+- [5b19d596](https://github.com/posthog/posthog-python/commit/5b19d5961fc76a824d36bd99c8e1d87a49942648) `posthog.mcp`: `instrument()` now warns when the installed MCP SDK is older than `mcp` 1.30 on the 1.x line or 2.2 on the 2.x line, because earlier releases have known security advisories. This is only a warning; `mcp` remains an unpinned peer dependency. — Thanks @marandaneto!
+- [a51f772c](https://github.com/posthog/posthog-python/commit/a51f772c78424728d1d0b06be227e640237db160) Raise the minimum `requests` version to 2.32.4 (from 2.7) and declare `urllib3>=1.26`, which the SDK imports directly. Older `requests` releases are affected by known CVEs. — Thanks @marandaneto!
+
 ## 8.15.4 — 2026-12-09
 
 ### Patch changes

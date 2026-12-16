@@ -1316,3 +1316,72 @@ def test_prepare_tool_result_copy_failures_never_pin_a_shared_handle(make_result
         assert prepared.result is result
         assert prepared.conversation_id is None
         assert prepared.session_id is None
+
+
+_CAPABILITIES_META = {
+    "io.modelcontextprotocol/clientCapabilities": {"elicitation": {"form": {}}},
+    "io.modelcontextprotocol/clientInfo": {"name": "probe", "version": "1"},
+}
+
+
+@pytest.mark.parametrize(
+    "capture, event",
+    [
+        (
+            lambda c, m: c.capture_tool_call("search_docs", request_meta=m),
+            "$mcp_tool_call",
+        ),
+        (
+            lambda c, m: c.capture_input_required("search_docs", request_meta=m),
+            "$mcp_input_required",
+        ),
+        (lambda c, m: c.capture_initialize(request_meta=m), "$mcp_initialize"),
+        (
+            lambda c, m: c.capture_tools_list(tool_names=["a"], request_meta=m),
+            "$mcp_tools_list",
+        ),
+        (
+            lambda c, m: c.capture_missing_capability(context="csv", request_meta=m),
+            "$mcp_missing_capability",
+        ),
+        (
+            lambda c, m: c.capture_feedback(
+                report=FeedbackReport(summary="great"), request_meta=m
+            ),
+            "$mcp_feedback",
+        ),
+    ],
+)
+async def test_capture_methods_record_capabilities_from_request_meta(capture, event):
+    client, captured = make_client()
+    capture(client, _CAPABILITIES_META)
+    capture(client, {"io.modelcontextprotocol/clientInfo": {"name": "probe"}})
+    capture(client, None)
+    await _flush()
+
+    with_key, without_key, no_meta = _events(captured, event)
+    assert with_key["properties"]["$mcp_client_capabilities"] == [
+        "elicitation",
+        "elicitation.form",
+    ]
+    assert "$mcp_client_capabilities" not in without_key["properties"]
+    assert "$mcp_client_capabilities" not in no_meta["properties"]
+
+
+async def test_a_failed_manual_call_keeps_capabilities_off_the_exception():
+    client, captured = make_client()
+    client.capture_tool_call(
+        "explode",
+        is_error=True,
+        error=ValueError("boom"),
+        request_meta=_CAPABILITIES_META,
+    )
+    await _flush()
+
+    [call] = _events(captured, "$mcp_tool_call")
+    assert call["properties"]["$mcp_client_capabilities"] == [
+        "elicitation",
+        "elicitation.form",
+    ]
+    [exception] = _events(captured, "$exception")
+    assert "$mcp_client_capabilities" not in exception["properties"]

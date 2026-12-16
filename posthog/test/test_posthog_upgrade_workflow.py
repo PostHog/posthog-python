@@ -132,6 +132,7 @@ def select(tmp_path):
             "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
             "PACKAGE_NAME": "posthoganalytics",
             "PACKAGE_VERSION": version,
+            "POSTHOG_MONOREPO": "PostHog/posthog",
             "GITHUB_OUTPUT": str(output),
             "MOCK_CALLS": str(calls),
             "MOCK_FIXTURE": json.dumps({"prs": prs, **fixture}),

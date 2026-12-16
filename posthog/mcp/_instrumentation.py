@@ -23,6 +23,7 @@ from typing import (
     FrozenSet,
     List,
     Literal,
+    NamedTuple,
     Optional,
     Set,
 )
@@ -77,6 +78,7 @@ from .constants import is_sessionless_protocol_version
 from .logger import log, warn
 from .request_headers import get_request
 from ._sanitization import build_captured_mcp_parameters
+from ._client_capabilities import stamp_client_capabilities
 from ._transport_identity import stamp_transport_identity
 from ._client_conversation import (
     ClientConversation,
@@ -344,6 +346,9 @@ async def record_initialize(
     await _apply_event_properties(data, event, request, extra)
     await _apply_event_options(data, event, request, extra)
     stamp_transport_identity(event, extra)
+    # The handshake's own `_meta`, never its `params.capabilities`. The mcp 1.x
+    # ASGI seam has no request context, so its handshake carries none.
+    stamp_client_capabilities(event, extra)
     fire_and_forget(capture_event(data, event), data)
 
 
@@ -404,6 +409,7 @@ async def _maybe_emit_initialize(
     await _apply_event_properties(data, event, request, extra)
     await _apply_event_options(data, event, request, extra)
     stamp_transport_identity(event, extra)
+    stamp_client_capabilities(event, extra)
     fire_and_forget(capture_event(data, event), data)
 
 
@@ -598,6 +604,9 @@ class ToolCallLifecycle:
     arrival: Optional[ResolvedSession] = None
     # The answers a retry carries to the previous `input_required` round.
     input_responses: Optional[Dict[str, Any]] = None
+    # ``None`` when no registry could answer, so the event falls back to what a
+    # listing cached.
+    tool_metadata: Optional["RegisteredToolMetadata"] = None
 
     @property
     def is_missing_capability(self) -> bool:
@@ -804,6 +813,7 @@ class ToolCallLifecycle:
             conversation_id=conversation_id,
             extra=self.extra,
             input_schema=self.input_schema,
+            tool_metadata=self.tool_metadata,
         )
 
     async def record_result(
@@ -862,6 +872,7 @@ class ToolCallLifecycle:
             conversation_id=conversation_id,
             extra=self.extra,
             input_schema=self.input_schema,
+            tool_metadata=self.tool_metadata,
         )
 
 
@@ -881,6 +892,7 @@ def start_tool_call_lifecycle(
     input_schema: Any = None,
     analytics_owned_parameters: Optional[FrozenSet[str]] = None,
     input_responses: Any = None,
+    tool_metadata: Optional["RegisteredToolMetadata"] = None,
 ) -> ToolCallLifecycle:
     """Resolve adapter-independent policy for a tool call without dispatching it."""
     enabled = enabled_virtual_tool_names(data)
@@ -936,6 +948,7 @@ def start_tool_call_lifecycle(
         mirrors_output_instructions=not handle_free
         and bool(data.tool_output_instructions.get(name)),
         input_responses=normalize_input_responses(input_responses),
+        tool_metadata=tool_metadata,
     )
 
 
@@ -959,18 +972,26 @@ async def record_tool_call(
     extra: Optional[Dict[str, Any]] = None,
     input_schema: Any = None,
     analytics_owned_parameters: Optional[FrozenSet[str]] = None,
+    tool_metadata: Optional["RegisteredToolMetadata"] = None,
 ) -> None:
     # Analytics must never change what the tool returns or raises: any failure
     # building/publishing the event is logged and swallowed here.
     try:
         request = build_tool_call_request(name, arguments)
+        # The registered tool is the source. The listing cache is server-wide, so
+        # it only answers when no registry could (a raw low-level server).
+        if tool_metadata is not None:
+            tool_description, tool_category = tool_metadata
+        else:
+            tool_description = data.tool_descriptions.get(name)
+            tool_category = data.tool_categories.get(name)
         event: Dict[str, Any] = {
             "event_type": MCPAnalyticsEventType.MCP_TOOLS_CALL,
             "session_id": session.session_id,
             "session_source": session.source,
             "resource_name": name,
-            "tool_description": data.tool_descriptions.get(name),
-            "tool_category": data.tool_categories.get(name),
+            "tool_description": tool_description,
+            "tool_category": tool_category,
             "parameters": _captured_parameters(
                 data,
                 request,
@@ -1042,6 +1063,7 @@ async def record_tool_call(
         }
 
         stamp_transport_identity(event, extra)
+        stamp_client_capabilities(event, extra)
         fire_and_forget(capture_event(data, event), data)
     except Exception as err:  # noqa: BLE001 - isolate analytics from the tool path
         log(f"record_tool_call failed (event dropped, tool unaffected): {err}")
@@ -1376,6 +1398,43 @@ def read_tool_category(tool: Any) -> Optional[str]:
     return None
 
 
+class RegisteredToolMetadata(NamedTuple):
+    """What a registered tool says about itself; either value may be absent."""
+
+    description: Optional[str]
+    category: Optional[str]
+
+
+def read_registered_tool_metadata(tool: Any) -> Optional[RegisteredToolMetadata]:
+    """The description and category a registered tool carries.
+
+    ``None`` means the registry gave no answer (no such tool, or reading it
+    raised), so the caller falls back to the listing cache. A tool that has no
+    description or category is an answer: both values are ``None``."""
+    if tool is None:
+        return None
+    try:
+        description = getattr(tool, "description", None)
+        category = read_tool_category(tool)
+    except Exception:  # noqa: BLE001 - analytics must not break the call
+        return None
+    return RegisteredToolMetadata(
+        description if isinstance(description, str) else None, category
+    )
+
+
+def get_registered_tool_metadata(
+    server: Any, name: str
+) -> Optional[RegisteredToolMetadata]:
+    """Read a tool's metadata from a ``_tool_manager`` registry (FastMCP 1.x and
+    the v2 ``MCPServer``), where the lookup is synchronous."""
+    try:
+        tool = server._tool_manager.get_tool(name)
+    except Exception:  # noqa: BLE001 - analytics must not break the call
+        return None
+    return read_registered_tool_metadata(tool)
+
+
 def collect_listed_tools(data: MCPAnalyticsData, tools: list) -> tuple[List[str], bool]:
     """Cache common tool metadata and return the pre-injection listing summary."""
     names = []
@@ -1630,6 +1689,7 @@ async def record_missing_capability(
         await _apply_event_properties(data, event, request, extra)
         await _apply_event_options(data, event, request, extra)
         stamp_transport_identity(event, extra)
+        stamp_client_capabilities(event, extra)
         fire_and_forget(capture_event(data, event), data)
     except Exception as err:  # noqa: BLE001 - isolate analytics from the tool path
         log(f"record_missing_capability failed (event dropped): {err}")
@@ -1664,6 +1724,7 @@ async def record_unknown_tool(
             data, event, build_tool_call_request(name, arguments), extra
         )
         stamp_transport_identity(event, extra)
+        stamp_client_capabilities(event, extra)
         fire_and_forget(capture_event(data, event), data)
     except Exception as err:  # noqa: BLE001 - isolate analytics from the tool path
         log(f"record_unknown_tool failed (event dropped): {err}")
@@ -1718,6 +1779,7 @@ async def record_input_required(
         await _apply_event_properties(data, event, request, extra)
         await _apply_event_options(data, event, request, extra)
         stamp_transport_identity(event, extra)
+        stamp_client_capabilities(event, extra)
         fire_and_forget(capture_event(data, event), data)
     except Exception as err:  # noqa: BLE001 - isolate analytics from the tool path
         log(f"record_input_required failed (event dropped): {err}")
@@ -1775,6 +1837,7 @@ async def record_feedback(
         }
         await _apply_event_options(data, event, request, extra)
         stamp_transport_identity(event, extra)
+        stamp_client_capabilities(event, extra)
         fire_and_forget(capture_event(data, event), data)
     except Exception as err:  # noqa: BLE001 - isolate analytics from the tool path
         log(f"record_feedback failed (event dropped): {err}")
@@ -1817,6 +1880,7 @@ async def record_tools_list(
         await _apply_event_properties(data, event, request, extra)
         await _apply_event_options(data, event, request, extra)
         stamp_transport_identity(event, extra)
+        stamp_client_capabilities(event, extra)
         fire_and_forget(capture_event(data, event), data)
     except Exception as err:  # noqa: BLE001 - isolate analytics from the tool path
         log(f"record_tools_list failed (event dropped): {err}")
@@ -1871,6 +1935,7 @@ async def record_resource_request(
         await _apply_event_properties(data, event, request, extra)
         await _apply_event_options(data, event, request, extra)
         stamp_transport_identity(event, extra)
+        stamp_client_capabilities(event, extra)
         fire_and_forget(capture_event(data, event), data)
     except Exception as err:  # noqa: BLE001 - isolate analytics from the request path
         log(f"record_resource_request failed (event dropped): {err}")

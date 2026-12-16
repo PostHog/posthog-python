@@ -436,3 +436,61 @@ async def test_input_required_round_on_a_legacy_connection_is_a_failed_call():
     [call] = events_named(sink, "$mcp_tool_call")
     assert call["properties"]["$mcp_is_error"] is True
     assert call["properties"]["$mcp_error_type"] == "input_required"
+
+
+async def test_a_call_before_any_listing_reports_description_and_category():
+    server = FastMCP("example-tools")
+
+    @server.tool(meta={"category": "Math"})
+    def add(a: int, b: int) -> int:
+        """Add two numbers."""
+        return a + b
+
+    sink = FakeClient()
+    instrument(server, sink)
+    async with wire(server) as http:
+        # No tools/list ran, as on a pod that never served a listing.
+        result = await rpc(
+            http,
+            MODERN_PROTOCOL_VERSION,
+            "tools/call",
+            {"name": "add", "arguments": {"a": 1, "b": 2, "context": "sum"}},
+        )
+        assert not result.get("isError", False)
+        await flush_background()
+
+    props = events_named(sink, "$mcp_tool_call")[0]["properties"]
+    assert props["$mcp_tool_description"] == "Add two numbers."
+    assert props["$mcp_tool_category"] == "Math"
+
+
+async def test_a_call_reports_the_registry_value_not_an_earlier_listing():
+    server = FastMCP("example-tools")
+
+    @server.tool(meta={"category": "Math"})
+    def add(a: int, b: int) -> int:
+        """Add two numbers."""
+        return a + b
+
+    sink = FakeClient()
+    instrument(server, sink)
+    async with wire(server) as http:
+        await rpc(http, MODERN_PROTOCOL_VERSION, "tools/list", {})
+
+        # The registered tool changes after that listing.
+        tool = await server.get_tool("add")
+        tool.description = "Add integers."
+        tool.meta = {"category": "Arithmetic"}
+
+        result = await rpc(
+            http,
+            MODERN_PROTOCOL_VERSION,
+            "tools/call",
+            {"name": "add", "arguments": {"a": 1, "b": 2, "context": "sum"}},
+        )
+        assert not result.get("isError", False)
+        await flush_background()
+
+    props = events_named(sink, "$mcp_tool_call")[0]["properties"]
+    assert props["$mcp_tool_description"] == "Add integers."
+    assert props["$mcp_tool_category"] == "Arithmetic"
