@@ -12,8 +12,11 @@ from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 
 from ..gateway import warn_if_posthog_ai_gateway_otel_attributes
-from ._privacy import _otel_privacy_mode_enabled, _redacted_spans
-from .spans import _MAX_SPANS_PER_REQUEST, DEFAULT_HOST, is_ai_span
+from ._media import _otel_media_redaction_enabled
+from ._prepare import _prepared_spans
+from ._privacy import _otel_privacy_mode_enabled
+from ._size import _export_packed
+from .spans import DEFAULT_HOST, is_ai_span
 
 if TYPE_CHECKING:
     from ...client import Client
@@ -55,8 +58,9 @@ class PostHogTraceExporter(SpanExporter):
             host: PostHog host URL. Defaults to US cloud.
             privacy_mode: Drop prompts, completions, tool arguments and results,
                 and error messages from exported spans.
-            client: PostHog client whose ``privacy_mode`` also applies. Without
-                one, the module-level ``posthog.privacy_mode`` setting applies.
+            client: PostHog client whose ``privacy_mode`` also applies, and
+                whose ``enable_full_ai_capture=False`` removes base64 media.
+                Without one, the module-level settings apply.
         """
         self._api_key = api_key
         self._host = host.rstrip("/")
@@ -84,14 +88,10 @@ class PostHogTraceExporter(SpanExporter):
         for span in ai_spans:
             warn_if_posthog_ai_gateway_otel_attributes(span.attributes)
         privacy_mode = _otel_privacy_mode_enabled(self._privacy_mode, self._client)
-        ai_spans = _redacted_spans(ai_spans, privacy_mode)
-        for start in range(0, len(ai_spans), _MAX_SPANS_PER_REQUEST):
-            result = self._exporter.export(
-                ai_spans[start : start + _MAX_SPANS_PER_REQUEST]
-            )
-            if result != SpanExportResult.SUCCESS:
-                return result
-        return SpanExportResult.SUCCESS
+        ai_spans = _prepared_spans(
+            ai_spans, privacy_mode, _otel_media_redaction_enabled(self._client)
+        )
+        return _export_packed(self._exporter, ai_spans)
 
     def shutdown(self) -> None:
         """Shut down the underlying OTLP exporter."""

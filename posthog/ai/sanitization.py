@@ -23,7 +23,14 @@ _STRONG_KEYS = {
     "file_data",
     "fileData",
 }
-_MIME_HINT_KEYS = {"mime_type", "mimeType", "media_type", "mediaType", "format"}
+_MIME_HINT_KEYS = {
+    "mime_type",
+    "mimeType",
+    "media_type",
+    "mediaType",
+    "format",
+    "modality",
+}
 
 # Container keys whose nested {"url": ...} value carries base64 media in the
 # Chat Completions / LangChain dict shape ({"image_url": {"url": <b64>}}). The
@@ -95,6 +102,8 @@ def _word_hint(parent: Optional[dict]) -> Optional[str]:
 # bare "result" also shows up on tool outputs, where it must stay untouched).
 _SIBLING_TYPE_STRONG_KEYS = {
     "result": {"image_generation_call"},
+    # OpenTelemetry GenAI message parts carry media as {"type": "blob", "content": <base64>}.
+    "content": {"blob"},
 }
 
 

@@ -7,15 +7,23 @@ import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 from opentelemetry.sdk.trace import SpanLimits, TracerProvider
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 from opentelemetry.trace import Link
 
+import posthog
 from posthog import contexts
+from posthog.client import Client
+from posthog.ai.otel._size import _PackingExporter
 from posthog.ai.otel.processor import PostHogSpanProcessor, _reset_processors_after_fork
-from posthog.test.ai.otel.conftest import make_span
+from posthog.test.ai.otel.conftest import (
+    IMAGE_BASE64,
+    blob_content,
+    make_span,
+    media_span,
+)
 
 
 class TestPostHogSpanProcessor(unittest.TestCase):
@@ -29,9 +37,10 @@ class TestPostHogSpanProcessor(unittest.TestCase):
             endpoint="https://us.i.posthog.com/i/v0/ai/otel",
             headers={"Authorization": "Bearer phc_test123"},
         )
-        mock_batch_cls.assert_called_once_with(
-            mock_otlp_cls.return_value, max_export_batch_size=100
-        )
+        mock_batch_cls.assert_called_once_with(ANY, max_export_batch_size=100)
+        packing = mock_batch_cls.call_args.args[0]
+        self.assertIsInstance(packing, _PackingExporter)
+        self.assertIs(packing._inner, mock_otlp_cls.return_value)
 
     @patch("posthog.ai.otel.processor.OTLPSpanExporter")
     @patch("posthog.ai.otel.processor.BatchSpanProcessor")
@@ -524,3 +533,29 @@ class TestPostHogSpanProcessorBatchLimit(unittest.TestCase):
 
         self.assertTrue(all(len(batch) <= 5 for batch in exporter.batches))
         self.assertEqual(sum(len(batch) for batch in exporter.batches), 12)
+
+
+class TestPostHogSpanProcessorMedia(unittest.TestCase):
+    def setUp(self):
+        self._module_value = posthog.enable_full_ai_capture
+        posthog.enable_full_ai_capture = None
+
+    def tearDown(self):
+        posthog.enable_full_ai_capture = self._module_value
+
+    @patch("posthog.ai.otel.processor.OTLPSpanExporter")
+    @patch("posthog.ai.otel.processor.BatchSpanProcessor")
+    def _forwarded(self, client, mock_batch_cls, mock_otlp_cls):
+        processor = PostHogSpanProcessor(api_key="phc_test", client=client)
+        processor.on_end(media_span())
+        return mock_batch_cls.return_value.on_end.call_args.args[0]
+
+    def test_sends_media_when_full_ai_capture_is_unset(self):
+        self.assertEqual(blob_content(self._forwarded(None)), IMAGE_BASE64)
+
+    def test_removes_media_when_full_ai_capture_is_explicitly_off(self):
+        client = Client("phc_test", send=False, enable_full_ai_capture=False)
+
+        self.assertEqual(
+            blob_content(self._forwarded(client)), "[base64 image redacted]"
+        )

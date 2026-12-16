@@ -1338,7 +1338,7 @@ class Client(object):
         capture_ai_max_event_bytes: int = _AI_MAX_PROPERTIES_SIZE,
         secret_key=None,
         metrics: Optional[dict] = None,
-        enable_full_ai_capture=False,
+        enable_full_ai_capture: Optional[bool] = None,
         capture_trace_context=False,
         _use_ai_lane=False,
         _enable_multimodal_capture=False,
@@ -1475,7 +1475,8 @@ class Client(object):
                 wrapper events: skips string truncation and passes media
                 (base64/data URIs) through unredacted. ``privacy_mode`` always
                 wins. Wrapper events use the AI capture endpoint whether or not
-                this is set. Defaults to False.
+                this is set. Defaults to off. An explicit False also
+                removes media in the OpenTelemetry exporters.
             before_send: Optional callback that can modify or drop events before
                 upload. Return ``None`` to drop an event. Context tags,
                 context options, ``super_properties``, ``super_options`` and
@@ -1698,6 +1699,12 @@ class Client(object):
             enable_full_ai_capture is True
             or _use_ai_lane is True
             or _enable_multimodal_capture is True
+        )
+        # Unset (None) and an explicit False differ only for the OpenTelemetry
+        # exporters, which keep sending media by default and remove it only on an
+        # explicit False. Temporary: goes when every SDK flips the default together.
+        self._enable_full_ai_capture_explicit: Optional[bool] = (
+            True if self.enable_full_ai_capture else enable_full_ai_capture
         )
         self.is_server = is_server
         self.historical_migration = historical_migration
