@@ -29,6 +29,7 @@ class Response:
 class Session:
     auth: auth.AuthBase | None
     headers: dict[str, str]
+    trust_env: bool
     def mount(self, prefix: str, adapter: adapters.HTTPAdapter) -> None: ...
     def close(self) -> None: ...
     def merge_environment_settings(
@@ -67,6 +68,7 @@ class Session:
         timeout: float,
         stream: bool = ...,
         allow_redirects: bool = ...,
+        auth: _AuthBase | None = ...,
     ) -> Response: ...
     def get(
         self,
@@ -74,4 +76,6 @@ class Session:
         *,
         headers: dict[str, str],
         timeout: float | None = ...,
+        allow_redirects: bool = ...,
+        auth: _AuthBase | None = ...,
     ) -> Response: ...
