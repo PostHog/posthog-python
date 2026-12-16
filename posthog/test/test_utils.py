@@ -293,6 +293,7 @@ class TestUtils(unittest.TestCase):
             ("registered_integral", _NumpyLikeInt(3), 3, int),
             ("registered_real", _NumpyLikeFloat(1.5), 1.5, float),
             ("fraction", Fraction(1, 4), 0.25, float),
+            ("complex", 1 + 2j, None, type(None)),
         ]
     )
     def test_capture_keeps_event_with_non_builtin_number(
@@ -310,10 +311,10 @@ class TestUtils(unittest.TestCase):
         self.assertEqual(sent_value, expected)
         self.assertIs(type(sent_value), expected_type)
 
-        def test_clean_complex_numbers(self):
-            assert utils.clean({"score": 1 + 2j, "ok": 1.5}) == {"score": None, "ok": 1.5}
-            assert utils.clean([complex(1, 0)]) == [None]
-            assert utils.clean(1 + 2j) is None
+    def test_clean_complex_numbers(self):
+        assert utils.clean({"score": 1 + 2j, "ok": 1.5}) == {"score": None, "ok": 1.5}
+        assert utils.clean([complex(1, 0)]) == [None]
+        assert utils.clean(1 + 2j) is None
 
     def test_clean_with_dates(self):
         dict_with_dates = {
