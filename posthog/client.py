@@ -223,6 +223,8 @@ _MIN_POLL_INTERVAL_SECONDS = 5
 # backoff, doubled after each further failure up to the maximum.
 _DEFINITION_LOAD_RETRY_BACKOFF_SECONDS = 5
 _MAX_DEFINITION_LOAD_RETRY_BACKOFF_SECONDS = 60
+# Matches the flag definitions request timeout.
+_DEFINITION_LOAD_WAIT_SECONDS = 10
 _atexit_deadline: Optional[float] = None
 # Marks a thread that is running a sync-mode `on_error`, so a capture that fails
 # inside the callback logs instead of re-entering it.
@@ -1664,7 +1666,11 @@ class Client(object):
         self.poller: Optional[Poller] = None
         self._definition_load_clock: Callable[[], float] = time.monotonic
         self._definition_load_retry_lock = threading.Lock()
+        self._definition_load_finished = threading.Condition(
+            self._definition_load_retry_lock
+        )
         self._definition_loads_in_flight = 0
+        self._definition_loading_thread_ids: List[int] = []
         self._failed_definition_loads = 0
         self._next_definition_load_retry_at = 0.0
         self.distinct_ids_feature_flags_reported = SizeLimitedDict(MAX_DICT_SIZE, set)
@@ -3492,7 +3498,11 @@ class Client(object):
         self._flag_definition_publication_lock = threading.RLock()
         self._flag_definition_cache_write_lock = threading.RLock()
         self._definition_load_retry_lock = threading.Lock()
+        self._definition_load_finished = threading.Condition(
+            self._definition_load_retry_lock
+        )
         self._definition_loads_in_flight = 0
+        self._definition_loading_thread_ids = []
 
         # Metrics locks may have been held by a parent thread at fork time; replace
         # them (never acquire them) so the child can't deadlock on a vanished holder.
@@ -5074,7 +5084,20 @@ class Client(object):
         self._load_feature_flags_tracking_failures(from_read=True)
 
     def _load_feature_flags_tracking_failures(self, *, from_read: bool) -> None:
+        thread_id = threading.get_ident()
         with self._definition_load_retry_lock:
+            if (
+                from_read
+                and self._definition_loads_in_flight
+                and thread_id not in self._definition_loading_thread_ids
+            ):
+                # Use the in-flight load's result rather than evaluating without
+                # definitions. A read from the loading thread itself must not wait.
+                self._definition_load_finished.wait_for(
+                    lambda: self.feature_flags is not None
+                    or not self._definition_loads_in_flight,
+                    timeout=_DEFINITION_LOAD_WAIT_SECONDS,
+                )
             if from_read and (
                 self.feature_flags is not None
                 or self._definition_loads_in_flight
@@ -5082,11 +5105,14 @@ class Client(object):
             ):
                 return
             self._definition_loads_in_flight += 1
+            self._definition_loading_thread_ids.append(thread_id)
         try:
             self._load_feature_flags()
         finally:
             with self._definition_load_retry_lock:
                 self._definition_loads_in_flight -= 1
+                self._definition_loading_thread_ids.remove(thread_id)
+                self._definition_load_finished.notify_all()
                 if self.feature_flags is None:
                     self._failed_definition_loads += 1
                     backoff = min(

@@ -4595,6 +4595,58 @@ class TestLocalEvaluation(unittest.TestCase):
 
     @mock.patch("posthog.client.Poller")
     @mock.patch("posthog.client.get")
+    def test_poll_interval_disabled_read_waits_for_a_concurrent_in_flight_load(
+        self, patch_get, _patch_poll
+    ):
+        first_request_started = threading.Event()
+        release_first_request = threading.Event()
+
+        def slow_get(*_args, **_kwargs):
+            first_request_started.set()
+            release_first_request.wait(timeout=5)
+            return GetResponse(
+                data={
+                    "flags": [
+                        {
+                            "id": 1,
+                            "key": "beta-feature",
+                            "active": True,
+                            "filters": {
+                                "groups": [
+                                    {"properties": [], "rollout_percentage": 100}
+                                ]
+                            },
+                        }
+                    ],
+                    "group_type_mapping": {},
+                    "cohorts": {},
+                }
+            )
+
+        patch_get.side_effect = slow_get
+        client, _now = self._polling_disabled_client_with_clock()
+        results = {}
+
+        def read(name):
+            results[name] = self._read_locally(client)
+
+        first_thread = threading.Thread(target=read, args=("first",))
+        second_thread = threading.Thread(target=read, args=("second",))
+        first_thread.start()
+        self.assertTrue(first_request_started.wait(timeout=5))
+        second_thread.start()
+        second_thread.join(timeout=0.2)
+        release_first_request.set()
+        first_thread.join(timeout=5)
+        second_thread.join(timeout=5)
+
+        self.assertFalse(first_thread.is_alive())
+        self.assertFalse(second_thread.is_alive())
+        self.assertEqual(results, {"first": True, "second": True})
+        self.assertEqual(patch_get.call_count, 1)
+
+    @mock.patch("posthog.client.Poller")
+    @mock.patch("posthog.client.get")
     def test_polling_enabled_reads_still_retry_failed_first_load_every_time(
         self, patch_get, _patch_poll
     ):
