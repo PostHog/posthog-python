@@ -4549,71 +4549,89 @@ class Client(object):
         """Call a provider method and return its result, awaiting it when it is
         awaitable.
 
-        An ``async def`` method is called here and awaited on the async runner. Any
-        other method runs on the sync runner's worker thread, as it may block. Each
-        raises ``TimeoutError`` when it does not finish within
-        ``_FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS``. While a sync call
-        that timed out is still running, later sync calls raise ``TimeoutError``
-        at once, or with ``wait_for_idle`` once it outlasts their own limit.
+        Sync and async provider calls share one slot, so they run one at a time:
+        a sync method runs on the sync runner's worker thread, as it may block,
+        and an ``async def`` method is awaited on the async runner while holding
+        the slot. Each call, including awaiting what a sync method returns, gets
+        ``_FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS`` in total and raises
+        ``TimeoutError`` past that. While a call that timed out is still running,
+        later calls raise ``TimeoutError`` at once, or with ``wait_for_idle`` once
+        it outlasts their own limit. After shutdown, no call other than
+        ``shutdown`` itself is started.
         """
-        if self._flag_definition_cache_provider_closed and method_name != "shutdown":
-            raise RuntimeError("the cache provider has been shut down")
-        deadline = time.monotonic() + _FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS
+        timeout = _FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS
+        deadline = time.monotonic() + timeout
         method = getattr(self._flag_definition_cache_provider, method_name)
-        sync_runner = self._flag_definition_cache_provider_sync_runner
-        if inspect.iscoroutinefunction(method):
-            if wait_for_idle:
-                # A sync call that timed out may still be running; an async shutdown
-                # must not close resources under it.
-                sync_runner.run(
-                    lambda: None,
-                    timeout=_FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS,
-                    wait_for_idle=True,
+        runner = self._flag_definition_cache_provider_sync_runner
+
+        def admit() -> None:
+            # Checked when the call takes the slot, so a call queued behind
+            # shutdown doesn't run after it.
+            if (
+                self._flag_definition_cache_provider_closed
+                and method_name != "shutdown"
+            ):
+                raise RuntimeError("the cache provider has been shut down")
+            # An async call that timed out may still be cancelling on the loop.
+            async_runner = self._flag_definition_cache_provider_async_runner
+            if async_runner is not None and not async_runner.wait_for_abandoned(
+                max(0.0, deadline - time.monotonic()) if wait_for_idle else 0.0
+            ):
+                raise TimeoutError(
+                    "an earlier async cache provider call is still running"
                 )
-            return self._resolve_flag_definition_cache_provider_result(
-                method(*args), deadline
-            )
 
         token = self._lifecycle_callback_context.set(True)
         try:
-            result = sync_runner.run(
+            if inspect.iscoroutinefunction(method):
+                return runner.run_held(
+                    lambda remaining: self._run_flag_definition_cache_provider_awaitable(
+                        method(*args), time.monotonic() + remaining
+                    ),
+                    timeout=timeout,
+                    wait_for_idle=wait_for_idle,
+                    admit=admit,
+                )
+            result = runner.run(
                 lambda: method(*args),
-                timeout=_FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS,
+                timeout=timeout,
                 wait_for_idle=wait_for_idle,
+                admit=admit,
             )
         finally:
             self._lifecycle_callback_context.reset(token)
-        return self._resolve_flag_definition_cache_provider_result(result, deadline)
-
-    def _resolve_flag_definition_cache_provider_result(
-        self, result, deadline: Optional[float] = None
-    ):
-        """Return a provider result, awaiting it when it is awaitable.
-
-        Raises ``TimeoutError`` and cancels the awaitable when it does not finish
-        by ``deadline``, which defaults to
-        ``_FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS`` from now.
-        """
         if not inspect.isawaitable(result):
             return result
-        timeout = (
-            _FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS
-            if deadline is None
-            else max(0.0, deadline - time.monotonic())
+        # Awaiting what a sync method returned holds the slot too, in the same budget.
+        return runner.run_held(
+            lambda remaining: self._run_flag_definition_cache_provider_awaitable(
+                result, time.monotonic() + remaining
+            ),
+            timeout=max(0.0, deadline - time.monotonic()),
+            admit=admit,
         )
 
-        with self._flag_definition_cache_provider_async_runner_lock:
+    def _run_flag_definition_cache_provider_awaitable(
+        self, awaitable: Any, deadline: float
+    ) -> Any:
+        """Await a provider result on the async runner, raising ``TimeoutError``
+        and cancelling it when it does not finish by ``deadline``."""
+        if not self._flag_definition_cache_provider_async_runner_lock.acquire(
+            timeout=max(0.0, deadline - time.monotonic())
+        ):
+            if inspect.iscoroutine(awaitable):
+                awaitable.close()
+            raise TimeoutError("the async cache provider runner is busy")
+        try:
             if self._flag_definition_cache_provider_async_runner is None:
                 self._flag_definition_cache_provider_async_runner = (
                     _BackgroundEventLoopRunner()
                 )
-            token = self._lifecycle_callback_context.set(True)
-            try:
-                return self._flag_definition_cache_provider_async_runner.run(
-                    result, timeout=timeout
-                )
-            finally:
-                self._lifecycle_callback_context.reset(token)
+            return self._flag_definition_cache_provider_async_runner.run(
+                awaitable, timeout=max(0.0, deadline - time.monotonic())
+            )
+        finally:
+            self._flag_definition_cache_provider_async_runner_lock.release()
 
     def _shutdown_flag_definition_cache_provider(self):
         if self._flag_definition_cache_provider is None:
@@ -4627,6 +4645,7 @@ class Client(object):
         except Exception as e:
             self.log.error(f"[FEATURE FLAGS] Cache provider shutdown error: {e}")
         finally:
+            self._flag_definition_cache_provider_sync_runner.close()
             with self._flag_definition_cache_provider_async_runner_lock:
                 if self._flag_definition_cache_provider_async_runner:
                     self._flag_definition_cache_provider_async_runner.close(

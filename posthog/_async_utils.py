@@ -129,6 +129,14 @@ class _BackgroundEventLoopRunner:
             if future.cancelled() and not timed_out:
                 self._close_awaitable(awaitable)
 
+    def wait_for_abandoned(self, timeout: float) -> bool:
+        """Wait up to ``timeout`` seconds for an awaitable that timed out to
+        finish on the current loop, and report whether none is still running."""
+        abandoned = self._abandoned
+        if abandoned is None or abandoned[0] is not self._loop:
+            return True
+        return abandoned[1].wait(timeout)
+
     def close(self, timeout: Optional[float] = None) -> None:
         """Stop the loop and wait for its thread.
 
@@ -311,28 +319,38 @@ class _BackgroundEventLoopRunner:
 
 
 class _BlockingCallRunner:
-    """Run blocking calls one at a time on a single daemon worker thread, with a time limit.
+    """Run calls one at a time, with a time limit.
 
-    All calls share one worker thread, so thread-local state in the callee, such
-    as a lock owned by the thread that took it, carries over between calls. A
-    call waits, within its own time limit, for the one running before it. While
-    a call that timed out is still running, later calls raise ``TimeoutError``
-    straight away, or with ``wait_for_idle`` once it outlasts their own time
-    limit, so a stuck call can't pile up work or let an old call finish after a
-    newer one.
+    Blocking calls run on a single daemon worker thread, so thread-local state in
+    the callee, such as a lock owned by the thread that took it, carries over
+    between calls. ``run_held`` instead runs a call on the caller's thread while
+    holding the same slot, for work that has its own time limit, such as an
+    awaitable run on an event loop.
+
+    A call waits, within its own time limit, for the one before it. While a call
+    that timed out is still running, later calls raise ``TimeoutError`` straight
+    away, or with ``wait_for_idle`` once it outlasts their own time limit, so a
+    stuck call can't pile up work or let an old call finish after a newer one.
+    ``admit`` runs when a call takes the slot, so it sees the state at the moment
+    the call starts.
     """
 
     def __init__(self) -> None:
         self._idle = threading.Condition(threading.Lock())
         self._running: Optional[object] = None
         self._abandoned: Optional[object] = None
-        self._work: "queue.SimpleQueue[Tuple[Callable[[], None], Any]]" = (
+        self._work: "queue.SimpleQueue[Optional[Callable[[], None]]]" = (
             queue.SimpleQueue()
         )
         self._worker: Optional[threading.Thread] = None
+        self._closed = False
 
     def run(
-        self, func: Callable[[], Any], timeout: float, wait_for_idle: bool = False
+        self,
+        func: Callable[[], Any],
+        timeout: float,
+        wait_for_idle: bool = False,
+        admit: Optional[Callable[[], None]] = None,
     ) -> Any:
         """Return ``func()``, or re-raise its error, run on the worker thread.
 
@@ -340,15 +358,7 @@ class _BlockingCallRunner:
         it then keeps running and its result is discarded.
         """
         deadline = time.monotonic() + timeout
-        call_id = object()
-        with self._idle:
-            while self._running is not None:
-                remaining = deadline - time.monotonic()
-                abandoned = self._abandoned is self._running
-                if remaining <= 0 or (abandoned and not wait_for_idle):
-                    raise TimeoutError("an earlier call is still running")
-                self._idle.wait(remaining)
-            self._running = call_id
+        call_id = self._acquire(deadline, wait_for_idle, admit)
 
         outcomes: "queue.SimpleQueue[Tuple[bool, Any]]" = queue.SimpleQueue()
         context = copy_context()
@@ -369,7 +379,7 @@ class _BlockingCallRunner:
         except BaseException:
             self._release(call_id)
             raise
-        self._work.put((call, None))
+        self._work.put(call)
 
         try:
             succeeded, value = outcomes.get(
@@ -388,8 +398,54 @@ class _BlockingCallRunner:
             return value
         raise value
 
+    def run_held(
+        self,
+        func: Callable[[float], Any],
+        timeout: float,
+        wait_for_idle: bool = False,
+        admit: Optional[Callable[[], None]] = None,
+    ) -> Any:
+        """Return ``func(remaining_seconds)`` run on the caller's thread while
+        holding the slot. ``func`` must enforce the time limit itself."""
+        deadline = time.monotonic() + timeout
+        call_id = self._acquire(deadline, wait_for_idle, admit)
+        try:
+            return func(max(0.0, deadline - time.monotonic()))
+        finally:
+            self._release(call_id)
+
+    def close(self) -> None:
+        """Stop the worker thread once its current call, if any, returns."""
+        with self._idle:
+            self._closed = True
+            worker = self._worker
+            self._worker = None
+        if worker is not None:
+            self._work.put(None)
+
+    def _acquire(
+        self,
+        deadline: float,
+        wait_for_idle: bool,
+        admit: Optional[Callable[[], None]],
+    ) -> object:
+        call_id = object()
+        with self._idle:
+            while self._running is not None:
+                remaining = deadline - time.monotonic()
+                abandoned = self._abandoned is self._running
+                if remaining <= 0 or (abandoned and not wait_for_idle):
+                    raise TimeoutError("an earlier call is still running")
+                self._idle.wait(remaining)
+            if admit is not None:
+                admit()
+            self._running = call_id
+        return call_id
+
     def _ensure_worker(self) -> None:
         with self._idle:
+            if self._closed:
+                raise RuntimeError("the runner is closed")
             if self._worker is not None and self._worker.is_alive():
                 return
             worker = threading.Thread(
@@ -400,8 +456,12 @@ class _BlockingCallRunner:
 
     def _work_loop(self) -> None:
         while True:
-            call, _ = self._work.get()
+            call = self._work.get()
+            if call is None:
+                return
             call()
+            # Drop the finished call, so the idle worker holds no references.
+            call = None
 
     def _release(self, call_id: object) -> None:
         with self._idle:

@@ -874,6 +874,126 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
             calls,
         )
 
+    @mock.patch("posthog.client.get")
+    def test_sync_shutdown_waits_for_a_timed_out_async_call(self, mock_get):
+        import asyncio
+
+        events = []
+        release = threading.Event()
+
+        class MixedProvider(MockCacheProvider):
+            async def get_flag_definitions(self):
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    # Cancellation cleanup that blocks the loop until released.
+                    release.wait(2)
+                    events.append("get finished")
+
+            def shutdown(self) -> None:
+                events.append("shutdown")
+
+        self.cache_provider = MixedProvider()
+        self.cache_provider.should_fetch_return_value = False
+        mock_get.return_value = GetResponse(
+            data=self.sample_flags_data, etag="test-etag", not_modified=False
+        )
+        client = self._create_client_with_cache()
+        with self.assertLogs("posthog", level="ERROR"):
+            client._load_feature_flags()
+
+        with self.assertLogs("posthog", level="ERROR") as logs:
+            client._shutdown_flag_definition_cache_provider()
+        release.set()
+
+        self.assertNotIn("shutdown", events)
+        self.assertIn("Cache provider shutdown error", "\n".join(logs.output))
+
+    def test_a_call_queued_behind_shutdown_does_not_run_after_it(self):
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        class SlowProvider(MockCacheProvider):
+            def should_fetch_flag_definitions(self) -> bool:
+                started.set()
+                release.wait(2)
+                calls.append("should_fetch")
+                return False
+
+            def get_flag_definitions(self):
+                calls.append("get")
+                return None
+
+            def shutdown(self) -> None:
+                calls.append("shutdown")
+
+        self.cache_provider = SlowProvider()
+        client = self._create_client_with_cache()
+        first = threading.Thread(
+            target=client._call_flag_definition_cache_provider,
+            args=("should_fetch_flag_definitions",),
+        )
+        first.start()
+        self.assertTrue(started.wait(1))
+        errors = []
+
+        def queued_get():
+            try:
+                client._call_flag_definition_cache_provider("get_flag_definitions")
+            except Exception as error:
+                errors.append(error)
+
+        queued = threading.Thread(target=queued_get)
+        queued.start()
+        client._flag_definition_cache_provider_closed = True
+        release.set()
+        first.join(2)
+        queued.join(2)
+
+        self.assertNotIn("get", calls)
+        self.assertTrue(errors)
+
+    def test_shutdown_stops_the_worker_thread(self):
+        self.cache_provider = MockCacheProvider()
+        client = self._create_client_with_cache()
+        client._call_flag_definition_cache_provider("get_flag_definitions")
+        worker = client._flag_definition_cache_provider_sync_runner._worker
+        self.assertIsNotNone(worker)
+
+        client._shutdown_flag_definition_cache_provider()
+        worker.join(2)
+
+        self.assertFalse(worker.is_alive())
+
+    def test_concurrent_async_calls_share_the_time_limit(self):
+        import asyncio
+
+        class HangingAsync(MockCacheProvider):
+            async def get_flag_definitions(self):
+                await asyncio.Event().wait()
+
+        self.cache_provider = HangingAsync()
+        client = self._create_client_with_cache()
+        durations = []
+
+        def call():
+            started = time.monotonic()
+            try:
+                client._call_flag_definition_cache_provider("get_flag_definitions")
+            except Exception:
+                pass
+            durations.append(time.monotonic() - started)
+
+        threads = [threading.Thread(target=call) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(2)
+
+        self.assertEqual(len(durations), 3)
+        self.assertLess(max(durations), 0.1)
+
     def test_sync_method_returning_an_awaitable_shares_one_time_limit(self):
         import asyncio
 
