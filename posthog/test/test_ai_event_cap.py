@@ -332,6 +332,16 @@ class TestLearnedAiEventCap(unittest.TestCase):
         error = driver.on_error.call_args.args[0]
         self.assertEqual(error.drops, [(uid, "ai_event_too_big")])
 
+    def test_too_big_drop_still_over_the_cap_without_content_is_reported_dropped(self):
+        fake = _FakeCapture(too_big(limit=1_000_000, size=1_500_050))
+        driver = self._drive(fake)
+
+        uid = driver.send({"$ai_input": "x" * 10, "blob": "y" * 1_500_000})
+
+        self.assertEqual(len(fake.requests), 1)
+        error = driver.on_error.call_args.args[0]
+        self.assertEqual(error.drops, [(uid, "ai_event_too_big")])
+
     @parameterized.expand(_ALL_MODES)
     def test_single_event_413_is_resent_without_content(self, mode):
         fake = _FakeCapture(status(413))

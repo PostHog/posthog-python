@@ -622,16 +622,18 @@ def _send_v1_batch(
 
     def without_content(event: dict, limit: Optional[int]) -> Optional[dict]:
         """``event`` stripped for a size resend, or None when it has no content
-        left to remove, which also stops a second resend."""
+        left to remove or is still over the limit without it, which also stops
+        a second resend."""
         if ai_event_cap is None:
             return None
         size = serialized_properties_size(event)
         stripped = remove_ai_content(event, size)
         if stripped is None:
             return None
-        log_content_removed_for_resend(
-            log, event, size, serialized_properties_size(stripped), limit
-        )
+        stripped_size = serialized_properties_size(stripped)
+        if stripped_size > ai_event_cap.limit():
+            return None
+        log_content_removed_for_resend(log, event, size, stripped_size, limit)
         return stripped
 
     for attempt_index in itertools.count():
