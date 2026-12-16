@@ -42,11 +42,11 @@ import requests
 
 from ._async_utils import _BackgroundEventLoopRunner
 from .capture_send import _parse_retry_after
-from .emails import _json_object
 from .request import (
     USER_AGENT,
     APIError,
     _cloud_app_host,
+    _json_object,
     _get_flags_session,
     _split_origin,
 )

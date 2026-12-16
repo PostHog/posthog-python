@@ -242,6 +242,14 @@ _CLOUD_APP_HOSTS = {
 }
 
 
+def _json_object(body: bytes) -> dict[str, Any]:
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
 def _split_origin(value: str) -> Optional[SplitResult]:
     """``value`` split into its parts when it is an http or https URL with a host
     and no credentials, query or fragment, else None. A ``?`` or ``#`` with
