@@ -1,10 +1,11 @@
 import asyncio
+import concurrent.futures
 import inspect
 import sys
 import threading
 from collections.abc import Awaitable
 from contextvars import Context, copy_context
-from typing import Any
+from typing import Any, Optional
 
 
 class _PlainExecutorCall:
@@ -65,7 +66,12 @@ class _BackgroundEventLoopRunner:
         self._close_requested = False
         self._lock = threading.Lock()
 
-    def run(self, awaitable: Awaitable[Any]) -> Any:
+    def run(self, awaitable: Awaitable[Any], timeout: Optional[float] = None) -> Any:
+        """Return the awaitable's result.
+
+        With ``timeout``, raise ``TimeoutError`` after that many seconds and
+        cancel the awaitable on the loop.
+        """
         if threading.current_thread() is self._thread:
             self._close_awaitable(awaitable)
             raise RuntimeError("cannot synchronously run from the runner thread")
@@ -85,13 +91,27 @@ class _BackgroundEventLoopRunner:
         except BaseException:
             self._close_awaitable(awaitable)
             raise
+        timed_out = False
         try:
-            return future.result()
+            return future.result(timeout)
+        except concurrent.futures.TimeoutError:
+            timed_out = True
+            # Cancels the task on the loop, which throws CancelledError into the
+            # running awaitable, so it must not also be closed from this thread.
+            future.cancel()
+            raise TimeoutError(
+                f"awaitable did not finish within {timeout} seconds"
+            ) from None
         finally:
-            if future.cancelled():
+            if future.cancelled() and not timed_out:
                 self._close_awaitable(awaitable)
 
-    def close(self) -> None:
+    def close(self, timeout: Optional[float] = None) -> None:
+        """Stop the loop and wait for its thread.
+
+        With ``timeout``, stop waiting after that many seconds. A loop blocked
+        by its awaitables is then left to finish on its daemon thread.
+        """
         current = threading.current_thread()
         with self._lock:
             loop = self._loop
@@ -109,7 +129,7 @@ class _BackgroundEventLoopRunner:
 
         if loop is None:
             if thread is not current:
-                thread.join()
+                thread.join(timeout)
             return
 
         if loop.is_closed():
@@ -122,7 +142,7 @@ class _BackgroundEventLoopRunner:
             return
 
         loop.call_soon_threadsafe(loop.stop)
-        thread.join()
+        thread.join(timeout)
 
     def owns_thread(self, thread: threading.Thread) -> bool:
         with self._lock:

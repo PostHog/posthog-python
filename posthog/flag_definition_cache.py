@@ -67,17 +67,22 @@ class FlagDefinitionCacheProvider(Protocol):
     calls while ensuring all workers have consistent data.
 
     Methods may be implemented as either synchronous functions or async
-    functions. If a method returns an awaitable, the SDK runs it to completion
-    before continuing.
+    functions. If a method returns an awaitable, the SDK waits up to 10 seconds
+    for it, then cancels it and treats the timeout as an error of that method.
+
+    A client without ``secret_key`` cannot fetch definitions, so it only calls
+    `get_flag_definitions()` on each poll, and `shutdown()`.
 
     The four methods handle the complete lifecycle of flag definition caching:
 
-    1. `should_fetch_flag_definitions()` - Called before each poll to determine
-       if this worker should fetch new definitions. Use for distributed lock
+    1. `should_fetch_flag_definitions()` - Called before each poll, when the
+       client has a ``secret_key``, to determine if this worker should fetch
+       new definitions. Use for distributed lock
        coordination to ensure only one worker fetches at a time.
 
     2. `get_flag_definitions()` - Called when `should_fetch_flag_definitions()`
-       returns False. Returns cached definitions if available.
+       returns False, or on each poll without a ``secret_key``. Returns cached
+       definitions if available.
 
     3. `on_flag_definitions_received()` - Called after successfully fetching
        new definitions from the API. Store the data in your external cache
@@ -90,7 +95,9 @@ class FlagDefinitionCacheProvider(Protocol):
         All methods are wrapped in try/except. Errors will be logged but will
         never break flag evaluation. On error:
         - `should_fetch_flag_definitions()` errors default to fetching (fail-safe)
-        - `get_flag_definitions()` errors fall back to API fetch
+        - `get_flag_definitions()` errors keep the loaded definitions, and fall
+          back to an API fetch only when none are loaded and a ``secret_key`` is
+          configured
         - `on_flag_definitions_received()` errors are logged but flags remain in memory
         - `shutdown()` errors are logged but shutdown continues
     """
@@ -106,8 +113,8 @@ class FlagDefinitionCacheProvider(Protocol):
         Returns:
             Cached flag definitions if available and valid, None otherwise.
             May return an awaitable resolving to the same value. Returning None
-            will trigger a fetch from the API if this worker has no flags loaded
-            yet.
+            keeps the loaded definitions, or triggers a fetch from the API if
+            this worker has no flags loaded yet and has a ``secret_key``.
         """
         ...
 

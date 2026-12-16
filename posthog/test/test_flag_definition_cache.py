@@ -6,6 +6,7 @@ These tests follow the patterns from the TypeScript implementation in posthog-js
 
 import asyncio
 import threading
+import time
 import unittest
 from typing import Optional
 from unittest import mock
@@ -346,8 +347,8 @@ class TestErrorHandling(TestFlagDefinitionCacheProvider):
         client.join()
 
     @mock.patch("posthog.client.get")
-    def test_get_error_falls_back_to_api_fetch(self, mock_get):
-        """When get_flag_definitions throws an error, fetch from API."""
+    def test_get_error_falls_back_to_api_fetch_when_no_flags_loaded(self, mock_get):
+        """When get_flag_definitions throws and no flags are loaded, fetch from API."""
         self.cache_provider.should_fetch_return_value = False
         self.cache_provider.get_error = Exception("Cache read failed")
 
@@ -360,6 +361,25 @@ class TestErrorHandling(TestFlagDefinitionCacheProvider):
 
         # Should fall back to API
         mock_get.assert_called_once()
+
+        client.join()
+
+    @mock.patch("posthog.client.get")
+    def test_get_error_keeps_loaded_flags_without_api_fetch(self, mock_get):
+        """When get_flag_definitions throws and flags are loaded, keep them."""
+        self.cache_provider.should_fetch_return_value = False
+        self.cache_provider.stored_data = self.sample_flags_data
+
+        client = self._create_client_with_cache()
+        client._load_feature_flags()
+        self.cache_provider.get_error = Exception("Cache read failed")
+
+        with self.assertLogs("posthog", level="ERROR") as logs:
+            client._load_feature_flags()
+
+        mock_get.assert_not_called()
+        self.assertEqual(len(client.feature_flags), 2)
+        self.assertIn("Cache provider get error", "\n".join(logs.output))
 
         client.join()
 
@@ -529,6 +549,22 @@ class TestAsyncCacheProvider(TestFlagDefinitionCacheProvider):
         client.join()
 
     @mock.patch("posthog.client.get")
+    def test_async_get_error_keeps_loaded_flags_without_api_fetch(self, mock_get):
+        """Async get_flag_definitions errors keep loaded flags without an API fetch."""
+        self.cache_provider.should_fetch_return_value = False
+        self.cache_provider.stored_data = self.sample_flags_data
+
+        client = self._create_client_with_cache()
+        client._load_feature_flags()
+        self.cache_provider.get_error = Exception("Cache read failed")
+        client._load_feature_flags()
+
+        mock_get.assert_not_called()
+        self.assertEqual(len(client.feature_flags), 2)
+
+        client.join()
+
+    @mock.patch("posthog.client.get")
     def test_async_get_error_falls_back_to_api_fetch(self, mock_get):
         """Async get_flag_definitions errors fail open to an API fetch."""
         self.cache_provider.should_fetch_return_value = False
@@ -575,6 +611,331 @@ class TestAsyncCacheProvider(TestFlagDefinitionCacheProvider):
         client.join()
 
         self.assertEqual(self.cache_provider.shutdown_call_count, 1)
+
+
+class HangingAsyncCacheProvider(MockCacheProvider):
+    """An async provider whose selected methods never resolve."""
+
+    def __init__(self, hanging_methods):
+        super().__init__()
+        self.hanging_methods = set(hanging_methods)
+        self.cancelled_methods: list = []
+
+    async def _maybe_hang(self, method):
+        if method in self.hanging_methods:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                self.cancelled_methods.append(method)
+                raise
+
+    async def get_flag_definitions(self) -> Optional[FlagDefinitionCacheData]:
+        await self._maybe_hang("get")
+        return super().get_flag_definitions()
+
+    async def should_fetch_flag_definitions(self) -> bool:
+        await self._maybe_hang("should_fetch")
+        return super().should_fetch_flag_definitions()
+
+    async def on_flag_definitions_received(self, data: FlagDefinitionCacheData) -> None:
+        await self._maybe_hang("store")
+        super().on_flag_definitions_received(data)
+
+    async def shutdown(self) -> None:
+        await self._maybe_hang("shutdown")
+        super().shutdown()
+
+
+@mock.patch("posthog.client._FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS", 0.05)
+class TestAsyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
+    """Hung async provider calls time out and use the provider error fallbacks."""
+
+    def _wait_for_cancelled(self, method):
+        for _ in range(100):
+            if method in self.cache_provider.cancelled_methods:
+                return
+            time.sleep(0.01)
+        self.fail(f"{method} was not cancelled")
+
+    @mock.patch("posthog.client.get")
+    def test_should_fetch_timeout_fetches_from_api(self, mock_get):
+        self.cache_provider = HangingAsyncCacheProvider({"should_fetch"})
+        mock_get.return_value = GetResponse(
+            data=self.sample_flags_data, etag="test-etag", not_modified=False
+        )
+
+        client = self._create_client_with_cache()
+        with self.assertLogs("posthog", level="ERROR") as logs:
+            client._load_feature_flags()
+
+        mock_get.assert_called_once()
+        self.assertEqual(len(client.feature_flags), 2)
+        self.assertIn("Cache provider should_fetch error", "\n".join(logs.output))
+        self._wait_for_cancelled("should_fetch")
+
+        client.join()
+
+    @mock.patch("posthog.client.get")
+    def test_get_timeout_keeps_loaded_flags(self, mock_get):
+        self.cache_provider = HangingAsyncCacheProvider(set())
+        self.cache_provider.should_fetch_return_value = False
+        self.cache_provider.stored_data = self.sample_flags_data
+
+        client = self._create_client_with_cache()
+        client._load_feature_flags()
+        self.cache_provider.hanging_methods.add("get")
+        with self.assertLogs("posthog", level="ERROR") as logs:
+            client._load_feature_flags()
+
+        mock_get.assert_not_called()
+        self.assertEqual(len(client.feature_flags), 2)
+        self.assertIn("Cache provider get error", "\n".join(logs.output))
+        self._wait_for_cancelled("get")
+
+        client.join()
+
+    @mock.patch("posthog.client.get")
+    def test_store_timeout_keeps_fetched_flags_in_memory(self, mock_get):
+        self.cache_provider = HangingAsyncCacheProvider({"store"})
+        mock_get.return_value = GetResponse(
+            data=self.sample_flags_data, etag="test-etag", not_modified=False
+        )
+
+        client = self._create_client_with_cache()
+        with self.assertLogs("posthog", level="ERROR") as logs:
+            client._load_feature_flags()
+
+        self.assertEqual(len(client.feature_flags), 2)
+        self.assertIn("Cache provider store error", "\n".join(logs.output))
+        self._wait_for_cancelled("store")
+
+        client.join()
+
+    def test_shutdown_timeout_does_not_block_shutdown(self):
+        self.cache_provider = HangingAsyncCacheProvider({"shutdown"})
+        client = self._create_client_with_cache()
+
+        with self.assertLogs("posthog", level="ERROR") as logs:
+            client.shutdown()
+
+        self.assertIn("Cache provider shutdown error", "\n".join(logs.output))
+        self.assertIsNone(client._flag_definition_cache_provider_async_runner)
+        self._wait_for_cancelled("shutdown")
+
+
+class TestCacheProviderWithoutSecretKey(TestFlagDefinitionCacheProvider):
+    """A client with a cache provider and no secret_key reads only from the cache."""
+
+    def setUp(self):
+        super().setUp()
+        self.local_flag_data: FlagDefinitionCacheData = {
+            "flags": [
+                {
+                    "key": "beta-ui",
+                    "active": True,
+                    "filters": {
+                        "groups": [{"properties": [], "rollout_percentage": 100}]
+                    },
+                }
+            ],
+            "group_type_mapping": {},
+            "cohorts": {},
+        }
+
+    def _create_keyless_client(self, **kwargs) -> Client:
+        options = dict(
+            flag_definition_cache_provider=self.cache_provider,
+            sync_mode=True,
+            poll_interval=3600,
+        )
+        options.update(kwargs)
+        return Client(FAKE_TEST_API_KEY, **options)
+
+    @mock.patch("posthog.client.get")
+    def test_refresh_reads_cache_without_should_fetch_store_or_api(self, mock_get):
+        self.cache_provider.stored_data = self.sample_flags_data
+        client = self._create_keyless_client()
+
+        client._load_feature_flags()
+
+        self.assertEqual(len(client.feature_flags), 2)
+        self.assertEqual(self.cache_provider.get_call_count, 1)
+        self.assertEqual(self.cache_provider.should_fetch_call_count, 0)
+        self.assertEqual(self.cache_provider.on_received_call_count, 0)
+        mock_get.assert_not_called()
+
+        client.join()
+
+    @mock.patch("posthog.client.get")
+    def test_load_feature_flags_reads_cache_and_starts_poller(self, mock_get):
+        self.cache_provider.stored_data = self.sample_flags_data
+        client = self._create_keyless_client()
+
+        with self.assertNoLogs("posthog", level="WARNING"):
+            client.load_feature_flags()
+
+        self.assertEqual(len(client.feature_flags), 2)
+        self.assertIsNotNone(client.poller)
+        self.assertTrue(client.poller.is_alive())
+        self.assertEqual(self.cache_provider.should_fetch_call_count, 0)
+        mock_get.assert_not_called()
+
+        client.join()
+
+    @mock.patch("posthog.client.get")
+    def test_cache_miss_keeps_loaded_flags_without_warning(self, mock_get):
+        self.cache_provider.stored_data = self.sample_flags_data
+        client = self._create_keyless_client()
+        client.load_feature_flags()
+        self.cache_provider.stored_data = None
+
+        with self.assertNoLogs("posthog", level="WARNING"):
+            client.load_feature_flags()
+
+        self.assertEqual(len(client.feature_flags), 2)
+        mock_get.assert_not_called()
+
+        client.join()
+
+    @mock.patch("posthog.client.get")
+    def test_cache_read_error_keeps_loaded_flags(self, mock_get):
+        self.cache_provider.stored_data = self.sample_flags_data
+        client = self._create_keyless_client()
+        client._load_feature_flags()
+        self.cache_provider.get_error = Exception("Cache read failed")
+
+        with self.assertLogs("posthog", level="ERROR") as logs:
+            client._load_feature_flags()
+
+        self.assertEqual(len(client.feature_flags), 2)
+        self.assertIn("Cache provider get error", "\n".join(logs.output))
+        self.assertNotIn("secret_key", "\n".join(logs.output))
+        mock_get.assert_not_called()
+
+        client.join()
+
+    @mock.patch("posthog.client.get")
+    def test_poller_refreshes_from_cache(self, mock_get):
+        self.cache_provider.stored_data = self.sample_flags_data
+        client = self._create_keyless_client(poll_interval=0.01)
+        client.load_feature_flags()
+
+        for _ in range(200):
+            if self.cache_provider.get_call_count >= 3:
+                break
+            time.sleep(0.01)
+
+        self.assertGreaterEqual(self.cache_provider.get_call_count, 3)
+        self.assertEqual(self.cache_provider.should_fetch_call_count, 0)
+        mock_get.assert_not_called()
+
+        client.join()
+
+    @mock.patch("posthog.client.get")
+    def test_poller_after_fork_refreshes_from_cache(self, mock_get):
+        self.cache_provider.stored_data = self.sample_flags_data
+        client = self._create_keyless_client(poll_interval=0.01)
+
+        client._reinit_after_fork()
+
+        for _ in range(200):
+            if self.cache_provider.get_call_count >= 1:
+                break
+            time.sleep(0.01)
+
+        self.assertGreaterEqual(self.cache_provider.get_call_count, 1)
+        self.assertEqual(len(client.feature_flags), 2)
+        self.assertEqual(self.cache_provider.should_fetch_call_count, 0)
+        mock_get.assert_not_called()
+
+        client.join()
+
+    @mock.patch("posthog.client.flags")
+    @mock.patch("posthog.client.get")
+    def test_lazy_local_evaluation_reads_cache(self, mock_get, mock_flags):
+        self.cache_provider.stored_data = self.local_flag_data
+
+        def evaluations(client):
+            return {
+                "feature_enabled": client.feature_enabled(
+                    "beta-ui", "user-1", only_evaluate_locally=True
+                ),
+                "get_feature_flag": client.get_feature_flag(
+                    "beta-ui", "user-1", only_evaluate_locally=True
+                ),
+                "get_all_flags": client.get_all_flags(
+                    "user-1", only_evaluate_locally=True
+                ),
+            }
+
+        for name in ("feature_enabled", "get_feature_flag", "get_all_flags"):
+            with self.subTest(name):
+                client = self._create_keyless_client()
+                result = evaluations(client)[name]
+                self.assertIn(result, (True, {"beta-ui": True}))
+                self.assertEqual(len(client.feature_flags), 1)
+                client.join()
+
+        mock_get.assert_not_called()
+        mock_flags.assert_not_called()
+        self.assertEqual(self.cache_provider.should_fetch_call_count, 0)
+
+    @mock.patch("posthog.client.flags")
+    @mock.patch("posthog.client.get")
+    def test_local_evaluation_opt_out_wins(self, mock_get, mock_flags):
+        self.cache_provider.stored_data = self.local_flag_data
+        client = self._create_keyless_client(enable_local_evaluation=False)
+
+        self.assertIsNone(
+            client.get_feature_flag("beta-ui", "user-1", only_evaluate_locally=True)
+        )
+        self.assertEqual(client.get_all_flags("user-1", only_evaluate_locally=True), {})
+        client._reinit_after_fork()
+
+        self.assertIsNone(client.poller)
+        self.assertEqual(self.cache_provider.get_call_count, 0)
+        mock_get.assert_not_called()
+        mock_flags.assert_not_called()
+
+        client.join()
+
+    @mock.patch("posthog.client.flags")
+    @mock.patch("posthog.client.get")
+    def test_disabled_client_wins(self, mock_get, mock_flags):
+        self.cache_provider.stored_data = self.local_flag_data
+        client = self._create_keyless_client(disabled=True)
+
+        self.assertIsNone(
+            client.get_feature_flag("beta-ui", "user-1", only_evaluate_locally=True)
+        )
+        client.load_feature_flags()
+
+        self.assertEqual(client.feature_flags, [])
+        self.assertEqual(self.cache_provider.get_call_count, 0)
+        mock_get.assert_not_called()
+        mock_flags.assert_not_called()
+
+        client.join()
+
+    @mock.patch("posthog.client.flags")
+    @mock.patch("posthog.client.get")
+    def test_client_without_key_or_provider_is_unchanged(self, mock_get, mock_flags):
+        client = Client(FAKE_TEST_API_KEY, sync_mode=True)
+
+        self.assertIsNone(
+            client.get_feature_flag("beta-ui", "user-1", only_evaluate_locally=True)
+        )
+        self.assertIsNone(client.feature_flags)
+        with self.assertLogs("posthog", level="WARNING") as logs:
+            client.load_feature_flags()
+
+        self.assertIn("secret_key", "\n".join(logs.output))
+        self.assertEqual(client.feature_flags, [])
+        self.assertIsNone(client.poller)
+        mock_get.assert_not_called()
+        mock_flags.assert_not_called()
+
+        client.join()
 
 
 class TestShutdownLifecycle(TestFlagDefinitionCacheProvider):

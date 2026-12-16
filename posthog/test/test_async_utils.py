@@ -314,3 +314,40 @@ class TestBackgroundEventLoopRunner(unittest.TestCase):
         runner.run(close_runner())
         runner.run(asyncio.sleep(0))
         runner.close()
+
+    def test_run_timeout_raises_and_cancels_awaitable(self):
+        runner = _BackgroundEventLoopRunner()
+        cancelled = threading.Event()
+
+        async def hang():
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        try:
+            with self.assertRaises(TimeoutError):
+                runner.run(hang(), timeout=0.05)
+            self.assertTrue(cancelled.wait(1))
+            self.assertEqual(runner.run(asyncio.sleep(0, "ok"), timeout=1), "ok")
+        finally:
+            runner.close()
+
+    def test_close_timeout_returns_while_loop_is_blocked(self):
+        runner = _BackgroundEventLoopRunner()
+        release = threading.Event()
+
+        async def block_loop():
+            release.wait()
+
+        runner.run(asyncio.sleep(0))
+        loop = runner._loop
+        assert loop is not None
+        asyncio.run_coroutine_threadsafe(block_loop(), loop)
+        try:
+            started = time.monotonic()
+            runner.close(timeout=0.05)
+            self.assertLess(time.monotonic() - started, 1)
+        finally:
+            release.set()

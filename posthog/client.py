@@ -239,6 +239,10 @@ class _LocalEvaluationSnapshot(FlagDefinitionCacheData):
 # reads only ``flags`` never evaluates a definition it cannot read.
 _V2_FLAGS_CACHE_FIELD = "flags_v2"
 
+# Limit on each awaited flag definition cache provider call, so a hung provider
+# cannot block the poller, the first load or shutdown.
+_FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS = 10.0
+
 
 def _split_by_config_version(flags: List[Any]) -> Tuple[List[Any], List[Any]]:
     """The version 1 definitions and the others, each in their loaded order, as the
@@ -1490,10 +1494,13 @@ class Client(object):
             enable_local_evaluation: Whether to poll feature flag definitions for
                 local evaluation when ``secret_key`` is configured with a
                 [personal API key](https://app.posthog.com/settings/user-api-keys) or
-                [project secret API key](https://app.posthog.com/settings/environment-secret-api-keys).
+                [project secret API key](https://app.posthog.com/settings/environment-secret-api-keys),
+                or when ``flag_definition_cache_provider`` is configured.
             flag_definition_cache_provider: Optional external cache provider for
                 sharing feature flag definitions across workers, such as in Redis,
-                rather than polling in each worker.
+                rather than polling in each worker. Without ``secret_key``, the
+                client reads definitions only from this cache, and never asks the
+                provider whether to fetch or makes a definitions request.
             capture_exception_code_variables: Capture local variable values on
                 exception stack frames.
             capture_trace_context: When OpenTelemetry is installed and a valid span is
@@ -4484,6 +4491,11 @@ class Client(object):
         self._run_lifecycle(require_shutdown=True)
 
     def _resolve_flag_definition_cache_provider_result(self, result):
+        """Return a provider result, awaiting it when it is awaitable.
+
+        Raises ``TimeoutError`` and cancels the awaitable when it does not finish
+        within ``_FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS``.
+        """
         if not inspect.isawaitable(result):
             return result
 
@@ -4494,7 +4506,9 @@ class Client(object):
                 )
             token = self._lifecycle_callback_context.set(True)
             try:
-                return self._flag_definition_cache_provider_async_runner.run(result)
+                return self._flag_definition_cache_provider_async_runner.run(
+                    result, timeout=_FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS
+                )
             finally:
                 self._lifecycle_callback_context.reset(token)
 
@@ -4511,7 +4525,9 @@ class Client(object):
         finally:
             with self._flag_definition_cache_provider_async_runner_lock:
                 if self._flag_definition_cache_provider_async_runner:
-                    self._flag_definition_cache_provider_async_runner.close()
+                    self._flag_definition_cache_provider_async_runner.close(
+                        timeout=_FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS
+                    )
                     self._flag_definition_cache_provider_async_runner = None
 
     def _flag_definitions_for_cache(self) -> FlagDefinitionCacheData:
@@ -4728,6 +4744,11 @@ class Client(object):
             }
 
     def _load_feature_flags(self):
+        if self._flag_definition_cache_provider and not self.personal_api_key:
+            # Without a key this client cannot fetch, so it only reads the cache.
+            self._load_flag_definitions_from_cache_provider()
+            return
+
         should_fetch = True
         if self._flag_definition_cache_provider:
             try:
@@ -4741,39 +4762,48 @@ class Client(object):
                 # Fail-safe: fetch from API if cache provider errors
                 should_fetch = True
 
-        # If not fetching, try to get from cache
-        if not should_fetch and self._flag_definition_cache_provider:
-            try:
-                cached_data = self._resolve_flag_definition_cache_provider_result(
-                    self._flag_definition_cache_provider.get_flag_definitions()
-                )
-                if cached_data:
-                    self.log.debug(
-                        "[FEATURE FLAGS] Using cached flag definitions from external cache"
-                    )
-                    old_fingerprint = self._update_flag_state(
-                        _with_cached_v2_flags(cached_data), _from_cache=True
-                    )
-                    self._warn_unresolvable_flags()
-                    if isinstance(self.flag_cache, RedisFlagCache):
-                        self.flag_cache._invalidate_snapshot(old_fingerprint)
-                    self._last_feature_flag_poll = datetime.now(tz=timezone.utc)
-                    return
-                else:
-                    # Emergency fallback: if cache is empty and we have no flags, fetch anyway.
-                    # There's really no other way of recovering in this case.
-                    if not self.feature_flags:
-                        self.log.debug(
-                            "[FEATURE FLAGS] Cache empty and no flags loaded, falling back to API fetch"
-                        )
-                        should_fetch = True
-            except Exception as e:
-                self.log.error(f"[FEATURE FLAGS] Cache provider get error: {e}")
-                # Fail-safe: fetch from API if cache provider errors
-                should_fetch = True
+        if not should_fetch:
+            if self._load_flag_definitions_from_cache_provider():
+                return
+            if self.feature_flags:
+                return
+            # Emergency fallback: with no flags loaded there is no other way to
+            # recover from an empty or failing cache.
+            self.log.debug(
+                "[FEATURE FLAGS] Cache unavailable and no flags loaded, falling back to API fetch"
+            )
 
-        if should_fetch:
-            self._fetch_feature_flags_from_api()
+        self._fetch_feature_flags_from_api()
+
+    def _load_flag_definitions_from_cache_provider(self) -> bool:
+        """Install definitions from the cache provider.
+
+        Returns False, keeping the loaded definitions, when the cache is empty or
+        the provider fails.
+        """
+        if not self._flag_definition_cache_provider:
+            return False
+        try:
+            cached_data = self._resolve_flag_definition_cache_provider_result(
+                self._flag_definition_cache_provider.get_flag_definitions()
+            )
+            if not cached_data:
+                return False
+            self.log.debug(
+                "[FEATURE FLAGS] Using cached flag definitions from external cache"
+            )
+            old_fingerprint = self._update_flag_state(
+                _with_cached_v2_flags(cached_data), _from_cache=True
+            )
+        except Exception as e:
+            self.log.error(f"[FEATURE FLAGS] Cache provider get error: {e}")
+            return False
+
+        self._warn_unresolvable_flags()
+        if isinstance(self.flag_cache, RedisFlagCache):
+            self.flag_cache._invalidate_snapshot(old_fingerprint)
+        self._last_feature_flag_poll = datetime.now(tz=timezone.utc)
+        return True
 
     def _fetch_feature_flags_from_api(self):
         """Fetch feature flags from the PostHog API."""
@@ -4960,11 +4990,19 @@ class Client(object):
 
         self._last_feature_flag_poll = datetime.now(tz=timezone.utc)
 
+    def _can_load_flag_definitions(self) -> bool:
+        # A provider alone does not enable local evaluation: the opt-out wins.
+        return bool(self.personal_api_key) or bool(
+            self._flag_definition_cache_provider and self.enable_local_evaluation
+        )
+
     def load_feature_flags(self):
         """
         Load feature flags for local evaluation.
 
-        Requires ``secret_key``. Fetches definitions synchronously on the calling
+        Requires ``secret_key``, or a ``flag_definition_cache_provider`` with
+        ``enable_local_evaluation=True``, in which case definitions are read only
+        from the provider cache. Loads definitions synchronously on the calling
         thread, and starts background polling every ``poll_interval`` seconds when
         ``enable_local_evaluation=True``.
 
@@ -4983,7 +5021,7 @@ class Client(object):
                 self._project_timezone = _UNKNOWN_TIMEZONE
             return
 
-        if not self.personal_api_key:
+        if not self._can_load_flag_definitions():
             self.log.warning(
                 "[FEATURE FLAGS] You have to specify a secret_key to use feature flags."
             )
@@ -5631,7 +5669,7 @@ class Client(object):
         evaluating the flag. When the value has no payload in a config version 2 flag,
         return its result with no payload, without evaluating the flag.
         """
-        if self.feature_flags is None and self.personal_api_key:
+        if self.feature_flags is None and self._can_load_flag_definitions():
             self.load_feature_flags()
         response: Optional[Union[FlagValue, FeatureFlag, FeatureFlagResult]] = None
 
@@ -6450,7 +6488,7 @@ class Client(object):
         """Evaluate the loaded flags. ``unresolved`` receives the reason of each flag
         left without a value, and ``records`` the record of each config version 2 flag.
         """
-        if self.feature_flags is None and self.personal_api_key:
+        if self.feature_flags is None and self._can_load_flag_definitions():
             self.load_feature_flags()
 
         flags: dict[str, FlagValue] = {}
