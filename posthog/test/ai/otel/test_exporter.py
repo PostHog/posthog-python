@@ -241,3 +241,14 @@ class TestPostHogTraceExporterMediaAndSize(unittest.TestCase):
         self.assertNotIn("$ai_content_removal_reason", exported.attributes)
         parts = json.loads(exported.attributes["gen_ai.input.messages"])[0]["parts"]
         self.assertEqual(parts[1], text)
+
+    def test_privacy_mode_replaces_media_outside_the_privacy_list(self):
+        span = make_readable_span(
+            {"custom.avatar": "data:image/png;base64," + IMAGE_BASE64}, "gen_ai.chat"
+        )
+
+        exported = self._export([span], privacy_mode=True)[0][0]
+
+        self.assertEqual(
+            exported.attributes["custom.avatar"], "[base64 image redacted]"
+        )

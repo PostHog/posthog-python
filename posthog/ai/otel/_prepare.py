@@ -24,7 +24,7 @@ def _prepared_spans(
     for span in spans:
         try:
             redacted = _redact_span(span, privacy_mode)
-            if redact_media and not privacy_mode:
+            if redact_media or privacy_mode:
                 redacted = _without_media_span(redacted)
             fitted = _fit_span(redacted)
             if fitted is not None:
