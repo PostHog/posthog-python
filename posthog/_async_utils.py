@@ -65,11 +65,10 @@ class _BackgroundEventLoopRunner:
         self._startup: _LoopStartup | None = None
         self._close_requested = False
         self._lock = threading.Lock()
-        # The loop and an event it sets once it runs again after a timeout. Until
-        # then the loop is blocked and must not be given more work.
-        self._unresponsive: tuple[asyncio.AbstractEventLoop, threading.Event] | None = (
-            None
-        )
+        # The loop and an event set once the last timed-out awaitable has finished
+        # on it. Until then no more work is queued, so a stuck awaitable can't
+        # make tasks pile up.
+        self._abandoned: tuple[asyncio.AbstractEventLoop, threading.Event] | None = None
 
     def run(self, awaitable: Awaitable[Any], timeout: Optional[float] = None) -> Any:
         """Return the awaitable's result.
@@ -81,23 +80,21 @@ class _BackgroundEventLoopRunner:
             self._close_awaitable(awaitable)
             raise RuntimeError("cannot synchronously run from the runner thread")
 
-        unresponsive = self._unresponsive
-        if (
-            unresponsive is not None
-            and unresponsive[0] is self._loop
-            and not unresponsive[1].is_set()
-        ):
-            # Queuing more work on a loop that never ran the last cancellation
-            # would only pile up callbacks behind it.
-            self._close_awaitable(awaitable)
-            raise TimeoutError("the event loop has not finished an earlier awaitable")
+        abandoned = self._abandoned
+        if abandoned is not None and abandoned[0] is self._loop:
+            # Within this call's own time budget, let the earlier awaitable finish
+            # cancelling, so a call right after a timeout still runs.
+            if not abandoned[1].wait(timeout):
+                self._close_awaitable(awaitable)
+                raise TimeoutError("an earlier awaitable is still running")
 
         try:
             while True:
                 loop = self._ensure_loop()
                 with self._lock:
                     if loop is self._loop and not self._close_requested:
-                        wrapped = self._await_result(awaitable)
+                        finished = threading.Event()
+                        wrapped = self._await_result(awaitable, finished)
                         try:
                             future = asyncio.run_coroutine_threadsafe(wrapped, loop)
                         except BaseException:
@@ -118,13 +115,8 @@ class _BackgroundEventLoopRunner:
             timed_out = True
             # Cancels the task on the loop, which throws CancelledError into the
             # running awaitable, so it must not also be closed from this thread.
+            self._abandoned = (loop, finished)
             future.cancel()
-            responsive = threading.Event()
-            self._unresponsive = (loop, responsive)
-            try:
-                loop.call_soon_threadsafe(responsive.set)
-            except RuntimeError:
-                responsive.set()
             raise TimeoutError(
                 f"awaitable did not finish within {timeout} seconds"
             ) from None
@@ -180,8 +172,14 @@ class _BackgroundEventLoopRunner:
             awaitable.close()
 
     @staticmethod
-    async def _await_result(awaitable: Awaitable[Any]) -> Any:
-        return await awaitable
+    async def _await_result(
+        awaitable: Awaitable[Any], finished: Optional[threading.Event] = None
+    ) -> Any:
+        try:
+            return await awaitable
+        finally:
+            if finished is not None:
+                finished.set()
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
         with self._lock:

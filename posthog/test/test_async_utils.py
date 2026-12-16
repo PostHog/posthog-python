@@ -361,27 +361,58 @@ class TestBackgroundEventLoopRunner(unittest.TestCase):
             assert loop is not None
             queued_before = len(loop._ready)  # type: ignore[attr-defined]
 
-            for _ in range(20):
-                awaitable = asyncio.sleep(0)
+            for _ in range(5):
                 with self.assertRaisesRegex(TimeoutError, "earlier awaitable"):
-                    runner.run(awaitable, timeout=0.05)
+                    runner.run(asyncio.sleep(0), timeout=0.01)
 
             self.assertEqual(len(loop._ready), queued_before)  # type: ignore[attr-defined]
 
             release.set()
-            deadline = time.monotonic() + 1
-            while True:
-                try:
-                    self.assertEqual(
-                        runner.run(asyncio.sleep(0, "ok"), timeout=1), "ok"
-                    )
-                    break
-                except TimeoutError:
-                    if time.monotonic() > deadline:
-                        raise
-                    time.sleep(0.01)
+            self.assertEqual(runner.run(asyncio.sleep(0, "ok"), timeout=1), "ok")
         finally:
             release.set()
+            runner.close()
+
+    def test_run_refuses_work_while_cancellation_cleanup_is_pending(self):
+        runner = _BackgroundEventLoopRunner()
+        cleanup_started = threading.Event()
+        release_cleanup = asyncio.Event()
+        started = 0
+
+        async def slow_cleanup():
+            nonlocal started
+            started += 1
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleanup_started.set()
+                await release_cleanup.wait()
+
+        try:
+            with self.assertRaises(TimeoutError):
+                runner.run(slow_cleanup(), timeout=0.05)
+            self.assertTrue(cleanup_started.wait(1))
+
+            for _ in range(5):
+                with self.assertRaisesRegex(TimeoutError, "earlier awaitable"):
+                    runner.run(slow_cleanup(), timeout=0.01)
+            self.assertEqual(started, 1)
+
+            loop = runner._loop
+            assert loop is not None
+            loop.call_soon_threadsafe(release_cleanup.set)
+            self.assertEqual(runner.run(asyncio.sleep(0, "ok"), timeout=1), "ok")
+        finally:
+            runner.close()
+
+    def test_run_after_a_cooperative_timeout_runs_the_next_awaitable(self):
+        runner = _BackgroundEventLoopRunner()
+
+        try:
+            with self.assertRaises(TimeoutError):
+                runner.run(asyncio.Event().wait(), timeout=0.05)
+            self.assertEqual(runner.run(asyncio.sleep(0, "ok"), timeout=1), "ok")
+        finally:
             runner.close()
 
     def test_close_timeout_returns_while_loop_is_blocked(self):

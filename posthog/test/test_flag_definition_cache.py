@@ -711,6 +711,21 @@ class TestAsyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
 
         client.join()
 
+    @mock.patch("posthog.client.get")
+    def test_shutdown_right_after_a_timeout_still_runs(self, mock_get):
+        self.cache_provider = HangingAsyncCacheProvider({"get"})
+        self.cache_provider.should_fetch_return_value = False
+        mock_get.return_value = GetResponse(
+            data=self.sample_flags_data, etag="test-etag", not_modified=False
+        )
+        client = self._create_client_with_cache()
+        with self.assertLogs("posthog", level="ERROR"):
+            client._load_feature_flags()
+
+        client.shutdown()
+
+        self.assertEqual(self.cache_provider.shutdown_call_count, 1)
+
     def test_shutdown_timeout_does_not_block_shutdown(self):
         self.cache_provider = HangingAsyncCacheProvider({"shutdown"})
         client = self._create_client_with_cache()
