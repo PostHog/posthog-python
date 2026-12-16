@@ -48,7 +48,7 @@ async def test_signature_only_registry_preserves_application_arguments(
     server = SimpleNamespace(get_tool=get_tool, middleware=[])
     data = MCPAnalyticsData(options=MCPAnalyticsOptions())
 
-    strip, model_owned, schema = await _standalone_ownership(
+    strip, model_owned, schema, _ = await _standalone_ownership(
         data, server, "search", None
     )
 
