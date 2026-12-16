@@ -709,6 +709,39 @@ def test_tool_use_response(mock_client, mock_google_genai_client, mock_gemini_re
     assert props["$ai_tools"] == [mock_tool]
 
 
+def test_tools_in_dict_config_are_captured(
+    mock_client, mock_google_genai_client, mock_gemini_response
+):
+    """google-genai accepts config as a GenerateContentConfigDict as well"""
+    mock_google_genai_client.models.generate_content.return_value = mock_gemini_response
+
+    client = Client(api_key="test-key", posthog_client=mock_client)
+
+    weather_tool = {
+        "function_declarations": [
+            {
+                "name": "get_current_weather",
+                "description": "Gets the current weather for a given location.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {"location": {"type": "STRING"}},
+                    "required": ["location"],
+                },
+            }
+        ]
+    }
+
+    client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=["hey"],
+        config={"tools": [weather_tool]},
+        posthog_distinct_id="test-id",
+    )
+
+    props = mock_client.capture_ai.call_args[1]["properties"]
+    assert props["$ai_tools"] == [weather_tool]
+
+
 def test_function_calls_in_output_choices(
     mock_client, mock_google_genai_client, mock_gemini_response_with_function_calls
 ):
