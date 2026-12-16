@@ -18,6 +18,8 @@ class EventLimit(Protocol):
 
     def limit(self) -> int: ...
 
+    def reinit_after_fork(self) -> None: ...
+
 
 @dataclass(frozen=True)
 class FixedEventLimit:
@@ -25,6 +27,9 @@ class FixedEventLimit:
 
     def limit(self) -> int:
         return self.max_bytes
+
+    def reinit_after_fork(self) -> None:
+        pass
 
 
 def parse_max_event_bytes(value: object) -> Optional[int]:
@@ -75,6 +80,10 @@ class AiEventCap:
             self._option,
             cap,
         )
+
+    def reinit_after_fork(self) -> None:
+        # A parent thread may hold the lock at fork time; never acquire it in the child.
+        self._warn_lock = threading.Lock()
 
     def limit(self) -> int:
         caps = [cap for cap in (self._option, self._learned) if cap is not None]

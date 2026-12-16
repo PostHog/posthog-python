@@ -1258,6 +1258,7 @@ class _Lane:
         self.available = not isinstance(self.queue, _DisabledLaneQueue)
         self.reset_sync_send_state_after_fork()
         self._drain_signal = _DrainSignal(self.queue)
+        self.size_limit.reinit_after_fork()
         self.consumers = []
         self._started = False
         self._closed = closed

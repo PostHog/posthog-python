@@ -253,6 +253,22 @@ class TestLearnedAiEventCap(unittest.TestCase):
         self.assertEqual(len(fake.requests), 2)
         self.assertFalse(has_content(fake.requests[1][0]))
 
+    def test_carried_over_event_is_sized_against_a_newly_learned_cap(self):
+        fake = _FakeCapture(ok(cap="5000000"))
+        fake.first_post_released.clear()
+        batch_limit = mock.patch("posthog._async_consumer.BATCH_SIZE_LIMIT", 1000)
+        batch_limit.start()
+        self.addCleanup(batch_limit.stop)
+        driver = self._drive(fake, "async", flush_at=2)
+
+        driver.capture_ai(content(10))
+        driver.capture_ai(content(6_000_000))
+        fake.first_post_released.set()
+        driver.flush()
+
+        self.assertEqual([len(request) for request in fake.requests], [1, 1])
+        self.assertFalse(has_content(fake.requests[1][0]))
+
     @parameterized.expand(
         [(mode, max_retries) for (mode,) in _ALL_MODES for max_retries in (0, 3)]
     )
