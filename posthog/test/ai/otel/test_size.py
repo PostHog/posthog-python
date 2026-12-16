@@ -1,6 +1,9 @@
+import json
 import unittest
 from unittest.mock import MagicMock
 
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import Event, ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExportResult
 
 from posthog.test.ai.otel.conftest import make_readable_span
@@ -56,7 +59,46 @@ class TestFitSpan(unittest.TestCase):
     def test_counts_the_protobuf_encoding_of_array_elements(self):
         span = make_readable_span({f"k{i}": [0.5] * 100 for i in range(1_000)})
 
-        self.assertGreaterEqual(_span_bytes(span), 1_000 * 100 * 15)
+        self.assertGreaterEqual(_span_bytes(span), 1_000 * 100 * 11)
+
+    def test_keeps_embeddings_that_fit_one_request(self):
+        span = make_readable_span(
+            {
+                f"embedding.embeddings.{i}.embedding.vector": [0.5] * 3_072
+                for i in range(90)
+            }
+        )
+
+        self.assertIs(_fit_span(span), span)
+
+    def test_counts_the_resource_the_span_is_sent_with(self):
+        span = ReadableSpan(
+            name="chat",
+            attributes={**METADATA, "gen_ai.input.messages": "A" * 3_700_000},
+            resource=Resource({"service.instance.metadata": "B" * 400_000}),
+        )
+
+        out = _fit_span(span)
+
+        self.assertEqual(
+            out.attributes["$ai_content_removal_reason"], "event_too_large"
+        )
+
+    def test_counts_the_encoding_of_each_span_event(self):
+        span = make_readable_span({}, events=[Event("log", {}) for _ in range(128)])
+
+        self.assertGreaterEqual(_span_bytes(span), 128 * 20)
+
+    def test_removes_tool_definitions_along_with_the_content(self):
+        tools = json.dumps(
+            [{"type": "function", "name": "lookup", "description": "A" * 4_500_000}]
+        )
+        span = make_readable_span({**METADATA, "gen_ai.tool.definitions": tools})
+
+        out = _fit_span(span)
+
+        self.assertNotIn("gen_ai.tool.definitions", out.attributes)
+        self.assertEqual(out.attributes["gen_ai.request.model"], "claude-sonnet-4-6")
 
     def test_counts_multi_byte_text_in_utf8_bytes(self):
         out = _fit_span(span_with_messages("表" * 1_400_000))
@@ -76,6 +118,19 @@ class TestPackSpans(unittest.TestCase):
         spans = [span_with_messages("A" * 1_500_000, f"s{i}") for i in range(3)]
 
         self.assertEqual([len(c) for c in _pack_spans(spans)], [2, 1])
+
+    def test_counts_a_resource_once_per_request(self):
+        resource = Resource({"service.instance.metadata": "B" * 1_000_000})
+        spans = [
+            ReadableSpan(
+                name=f"s{i}",
+                attributes={"gen_ai.input.messages": "A" * 1_600_000},
+                resource=resource,
+            )
+            for i in range(2)
+        ]
+
+        self.assertEqual([len(c) for c in _pack_spans(spans)], [1, 1])
 
     def test_sends_a_span_over_the_budget_alone_and_keeps_the_order(self):
         before = span_with_messages("hi", "before")

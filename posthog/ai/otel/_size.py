@@ -1,7 +1,7 @@
 """Keeps every OpenTelemetry request to PostHog within capture's OTel body limit."""
 
 import logging
-from typing import List, Optional, Sequence
+from typing import List, Optional, Sequence, Set
 
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
@@ -13,24 +13,31 @@ from ..._ai_content_removal import (
     EVENT_TOO_LARGE,
     log_content_removed,
 )
-from ._privacy import _without_content_span
+from ._privacy import _is_tool_definition_attribute, _without_content_span
 from ._span_copy import _replace_attributes
 from .spans import _MAX_SPANS_PER_REQUEST, _REQUEST_BUDGET_BYTES, _SPAN_ENVELOPE_BYTES
 
 log = logging.getLogger("posthog")
 
-# Protobuf framing: each attribute is a KeyValue wrapping an AnyValue, and each array
-# element its own AnyValue; a double takes 8 bytes plus its tag.
+# Protobuf framing: each attribute is a KeyValue wrapping an AnyValue, each array
+# element its own AnyValue (a double is 8 bytes plus tags), and each event carries
+# its timestamp and name.
 _ATTRIBUTE_OVERHEAD_BYTES = 10
 _ELEMENT_OVERHEAD_BYTES = 4
 _SCALAR_BYTES = 11
+_EVENT_OVERHEAD_BYTES = 20
 
 
 def _value_bytes(value: object) -> int:
     if isinstance(value, str):
         return len(value.encode("utf-8"))
     if isinstance(value, (list, tuple)):
-        return sum(_ELEMENT_OVERHEAD_BYTES + _value_bytes(item) for item in value)
+        return sum(
+            _ELEMENT_OVERHEAD_BYTES + _value_bytes(item)
+            if isinstance(item, str)
+            else _SCALAR_BYTES
+            for item in value
+        )
     return _SCALAR_BYTES
 
 
@@ -44,9 +51,21 @@ def _attribute_bytes(attributes: Optional[Attributes]) -> int:
 def _span_bytes(span: ReadableSpan) -> int:
     return (
         _SPAN_ENVELOPE_BYTES
+        + _value_bytes(span.name or "")
+        + _value_bytes(span.status.description or "")
         + _attribute_bytes(span.attributes)
-        + sum(_attribute_bytes(event.attributes) for event in span.events)
+        + sum(
+            _EVENT_OVERHEAD_BYTES
+            + _value_bytes(event.name or "")
+            + _attribute_bytes(event.attributes)
+            for event in span.events
+        )
     )
+
+
+# The exporter sends each resource once per request, alongside its spans.
+def _resource_bytes(span: ReadableSpan) -> int:
+    return _attribute_bytes(span.resource.attributes) if span.resource else 0
 
 
 def _fit_span(span: ReadableSpan) -> Optional[ReadableSpan]:
@@ -54,21 +73,27 @@ def _fit_span(span: ReadableSpan) -> Optional[ReadableSpan]:
     Return ``span``, or ``span`` without its content when it is too large for one
     request, or None when even that is too large.
     """
+    budget = _REQUEST_BUDGET_BYTES - _resource_bytes(span)
     size = _span_bytes(span)
-    if size <= _REQUEST_BUDGET_BYTES:
+    if size <= budget:
         return span
     stripped = _without_content_span(span)
+    kept = {
+        key: value
+        for key, value in (stripped.attributes or {}).items()
+        if not _is_tool_definition_attribute(key)
+    }
     fitted = _replace_attributes(
         stripped,
         {
-            **dict(stripped.attributes or {}),
+            **kept,
             CONTENT_REMOVAL_REASON_PROPERTY: EVENT_TOO_LARGE,
             BYTES_BEFORE_REMOVAL_PROPERTY: size,
         },
         stripped.events,
     )
     fitted_size = _span_bytes(fitted)
-    if fitted_size > _REQUEST_BUDGET_BYTES:
+    if fitted_size > budget:
         log.warning(
             "Span %s (%d bytes without its content) exceeds the %d-byte request limit, dropping it.",
             span.name,
@@ -87,15 +112,19 @@ def _pack_spans(spans: Sequence[ReadableSpan]) -> List[List[ReadableSpan]]:
     chunks: List[List[ReadableSpan]] = []
     chunk: List[ReadableSpan] = []
     chunk_bytes = 0
+    chunk_resources: Set[int] = set()
     for span in spans:
-        size = _span_bytes(span)
+        new_resource = id(span.resource) not in chunk_resources
+        size = _span_bytes(span) + (_resource_bytes(span) if new_resource else 0)
         if chunk and (
             len(chunk) >= _MAX_SPANS_PER_REQUEST
             or chunk_bytes + size > _REQUEST_BUDGET_BYTES
         ):
             chunks.append(chunk)
-            chunk, chunk_bytes = [], 0
+            chunk, chunk_resources = [], set()
+            chunk_bytes = 0 if new_resource else _resource_bytes(span)
         chunk.append(span)
+        chunk_resources.add(id(span.resource))
         chunk_bytes += size
     if chunk:
         chunks.append(chunk)

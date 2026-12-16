@@ -51,6 +51,12 @@ class TestOtelMediaRedactionEnabled(unittest.TestCase):
 
         self.assertIs(_otel_media_redaction_enabled(client), False)
 
+    def test_client_flag_turned_off_after_construction(self):
+        client = Client("phc_test", send=False, enable_full_ai_capture=True)
+        client.enable_full_ai_capture = False
+
+        self.assertIs(_otel_media_redaction_enabled(client), True)
+
     def test_public_flag_stays_a_bool(self):
         self.assertIs(Client("phc_test", send=False).enable_full_ai_capture, False)
         self.assertIs(
@@ -103,6 +109,20 @@ class TestWithoutMediaSpan(unittest.TestCase):
 
         parts = json.loads(out.attributes["gen_ai.input.messages"])[0]["parts"]
         self.assertEqual(parts[0]["content"], "[base64 audio redacted]")
+
+    def test_replaces_a_small_blob_part(self):
+        tiny = {
+            "type": "blob",
+            "modality": "image",
+            "mime_type": "image/png",
+            "content": "iVBORw0KGgoAAAANSUhEUg==",
+        }
+        messages = json.dumps([{"role": "user", "parts": [tiny]}])
+
+        out = _without_media_span(make_span({"gen_ai.input.messages": messages}))
+
+        parts = json.loads(out.attributes["gen_ai.input.messages"])[0]["parts"]
+        self.assertEqual(parts[0]["content"], "[base64 image redacted]")
 
     def test_returns_a_span_without_media_unchanged(self):
         span = make_span({"gen_ai.input.messages": json.dumps([TEXT_PART])})

@@ -18,7 +18,8 @@ def _otel_media_redaction_enabled(client: Optional["Client"]) -> bool:
     if client is not None:
         if getattr(client, "enable_full_ai_capture", False) is True:
             return False
-        return getattr(client, "_enable_full_ai_capture_explicit", None) is False
+        # Set at construction: an explicit True here means the flag was switched off since.
+        return getattr(client, "_enable_full_ai_capture_explicit", None) is not None
     # Imported here so later changes to the module-level setting still apply.
     from ... import enable_full_ai_capture
 

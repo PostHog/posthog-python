@@ -128,9 +128,13 @@ def _redact_string(
         or _has_strong_sibling_type(key, parent)
         or (key == "url" and parent_key in _MEDIA_URL_CONTAINER_KEYS)
     )
+    # A part typed as a blob declares its content binary, so even a tiny file counts.
+    typed_blob = (
+        key == "content" and isinstance(parent, dict) and parent.get("type") == "blob"
+    )
     if (
         strong
-        and len(value) >= _STRONG_CONTEXT_MIN_LEN
+        and (typed_blob or len(value) >= _STRONG_CONTEXT_MIN_LEN)
         and _BASE64_BODY_RE.match(value)
     ):
         return _placeholder(_word_hint(parent))
