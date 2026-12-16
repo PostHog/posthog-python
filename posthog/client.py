@@ -5076,7 +5076,8 @@ class Client(object):
     def _load_feature_flags_tracking_failures(self, *, from_read: bool) -> None:
         with self._definition_load_retry_lock:
             if from_read and (
-                self._definition_loads_in_flight
+                self.feature_flags is not None
+                or self._definition_loads_in_flight
                 or self._definition_load_clock() < self._next_definition_load_retry_at
             ):
                 return

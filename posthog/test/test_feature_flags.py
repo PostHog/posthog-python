@@ -4566,6 +4566,35 @@ class TestLocalEvaluation(unittest.TestCase):
 
     @mock.patch("posthog.client.Poller")
     @mock.patch("posthog.client.get")
+    def test_poll_interval_disabled_read_does_not_reload_after_a_concurrent_read_loaded(
+        self, patch_get, _patch_poll
+    ):
+        patch_get.return_value = GetResponse(
+            data={"flags": [], "group_type_mapping": {}, "cohorts": {}}
+        )
+        client, _now = self._polling_disabled_client_with_clock()
+        retry_lock = client._definition_load_retry_lock
+        other_read_done = []
+
+        class OtherReadLoadsBeforeAcquire:
+            # Another reader loads successfully after this reader saw no
+            # definitions but before it takes the retry lock.
+            def __enter__(self):
+                if not other_read_done:
+                    other_read_done.append(True)
+                    client._load_feature_flags_tracking_failures(from_read=True)
+                return retry_lock.__enter__()
+
+            def __exit__(self, *exc):
+                return retry_lock.__exit__(*exc)
+
+        client._definition_load_retry_lock = OtherReadLoadsBeforeAcquire()
+        self._read_locally(client)
+
+        self.assertEqual(patch_get.call_count, 1)
+
+    @mock.patch("posthog.client.Poller")
+    @mock.patch("posthog.client.get")
     def test_polling_enabled_reads_still_retry_failed_first_load_every_time(
         self, patch_get, _patch_poll
     ):
