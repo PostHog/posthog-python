@@ -873,24 +873,32 @@ class TestCacheProviderWithoutSecretKey(TestFlagDefinitionCacheProvider):
     def test_lazy_local_evaluation_reads_cache(self, mock_get, mock_flags):
         self.cache_provider.stored_data = self.local_flag_data
 
-        def evaluations(client):
-            return {
-                "feature_enabled": client.feature_enabled(
+        evaluations = {
+            "feature_enabled": (
+                lambda client: client.feature_enabled(
                     "beta-ui", "user-1", only_evaluate_locally=True
                 ),
-                "get_feature_flag": client.get_feature_flag(
+                True,
+            ),
+            "get_feature_flag": (
+                lambda client: client.get_feature_flag(
                     "beta-ui", "user-1", only_evaluate_locally=True
                 ),
-                "get_all_flags": client.get_all_flags(
+                True,
+            ),
+            "get_all_flags": (
+                lambda client: client.get_all_flags(
                     "user-1", only_evaluate_locally=True
                 ),
-            }
+                {"beta-ui": True},
+            ),
+        }
 
-        for name in ("feature_enabled", "get_feature_flag", "get_all_flags"):
+        for name, (evaluate, expected) in evaluations.items():
             with self.subTest(name):
                 client = self._create_keyless_client()
-                result = evaluations(client)[name]
-                self.assertIn(result, (True, {"beta-ui": True}))
+                self.assertIsNone(client.feature_flags)
+                self.assertEqual(evaluate(client), expected)
                 self.assertEqual(len(client.feature_flags), 1)
                 client.join()
 

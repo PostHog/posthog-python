@@ -350,14 +350,17 @@ class TestBackgroundEventLoopRunner(unittest.TestCase):
     def test_close_timeout_returns_while_loop_is_blocked(self):
         runner = _BackgroundEventLoopRunner()
         release = threading.Event()
+        blocking = threading.Event()
 
         async def block_loop():
+            blocking.set()
             release.wait()
 
         runner.run(asyncio.sleep(0))
         loop = runner._loop
         assert loop is not None
         asyncio.run_coroutine_threadsafe(block_loop(), loop)
+        self.assertTrue(blocking.wait(1))
         try:
             started = time.monotonic()
             runner.close(timeout=0.05)
