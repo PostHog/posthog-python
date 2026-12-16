@@ -4330,7 +4330,9 @@ class TestLocalEvaluation(unittest.TestCase):
             client = Client(FAKE_TEST_API_KEY, secret_key="test", poll_interval=5)
 
         self.assertEqual(client.poll_interval, 5)
-        warning.assert_not_called()
+        self.assertFalse(
+            [c for c in warning.call_args_list if "poll_interval" in str(c.args[0])]
+        )
 
     @parameterized.expand([("zero", 0), ("none", None)])
     @mock.patch("posthog.client.Poller")

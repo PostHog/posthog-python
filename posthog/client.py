@@ -2825,7 +2825,7 @@ class Client(object):
                                 "group_property_keys_known_absent"
                             ),
                         )
-                    elif self.feature_flags:
+                    elif self.feature_flags and self.enable_local_evaluation:
                         # Local flags available, prefer local evaluation
                         feature_variants = self.get_all_flags(
                             distinct_id,
@@ -4737,10 +4737,11 @@ class Client(object):
     def _local_evaluation_snapshot(self) -> _LocalEvaluationSnapshot:
         # Capture references together. Publication replaces these collections, so
         # recursive and multi-flag evaluations can finish on their original rules.
+        local = self.enable_local_evaluation
         with self._flag_definition_publication_lock:
             return {
-                "flags": self.feature_flags or [],
-                "flags_by_key": self.feature_flags_by_key or {},
+                "flags": (self.feature_flags or []) if local else [],
+                "flags_by_key": (self.feature_flags_by_key or {}) if local else {},
                 "group_type_mapping": self.group_type_mapping or {},
                 "cohorts": self.cohorts or {},
                 "property_matching_version": self._property_matching_version,

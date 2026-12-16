@@ -1143,7 +1143,7 @@ class TestUnresolvableFlagWarning(unittest.TestCase):
             FAKE_TEST_API_KEY,
             # A key no other test uses, so a poller leaked by another module never matches it.
             secret_key="test-unresolvable-flag-warning",
-            enable_local_evaluation=False,
+            poll_interval=0,
             send=False,
             **kwargs,
         )
