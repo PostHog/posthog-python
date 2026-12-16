@@ -347,6 +347,43 @@ class TestBackgroundEventLoopRunner(unittest.TestCase):
         finally:
             runner.close()
 
+    def test_run_refuses_work_while_a_timed_out_awaitable_blocks_the_loop(self):
+        runner = _BackgroundEventLoopRunner()
+        release = threading.Event()
+
+        async def block_loop():
+            release.wait()
+
+        try:
+            with self.assertRaises(TimeoutError):
+                runner.run(block_loop(), timeout=0.05)
+            loop = runner._loop
+            assert loop is not None
+            queued_before = len(loop._ready)  # type: ignore[attr-defined]
+
+            for _ in range(20):
+                awaitable = asyncio.sleep(0)
+                with self.assertRaisesRegex(TimeoutError, "earlier awaitable"):
+                    runner.run(awaitable, timeout=0.05)
+
+            self.assertEqual(len(loop._ready), queued_before)  # type: ignore[attr-defined]
+
+            release.set()
+            deadline = time.monotonic() + 1
+            while True:
+                try:
+                    self.assertEqual(
+                        runner.run(asyncio.sleep(0, "ok"), timeout=1), "ok"
+                    )
+                    break
+                except TimeoutError:
+                    if time.monotonic() > deadline:
+                        raise
+                    time.sleep(0.01)
+        finally:
+            release.set()
+            runner.close()
+
     def test_close_timeout_returns_while_loop_is_blocked(self):
         runner = _BackgroundEventLoopRunner()
         release = threading.Event()
