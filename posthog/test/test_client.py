@@ -4773,12 +4773,13 @@ class TestClient(unittest.TestCase):
                     msg["properties"]["$session_id"], "explicit-session-override"
                 )
 
+    @mock.patch("posthog.client.flags")
     @mock.patch("posthog.client.Poller")
     @mock.patch("posthog.client.get")
-    def test_enable_local_evaluation_false_disables_poller(
-        self, patch_get, patch_poller
+    def test_enable_local_evaluation_false_turns_local_evaluation_off(
+        self, patch_get, patch_poller, patch_flags
     ):
-        """Test that when enable_local_evaluation=False, the poller is not started"""
+        """enable_local_evaluation=False loads no definitions and evaluates remotely."""
         patch_get.return_value = GetResponse(
             data={
                 "flags": [
@@ -4787,6 +4788,9 @@ class TestClient(unittest.TestCase):
                         "name": "Beta Feature",
                         "key": "beta-feature",
                         "active": True,
+                        "filters": {
+                            "groups": [{"properties": [], "rollout_percentage": 100}]
+                        },
                     }
                 ],
                 "group_type_mapping": {},
@@ -4794,22 +4798,35 @@ class TestClient(unittest.TestCase):
             },
             etag='"test-etag"',
         )
+        patch_flags.return_value = {"featureFlags": {"beta-feature": "remote"}}
 
         client = Client(
             FAKE_TEST_API_KEY,
             secret_key="test-personal-key",
             enable_local_evaluation=False,
+            send=False,
         )
 
-        # Load feature flags should not start the poller
-        client.load_feature_flags()
+        with self.assertLogs("posthog", level="WARNING") as logs:
+            client.load_feature_flags()
+        self.assertIn("enable_local_evaluation=False", logs.output[0])
 
-        # Assert that the poller was not created/started
+        self.assertEqual(
+            client.get_feature_flag("beta-feature", "distinct_id"), "remote"
+        )
+        self.assertIsNone(
+            client.get_feature_flag(
+                "beta-feature", "distinct_id", only_evaluate_locally=True
+            )
+        )
+        self.assertEqual(
+            client.get_all_flags("distinct_id"), {"beta-feature": "remote"}
+        )
+
+        patch_get.assert_not_called()
         patch_poller.assert_not_called()
-        # But the feature flags should still be loaded
-        patch_get.assert_called_once()
-        self.assertEqual(len(client.feature_flags), 1)
-        self.assertEqual(client.feature_flags[0]["key"], "beta-feature")
+        self.assertIsNone(client.feature_flags)
+        self.assertGreaterEqual(patch_flags.call_count, 2)
 
     @mock.patch("posthog.client.Poller")
     @mock.patch("posthog.client.get")

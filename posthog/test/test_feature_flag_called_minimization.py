@@ -450,7 +450,7 @@ class TestMinimizationViaEvaluateFlagsSnapshot(_CapturedEventsMixin, unittest.Te
             provider.shutdown.return_value = None
         client, captured = self._make_client(
             secret_key="personal-key",
-            enable_local_evaluation=False,
+            poll_interval=0,
             flag_definition_cache_provider=provider,
         )
         self.addCleanup(client.shutdown)
@@ -481,9 +481,7 @@ class TestMinimizationViaEvaluateFlagsSnapshot(_CapturedEventsMixin, unittest.Te
             "minimal_flag_called_events": gate,
         }
         patch_get.return_value = GetResponse(data=definitions, etag='"etag-1"')
-        client, captured = self._make_client(
-            secret_key="personal-key", enable_local_evaluation=False
-        )
+        client, captured = self._make_client(secret_key="personal-key", poll_interval=0)
         self.addCleanup(client.shutdown)
         original_compute = client._compute_flag_locally
 

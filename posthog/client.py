@@ -1424,11 +1424,11 @@ class Client(object):
                 part of this client that uses ``app_host``. Feature flag methods,
                 such as ``get_feature_flag``, ``feature_enabled`` and
                 ``evaluate_flags``, load flag definitions from ``host`` with
-                ``secret_key``, even with ``enable_local_evaluation=False``, and
+                ``secret_key`` unless ``enable_local_evaluation=False``, and
                 ``get_remote_config_payload`` sends it to ``host`` too. With
-                ``enable_local_evaluation=True``, a process forked after this
-                client is created, such as a gunicorn or Celery worker, polls
-                ``host`` with it. When ``host`` must not see the key, send email
+                local evaluation enabled, a process forked after this client is
+                created, such as a gunicorn or Celery worker, polls ``host``
+                with it. When ``host`` must not see the key, send email
                 from a standalone ``posthog.emails.Emails(secret_key, host=app_host)``
                 and leave ``secret_key`` off this client.
             email_request_timeout_seconds: Timeout in seconds for each email send
@@ -1492,10 +1492,14 @@ class Client(object):
                 capture options.
             flag_fallback_cache_url: Optional feature flag fallback cache URL,
                 such as ``memory://local/?ttl=300&size=10000`` or a Redis URL.
-            enable_local_evaluation: Whether to poll feature flag definitions for
-                local evaluation when ``secret_key`` is configured with a
+            enable_local_evaluation: Whether to load feature flag definitions and
+                evaluate flags locally when ``secret_key`` is configured with a
                 [personal API key](https://app.posthog.com/settings/user-api-keys) or
                 [project secret API key](https://app.posthog.com/settings/environment-secret-api-keys).
+                Defaults to ``True``. ``False`` turns local evaluation off: the
+                client never loads definitions, ``load_feature_flags()`` does
+                nothing, and flags are evaluated remotely. Use ``poll_interval``
+                to only stop background polling.
             flag_definition_cache_provider: Optional external cache provider for
                 sharing feature flag definitions across workers, such as in Redis,
                 rather than polling in each worker.
@@ -4988,10 +4992,11 @@ class Client(object):
         """
         Load feature flags for local evaluation.
 
-        Requires ``secret_key``. Fetches definitions synchronously on the calling
-        thread, and starts background polling every ``poll_interval`` seconds when
-        ``enable_local_evaluation=True`` and ``poll_interval`` is not ``0`` or
-        ``None``.
+        Requires ``secret_key`` and ``enable_local_evaluation=True``. Fetches
+        definitions synchronously on the calling thread, and starts background
+        polling every ``poll_interval`` seconds unless ``poll_interval`` is ``0``
+        or ``None``. With ``enable_local_evaluation=False`` it logs a warning and
+        loads nothing.
 
         Examples:
             ```python
@@ -5008,6 +5013,12 @@ class Client(object):
                 self._project_timezone = _UNKNOWN_TIMEZONE
             return
 
+        if not self.enable_local_evaluation:
+            self.log.warning(
+                "[FEATURE FLAGS] Local evaluation is disabled with enable_local_evaluation=False; not loading flag definitions."
+            )
+            return
+
         if not self.personal_api_key:
             self.log.warning(
                 "[FEATURE FLAGS] You have to specify a secret_key to use feature flags."
@@ -5020,12 +5031,7 @@ class Client(object):
 
         self._load_feature_flags()
 
-        # Only start the poller if local evaluation is enabled
-        if (
-            self.enable_local_evaluation
-            and self.poll_interval
-            and not (self.poller and self.poller.is_alive())
-        ):
+        if self.poll_interval and not (self.poller and self.poller.is_alive()):
             self.poller = Poller(
                 interval=timedelta(seconds=self.poll_interval),
                 execute=self._load_feature_flags,
@@ -5658,7 +5664,11 @@ class Client(object):
         evaluating the flag. When the value has no payload in a config version 2 flag,
         return its result with no payload, without evaluating the flag.
         """
-        if self.feature_flags is None and self.personal_api_key:
+        if (
+            self.feature_flags is None
+            and self.personal_api_key
+            and self.enable_local_evaluation
+        ):
             self.load_feature_flags()
         response: Optional[Union[FlagValue, FeatureFlag, FeatureFlagResult]] = None
 
@@ -6477,7 +6487,11 @@ class Client(object):
         """Evaluate the loaded flags. ``unresolved`` receives the reason of each flag
         left without a value, and ``records`` the record of each config version 2 flag.
         """
-        if self.feature_flags is None and self.personal_api_key:
+        if (
+            self.feature_flags is None
+            and self.personal_api_key
+            and self.enable_local_evaluation
+        ):
             self.load_feature_flags()
 
         flags: dict[str, FlagValue] = {}

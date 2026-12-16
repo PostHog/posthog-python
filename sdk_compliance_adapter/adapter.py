@@ -388,7 +388,7 @@ def init():
             "debug": False,
             "disable_geoip": disable_geoip,
             "historical_migration": historical_migration,
-            "enable_local_evaluation": False,
+            "poll_interval": 0,
             "on_error": state.record_drops,
             "super_properties": data.get("super_properties"),
         }
@@ -402,15 +402,13 @@ def init():
         polling_scheduled = polling_interval_ms is not None or bool(
             data.get("feature_flags_polling_default")
         )
-        local_options = {}
+        local_options = dict(client_options)
         if polling_scheduled:
             # The polling suite watches the SDK's own background schedule.
-            local_options["enable_local_evaluation"] = True
+            del local_options["poll_interval"]
             if polling_interval_ms is not None:
                 local_options["poll_interval"] = polling_interval_ms / 1000.0
-        client = Client(
-            **{**client_options, **local_options}, secret_key=personal_api_key
-        )
+        client = Client(**local_options, secret_key=personal_api_key)
         state.client = client
         if polling_scheduled and personal_api_key:
             client.load_feature_flags()
@@ -418,7 +416,9 @@ def init():
             # The SDK has no force-remote switch once definitions are loaded.
             # A definitions-free Client preserves the real remote API and its
             # event side effects without mutating the local Client's snapshot.
-            state.remote_client = Client(**client_options)
+            state.remote_client = Client(
+                **client_options, enable_local_evaluation=False
+            )
 
         logger.info(
             f"Initialized SDK with api_key={api_key[:4]}..., host={host}, "

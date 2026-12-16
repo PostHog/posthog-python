@@ -153,8 +153,10 @@ def test_capture_passes_options_and_uuid_unchanged(adapter, monkeypatch, route, 
 def test_init_enables_explicit_definitions_loading_without_polling(adapter):
     initialize(adapter)
     assert adapter.state.client.personal_api_key == "phx_test_key"
-    assert adapter.state.client.enable_local_evaluation is False
+    assert adapter.state.client.enable_local_evaluation is True
+    assert adapter.state.client.poll_interval == 0
     assert adapter.state.client.poller is None
+    assert adapter.state.remote_client.enable_local_evaluation is False
     assert adapter.state.remote_client.personal_api_key is None
 
 
