@@ -6,7 +6,11 @@ from unittest import mock
 
 import pytest
 
-from posthog._async_utils import _BackgroundEventLoopRunner, _LoopStartup
+from posthog._async_utils import (
+    _BackgroundEventLoopRunner,
+    _BlockingCallRunner,
+    _LoopStartup,
+)
 
 
 class _PausingEvent:
@@ -454,3 +458,112 @@ class TestBackgroundEventLoopRunner(unittest.TestCase):
             self.assertLess(time.monotonic() - started, 1)
         finally:
             release.set()
+
+
+class TestBlockingCallRunner(unittest.TestCase):
+    def test_run_returns_result_from_another_thread(self):
+        runner = _BlockingCallRunner()
+        caller = threading.get_ident()
+
+        self.assertNotEqual(runner.run(threading.get_ident, timeout=1), caller)
+
+    def test_run_reraises_the_call_error(self):
+        runner = _BlockingCallRunner()
+
+        def fail():
+            raise ValueError("provider failed")
+
+        with self.assertRaisesRegex(ValueError, "provider failed"):
+            runner.run(fail, timeout=1)
+
+    def test_run_timeout_raises_without_waiting_for_the_call(self):
+        runner = _BlockingCallRunner()
+        release = threading.Event()
+
+        try:
+            started = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                runner.run(release.wait, timeout=0.05)
+            self.assertLess(time.monotonic() - started, 1)
+        finally:
+            release.set()
+
+    def test_run_refuses_calls_while_a_timed_out_call_is_running(self):
+        runner = _BlockingCallRunner()
+        release = threading.Event()
+        calls = []
+
+        try:
+            with self.assertRaises(TimeoutError):
+                runner.run(release.wait, timeout=0.05)
+            started = time.monotonic()
+            with self.assertRaisesRegex(TimeoutError, "earlier call"):
+                runner.run(lambda: calls.append(1), timeout=1)
+            self.assertLess(time.monotonic() - started, 0.5)
+            self.assertEqual(calls, [])
+
+            release.set()
+            for _ in range(100):
+                try:
+                    self.assertEqual(runner.run(lambda: "ok", timeout=1), "ok")
+                    break
+                except TimeoutError:
+                    time.sleep(0.01)
+            else:
+                self.fail("runner did not accept calls after the earlier one finished")
+        finally:
+            release.set()
+
+    def test_run_waiting_for_idle_shares_its_timeout(self):
+        runner = _BlockingCallRunner()
+        release = threading.Event()
+
+        try:
+            with self.assertRaises(TimeoutError):
+                runner.run(release.wait, timeout=0.05)
+            started = time.monotonic()
+            with self.assertRaisesRegex(TimeoutError, "earlier call"):
+                runner.run(lambda: "ok", timeout=0.1, wait_for_idle=True)
+            self.assertLess(time.monotonic() - started, 0.5)
+        finally:
+            release.set()
+
+    def test_run_waiting_for_idle_runs_once_the_earlier_call_finishes(self):
+        runner = _BlockingCallRunner()
+        release = threading.Event()
+
+        try:
+            with self.assertRaises(TimeoutError):
+                runner.run(release.wait, timeout=0.05)
+            threading.Timer(0.05, release.set).start()
+            self.assertEqual(
+                runner.run(lambda: "ok", timeout=1, wait_for_idle=True), "ok"
+            )
+        finally:
+            release.set()
+
+    def test_concurrent_calls_run_one_at_a_time(self):
+        runner = _BlockingCallRunner()
+        running = 0
+        most_running = 0
+        lock = threading.Lock()
+
+        def call():
+            nonlocal running, most_running
+            with lock:
+                running += 1
+                most_running = max(most_running, running)
+            time.sleep(0.01)
+            with lock:
+                running -= 1
+
+        threads = [
+            threading.Thread(target=runner.run, args=(call,), kwargs={"timeout": 5})
+            for _ in range(5)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        self.assertEqual(most_running, 1)

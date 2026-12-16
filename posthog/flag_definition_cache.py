@@ -67,8 +67,12 @@ class FlagDefinitionCacheProvider(Protocol):
     calls while ensuring all workers have consistent data.
 
     Methods may be implemented as either synchronous functions or async
-    functions. If a method returns an awaitable, the SDK waits up to 10 seconds
-    for it, then cancels it and treats the timeout as an error of that method.
+    functions. Each call is limited to 10 seconds, and a timeout is treated as
+    an error of that method. The SDK cancels an awaitable that times out. It
+    calls a synchronous method on a separate thread, and stops waiting for it
+    at the limit. Synchronous calls run one at a time: until a timed-out
+    call returns, later calls fail straight away, and `shutdown()` waits for
+    it within its own 10 seconds, then is skipped.
 
     A client without ``secret_key`` cannot fetch definitions, so it only calls
     `get_flag_definitions()` on each poll, and `shutdown()`.
@@ -95,9 +99,13 @@ class FlagDefinitionCacheProvider(Protocol):
         All methods are wrapped in try/except. Errors will be logged but will
         never break flag evaluation. On error:
         - `should_fetch_flag_definitions()` errors default to fetching (fail-safe)
-        - `get_flag_definitions()` errors keep the loaded definitions, and fall
-          back to an API fetch only when none are loaded and a ``secret_key`` is
-          configured
+        - `get_flag_definitions()` errors, and malformed data, keep the loaded
+          definitions, and fall back to an API fetch only when none are loaded
+          and a ``secret_key`` is configured. Data is malformed unless it is a
+          dict whose ``flags`` (and ``flags_v2``, when present) is a list of
+          dicts each with a non-empty string ``key``, and whose
+          ``group_type_mapping`` and ``cohorts`` are dicts when present. When
+          missing, those two are read as empty.
         - `on_flag_definitions_received()` errors are logged but flags remain in memory
         - `shutdown()` errors are logged but shutdown continues
     """
@@ -113,8 +121,9 @@ class FlagDefinitionCacheProvider(Protocol):
         Returns:
             Cached flag definitions if available and valid, None otherwise.
             May return an awaitable resolving to the same value. Returning None
-            keeps the loaded definitions, or triggers a fetch from the API if
-            this worker has no flags loaded yet and has a ``secret_key``.
+            or malformed data keeps the loaded definitions, or triggers a fetch
+            from the API if this worker has no flags loaded yet and has a
+            ``secret_key``.
         """
         ...
 

@@ -1,12 +1,13 @@
 import asyncio
 import concurrent.futures
 import inspect
+import queue
 import sys
 import threading
 import time
 from collections.abc import Awaitable
 from contextvars import Context, copy_context
-from typing import Any, Optional
+from typing import Any, Callable, Optional, Tuple
 
 
 class _PlainExecutorCall:
@@ -307,3 +308,84 @@ class _BackgroundEventLoopRunner:
             if self._thread is threading.current_thread():
                 self._thread = None
             startup.done.set()
+
+
+class _BlockingCallRunner:
+    """Run blocking calls one at a time, each on its own daemon thread, with a time limit.
+
+    A call waits, within its own time limit, for the one running before it. While
+    a call that timed out is still running, later calls raise ``TimeoutError``
+    straight away, or with ``wait_for_idle`` once it outlasts their own time limit,
+    so a stuck call can't pile up threads or let an old call finish after a newer
+    one.
+    """
+
+    def __init__(self) -> None:
+        self._idle = threading.Condition(threading.Lock())
+        self._running: Optional[object] = None
+        self._abandoned: Optional[object] = None
+
+    def run(
+        self, func: Callable[[], Any], timeout: float, wait_for_idle: bool = False
+    ) -> Any:
+        """Return ``func()``, or re-raise its error, run on a new daemon thread.
+
+        Raise ``TimeoutError`` when it does not return within ``timeout`` seconds;
+        it then keeps running and its result is discarded.
+        """
+        deadline = time.monotonic() + timeout
+        call_id = object()
+        with self._idle:
+            while self._running is not None:
+                remaining = deadline - time.monotonic()
+                abandoned = self._abandoned is self._running
+                if remaining <= 0 or (abandoned and not wait_for_idle):
+                    raise TimeoutError("an earlier call is still running")
+                self._idle.wait(remaining)
+            self._running = call_id
+
+        outcomes: "queue.SimpleQueue[Tuple[bool, Any]]" = queue.SimpleQueue()
+        context = copy_context()
+
+        def call() -> None:
+            outcome: Tuple[bool, Any]
+            try:
+                outcome = (True, context.run(func))
+            except BaseException as error:
+                outcome = (False, error)
+            # Freed before the outcome is published, so the caller's next call
+            # doesn't find the runner busy.
+            self._release(call_id)
+            outcomes.put(outcome)
+
+        try:
+            threading.Thread(
+                target=call, name="PostHogBlockingCallRunner", daemon=True
+            ).start()
+        except BaseException:
+            self._release(call_id)
+            raise
+
+        try:
+            succeeded, value = outcomes.get(
+                timeout=max(0.0, deadline - time.monotonic())
+            )
+        except queue.Empty:
+            with self._idle:
+                if self._running is call_id:
+                    self._abandoned = call_id
+                    # Waiters without wait_for_idle now give up at once.
+                    self._idle.notify_all()
+            raise TimeoutError(
+                f"call did not return within {timeout} seconds"
+            ) from None
+        if succeeded:
+            return value
+        raise value
+
+    def _release(self, call_id: object) -> None:
+        with self._idle:
+            if self._running is call_id:
+                self._running = None
+                self._abandoned = None
+                self._idle.notify_all()
