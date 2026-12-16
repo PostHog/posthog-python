@@ -95,6 +95,10 @@ class _BackgroundEventLoopRunner:
         try:
             return future.result(timeout)
         except concurrent.futures.TimeoutError:
+            if future.done():
+                # On Python 3.11+ this is the builtin TimeoutError, which the
+                # awaitable itself may have raised.
+                raise
             timed_out = True
             # Cancels the task on the loop, which throws CancelledError into the
             # running awaitable, so it must not also be closed from this thread.

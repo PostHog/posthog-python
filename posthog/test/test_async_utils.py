@@ -334,6 +334,19 @@ class TestBackgroundEventLoopRunner(unittest.TestCase):
         finally:
             runner.close()
 
+    def test_run_keeps_timeout_error_raised_by_awaitable(self):
+        runner = _BackgroundEventLoopRunner()
+
+        async def fail():
+            raise TimeoutError("provider timed out")
+
+        try:
+            for timeout in (None, 1):
+                with self.assertRaisesRegex(TimeoutError, "provider timed out"):
+                    runner.run(fail(), timeout=timeout)
+        finally:
+            runner.close()
+
     def test_close_timeout_returns_while_loop_is_blocked(self):
         runner = _BackgroundEventLoopRunner()
         release = threading.Event()

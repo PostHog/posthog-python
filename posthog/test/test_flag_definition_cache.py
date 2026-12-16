@@ -767,6 +767,24 @@ class TestCacheProviderWithoutSecretKey(TestFlagDefinitionCacheProvider):
         client.join()
 
     @mock.patch("posthog.client.get")
+    def test_falsey_provider_still_reads_only_from_cache(self, mock_get):
+        class EmptyIsFalseyProvider(MockCacheProvider):
+            def __len__(self):
+                return 0 if self.stored_data is None else 1
+
+        self.cache_provider = EmptyIsFalseyProvider()
+        client = self._create_keyless_client()
+
+        with self.assertNoLogs("posthog", level="WARNING"):
+            client.load_feature_flags()
+
+        self.assertIsNotNone(client.poller)
+        self.assertEqual(self.cache_provider.get_call_count, 1)
+        mock_get.assert_not_called()
+
+        client.join()
+
+    @mock.patch("posthog.client.get")
     def test_load_feature_flags_reads_cache_and_starts_poller(self, mock_get):
         self.cache_provider.stored_data = self.sample_flags_data
         client = self._create_keyless_client()

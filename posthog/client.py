@@ -4744,13 +4744,16 @@ class Client(object):
             }
 
     def _load_feature_flags(self):
-        if self._flag_definition_cache_provider and not self.personal_api_key:
+        if (
+            self._flag_definition_cache_provider is not None
+            and not self.personal_api_key
+        ):
             # Without a key this client cannot fetch, so it only reads the cache.
             self._load_flag_definitions_from_cache_provider()
             return
 
         should_fetch = True
-        if self._flag_definition_cache_provider:
+        if self._flag_definition_cache_provider is not None:
             try:
                 should_fetch = self._resolve_flag_definition_cache_provider_result(
                     self._flag_definition_cache_provider.should_fetch_flag_definitions()
@@ -4781,7 +4784,7 @@ class Client(object):
         Returns False, keeping the loaded definitions, when the cache is empty or
         the provider fails.
         """
-        if not self._flag_definition_cache_provider:
+        if self._flag_definition_cache_provider is None:
             return False
         try:
             cached_data = self._resolve_flag_definition_cache_provider_result(
@@ -4993,7 +4996,8 @@ class Client(object):
     def _can_load_flag_definitions(self) -> bool:
         # A provider alone does not enable local evaluation: the opt-out wins.
         return bool(self.personal_api_key) or bool(
-            self._flag_definition_cache_provider and self.enable_local_evaluation
+            self._flag_definition_cache_provider is not None
+            and self.enable_local_evaluation
         )
 
     def load_feature_flags(self):
