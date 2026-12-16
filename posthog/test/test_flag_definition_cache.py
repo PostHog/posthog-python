@@ -869,6 +869,25 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
 
         mock_get.assert_not_called()
 
+    def test_a_provider_timeout_error_does_not_block_later_calls(self):
+        class FailsOnce(MockCacheProvider):
+            calls = 0
+
+            def get_flag_definitions(self):
+                FailsOnce.calls += 1
+                if FailsOnce.calls == 1:
+                    raise TimeoutError("redis timed out")
+                return None
+
+        self.cache_provider = FailsOnce()
+        client = self._create_client_with_cache()
+
+        with self.assertRaisesRegex(TimeoutError, "redis timed out"):
+            client._call_flag_definition_cache_provider("get_flag_definitions")
+        self.assertIsNone(
+            client._call_flag_definition_cache_provider("get_flag_definitions")
+        )
+
     def test_shutdown_cannot_get_between_a_sync_call_and_its_awaitable(self):
         events = []
 
@@ -920,6 +939,8 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
             self.cache_provider.on_received_call_count,
         )
 
+        api_calls = mock_get.call_count
+
         with self.assertLogs("posthog", level="ERROR"):
             client._load_feature_flags()
 
@@ -930,6 +951,7 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
             ),
             calls,
         )
+        self.assertEqual(mock_get.call_count, api_calls)
 
     @mock.patch("posthog.client.get")
     def test_sync_shutdown_waits_for_a_timed_out_async_call(self, mock_get):

@@ -318,6 +318,11 @@ class _BackgroundEventLoopRunner:
             startup.done.set()
 
 
+class _RunnerTimeout(TimeoutError):
+    """Raised when the runner stops waiting for a call, as opposed to a
+    ``TimeoutError`` raised by the call itself."""
+
+
 class _BlockingCallRunner:
     """Run calls one at a time, with a time limit.
 
@@ -379,7 +384,8 @@ class _BlockingCallRunner:
             result = self._run_on_worker(
                 call_id, func, deadline, timeout, release=False
             )
-        except TimeoutError:
+        except _RunnerTimeout:
+            # The slot passed to the abandoned call, or was already freed.
             raise
         except BaseException:
             self._release(call_id)
@@ -440,7 +446,7 @@ class _BlockingCallRunner:
                     self._abandoned = call_id
                     # Waiters without wait_for_idle now give up at once.
                     self._idle.notify_all()
-            raise TimeoutError(
+            raise _RunnerTimeout(
                 f"call did not return within {timeout} seconds"
             ) from None
         with self._idle:

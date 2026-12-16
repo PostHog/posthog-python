@@ -4900,6 +4900,9 @@ class Client(object):
                 "[FEATURE FLAGS] Cache unavailable and no flags loaded, falling back to API fetch"
             )
 
+        if self._flag_definition_cache_provider_closed:
+            # A poll that outlived shutdown must not start a fetch either.
+            return
         self._fetch_feature_flags_from_api()
 
     def _load_flag_definitions_from_cache_provider(self) -> bool:
