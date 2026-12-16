@@ -56,6 +56,23 @@ class TestClientFork(unittest.TestCase):
         mock_init.assert_not_called()
 
     @mock.patch("posthog.client.Poller")
+    def test_reinit_after_fork_skips_poller_when_poll_interval_disabled(
+        self, mock_poller
+    ):
+        client = Client(
+            FAKE_TEST_API_KEY,
+            secret_key=FAKE_TEST_API_KEY,
+            send=False,
+            enable_local_evaluation=True,
+            poll_interval=0,
+        )
+
+        client._reinit_after_fork()
+
+        mock_poller.assert_not_called()
+        self.assertIsNone(client.poller)
+
+    @mock.patch("posthog.client.Poller")
     def test_reinit_after_fork_restarts_poller_when_enabled(self, mock_poller):
         client = Client(
             FAKE_TEST_API_KEY,

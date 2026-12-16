@@ -4279,6 +4279,112 @@ class TestLocalEvaluation(unittest.TestCase):
 
     @mock.patch("posthog.client.Poller")
     @mock.patch("posthog.client.get")
+    def test_poll_interval_defaults_to_30_seconds(self, patch_get, patch_poll):
+        patch_get.return_value = GetResponse(
+            data={"flags": [], "group_type_mapping": {}, "cohorts": {}}
+        )
+        client = Client(FAKE_TEST_API_KEY, secret_key="test")
+        client.load_feature_flags()
+
+        self.assertEqual(client.poll_interval, 30)
+        patch_poll.assert_called_once_with(
+            interval=datetime.timedelta(seconds=30),
+            execute=client._load_feature_flags,
+        )
+
+    @parameterized.expand(
+        [("below_minimum", 1), ("fractional", 0.5), ("negative", -10)]
+    )
+    @mock.patch("posthog.client.Poller")
+    @mock.patch("posthog.client.get")
+    def test_poll_interval_below_minimum_is_raised_to_5_seconds_with_warning(
+        self, _name, poll_interval, patch_get, patch_poll
+    ):
+        patch_get.return_value = GetResponse(
+            data={"flags": [], "group_type_mapping": {}, "cohorts": {}}
+        )
+        with self.assertLogs("posthog", level="WARNING") as logs:
+            client = Client(
+                FAKE_TEST_API_KEY, secret_key="test", poll_interval=poll_interval
+            )
+
+        self.assertEqual(client.poll_interval, 5)
+        self.assertEqual(
+            [line for line in logs.output if "poll_interval" in line],
+            [
+                f"WARNING:posthog:[PostHog] [FEATURE FLAGS] poll_interval {poll_interval} is below the minimum; raised to 5 seconds."
+            ],
+        )
+        client.load_feature_flags()
+        patch_poll.assert_called_once_with(
+            interval=datetime.timedelta(seconds=5),
+            execute=client._load_feature_flags,
+        )
+
+    @mock.patch("posthog.client.Poller")
+    @mock.patch("posthog.client.get")
+    def test_poll_interval_at_minimum_is_kept_without_warning(
+        self, patch_get, patch_poll
+    ):
+        with mock.patch.object(Client.log, "warning") as warning:
+            client = Client(FAKE_TEST_API_KEY, secret_key="test", poll_interval=5)
+
+        self.assertEqual(client.poll_interval, 5)
+        warning.assert_not_called()
+
+    @parameterized.expand([("zero", 0), ("none", None)])
+    @mock.patch("posthog.client.Poller")
+    @mock.patch("posthog.client.get")
+    def test_poll_interval_disabled_loads_and_reloads_without_polling(
+        self, _name, poll_interval, patch_get, patch_poll
+    ):
+        patch_get.return_value = GetResponse(
+            data={
+                "flags": [
+                    {
+                        "id": 1,
+                        "key": "beta-feature",
+                        "active": True,
+                        "filters": {
+                            "groups": [{"properties": [], "rollout_percentage": 100}]
+                        },
+                    }
+                ],
+                "group_type_mapping": {},
+                "cohorts": {},
+            }
+        )
+        client = Client(
+            FAKE_TEST_API_KEY, secret_key="test", poll_interval=poll_interval
+        )
+
+        # The first evaluation loads definitions and evaluates locally.
+        self.assertTrue(client.feature_enabled("beta-feature", "distinct_id"))
+        self.assertEqual(patch_get.call_count, 1)
+
+        client.load_feature_flags()
+        self.assertEqual(patch_get.call_count, 2)
+        patch_poll.assert_not_called()
+        self.assertIsNone(client.poller)
+
+    @mock.patch("posthog.client.Poller")
+    @mock.patch("posthog.client.get")
+    def test_poll_interval_disabled_failed_reload_does_not_start_polling(
+        self, patch_get, patch_poll
+    ):
+        patch_get.side_effect = APIError(402, "quota limited")
+        client = Client(FAKE_TEST_API_KEY, secret_key="test", poll_interval=0)
+
+        client.load_feature_flags()
+        patch_get.side_effect = Exception("network error")
+        client.load_feature_flags()
+
+        self.assertEqual(patch_get.call_count, 2)
+        patch_poll.assert_not_called()
+        self.assertIsNone(client.poller)
+
+    @mock.patch("posthog.client.Poller")
+    @mock.patch("posthog.client.get")
     def test_load_feature_flags_sends_etag_on_subsequent_requests(
         self, patch_get, patch_poll
     ):

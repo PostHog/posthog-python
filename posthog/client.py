@@ -218,6 +218,7 @@ _ATEXIT_FLUSH_TIMEOUT_SECONDS = 1.0
 # The final span flush shutdown() allows; a request already in flight may
 # overrun it by up to the client's request timeout.
 _TRACES_SHUTDOWN_FLUSH_SECONDS = 30.0
+_MIN_POLL_INTERVAL_SECONDS = 5
 _atexit_deadline: Optional[float] = None
 # Marks a thread that is running a sync-mode `on_error`, so a capture that fails
 # inside the callback logs instead of re-entering it.
@@ -1382,6 +1383,10 @@ class Client(object):
             timeout: HTTP request timeout in seconds for event uploads.
             thread: Number of background consumer threads.
             poll_interval: Seconds between local feature flag definition refreshes.
+                Defaults to 30. Values below 5, including negative values, are
+                raised to 5 with a warning. ``0`` or ``None`` disables background
+                polling; definitions still load once and ``load_feature_flags()``
+                still refreshes them.
             secret_key: A Personal API Key or Project Secret API Key, used to
                 authenticate local feature flag evaluation, remote config
                 payloads, and decrypted flag payloads. ``emails`` needs a
@@ -1641,7 +1646,7 @@ class Client(object):
         self.cohorts: Optional[dict[str, Any]] = None
         self._property_matching_version = 1
         self._project_timezone = _UNKNOWN_TIMEZONE
-        self.poll_interval = poll_interval
+        self.poll_interval = self._normalize_poll_interval(poll_interval)
         self.feature_flags_request_timeout_seconds = (
             feature_flags_request_timeout_seconds
         )
@@ -3500,7 +3505,7 @@ class Client(object):
         # Start child threads only after replacing every lock they can touch.
         if terminal_requested:
             self.poller = None
-        elif self.enable_local_evaluation:
+        elif self.enable_local_evaluation and self.poll_interval:
             self.poller = Poller(
                 interval=timedelta(seconds=self.poll_interval),
                 execute=self._load_feature_flags,
@@ -3508,6 +3513,20 @@ class Client(object):
             self.poller.start()
         else:
             self.poller = None
+
+    def _normalize_poll_interval(self, poll_interval):
+        # type: (Optional[float]) -> Optional[float]
+        """Return the polling interval to use; ``0`` or ``None`` disables polling."""
+        if poll_interval is None or poll_interval == 0:
+            return poll_interval
+        if poll_interval < _MIN_POLL_INTERVAL_SECONDS:
+            self.log.warning(
+                "[FEATURE FLAGS] poll_interval %s is below the minimum; raised to %s seconds.",
+                poll_interval,
+                _MIN_POLL_INTERVAL_SECONDS,
+            )
+            return _MIN_POLL_INTERVAL_SECONDS
+        return poll_interval
 
     def _normalize_event_uuid(self, msg):
         # type: (...) -> None
@@ -4947,10 +4966,15 @@ class Client(object):
                 else:
                     self.log.error(f"[FEATURE FLAGS] Error loading feature flags: {e}")
         except Exception as e:
-            self.log.warning(
-                "[FEATURE FLAGS] Fetching feature flags failed with following error. We will retry in %s seconds."
-                % self.poll_interval
-            )
+            if self.poll_interval:
+                self.log.warning(
+                    "[FEATURE FLAGS] Fetching feature flags failed with following error. We will retry in %s seconds."
+                    % self.poll_interval
+                )
+            else:
+                self.log.warning(
+                    "[FEATURE FLAGS] Fetching feature flags failed with following error."
+                )
             self.log.warning(e)
         finally:
             # Legacy readers ignore snapshot metadata. Cleanup is best effort and
@@ -4966,7 +4990,8 @@ class Client(object):
 
         Requires ``secret_key``. Fetches definitions synchronously on the calling
         thread, and starts background polling every ``poll_interval`` seconds when
-        ``enable_local_evaluation=True``.
+        ``enable_local_evaluation=True`` and ``poll_interval`` is not ``0`` or
+        ``None``.
 
         Examples:
             ```python
@@ -4996,8 +5021,10 @@ class Client(object):
         self._load_feature_flags()
 
         # Only start the poller if local evaluation is enabled
-        if self.enable_local_evaluation and not (
-            self.poller and self.poller.is_alive()
+        if (
+            self.enable_local_evaluation
+            and self.poll_interval
+            and not (self.poller and self.poller.is_alive())
         ):
             self.poller = Poller(
                 interval=timedelta(seconds=self.poll_interval),

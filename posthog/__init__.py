@@ -403,6 +403,8 @@ Attributes:
         feature flag evaluation and remote config payloads.
     personal_api_key: Deprecated alias for secret_key.
     poll_interval: Seconds between local feature flag definition refreshes.
+        Defaults to 30. Values below 5, including negative values, are raised to
+        5 with a warning. ``0`` or ``None`` disables background polling.
     disable_geoip: Whether to disable server-side GeoIP enrichment. Defaults to
         True.
     is_server: Whether events are emitted from a server-side runtime. Defaults to
@@ -521,7 +523,7 @@ secret_key = None  # type: Optional[str]
 personal_api_key = None  # type: Optional[str]  # Deprecated: use secret_key
 # Preferred project token setting; takes precedence over the legacy api_key alias.
 project_api_key = None  # type: Optional[str]
-poll_interval = 30  # type: int
+poll_interval = 30  # type: Optional[int]
 disable_geoip = True  # type: bool
 is_server = True  # type: bool
 feature_flags_request_timeout_seconds = 3  # type: float

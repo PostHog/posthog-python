@@ -901,7 +901,7 @@ attribute posthog.client.Client.metrics: PostHogMetrics
 attribute posthog.client.Client.migrated_from = migrated_from
 attribute posthog.client.Client.on_error = on_error
 attribute posthog.client.Client.personal_api_key = self.secret_key
-attribute posthog.client.Client.poll_interval = poll_interval
+attribute posthog.client.Client.poll_interval = self._normalize_poll_interval(poll_interval)
 attribute posthog.client.Client.poller: Optional[Poller] = None
 attribute posthog.client.Client.privacy_mode = privacy_mode
 attribute posthog.client.Client.project_root = project_root
