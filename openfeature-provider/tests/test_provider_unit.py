@@ -297,6 +297,20 @@ def test_initialize_skips_preload_without_secret_key(fake_client):
     fake_client.load_feature_flags.assert_not_called()
 
 
+def test_initialize_skips_preload_when_local_evaluation_is_off(fake_client):
+    fake_client.secret_key = "phx_test"
+    fake_client.enable_local_evaluation = False
+    PostHogProvider(fake_client).initialize(EvaluationContext())
+    fake_client.load_feature_flags.assert_not_called()
+
+
+def test_initialize_preloads_with_local_evaluation_on(fake_client):
+    fake_client.secret_key = "phx_test"
+    fake_client.enable_local_evaluation = True
+    PostHogProvider(fake_client).initialize(EvaluationContext())
+    fake_client.load_feature_flags.assert_called_once()
+
+
 def test_initialize_logs_warning_on_preload_failure(fake_client, caplog):
     fake_client.secret_key = "phx_test"
     fake_client.load_feature_flags.side_effect = RuntimeError("bad key")
