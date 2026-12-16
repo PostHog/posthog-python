@@ -1,5 +1,11 @@
 # posthog
 
+## 8.17.8 — 2026-12-16
+
+### Patch changes
+
+- [bfabb0cb](https://github.com/posthog/posthog-python/commit/bfabb0cbd2e05892ac4e7751c9355d13c7a4ec43) `posthog.ai.gemini`: capture `$ai_tools` when `config` is passed as a dict (`GenerateContentConfigDict`), as google-genai accepts. Only a `GenerateContentConfig` object recorded its tools before; credentials in dict tools are masked the same way. — Thanks @MaiAditya!
+
 ## 8.17.7 — 2026-12-16
 
 ### Patch changes
