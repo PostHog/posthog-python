@@ -311,24 +311,30 @@ class _BackgroundEventLoopRunner:
 
 
 class _BlockingCallRunner:
-    """Run blocking calls one at a time, each on its own daemon thread, with a time limit.
+    """Run blocking calls one at a time on a single daemon worker thread, with a time limit.
 
-    A call waits, within its own time limit, for the one running before it. While
+    All calls share one worker thread, so thread-local state in the callee, such
+    as a lock owned by the thread that took it, carries over between calls. A
+    call waits, within its own time limit, for the one running before it. While
     a call that timed out is still running, later calls raise ``TimeoutError``
-    straight away, or with ``wait_for_idle`` once it outlasts their own time limit,
-    so a stuck call can't pile up threads or let an old call finish after a newer
-    one.
+    straight away, or with ``wait_for_idle`` once it outlasts their own time
+    limit, so a stuck call can't pile up work or let an old call finish after a
+    newer one.
     """
 
     def __init__(self) -> None:
         self._idle = threading.Condition(threading.Lock())
         self._running: Optional[object] = None
         self._abandoned: Optional[object] = None
+        self._work: "queue.SimpleQueue[Tuple[Callable[[], None], Any]]" = (
+            queue.SimpleQueue()
+        )
+        self._worker: Optional[threading.Thread] = None
 
     def run(
         self, func: Callable[[], Any], timeout: float, wait_for_idle: bool = False
     ) -> Any:
-        """Return ``func()``, or re-raise its error, run on a new daemon thread.
+        """Return ``func()``, or re-raise its error, run on the worker thread.
 
         Raise ``TimeoutError`` when it does not return within ``timeout`` seconds;
         it then keeps running and its result is discarded.
@@ -359,12 +365,11 @@ class _BlockingCallRunner:
             outcomes.put(outcome)
 
         try:
-            threading.Thread(
-                target=call, name="PostHogBlockingCallRunner", daemon=True
-            ).start()
+            self._ensure_worker()
         except BaseException:
             self._release(call_id)
             raise
+        self._work.put((call, None))
 
         try:
             succeeded, value = outcomes.get(
@@ -382,6 +387,21 @@ class _BlockingCallRunner:
         if succeeded:
             return value
         raise value
+
+    def _ensure_worker(self) -> None:
+        with self._idle:
+            if self._worker is not None and self._worker.is_alive():
+                return
+            worker = threading.Thread(
+                target=self._work_loop, name="PostHogBlockingCallRunner", daemon=True
+            )
+            worker.start()
+            self._worker = worker
+
+    def _work_loop(self) -> None:
+        while True:
+            call, _ = self._work.get()
+            call()
 
     def _release(self, call_id: object) -> None:
         with self._idle:

@@ -826,6 +826,69 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
         self.assertIn("Cache provider store error", "\n".join(logs.output))
 
     @mock.patch("posthog.client.get")
+    def test_async_shutdown_waits_for_a_timed_out_sync_call(self, mock_get):
+        events = []
+
+        class MixedProvider(BlockingCacheProvider):
+            async def shutdown(self) -> None:
+                events.append(("shutdown", self.release.is_set()))
+
+        self.cache_provider = MixedProvider({"get"})
+        self.cache_provider.should_fetch_return_value = False
+        mock_get.return_value = GetResponse(
+            data=self.sample_flags_data, etag="test-etag", not_modified=False
+        )
+        client = self._create_client_with_cache()
+        with self.assertLogs("posthog", level="ERROR"):
+            client._load_feature_flags()
+
+        with self.assertLogs("posthog", level="ERROR") as logs:
+            client._shutdown_flag_definition_cache_provider()
+
+        self.assertEqual(events, [])
+        self.assertIn("Cache provider shutdown error", "\n".join(logs.output))
+
+    @mock.patch("posthog.client.get")
+    def test_no_provider_call_after_shutdown(self, mock_get):
+        self.cache_provider = MockCacheProvider()
+        self.cache_provider.should_fetch_return_value = True
+        mock_get.return_value = GetResponse(
+            data=self.sample_flags_data, etag="test-etag", not_modified=False
+        )
+        client = self._create_client_with_cache()
+        client._load_feature_flags()
+        client._shutdown_flag_definition_cache_provider()
+        calls = (
+            self.cache_provider.should_fetch_call_count,
+            self.cache_provider.on_received_call_count,
+        )
+
+        with self.assertLogs("posthog", level="ERROR"):
+            client._load_feature_flags()
+
+        self.assertEqual(
+            (
+                self.cache_provider.should_fetch_call_count,
+                self.cache_provider.on_received_call_count,
+            ),
+            calls,
+        )
+
+    def test_sync_method_returning_an_awaitable_shares_one_time_limit(self):
+        import asyncio
+
+        class SlowThenAwaitable(MockCacheProvider):
+            def get_flag_definitions(self):
+                time.sleep(0.03)
+                return asyncio.sleep(0.04, None)
+
+        self.cache_provider = SlowThenAwaitable()
+        client = self._create_client_with_cache()
+
+        with self.assertRaises(TimeoutError):
+            client._call_flag_definition_cache_provider("get_flag_definitions")
+
+    @mock.patch("posthog.client.get")
     def test_calls_fail_at_once_while_a_timed_out_call_is_running(self, mock_get):
         self.cache_provider = BlockingCacheProvider({"get"})
         self.cache_provider.should_fetch_return_value = False
@@ -963,6 +1026,22 @@ class TestMalformedCacheData(TestFlagDefinitionCacheProvider):
             "group_type_mapping": {},
             "cohorts": {},
             "flags_v2": {"key": "y"},
+        },
+        "group_type_mapping null": {
+            "flags": [{"key": "x"}],
+            "group_type_mapping": None,
+            "cohorts": {},
+        },
+        "cohorts null": {
+            "flags": [{"key": "x"}],
+            "group_type_mapping": {},
+            "cohorts": None,
+        },
+        "flags_v2 null": {
+            "flags": [{"key": "x"}],
+            "group_type_mapping": {},
+            "cohorts": {},
+            "flags_v2": None,
         },
         "flags_v2 flag without key": {
             "flags": [{"key": "x"}],

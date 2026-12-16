@@ -467,6 +467,19 @@ class TestBlockingCallRunner(unittest.TestCase):
 
         self.assertNotEqual(runner.run(threading.get_ident, timeout=1), caller)
 
+    def test_calls_share_one_worker_thread(self):
+        runner = _BlockingCallRunner()
+        local = threading.local()
+
+        def remember():
+            local.owner = "lock-token"
+
+        runner.run(remember, timeout=1)
+        self.assertEqual(
+            runner.run(lambda: getattr(local, "owner", None), timeout=1),
+            "lock-token",
+        )
+
     def test_run_reraises_the_call_error(self):
         runner = _BlockingCallRunner()
 
