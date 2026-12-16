@@ -310,6 +310,11 @@ class TestUtils(unittest.TestCase):
         self.assertEqual(sent_value, expected)
         self.assertIs(type(sent_value), expected_type)
 
+        def test_clean_complex_numbers(self):
+            assert utils.clean({"score": 1 + 2j, "ok": 1.5}) == {"score": None, "ok": 1.5}
+            assert utils.clean([complex(1, 0)]) == [None]
+            assert utils.clean(1 + 2j) is None
+
     def test_clean_with_dates(self):
         dict_with_dates = {
             "birthdate": date(1980, 1, 1),
