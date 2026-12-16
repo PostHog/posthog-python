@@ -849,6 +849,63 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
         self.assertIn("Cache provider shutdown error", "\n".join(logs.output))
 
     @mock.patch("posthog.client.get")
+    def test_read_failure_keeps_an_empty_loaded_snapshot_without_calling_the_api(
+        self, mock_get
+    ):
+        self.cache_provider = MockCacheProvider()
+        self.cache_provider.should_fetch_return_value = False
+        self.cache_provider.stored_data = {
+            "flags": [],
+            "group_type_mapping": {},
+            "cohorts": {},
+        }
+        client = self._create_client_with_cache()
+        client._load_feature_flags()
+        self.assertEqual(client.feature_flags, [])
+
+        self.cache_provider.get_error = RuntimeError("redis down")
+        with self.assertLogs("posthog", level="ERROR"):
+            client._load_feature_flags()
+
+        mock_get.assert_not_called()
+
+    def test_shutdown_cannot_get_between_a_sync_call_and_its_awaitable(self):
+        events = []
+
+        class ReturnsAwaitable(MockCacheProvider):
+            def get_flag_definitions(self):
+                async def finish():
+                    events.append("awaited")
+
+                return finish()
+
+            def shutdown(self) -> None:
+                events.append("shutdown")
+
+        self.cache_provider = ReturnsAwaitable()
+        client = self._create_client_with_cache()
+        runner = client._flag_definition_cache_provider_sync_runner
+        original_release = runner._release
+        shutdown = threading.Thread(
+            target=client._shutdown_flag_definition_cache_provider
+        )
+
+        def release_then_let_shutdown_in(call_id):
+            original_release(call_id)
+            if not shutdown.is_alive() and "shutdown" not in events:
+                shutdown.start()
+                time.sleep(0.05)
+
+        runner._release = release_then_let_shutdown_in
+        try:
+            client._call_flag_definition_cache_provider("get_flag_definitions")
+        except Exception:
+            pass
+        shutdown.join(2)
+
+        self.assertEqual(events, ["awaited", "shutdown"])
+
+    @mock.patch("posthog.client.get")
     def test_no_provider_call_after_shutdown(self, mock_get):
         self.cache_provider = MockCacheProvider()
         self.cache_provider.should_fetch_return_value = True

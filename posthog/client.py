@@ -4592,24 +4592,23 @@ class Client(object):
                     wait_for_idle=wait_for_idle,
                     admit=admit,
                 )
-            result = runner.run(
+            # Awaiting what a sync method returned keeps the slot and the callback
+            # context, in the same budget, so no other call or shutdown can get in.
+            return runner.run_then_held(
                 lambda: method(*args),
+                lambda result, remaining: (
+                    self._run_flag_definition_cache_provider_awaitable(
+                        result, time.monotonic() + remaining
+                    )
+                    if inspect.isawaitable(result)
+                    else result
+                ),
                 timeout=timeout,
                 wait_for_idle=wait_for_idle,
                 admit=admit,
             )
         finally:
             self._lifecycle_callback_context.reset(token)
-        if not inspect.isawaitable(result):
-            return result
-        # Awaiting what a sync method returned holds the slot too, in the same budget.
-        return runner.run_held(
-            lambda remaining: self._run_flag_definition_cache_provider_awaitable(
-                result, time.monotonic() + remaining
-            ),
-            timeout=max(0.0, deadline - time.monotonic()),
-            admit=admit,
-        )
 
     def _run_flag_definition_cache_provider_awaitable(
         self, awaitable: Any, deadline: float
@@ -4893,7 +4892,7 @@ class Client(object):
         if not should_fetch:
             if self._load_flag_definitions_from_cache_provider():
                 return
-            if self.feature_flags:
+            if self.feature_flags is not None:
                 return
             # Emergency fallback: with no flags loaded there is no other way to
             # recover from an empty or failing cache.

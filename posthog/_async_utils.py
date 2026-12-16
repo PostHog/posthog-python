@@ -344,6 +344,7 @@ class _BlockingCallRunner:
         )
         self._worker: Optional[threading.Thread] = None
         self._closed = False
+        self._worker_done: set = set()
 
     def run(
         self,
@@ -359,9 +360,48 @@ class _BlockingCallRunner:
         """
         deadline = time.monotonic() + timeout
         call_id = self._acquire(deadline, wait_for_idle, admit)
+        return self._run_on_worker(call_id, func, deadline, timeout, release=True)
 
+    def run_then_held(
+        self,
+        func: Callable[[], Any],
+        then: Callable[[Any, float], Any],
+        timeout: float,
+        wait_for_idle: bool = False,
+        admit: Optional[Callable[[], None]] = None,
+    ) -> Any:
+        """Run ``func()`` on the worker thread, then ``then(result, remaining)``
+        on the caller's thread, holding the slot across both and sharing one time
+        limit. ``then`` must enforce the remaining time itself."""
+        deadline = time.monotonic() + timeout
+        call_id = self._acquire(deadline, wait_for_idle, admit)
+        try:
+            result = self._run_on_worker(
+                call_id, func, deadline, timeout, release=False
+            )
+        except TimeoutError:
+            raise
+        except BaseException:
+            self._release(call_id)
+            raise
+        try:
+            return then(result, max(0.0, deadline - time.monotonic()))
+        finally:
+            self._release(call_id)
+
+    def _run_on_worker(
+        self,
+        call_id: object,
+        func: Callable[[], Any],
+        deadline: float,
+        timeout: float,
+        release: bool,
+    ) -> Any:
         outcomes: "queue.SimpleQueue[Tuple[bool, Any]]" = queue.SimpleQueue()
         context = copy_context()
+        # Set by the caller when it stops waiting, so the worker frees the slot it
+        # would otherwise leave to the caller.
+        abandoned = threading.Event()
 
         def call() -> None:
             outcome: Tuple[bool, Any]
@@ -371,7 +411,11 @@ class _BlockingCallRunner:
                 outcome = (False, error)
             # Freed before the outcome is published, so the caller's next call
             # doesn't find the runner busy.
-            self._release(call_id)
+            with self._idle:
+                if release or abandoned.is_set():
+                    self._release_locked(call_id)
+                else:
+                    self._worker_done.add(call_id)
             outcomes.put(outcome)
 
         try:
@@ -387,13 +431,20 @@ class _BlockingCallRunner:
             )
         except queue.Empty:
             with self._idle:
-                if self._running is call_id:
+                if call_id in self._worker_done:
+                    # Finished just as the wait ended; the caller still holds the slot.
+                    self._worker_done.discard(call_id)
+                    self._release_locked(call_id)
+                elif self._running is call_id:
+                    abandoned.set()
                     self._abandoned = call_id
                     # Waiters without wait_for_idle now give up at once.
                     self._idle.notify_all()
             raise TimeoutError(
                 f"call did not return within {timeout} seconds"
             ) from None
+        with self._idle:
+            self._worker_done.discard(call_id)
         if succeeded:
             return value
         raise value
@@ -465,7 +516,10 @@ class _BlockingCallRunner:
 
     def _release(self, call_id: object) -> None:
         with self._idle:
-            if self._running is call_id:
-                self._running = None
-                self._abandoned = None
-                self._idle.notify_all()
+            self._release_locked(call_id)
+
+    def _release_locked(self, call_id: object) -> None:
+        if self._running is call_id:
+            self._running = None
+            self._abandoned = None
+            self._idle.notify_all()
