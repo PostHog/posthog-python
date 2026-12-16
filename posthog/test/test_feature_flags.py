@@ -4385,6 +4385,198 @@ class TestLocalEvaluation(unittest.TestCase):
         patch_poll.assert_not_called()
         self.assertIsNone(client.poller)
 
+    @parameterized.expand([("zero", 0), ("none", None)])
+    @mock.patch("posthog.client.Poller")
+    def test_poll_interval_disabled_logs_that_definitions_refresh_only_manually(
+        self, _name, poll_interval, _patch_poll
+    ):
+        with self.assertLogs("posthog", level="WARNING") as logs:
+            Client(FAKE_TEST_API_KEY, secret_key="test", poll_interval=poll_interval)
+
+        self.assertEqual(
+            [line for line in logs.output if "polling is disabled" in line],
+            [
+                f"WARNING:posthog:[PostHog] [FEATURE FLAGS] Automatic flag definition polling is disabled (poll_interval={poll_interval}); definitions refresh only when you call load_feature_flags()."
+            ],
+        )
+
+    @parameterized.expand(
+        [
+            ("polling_enabled", {"secret_key": "test", "poll_interval": 30}),
+            (
+                "local_evaluation_off",
+                {
+                    "secret_key": "test",
+                    "poll_interval": 0,
+                    "enable_local_evaluation": False,
+                },
+            ),
+            ("no_secret_key", {"poll_interval": 0}),
+        ]
+    )
+    @mock.patch("posthog.client.Poller")
+    def test_polling_disabled_line_is_not_logged_without_disabled_local_polling(
+        self, _name, options, _patch_poll
+    ):
+        with mock.patch.object(Client.log, "warning") as warning:
+            Client(FAKE_TEST_API_KEY, **options)
+
+        self.assertFalse(
+            any("polling is disabled" in str(c) for c in warning.call_args_list)
+        )
+
+    def _polling_disabled_client_with_clock(self):
+        client = Client(FAKE_TEST_API_KEY, secret_key="test", poll_interval=0)
+        now = [1000.0]
+        client._definition_load_clock = lambda: now[0]
+        return client, now
+
+    def _read_locally(self, client, key="beta-feature"):
+        return client.get_feature_flag(key, "distinct_id", only_evaluate_locally=True)
+
+    @mock.patch("posthog.client.Poller")
+    @mock.patch("posthog.client.get")
+    def test_poll_interval_disabled_retries_failed_first_load_on_reads_with_backoff(
+        self, patch_get, patch_poll
+    ):
+        patch_get.side_effect = Exception("503")
+        client, now = self._polling_disabled_client_with_clock()
+
+        # The first read makes the first, failed load attempt.
+        self.assertIsNone(self._read_locally(client))
+        self.assertEqual(patch_get.call_count, 1)
+
+        for _ in range(20):
+            self.assertIsNone(self._read_locally(client))
+        self.assertEqual(patch_get.call_count, 1)
+
+        # The backoff doubles from 5 seconds after each failed attempt.
+        now[0] += 5
+        self._read_locally(client)
+        self.assertEqual(patch_get.call_count, 2)
+
+        now[0] += 5
+        self._read_locally(client)
+        self.assertEqual(patch_get.call_count, 2)
+
+        now[0] += 5
+        self._read_locally(client)
+        self.assertEqual(patch_get.call_count, 3)
+
+        # It stops growing at 60 seconds: 20, 40, 60, 60.
+        for backoff in (20, 40, 60, 60):
+            calls = patch_get.call_count
+            now[0] += backoff - 1
+            self._read_locally(client)
+            self.assertEqual(patch_get.call_count, calls)
+            now[0] += 1
+            self._read_locally(client)
+            self.assertEqual(patch_get.call_count, calls + 1)
+
+        patch_poll.assert_not_called()
+
+    @mock.patch("posthog.client.Poller")
+    @mock.patch("posthog.client.get")
+    def test_poll_interval_disabled_bulk_read_retries_failed_first_load_with_backoff(
+        self, patch_get, _patch_poll
+    ):
+        patch_get.side_effect = Exception("503")
+        client, now = self._polling_disabled_client_with_clock()
+
+        for _ in range(5):
+            client.get_all_flags("distinct_id", only_evaluate_locally=True)
+        self.assertEqual(patch_get.call_count, 1)
+
+        now[0] += 5
+        client.get_all_flags("distinct_id", only_evaluate_locally=True)
+        self.assertEqual(patch_get.call_count, 2)
+
+    @mock.patch("posthog.client.Poller")
+    @mock.patch("posthog.client.get")
+    def test_poll_interval_disabled_successful_retry_stops_read_triggered_loads(
+        self, patch_get, _patch_poll
+    ):
+        patch_get.side_effect = Exception("503")
+        client, now = self._polling_disabled_client_with_clock()
+        self._read_locally(client)
+
+        patch_get.side_effect = None
+        patch_get.return_value = GetResponse(
+            data={
+                "flags": [
+                    {
+                        "id": 1,
+                        "key": "beta-feature",
+                        "active": True,
+                        "filters": {
+                            "groups": [{"properties": [], "rollout_percentage": 100}]
+                        },
+                    }
+                ],
+                "group_type_mapping": {},
+                "cohorts": {},
+            }
+        )
+        now[0] += 5
+        self.assertTrue(self._read_locally(client))
+        self.assertEqual(patch_get.call_count, 2)
+
+        now[0] += 30 * 60
+        self.assertIsNone(self._read_locally(client, "missing-flag"))
+        self.assertEqual(patch_get.call_count, 2)
+
+    @mock.patch("posthog.client.Poller")
+    @mock.patch("posthog.client.get")
+    def test_poll_interval_disabled_manual_refresh_ignores_read_backoff(
+        self, patch_get, _patch_poll
+    ):
+        patch_get.side_effect = Exception("503")
+        client, now = self._polling_disabled_client_with_clock()
+        self._read_locally(client)
+
+        client.load_feature_flags()
+        self.assertEqual(patch_get.call_count, 2)
+
+        patch_get.side_effect = None
+        patch_get.return_value = GetResponse(
+            data={"flags": [], "group_type_mapping": {}, "cohorts": {}}
+        )
+        client.load_feature_flags()
+        self.assertEqual(patch_get.call_count, 3)
+
+        now[0] += 30 * 60
+        self._read_locally(client)
+        self.assertEqual(patch_get.call_count, 3)
+
+    @mock.patch("posthog.client.Poller")
+    @mock.patch("posthog.client.get")
+    def test_poll_interval_disabled_read_does_not_retry_while_a_load_is_in_flight(
+        self, patch_get, _patch_poll
+    ):
+        client, _now = self._polling_disabled_client_with_clock()
+
+        def read_during_load(*_args, **_kwargs):
+            self._read_locally(client)
+            raise Exception("503")
+
+        patch_get.side_effect = read_during_load
+        self._read_locally(client)
+
+        self.assertEqual(patch_get.call_count, 1)
+
+    @mock.patch("posthog.client.Poller")
+    @mock.patch("posthog.client.get")
+    def test_polling_enabled_reads_still_retry_failed_first_load_every_time(
+        self, patch_get, _patch_poll
+    ):
+        patch_get.side_effect = Exception("503")
+        client = Client(FAKE_TEST_API_KEY, secret_key="test", poll_interval=30)
+
+        for _ in range(3):
+            self._read_locally(client)
+
+        self.assertEqual(patch_get.call_count, 3)
+
     @mock.patch("posthog.client.Poller")
     @mock.patch("posthog.client.get")
     def test_load_feature_flags_sends_etag_on_subsequent_requests(

@@ -219,6 +219,10 @@ _ATEXIT_FLUSH_TIMEOUT_SECONDS = 1.0
 # overrun it by up to the client's request timeout.
 _TRACES_SHUTDOWN_FLUSH_SECONDS = 30.0
 _MIN_POLL_INTERVAL_SECONDS = 5
+# With polling disabled, reads retry a failed first definition load after this
+# backoff, doubled after each further failure up to the maximum.
+_DEFINITION_LOAD_RETRY_BACKOFF_SECONDS = 5
+_MAX_DEFINITION_LOAD_RETRY_BACKOFF_SECONDS = 60
 _atexit_deadline: Optional[float] = None
 # Marks a thread that is running a sync-mode `on_error`, so a capture that fails
 # inside the callback logs instead of re-entering it.
@@ -1658,6 +1662,11 @@ class Client(object):
             0, feature_flags_request_max_retries
         )
         self.poller: Optional[Poller] = None
+        self._definition_load_clock: Callable[[], float] = time.monotonic
+        self._definition_load_retry_lock = threading.Lock()
+        self._definition_loads_in_flight = 0
+        self._failed_definition_loads = 0
+        self._next_definition_load_retry_at = 0.0
         self.distinct_ids_feature_flags_reported = SizeLimitedDict(MAX_DICT_SIZE, set)
         # $experiment_exposure dedupe, kept apart from $feature_flag_called's so that a
         # reported call never suppresses its exposure. Same bound and eviction.
@@ -1822,6 +1831,12 @@ class Client(object):
             self.log.setLevel(logging.DEBUG)
         else:
             self.log.setLevel(logging.WARNING)
+
+        if self.enable_local_evaluation and self.secret_key and not self.poll_interval:
+            self.log.warning(
+                "[FEATURE FLAGS] Automatic flag definition polling is disabled (poll_interval=%s); definitions refresh only when you call load_feature_flags().",
+                self.poll_interval,
+            )
 
         if not self.api_key:
             self.log.error(
@@ -3476,6 +3491,8 @@ class Client(object):
         # fork time.
         self._flag_definition_publication_lock = threading.RLock()
         self._flag_definition_cache_write_lock = threading.RLock()
+        self._definition_load_retry_lock = threading.Lock()
+        self._definition_loads_in_flight = 0
 
         # Metrics locks may have been held by a parent thread at fork time; replace
         # them (never acquire them) so the child can't deadlock on a vanished holder.
@@ -5030,7 +5047,7 @@ class Client(object):
                 self._project_timezone = _UNKNOWN_TIMEZONE
             return
 
-        self._load_feature_flags()
+        self._load_feature_flags_tracking_failures(from_read=False)
 
         if self.poll_interval and not (self.poller and self.poller.is_alive()):
             self.poller = Poller(
@@ -5038,6 +5055,47 @@ class Client(object):
                 execute=self._load_feature_flags,
             )
             self.poller.start()
+
+    def _load_feature_flags_for_read(self) -> None:
+        """Load definitions for a read that needs them and none have loaded yet.
+
+        With polling disabled, a read retries only when no load is in flight and
+        the backoff since the last failed attempt has passed.
+        """
+        if not (
+            self.feature_flags is None
+            and self.personal_api_key
+            and self.enable_local_evaluation
+        ):
+            return
+        if self.poll_interval or self.disabled:
+            self.load_feature_flags()
+            return
+        self._load_feature_flags_tracking_failures(from_read=True)
+
+    def _load_feature_flags_tracking_failures(self, *, from_read: bool) -> None:
+        with self._definition_load_retry_lock:
+            if from_read and (
+                self._definition_loads_in_flight
+                or self._definition_load_clock() < self._next_definition_load_retry_at
+            ):
+                return
+            self._definition_loads_in_flight += 1
+        try:
+            self._load_feature_flags()
+        finally:
+            with self._definition_load_retry_lock:
+                self._definition_loads_in_flight -= 1
+                if self.feature_flags is None:
+                    self._failed_definition_loads += 1
+                    backoff = min(
+                        _DEFINITION_LOAD_RETRY_BACKOFF_SECONDS
+                        * 2 ** min(self._failed_definition_loads - 1, 4),
+                        _MAX_DEFINITION_LOAD_RETRY_BACKOFF_SECONDS,
+                    )
+                    self._next_definition_load_retry_at = (
+                        self._definition_load_clock() + backoff
+                    )
 
     def _compute_flag_locally(
         self,
@@ -5665,12 +5723,7 @@ class Client(object):
         evaluating the flag. When the value has no payload in a config version 2 flag,
         return its result with no payload, without evaluating the flag.
         """
-        if (
-            self.feature_flags is None
-            and self.personal_api_key
-            and self.enable_local_evaluation
-        ):
-            self.load_feature_flags()
+        self._load_feature_flags_for_read()
         response: Optional[Union[FlagValue, FeatureFlag, FeatureFlagResult]] = None
 
         snapshot = self._local_evaluation_snapshot()
@@ -6488,12 +6541,7 @@ class Client(object):
         """Evaluate the loaded flags. ``unresolved`` receives the reason of each flag
         left without a value, and ``records`` the record of each config version 2 flag.
         """
-        if (
-            self.feature_flags is None
-            and self.personal_api_key
-            and self.enable_local_evaluation
-        ):
-            self.load_feature_flags()
+        self._load_feature_flags_for_read()
 
         flags: dict[str, FlagValue] = {}
         payloads: dict[str, str] = {}
