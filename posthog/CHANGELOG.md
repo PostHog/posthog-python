@@ -1,5 +1,11 @@
 # posthog
 
+## 8.17.7 — 2026-12-16
+
+### Patch changes
+
+- [e78387a4](https://github.com/posthog/posthog-python/commit/e78387a4785b027fdc749d87a268e6ad20743457) `posthog.mcp`: read `$mcp_tool_description` and `$mcp_tool_category` on `$mcp_tool_call` events from the server's registered tool when the tool is called, instead of only from an earlier `tools/list`. A call that arrives before any listing, or after the registered tool changed, now reports the registered values, and a server that varies its listing no longer changes them depending on which listing came last. A raw low-level server has no registry, so it keeps using the last listing. — Thanks @soleroa for your first contribution 🎉!
+
 ## 8.17.6 — 2026-12-15
 
 ### Patch changes
