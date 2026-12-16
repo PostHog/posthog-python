@@ -322,6 +322,8 @@ def health():
         # Definitions requests send v=2, and config version 2 flags evaluate locally.
         # /get_feature_flag honors allow_remote_fallback.
         "feature_flags_local_evaluation_v2",
+        # /init honors feature_flags_polling_interval_ms and feature_flags_polling_default.
+        "feature_flags_definition_polling_v1",
         # Remote /flags requests send ?v=4 and read the v4 flag record.
         "flags_response_v4",
         # The legacy payload accessor is exposed on /get_feature_flag_payload.
@@ -396,8 +398,22 @@ def init():
                 before_send.get("set_properties", {})
             )
         personal_api_key = data.get("personal_api_key")
-        client = Client(**client_options, secret_key=personal_api_key)
+        polling_interval_ms = data.get("feature_flags_polling_interval_ms")
+        polling_scheduled = polling_interval_ms is not None or bool(
+            data.get("feature_flags_polling_default")
+        )
+        local_options = {}
+        if polling_scheduled:
+            # The polling suite watches the SDK's own background schedule.
+            local_options["enable_local_evaluation"] = True
+            if polling_interval_ms is not None:
+                local_options["poll_interval"] = polling_interval_ms / 1000.0
+        client = Client(
+            **{**client_options, **local_options}, secret_key=personal_api_key
+        )
         state.client = client
+        if polling_scheduled and personal_api_key:
+            client.load_feature_flags()
         if personal_api_key:
             # The SDK has no force-remote switch once definitions are loaded.
             # A definitions-free Client preserves the real remote API and its
