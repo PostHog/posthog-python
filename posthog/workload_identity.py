@@ -24,7 +24,6 @@ Examples:
     ```
 """
 
-import asyncio
 import inspect
 import json
 import logging
@@ -33,15 +32,24 @@ import os
 import random as _random
 import threading
 import time
+from concurrent.futures import CancelledError, Future
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
-from typing import Any, Awaitable, Callable, Dict, Optional, Tuple, Union
-from urllib.parse import quote, urlencode, urlsplit
+from typing import Any, Awaitable, Callable, Dict, Optional, TypeVar, Union
+from urllib.parse import quote, urlencode
 
 import requests
 
-from .request import EU_APP_ENDPOINT, US_APP_ENDPOINT, USER_AGENT, _get_session
+from ._async_utils import _BackgroundEventLoopRunner
+from .capture_send import _parse_retry_after
+from .emails import _json_object
+from .request import (
+    USER_AGENT,
+    APIError,
+    _cloud_app_host,
+    _get_flags_session,
+    _split_origin,
+)
 
 __all__ = [
     "SubjectTokenSource",
@@ -52,6 +60,12 @@ __all__ = [
     "gcp_subject_token",
 ]
 
+log = logging.getLogger("posthog")
+
+T = TypeVar("T")
+
+# Public API
+
 SubjectTokenSource = Callable[[str], Union[str, Awaitable[str]]]
 """Returns a fresh OIDC token from the platform, issued for the audience it receives.
 
@@ -59,40 +73,6 @@ The audience is the exchange host, such as ``https://us.posthog.com``. The
 client calls the source on every exchange and never caches what it returns. It
 may return the token or an awaitable of it, and raises to report a failure.
 """
-
-_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:token-exchange"
-_SUBJECT_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:jwt"
-
-_REFRESH_FRACTION = 0.2
-_MIN_REFRESH_MARGIN_SECONDS = 60.0
-_REFRESH_JITTER = 0.1
-
-_BACKOFF_BASE_SECONDS = 1.0
-_BACKOFF_JITTER = 0.25
-_MAX_BACKOFF_SECONDS = 300.0
-_TERMINAL_RETRY_SECONDS = 300.0
-_MAX_RETRY_AFTER_SECONDS = 3600.0
-_UNAUTHORIZED_EXCHANGE_INTERVAL_SECONDS = 300.0
-
-_EXCHANGE_TIMEOUT_SECONDS = 10.0
-
-_GCP_METADATA_BASE_URL = "http://metadata.google.internal"
-_GCP_FAILURE = (
-    "the Google Cloud metadata server could not issue an identity token, which "
-    "usually means the code is not running on Google Cloud or the workload has "
-    "no service account attached"
-)
-
-_CLOUD_APP_HOSTS = {
-    "us.i.posthog.com": US_APP_ENDPOINT,
-    "us.posthog.com": US_APP_ENDPOINT,
-    "app.posthog.com": US_APP_ENDPOINT,
-    "eu.i.posthog.com": EU_APP_ENDPOINT,
-    "eu.posthog.com": EU_APP_ENDPOINT,
-}
-
-_EXCHANGE_HOST_SETTING = "workload_identity.exchange_host"
-_APP_HOST_SETTING = "app_host"
 
 
 class WorkloadIdentityError(Exception):
@@ -150,6 +130,8 @@ class WorkloadIdentityError(Exception):
         self.terminal = terminal
         self.status_code = status_code
         self.details: Dict[str, Any] = details or {}
+        # The delay a 429's Retry-After asks for. Kept off the constructor so it
+        # stays out of the public signature.
         self._retry_after: Optional[float] = None
 
     def __str__(self) -> str:
@@ -218,6 +200,17 @@ class WorkloadIdentity:
     allow_http: bool = False
 
 
+# Token sources
+
+_GCP_METADATA_BASE_URL = "http://metadata.google.internal"
+_GCP_METADATA_TIMEOUT_SECONDS = 10.0
+_GCP_FAILURE = (
+    "the Google Cloud metadata server could not issue an identity token, which "
+    "usually means the code is not running on Google Cloud or the workload has "
+    "no service account attached"
+)
+
+
 class _SubjectTokenUnavailable(OSError):
     """A built-in token source failed; its message is already the one to report."""
 
@@ -268,6 +261,17 @@ def file_subject_token(path: Union[str, "os.PathLike[str]"]) -> SubjectTokenSour
     return read
 
 
+class _NoAuth(requests.auth.AuthBase):
+    """An explicit auth hook, so requests adds no credentials from ~/.netrc."""
+
+    def __call__(self, request: requests.PreparedRequest) -> requests.PreparedRequest:
+        request.headers.pop("Authorization", None)
+        return request
+
+
+_NO_AUTH = _NoAuth()
+
+
 def _new_direct_session() -> requests.Session:
     session = requests.Session()
     # The metadata server is reachable only directly, never through a proxy
@@ -301,7 +305,7 @@ def gcp_subject_token() -> SubjectTokenSource:
             response = session.get(
                 url,
                 headers={"Metadata-Flavor": "Google"},
-                timeout=_EXCHANGE_TIMEOUT_SECONDS,
+                timeout=_GCP_METADATA_TIMEOUT_SECONDS,
                 # A redirect would carry the Metadata-Flavor header to another host.
                 allow_redirects=False,
                 auth=_NO_AUTH,
@@ -329,49 +333,7 @@ def gcp_subject_token() -> SubjectTokenSource:
     return fetch
 
 
-class _NoAuth(requests.auth.AuthBase):
-    """An explicit auth hook, so requests adds no credentials from ~/.netrc."""
-
-    def __call__(self, request: requests.PreparedRequest) -> requests.PreparedRequest:
-        request.headers.pop("Authorization", None)
-        return request
-
-
-_NO_AUTH = _NoAuth()
-
-
-@dataclass(frozen=True)
-class _ExchangeResponse:
-    status_code: int
-    retry_after: Optional[str]
-    body: bytes
-
-
-def _post_token_exchange(
-    url: str, form: Dict[str, str], timeout: float
-) -> _ExchangeResponse:
-    response = _get_session().post(
-        url,
-        data=urlencode(form),
-        headers={
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Accept": "application/json",
-            "User-Agent": USER_AGENT,
-        },
-        timeout=timeout,
-        # The request body carries the subject token, so it must not follow a
-        # redirect to another host.
-        allow_redirects=False,
-        auth=_NO_AUTH,
-    )
-    try:
-        return _ExchangeResponse(
-            status_code=response.status_code,
-            retry_after=response.headers.get("Retry-After"),
-            body=response.content,
-        )
-    finally:
-        response.close()
+# Configuration
 
 
 def _configuration_error(message: str) -> ValueError:
@@ -379,96 +341,58 @@ def _configuration_error(message: str) -> ValueError:
 
 
 def _validated_project_id(project_id: Any) -> int:
-    if isinstance(project_id, bool):
-        value = None
-    elif isinstance(project_id, int):
-        value = project_id
-    elif isinstance(project_id, str) and project_id.isascii() and project_id.isdigit():
-        value = int(project_id)
-    else:
-        value = None
-    if value is None or value <= 0:
+    if isinstance(project_id, str) and project_id.isascii() and project_id.isdigit():
+        project_id = int(project_id)
+    if (
+        isinstance(project_id, bool)
+        or not isinstance(project_id, int)
+        or project_id <= 0
+    ):
         raise _configuration_error(
             "workload_identity.project_id must be the ID of the PostHog project, "
             "a positive integer"
         )
-    return value
+    return project_id
 
 
-def _validated_configured_host(value: str, setting: str, allow_http: bool) -> str:
+def _configured_exchange_host(value: str, setting: str, allow_http: bool) -> str:
     """Validate a caller-set exchange host before PostHog Cloud mapping, which
     would otherwise silently drop credentials, a query or a fragment and change
     the audience."""
-    invalid = _configuration_error(
-        f"{setting} must be an https origin, such as https://posthog.example.com, "
-        "without credentials, a path, a query or a fragment"
-    )
-    if "?" in value or "#" in value:
-        raise invalid
-    try:
-        parts = urlsplit(value)
-        _ = parts.port
-    except ValueError:
-        raise invalid from None
-    if (
-        parts.scheme.lower() not in ("http", "https")
-        or not parts.hostname
-        or "@" in parts.netloc
-        or parts.path
-    ):
-        raise invalid
-    if parts.scheme.lower() == "http" and not allow_http:
+    parts = _split_origin(value)
+    if parts is None or parts.path:
+        raise _configuration_error(
+            f"{setting} must be an https origin, such as https://posthog.example.com, "
+            "without credentials, a path, a query or a fragment"
+        )
+    if parts.scheme == "http" and not allow_http:
         raise _configuration_error(
             f"{setting} must use https; set workload_identity.allow_http=True to "
             "allow http during local development"
         )
-    return value
-
-
-def _mapped_cloud_app_host(value: str) -> Optional[str]:
-    """The region's app host when ``value`` is exactly a PostHog Cloud https origin."""
-    if "?" in value or "#" in value:
-        return None
-    try:
-        parts = urlsplit(value.strip())
-        port = parts.port
-    except ValueError:
-        return None
-    if (
-        parts.scheme.lower() != "https"
-        or "@" in parts.netloc
-        or parts.path not in ("", "/")
-        or port not in (None, 443)
-    ):
-        return None
-    return _CLOUD_APP_HOSTS.get((parts.hostname or "").lower())
+    return _cloud_app_host(value) or value
 
 
 def _resolve_exchange_host(
     identity: WorkloadIdentity, app_host: Optional[str], host: str
 ) -> str:
-    configured: Optional[Tuple[str, str]] = None
     for value, setting in (
-        (identity.exchange_host, _EXCHANGE_HOST_SETTING),
-        (app_host, _APP_HOST_SETTING),
+        (identity.exchange_host, "workload_identity.exchange_host"),
+        (app_host, "app_host"),
     ):
         if isinstance(value, str) and value.strip():
-            configured = (value.strip().rstrip("/"), setting)
-            break
-
-    if configured is not None:
-        value, setting = configured
-        validated = _validated_configured_host(value, setting, identity.allow_http)
-        return _mapped_cloud_app_host(validated) or validated
+            return _configured_exchange_host(
+                value.strip().rstrip("/"), setting, identity.allow_http
+            )
 
     # A custom host is often an ingestion proxy, which must not receive the
     # subject token, so the exchange host is never guessed from it.
-    cloud = _mapped_cloud_app_host(host)
+    cloud = _cloud_app_host(host)
     if cloud is None:
         raise _configuration_error(
-            f"set {_EXCHANGE_HOST_SETTING} to your PostHog app host: the client's "
-            "host is not PostHog Cloud, so the exchange host can't be derived "
-            "from it, and app_host is not set"
+            "set workload_identity.exchange_host to your PostHog app host: the "
+            "client's host is not PostHog Cloud, so the exchange host can't be "
+            "derived from it, and app_host is not set"
         )
     return cloud
 
@@ -481,7 +405,6 @@ def _create_token_source(
     app_host: Optional[str],
     host: str,
     timeout: float,
-    log: logging.Logger,
 ) -> "_WorkloadTokenSource":
     """Validate the client's workload identity settings and build its token source.
 
@@ -509,19 +432,26 @@ def _create_token_source(
         )
     if identity.on_exchange is not None and not callable(identity.on_exchange):
         raise _configuration_error("workload_identity.on_exchange must be callable")
-    exchange_host = _resolve_exchange_host(identity, app_host, host)
     return _WorkloadTokenSource(
         project_id=project_id,
         subject_token=identity.subject_token,
-        exchange_host=exchange_host,
+        exchange_host=_resolve_exchange_host(identity, app_host, host),
         on_exchange=identity.on_exchange,
         timeout=timeout,
-        log=log,
     )
 
 
-class _ExchangeCancelled(Exception):
-    """The client shut down while the exchange ran; nothing failed."""
+# HTTP and response parsing
+
+_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:token-exchange"
+_SUBJECT_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:jwt"
+
+
+@dataclass(frozen=True)
+class _ExchangeResponse:
+    status_code: int
+    retry_after: Optional[str]
+    body: bytes
 
 
 @dataclass(frozen=True)
@@ -532,38 +462,126 @@ class _IssuedToken:
     # the response arrived.
     sent_at: float
 
-
-class _Exchange:
-    """An exchange that callers share while it runs."""
-
-    def __init__(self) -> None:
-        self.done = threading.Event()
-        self.token: Optional[str] = None
-        self.error: Optional[WorkloadIdentityError] = None
-        self.cancelled = False
-
-    def result(self) -> str:
-        self.done.wait()
-        if self.cancelled:
-            raise _ExchangeCancelled()
-        if self.error is not None:
-            raise self.error
-        assert self.token is not None
-        return self.token
+    @property
+    def expires_at(self) -> float:
+        return self.sent_at + self.lifetime
 
 
-class _Attempt:
-    """One exchange attempt on its worker thread. The caller stops waiting at
-    the timeout or at shutdown, even when the source or the request ignores
-    both, and the worker's late result is then discarded."""
+def _post_token_exchange(
+    url: str, form: Dict[str, str], timeout: float
+) -> _ExchangeResponse:
+    # The flags session has no adapter retries: the token source owns retries.
+    response = _get_flags_session().post(
+        url,
+        data=urlencode(form),
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+            "User-Agent": USER_AGENT,
+        },
+        timeout=timeout,
+        # The request body carries the subject token, so it must not follow a
+        # redirect to another host.
+        allow_redirects=False,
+        auth=_NO_AUTH,
+    )
+    try:
+        return _ExchangeResponse(
+            status_code=response.status_code,
+            retry_after=response.headers.get("Retry-After"),
+            body=response.content,
+        )
+    finally:
+        response.close()
 
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
-        self.wake = threading.Event()
-        self.completed = False
-        self.source_returned = False
-        self.issued: Optional[_IssuedToken] = None
-        self.error: Optional[WorkloadIdentityError] = None
+
+def _subject_token_unavailable(message: str) -> WorkloadIdentityError:
+    return WorkloadIdentityError(
+        WorkloadIdentityError.SUBJECT_TOKEN_UNAVAILABLE, message
+    )
+
+
+def _timed_out(code: str, what: str, timeout: float) -> WorkloadIdentityError:
+    return WorkloadIdentityError(
+        code, f"{what} did not complete within {timeout:g} seconds"
+    )
+
+
+def _unexpected_error(exc: BaseException) -> WorkloadIdentityError:
+    return WorkloadIdentityError(
+        WorkloadIdentityError.NETWORK_ERROR,
+        f"the token exchange failed ({type(exc).__name__})",
+    )
+
+
+def _retry_after_seconds(header: Optional[str]) -> Optional[float]:
+    seconds = _parse_retry_after(header)
+    if seconds is None or not math.isfinite(seconds) or seconds <= 0:
+        return None
+    return seconds
+
+
+def _error_from_response(response: _ExchangeResponse) -> WorkloadIdentityError:
+    fields = _json_object(response.body)
+
+    def text(name: str) -> Optional[str]:
+        value = fields.pop(name, None)
+        return value if isinstance(value, str) and value else None
+
+    error_code, oauth_error = text("error_code"), text("error")
+    description = text("error_description")
+    status = response.status_code
+    # A 5xx follows the transient backoff even with a Retry-After, so a failing
+    # server can't pause exchanges for longer than the backoff cap.
+    if status == 429:
+        fallback, terminal = WorkloadIdentityError.RATE_LIMITED, False
+    elif status >= 500:
+        fallback, terminal = WorkloadIdentityError.SERVER_ERROR, False
+    else:
+        fallback, terminal = WorkloadIdentityError.EXCHANGE_REJECTED, True
+    error = WorkloadIdentityError(
+        error_code or oauth_error or fallback,
+        description or f"the token exchange returned HTTP {status}",
+        terminal=terminal,
+        status_code=status,
+        details=fields,
+    )
+    if status == 429:
+        error._retry_after = _retry_after_seconds(response.retry_after)
+    return error
+
+
+def _issued_from_response(response: _ExchangeResponse, sent_at: float) -> _IssuedToken:
+    fields = _json_object(response.body)
+    access_token, expires_in = fields.get("access_token"), fields.get("expires_in")
+    if (
+        not isinstance(access_token, str)
+        or not access_token
+        or isinstance(expires_in, bool)
+        or not isinstance(expires_in, (int, float))
+        or not math.isfinite(expires_in)
+        or expires_in <= 0
+    ):
+        raise WorkloadIdentityError(
+            WorkloadIdentityError.SERVER_ERROR,
+            "the token exchange response has no access_token or positive expires_in",
+            status_code=response.status_code,
+        )
+    return _IssuedToken(token=access_token, lifetime=float(expires_in), sent_at=sent_at)
+
+
+# Token state
+
+_REFRESH_FRACTION = 0.2
+_MIN_REFRESH_MARGIN_SECONDS = 60.0
+_REFRESH_JITTER = 0.1
+
+_BACKOFF_BASE_SECONDS = 1.0
+_BACKOFF_JITTER = 0.25
+_MAX_BACKOFF_SECONDS = 300.0
+_TERMINAL_RETRY_SECONDS = 300.0
+_MAX_RETRY_AFTER_SECONDS = 3600.0
+_UNAUTHORIZED_EXCHANGE_INTERVAL_SECONDS = 300.0
 
 
 def _utc(timestamp: float) -> datetime:
@@ -581,110 +599,28 @@ def _logs_as_error(error: WorkloadIdentityError) -> bool:
 def _describe(error: WorkloadIdentityError) -> str:
     if not error.details:
         return str(error)
-    try:
-        details = json.dumps(error.details, sort_keys=True, default=str)
-    except (TypeError, ValueError):
-        details = repr(error.details)
-    return f"{error} (details: {details})"
-
-
-def _parse_retry_after(value: Optional[str], now: float) -> Optional[float]:
-    if not value:
-        return None
-    try:
-        seconds = float(value)
-    except ValueError:
-        try:
-            seconds = parsedate_to_datetime(value).timestamp() - now
-        except (TypeError, ValueError, IndexError):
-            return None
-    if not math.isfinite(seconds) or seconds <= 0:
-        return None
-    return seconds
-
-
-def _error_from_response(
-    response: _ExchangeResponse, now: float
-) -> WorkloadIdentityError:
-    try:
-        parsed = json.loads(response.body)
-    except ValueError:
-        parsed = None
-    fields: Dict[str, Any] = dict(parsed) if isinstance(parsed, dict) else {}
-
-    def text(name: str) -> Optional[str]:
-        value = fields.pop(name, None)
-        return value if isinstance(value, str) and value else None
-
-    error_code, oauth_error, description = (
-        text("error_code"),
-        text("error"),
-        text("error_description"),
-    )
-    status = response.status_code
-    server_code = error_code or oauth_error
-    message = description or f"the token exchange returned HTTP {status}"
-
-    if status == 429:
-        error = WorkloadIdentityError(
-            server_code or WorkloadIdentityError.RATE_LIMITED,
-            message,
-            status_code=status,
-            details=fields,
-        )
-        error._retry_after = _parse_retry_after(response.retry_after, now)
-        return error
-    if status >= 500:
-        # A 5xx follows the transient backoff even with a Retry-After, so a
-        # failing server can't pause exchanges for longer than the backoff cap.
-        return WorkloadIdentityError(
-            server_code or WorkloadIdentityError.SERVER_ERROR,
-            message,
-            status_code=status,
-            details=fields,
-        )
-    return WorkloadIdentityError(
-        server_code or WorkloadIdentityError.EXCHANGE_REJECTED,
-        message,
-        terminal=True,
-        status_code=status,
-        details=fields,
+    return (
+        f"{error} (details: {json.dumps(error.details, sort_keys=True, default=str)})"
     )
 
 
-def _issued_from_response(response: _ExchangeResponse, sent_at: float) -> _IssuedToken:
-    try:
-        parsed = json.loads(response.body)
-    except ValueError:
-        parsed = None
-    access_token = parsed.get("access_token") if isinstance(parsed, dict) else None
-    expires_in = parsed.get("expires_in") if isinstance(parsed, dict) else None
-    if (
-        not isinstance(access_token, str)
-        or not access_token
-        or isinstance(expires_in, bool)
-        or not isinstance(expires_in, (int, float))
-        or not math.isfinite(expires_in)
-        or expires_in <= 0
-    ):
-        raise WorkloadIdentityError(
-            WorkloadIdentityError.SERVER_ERROR,
-            "the token exchange response has no access_token or positive expires_in",
-            status_code=response.status_code,
-        )
-    return _IssuedToken(token=access_token, lifetime=float(expires_in), sent_at=sent_at)
+class _Attempt:
+    """One exchange attempt on its worker thread. The caller stops waiting at
+    the timeout or at shutdown, even when the source or the request ignores
+    both, and the worker's late result is then discarded."""
 
-
-def _run_awaitable(awaitable: Awaitable[str]) -> str:
-    async def wait() -> str:
-        return await awaitable
-
-    return asyncio.run(wait())
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.completed = False
+        self.source_returned = False
+        self.issued: Optional[_IssuedToken] = None
+        self.error: Optional[WorkloadIdentityError] = None
 
 
 class _WorkloadTokenSource:
     """Exchanges the platform's OIDC token for a PostHog token and caches it
-    until it is due for a refresh. It has no timer: callers check it before
+    until it is due for a refresh. It has no timer: ``send`` checks it before
     each definitions request."""
 
     def __init__(
@@ -695,7 +631,6 @@ class _WorkloadTokenSource:
         exchange_host: str,
         on_exchange: Optional[Callable[[WorkloadExchangeEvent], None]],
         timeout: float,
-        log: logging.Logger,
     ) -> None:
         self.exchange_host = exchange_host
         self._token_url = f"{exchange_host}/oauth/token"
@@ -703,14 +638,11 @@ class _WorkloadTokenSource:
         self._subject_token = subject_token
         self._on_exchange = on_exchange
         self._timeout = timeout
-        self._log = log
         self._clock: Callable[[], float] = time.time
-        self._monotonic: Callable[[], float] = time.monotonic
         self._random: Callable[[], float] = _random.random
 
         self._lock = threading.Lock()
-        self._token: Optional[str] = None
-        self._expires_at = 0.0
+        self._issued: Optional[_IssuedToken] = None
         self._refresh_at = 0.0
         self._retry_at = 0.0
         # Consecutive transient failures since the last success; sets the backoff.
@@ -719,44 +651,101 @@ class _WorkloadTokenSource:
         # Code of the last failure logged at error level, so a failure that
         # repeats on every retry is logged once.
         self._logged_code: Optional[str] = None
-        self._inflight: Optional[_Exchange] = None
+        self._inflight: Optional["Future[str]"] = None
         self._attempt: Optional[_Attempt] = None
         self._unauthorized_at: Optional[float] = None
         # Set while a source call runs, so a hung source holds one thread at most.
         self._source_running = False
+        # Async sources share one loop, so a client bound to a loop on the first
+        # exchange still works on the next.
+        self._runner: Optional[_BackgroundEventLoopRunner] = None
         self._closed = False
 
-    def access_token(self) -> str:
+    def send(self, request: Callable[[str], T]) -> Optional[T]:
+        """Call ``request`` with a valid workload token, and on a 401 send it at
+        most once more, as "Unauthorized definitions responses" requires.
+
+        Returns None without calling ``request`` when there is no valid token
+        and the exchange for one failed or was cancelled; that failure is
+        already logged and reported. A 401 that ends the refresh is raised as
+        the ``APIError``.
+        """
+        token = self._usable_token()
+        if token is None:
+            return None
+        try:
+            return request(token)
+        except APIError as error:
+            if error.status != 401 or not self._retry_after_unauthorized(token):
+                raise
+        token = self._usable_token()
+        return None if token is None else request(token)
+
+    def close(self) -> None:
+        """Cancel the running exchange and any later one, at client shutdown."""
+        with self._lock:
+            self._closed = True
+            attempt, runner, self._runner = self._attempt, self._runner, None
+        if attempt is not None:
+            attempt.wake.set()
+        if runner is not None:
+            runner.close()
+
+    def _reinit_after_fork(self) -> None:
+        # The exchange and event loop threads do not survive fork(), and the
+        # lock may have been held by one of them. The cached token stays valid
+        # in the child, but gets a new refresh point so that forked workers do
+        # not all refresh on the same tick.
+        self._lock = threading.Lock()
+        self._inflight = None
+        self._attempt = None
+        self._runner = None
+        self._source_running = False
+        if self._issued is not None:
+            self._refresh_at = self._refresh_point(self._issued)
+
+    def _usable_token(self) -> Optional[str]:
+        try:
+            return self._access_token()
+        except (WorkloadIdentityError, CancelledError):
+            log.debug(
+                "[FEATURE FLAGS] No valid workload token; skipping the flag definitions request"
+            )
+            return None
+
+    def _valid_token(self, now: float) -> Optional[str]:
+        issued = self._issued
+        return issued.token if issued is not None and now < issued.expires_at else None
+
+    def _access_token(self) -> str:
         """The cached token, or a new one when the cached one is due for a refresh.
 
         A failed exchange returns the cached token while it is still valid.
         Raises ``WorkloadIdentityError`` when there is no valid token, and
-        ``_ExchangeCancelled`` once the client is shutting down.
+        ``CancelledError`` once the client is shutting down.
         """
         with self._lock:
             if self._closed:
-                raise _ExchangeCancelled()
+                raise CancelledError()
             now = self._clock()
-            if self._token is not None and now < self._refresh_at:
-                return self._token
-            call = self._inflight
-            if call is not None:
-                owner = False
-            else:
+            token = self._valid_token(now)
+            if token is not None and now < self._refresh_at:
+                return token
+            running = self._inflight
+            if running is None:
                 if now < self._retry_at and self._last_error is not None:
-                    if self._token is not None and now < self._expires_at:
-                        return self._token
+                    if token is not None:
+                        return token
                     raise self._last_error
-                call = self._inflight = _Exchange()
-                owner = True
-        if not owner:
-            return call.result()
-        return self._exchange(call)
+                self._inflight = Future()
+        if running is not None:
+            return running.result()
+        return self._exchange()
 
-    def retry_after_unauthorized(self, rejected: str) -> bool:
+    def _retry_after_unauthorized(self, rejected: str) -> bool:
         """Decide what a definitions request does after PostHog answered 401 to
         ``rejected``, and report whether it may send the request once more with
-        the token ``access_token`` returns next. The steps, in order:
+        the token ``_access_token`` returns next. The steps, in order:
 
         1. The cached token is valid and is not ``rejected``: retry with it.
         2. An exchange is in flight: drop ``rejected`` if cached, retry after it.
@@ -772,11 +761,8 @@ class _WorkloadTokenSource:
         """
         with self._lock:
             now = self._clock()
-            if (
-                self._token is not None
-                and self._token != rejected
-                and now < self._expires_at
-            ):
+            token = self._valid_token(now)
+            if token is not None and token != rejected:
                 return True
             if self._inflight is not None:
                 self._drop(rejected)
@@ -793,125 +779,17 @@ class _WorkloadTokenSource:
             self._unauthorized_at = now
             return True
 
-    def close(self) -> None:
-        """Cancel the running exchange and any later one, at client shutdown."""
-        with self._lock:
-            self._closed = True
-            attempt = self._attempt
-        if attempt is not None:
-            attempt.wake.set()
-
-    def _reinit_after_fork(self) -> None:
-        # The exchange thread does not survive fork(), and the lock may have
-        # been held by it. The cached token stays valid in the child.
-        self._lock = threading.Lock()
-        self._inflight = None
-        self._attempt = None
-        self._source_running = False
-
     def _drop(self, token: str) -> None:
-        if self._token == token:
-            self._token = None
-            self._expires_at = self._refresh_at = 0.0
+        if self._issued is not None and self._issued.token == token:
+            self._issued = None
 
-    def _exchange(self, call: _Exchange) -> str:
-        issued: Optional[_IssuedToken] = None
-        error: Optional[WorkloadIdentityError] = None
-        try:
-            issued = self._attempt_exchange()
-        except WorkloadIdentityError as exc:
-            error = exc
-        except _ExchangeCancelled:
-            with self._lock:
-                self._inflight = None
-                call.cancelled = True
-                call.done.set()
-            raise
-        except Exception as exc:
-            error = WorkloadIdentityError(
-                WorkloadIdentityError.NETWORK_ERROR,
-                f"the token exchange failed ({type(exc).__name__})",
-            )
-
-        event: WorkloadExchangeEvent
-        log_error = False
-        with self._lock:
-            self._inflight = None
-            now = self._clock()
-            if error is None:
-                assert issued is not None
-                self._set_token(issued)
-                self._failures = 0
-                self._retry_at = 0.0
-                self._last_error = None
-                self._logged_code = None
-                call.token = issued.token
-                event = WorkloadExchangeEvent(expires_at=_utc(self._expires_at))
-            else:
-                if not error.terminal:
-                    self._failures += 1
-                self._retry_at = now + self._retry_delay(error)
-                self._last_error = error
-                if self._token is not None and now < self._expires_at:
-                    call.token = self._token
-                else:
-                    call.error = error
-                event = WorkloadExchangeEvent(
-                    error=error, next_retry=_utc(self._retry_at)
-                )
-                if _logs_as_error(error):
-                    log_error = error.code != self._logged_code
-                    self._logged_code = error.code
-            call.done.set()
-
-        if error is not None and event.next_retry is not None:
-            retry = event.next_retry.isoformat()
-            if not _logs_as_error(error):
-                self._log.warning(
-                    "[FEATURE FLAGS] Workload identity token exchange failed, "
-                    "retrying after %s: %s",
-                    retry,
-                    _describe(error),
-                )
-            elif log_error and error.terminal:
-                self._log.error(
-                    "[FEATURE FLAGS] Workload identity token exchange failed, "
-                    "retrying every 5 minutes: %s",
-                    _describe(error),
-                )
-            elif log_error:
-                self._log.error(
-                    "[FEATURE FLAGS] Workload identity token exchange failed, "
-                    "retrying after %s: %s",
-                    retry,
-                    _describe(error),
-                )
-        self._notify(event)
-        return call.result()
-
-    def _notify(self, event: WorkloadExchangeEvent) -> None:
-        if self._on_exchange is None:
-            return
-        try:
-            self._on_exchange(event)
-        except Exception as exc:
-            # The type only: the exception's text can hold data the callback
-            # was handling.
-            self._log.error(
-                "[FEATURE FLAGS] workload_identity.on_exchange raised %s; the "
-                "exchange result is unchanged",
-                type(exc).__name__,
-            )
-
-    def _set_token(self, issued: _IssuedToken) -> None:
+    def _refresh_point(self, issued: _IssuedToken) -> float:
         # The random part of the margin spreads the refreshes of replicas that
         # started together, so they do not all exchange at the same moment.
         lifetime = issued.lifetime
         margin = max(_REFRESH_FRACTION * lifetime, _MIN_REFRESH_MARGIN_SECONDS)
         jitter = self._random() * _REFRESH_JITTER * lifetime
-        self._token = issued.token
-        self._expires_at = issued.sent_at + lifetime
-        self._refresh_at = self._expires_at - margin - jitter
+        return issued.expires_at - margin - jitter
 
     def _retry_delay(self, error: WorkloadIdentityError) -> float:
         if error.terminal:
@@ -922,19 +800,108 @@ class _WorkloadTokenSource:
         delay *= 1 + _BACKOFF_JITTER * (2 * self._random() - 1)
         return min(delay, _MAX_BACKOFF_SECONDS)
 
+    def _exchange(self) -> str:
+        issued: Optional[_IssuedToken] = None
+        error: Optional[WorkloadIdentityError] = None
+        try:
+            issued = self._attempt_exchange()
+        except WorkloadIdentityError as exc:
+            error = exc
+        except CancelledError:
+            self._abandon_inflight()
+            raise
+        except Exception as exc:
+            error = _unexpected_error(exc)
+        except BaseException:
+            self._abandon_inflight()
+            raise
+
+        level: Optional[int] = None
+        with self._lock:
+            running, self._inflight = self._inflight, None
+            now = self._clock()
+            if issued is not None:
+                self._issued = issued
+                self._refresh_at = self._refresh_point(issued)
+                self._failures = 0
+                self._retry_at = 0.0
+                self._last_error = None
+                self._logged_code = None
+                token: Optional[str] = issued.token
+                event = WorkloadExchangeEvent(expires_at=_utc(issued.expires_at))
+            else:
+                assert error is not None
+                if not error.terminal:
+                    self._failures += 1
+                self._retry_at = now + self._retry_delay(error)
+                self._last_error = error
+                token = self._valid_token(now)
+                event = WorkloadExchangeEvent(
+                    error=error, next_retry=_utc(self._retry_at)
+                )
+                if not _logs_as_error(error):
+                    level = logging.WARNING
+                elif error.code != self._logged_code:
+                    level = logging.ERROR
+                    self._logged_code = error.code
+
+        if running is not None:
+            if token is not None:
+                running.set_result(token)
+            else:
+                assert error is not None
+                running.set_exception(error)
+        if level is not None and error is not None:
+            when = (
+                "every 5 minutes"
+                if error.terminal
+                else f"after {_utc(self._retry_at).isoformat()}"
+            )
+            log.log(
+                level,
+                "[FEATURE FLAGS] Workload identity token exchange failed, retrying %s: %s",
+                when,
+                _describe(error),
+            )
+        self._notify(event)
+        if token is None:
+            assert error is not None
+            raise error
+        return token
+
+    def _abandon_inflight(self) -> None:
+        # Waiters on a shared exchange would otherwise block forever.
+        with self._lock:
+            running, self._inflight = self._inflight, None
+        if running is not None:
+            running.cancel()
+
+    def _notify(self, event: WorkloadExchangeEvent) -> None:
+        if self._on_exchange is None:
+            return
+        try:
+            self._on_exchange(event)
+        except Exception as exc:
+            # The type only: the exception's text can hold data the callback
+            # was handling.
+            log.error(
+                "[FEATURE FLAGS] workload_identity.on_exchange raised %s; the "
+                "exchange result is unchanged",
+                type(exc).__name__,
+            )
+
     def _attempt_exchange(self) -> _IssuedToken:
         attempt = _Attempt()
         with self._lock:
             if self._closed:
-                raise _ExchangeCancelled()
+                raise CancelledError()
             if self._source_running:
-                raise WorkloadIdentityError(
-                    WorkloadIdentityError.SUBJECT_TOKEN_UNAVAILABLE,
-                    "the subject token source has not returned from its previous call",
+                raise _subject_token_unavailable(
+                    "the subject token source has not returned from its previous call"
                 )
             self._source_running = True
             self._attempt = attempt
-        deadline = self._monotonic() + self._timeout
+        deadline = time.monotonic() + self._timeout
         worker = threading.Thread(
             target=self._run_attempt,
             args=(attempt, deadline),
@@ -960,18 +927,20 @@ class _WorkloadTokenSource:
                 assert attempt.issued is not None
                 return attempt.issued
             if closed:
-                raise _ExchangeCancelled()
+                raise CancelledError()
             source_returned = attempt.source_returned
             # The worker's late result is discarded from here on.
             attempt.completed = True
         if not source_returned:
-            raise WorkloadIdentityError(
+            raise _timed_out(
                 WorkloadIdentityError.SUBJECT_TOKEN_UNAVAILABLE,
-                f"the subject token source did not return within {self._timeout:g} seconds",
+                "the subject token source",
+                self._timeout,
             )
-        raise WorkloadIdentityError(
+        raise _timed_out(
             WorkloadIdentityError.NETWORK_ERROR,
-            f"the token exchange request did not complete within {self._timeout:g} seconds",
+            "the token exchange request",
+            self._timeout,
         )
 
     def _run_attempt(self, attempt: _Attempt, deadline: float) -> None:
@@ -985,10 +954,7 @@ class _WorkloadTokenSource:
         except WorkloadIdentityError as exc:
             error = exc
         except BaseException as exc:
-            error = WorkloadIdentityError(
-                WorkloadIdentityError.NETWORK_ERROR,
-                f"the token exchange failed ({type(exc).__name__})",
-            )
+            error = _unexpected_error(exc)
         finally:
             with attempt.lock:
                 if not attempt.completed:
@@ -996,43 +962,50 @@ class _WorkloadTokenSource:
                     attempt.issued, attempt.error = issued, error
             attempt.wake.set()
 
+    def _await(self, awaitable: Awaitable[Any]) -> Any:
+        with self._lock:
+            if self._runner is None and not self._closed:
+                self._runner = _BackgroundEventLoopRunner()
+            runner = self._runner
+        if runner is None:
+            if inspect.iscoroutine(awaitable):
+                awaitable.close()
+            raise CancelledError()
+        return runner.run(awaitable)
+
     def _call_subject_token(self) -> str:
         try:
             value: Any = self._subject_token(self.exchange_host)
             if inspect.isawaitable(value):
-                value = _run_awaitable(value)
+                value = self._await(value)
         except _SubjectTokenUnavailable as exc:
-            raise WorkloadIdentityError(
-                WorkloadIdentityError.SUBJECT_TOKEN_UNAVAILABLE, str(exc)
-            ) from exc
+            raise _subject_token_unavailable(str(exc)) from exc
         except BaseException as exc:
-            raise WorkloadIdentityError(
-                WorkloadIdentityError.SUBJECT_TOKEN_UNAVAILABLE,
-                f"the subject token source raised {type(exc).__name__}: {exc}",
+            raise _subject_token_unavailable(
+                f"the subject token source raised {type(exc).__name__}: {exc}"
             ) from exc
         finally:
             with self._lock:
                 self._source_running = False
 
         if not isinstance(value, str):
-            raise WorkloadIdentityError(
-                WorkloadIdentityError.SUBJECT_TOKEN_UNAVAILABLE,
-                f"the subject token source returned {type(value).__name__}, not a string",
+            raise _subject_token_unavailable(
+                f"the subject token source returned {type(value).__name__}, not a string"
             )
         token = value.strip()
         if not token:
-            raise WorkloadIdentityError(
-                WorkloadIdentityError.SUBJECT_TOKEN_UNAVAILABLE,
-                "the subject token source returned an empty token",
+            raise _subject_token_unavailable(
+                "the subject token source returned an empty token"
             )
         return token
 
     def _request(self, subject_token: str, deadline: float) -> _IssuedToken:
-        remaining = deadline - self._monotonic()
+        remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise WorkloadIdentityError(
+            raise _timed_out(
                 WorkloadIdentityError.NETWORK_ERROR,
-                f"the token exchange request did not complete within {self._timeout:g} seconds",
+                "the token exchange request",
+                self._timeout,
             )
         form = {
             "grant_type": _GRANT_TYPE,
@@ -1049,5 +1022,5 @@ class _WorkloadTokenSource:
                 f"the token exchange request failed ({type(exc).__name__}): {exc}",
             ) from exc
         if response.status_code != 200:
-            raise _error_from_response(response, self._clock())
+            raise _error_from_response(response)
         return _issued_from_response(response, sent_at)

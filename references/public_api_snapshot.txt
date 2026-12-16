@@ -274,7 +274,6 @@ alias posthog.client.Span -> posthog.tracing.span.Span
 alias posthog.client.UnresolvedFlagReason -> posthog.types.UnresolvedFlagReason
 alias posthog.client.VERSION -> posthog.version.VERSION
 alias posthog.client.WorkloadIdentity -> posthog.workload_identity.WorkloadIdentity
-alias posthog.client.WorkloadIdentityError -> posthog.workload_identity.WorkloadIdentityError
 alias posthog.client.clean -> posthog.utils.clean
 alias posthog.client.determine_server_host -> posthog.request.determine_server_host
 alias posthog.client.exc_info_from_error -> posthog.exception_utils.exc_info_from_error

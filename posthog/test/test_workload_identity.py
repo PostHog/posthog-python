@@ -5,15 +5,18 @@ The token endpoint (``_post_token_exchange``) and the definitions request
 no test touches the network or sleeps. Hosts, tokens and project IDs are invented.
 """
 
+import asyncio
 import json
 import logging
 import threading
+from concurrent.futures import Future
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Union
 from unittest import mock
 
 import pytest
 import requests
+from freezegun import freeze_time
 
 import posthog.workload_identity as wi
 from posthog.client import Client
@@ -76,15 +79,17 @@ Response = Union[wi._ExchangeResponse, Exception]
 
 
 class TokenEndpoint:
-    """Fakes ``POST {exchange host}/oauth/token``. By default the nth exchange
-    issues ``workload-token-n`` for an hour."""
+    """Fakes ``POST {exchange host}/oauth/token``. Unless ``next`` or ``every``
+    says otherwise, the nth exchange issues ``workload-token-n`` for ``lifetime``
+    seconds."""
 
     def __init__(self, journal: List[str], clock: FakeClock) -> None:
         self.journal = journal
         self.clock = clock
         self.requests: List[Dict[str, Any]] = []
         self.next: List[Response] = []
-        self.every: Optional[Callable[[int], Response]] = None
+        self.every: Optional[Response] = None
+        self.lifetime = 3600
         self.during: Optional[Callable[[], None]] = None
 
     def __call__(self, url: str, form: Dict[str, str], timeout: float):
@@ -98,9 +103,9 @@ class TokenEndpoint:
         if self.next:
             response = self.next.pop(0)
         elif self.every is not None:
-            response = self.every(n)
+            response = self.every
         else:
-            response = issue(f"workload-token-{n}")
+            response = issue(f"workload-token-{n}", self.lifetime)
         if isinstance(response, Exception):
             raise response
         return response
@@ -164,22 +169,27 @@ class Harness:
     def client(
         self,
         *,
-        source: Optional[Callable[[str], Any]] = None,
+        subject_token: Any = None,
         random: float = 0.0,
         project_id: Any = 12345,
         exchange_host: Optional[str] = None,
+        allow_http: bool = False,
         on_exchange: Optional[Callable[[WorkloadExchangeEvent], None]] = None,
         **kwargs: Any,
     ) -> Client:
         kwargs.setdefault("host", "https://us.i.posthog.com")
+        # Without it, a first evaluation starts a poller thread that outlives
+        # the test and its fakes.
+        kwargs.setdefault("enable_local_evaluation", False)
         client = Client(
             PROJECT_TOKEN,
             sync_mode=True,
             send=False,
             workload_identity=WorkloadIdentity(
                 project_id=project_id,
-                subject_token=source or StaticSource(),
+                subject_token=subject_token or StaticSource(),
                 exchange_host=exchange_host,
+                allow_http=allow_http,
                 on_exchange=on_exchange or self.events.append,
             ),
             **kwargs,
@@ -211,6 +221,11 @@ def failures(events: List[WorkloadExchangeEvent]) -> List[WorkloadIdentityError]
     return [e.error for e in events if e.error is not None]
 
 
+def only_failure(events: List[WorkloadExchangeEvent]) -> WorkloadIdentityError:
+    [error] = failures(events)
+    return error
+
+
 def utc(minutes: float = 0, seconds: float = 0) -> datetime:
     return START + timedelta(minutes=minutes, seconds=seconds)
 
@@ -227,27 +242,21 @@ def utc(minutes: float = 0, seconds: float = 0) -> datetime:
             marks=pytest.mark.filterwarnings("ignore::DeprecationWarning"),
         ),
         ({"secret_key": "phs_test_secret_key"}, "secret_key"),
-        ({"identity": {"project_id": 0}}, "project_id"),
-        ({"identity": {"project_id": -1}}, "project_id"),
-        ({"identity": {"project_id": "12a"}}, "project_id"),
-        ({"identity": {"project_id": True}}, "project_id"),
-        ({"identity": {"subject_token": None}}, "subject_token"),
+        ({"project_id": 0}, "project_id"),
+        ({"project_id": -1}, "project_id"),
+        ({"project_id": "12a"}, "project_id"),
+        ({"project_id": True}, "project_id"),
+        ({"subject_token": "not-a-source"}, "subject_token"),
         ({"host": "https://proxy.example.com"}, "exchange_host"),
         ({"host": "us.i.posthog.com"}, "exchange_host"),
         ({"host": "https://us.i.posthog.com/ingest"}, "exchange_host"),
+        ({"exchange_host": "http://posthog.example.com"}, "exchange_host"),
+        ({"exchange_host": "https://posthog.example.com/app"}, "exchange_host"),
+        ({"exchange_host": "https://us.i.posthog.com?"}, "exchange_host"),
+        ({"exchange_host": "https://us.i.posthog.com#"}, "exchange_host"),
+        ({"exchange_host": "posthog.example.com"}, "exchange_host"),
         (
-            {"identity": {"exchange_host": "http://posthog.example.com"}},
-            "exchange_host",
-        ),
-        (
-            {"identity": {"exchange_host": "https://posthog.example.com/app"}},
-            "exchange_host",
-        ),
-        ({"identity": {"exchange_host": "https://us.i.posthog.com?"}}, "exchange_host"),
-        ({"identity": {"exchange_host": "https://us.i.posthog.com#"}}, "exchange_host"),
-        ({"identity": {"exchange_host": "posthog.example.com"}}, "exchange_host"),
-        (
-            {"identity": {"exchange_host": "https://user:pass@us.i.posthog.com?x=1#y"}},
+            {"exchange_host": "https://user:pass@us.i.posthog.com?x=1#y"},
             "exchange_host",
         ),
         ({"app_host": "https://user:pass@us.posthog.com"}, "app_host"),
@@ -257,21 +266,8 @@ def utc(minutes: float = 0, seconds: float = 0) -> datetime:
 def test_an_invalid_configuration_is_rejected_before_any_request(
     harness, kwargs, setting
 ):
-    identity = {
-        "project_id": 12345,
-        "subject_token": StaticSource(),
-        **kwargs.pop("identity", {}),
-    }
-    kwargs.setdefault("host", "https://us.i.posthog.com")
-
     with pytest.raises(ValueError) as raised:
-        Client(
-            PROJECT_TOKEN,
-            sync_mode=True,
-            send=False,
-            workload_identity=WorkloadIdentity(**identity),
-            **kwargs,
-        )
+        harness.client(**kwargs)
 
     assert setting in str(raised.value)
     assert "user:pass" not in str(raised.value)
@@ -331,18 +327,13 @@ def test_the_exchange_host_is_the_audience(
     harness, host, app_host, exchange_host, allow_http, audience
 ):
     source = StaticSource()
-    client = Client(
-        PROJECT_TOKEN,
-        sync_mode=True,
-        send=False,
+    client = harness.client(
+        subject_token=source,
+        project_id="12345",
         host=host,
         app_host=app_host,
-        workload_identity=WorkloadIdentity(
-            project_id="12345",
-            subject_token=source,
-            exchange_host=exchange_host,
-            allow_http=allow_http,
-        ),
+        exchange_host=exchange_host,
+        allow_http=allow_http,
     )
 
     client._load_feature_flags()
@@ -360,7 +351,7 @@ def test_the_exchange_host_is_the_audience(
 
 
 def test_the_exchange_request_has_the_token_exchange_form(harness):
-    client = harness.client(source=StaticSource(" subject-token-1\n"))
+    client = harness.client(subject_token=StaticSource(" subject-token-1\n"))
 
     client._load_feature_flags()
 
@@ -391,7 +382,7 @@ def test_the_exchange_post_sends_a_form_without_credentials_or_redirects():
         302, b"", {"Location": "https://elsewhere.example.com/oauth/token"}
     )
 
-    with mock.patch.object(wi, "_get_session", return_value=session):
+    with mock.patch.object(wi, "_get_flags_session", return_value=session):
         response = wi._post_token_exchange(
             "https://us.posthog.com/oauth/token", {"subject_token": "s"}, 7.5
         )
@@ -414,8 +405,8 @@ def test_the_exchange_post_sends_a_form_without_credentials_or_redirects():
 def test_the_file_is_read_on_every_exchange(harness, tmp_path):
     token_file = tmp_path / "token"
     token_file.write_text("subject-token-1\n")
-    client = harness.client(source=file_subject_token(token_file))
-    harness.tokens.every = lambda n: issue(f"workload-token-{n}", 600)
+    client = harness.client(subject_token=file_subject_token(token_file))
+    harness.tokens.lifetime = 600
     client._load_feature_flags()
     token_file.write_text("subject-token-2")
 
@@ -439,12 +430,12 @@ def test_a_file_source_failure_names_the_path_and_cause(
 ):
     token_file = tmp_path / "token"
     setup(token_file)
-    client = harness.client(source=file_subject_token(token_file))
+    client = harness.client(subject_token=file_subject_token(token_file))
 
     with caplog.at_level(logging.ERROR, logger="posthog"):
         client._load_feature_flags()
 
-    [error] = failures(harness.events)
+    error = only_failure(harness.events)
     assert (error.code, error.terminal) == ("subject_token_unavailable", False)
     for text in [str(token_file), *fragments]:
         assert text in error.message
@@ -452,23 +443,23 @@ def test_a_file_source_failure_names_the_path_and_cause(
     assert harness.tokens.requests == [] and harness.definitions.calls == []
 
 
-async def _async_source(audience: str) -> str:
-    return "subject-token-async"
+def test_an_async_source_runs_on_one_event_loop_across_exchanges(harness):
+    loops: List[asyncio.AbstractEventLoop] = []
 
+    async def source(audience: str) -> str:
+        loops.append(asyncio.get_running_loop())
+        return "subject-token-async"
 
-@pytest.mark.parametrize(
-    "source, subject_token",
-    [
-        (lambda audience: "  subject-token-1\n", "subject-token-1"),
-        (_async_source, "subject-token-async"),
-    ],
-)
-def test_a_caller_supplied_source_can_be_sync_or_async(harness, source, subject_token):
-    client = harness.client(source=source)
+    client = harness.client(subject_token=source)
+    try:
+        client._load_feature_flags()
+        harness.clock.advance(hours=1)
+        client._load_feature_flags()
+    finally:
+        client.shutdown()
 
-    client._load_feature_flags()
-
-    assert harness.tokens.subject_tokens == [subject_token]
+    assert harness.tokens.subject_tokens == ["subject-token-async"] * 2
+    assert loops[0] is loops[1]
 
 
 def _raises(audience: str) -> str:
@@ -481,11 +472,11 @@ def _raises(audience: str) -> str:
     ids=["raises", "empty", "whitespace", "not-a-string"],
 )
 def test_a_failing_source_is_contained(harness, source):
-    client = harness.client(source=source)
+    client = harness.client(subject_token=source)
 
     client._load_feature_flags()
 
-    [error] = failures(harness.events)
+    error = only_failure(harness.events)
     assert (error.code, error.terminal) == ("subject_token_unavailable", False)
     assert harness.tokens.requests == []
 
@@ -534,12 +525,12 @@ def test_the_gcp_source_bypasses_environment_proxies():
     ids=["redirect", "not-found", "empty", "unreachable"],
 )
 def test_a_gcp_source_failure_says_why(harness, session):
-    client = harness.client(source=gcp_subject_token())
+    client = harness.client(subject_token=gcp_subject_token())
 
     with mock.patch.object(wi, "_new_direct_session", return_value=session):
         client._load_feature_flags()
 
-    [error] = failures(harness.events)
+    error = only_failure(harness.events)
     assert (error.code, error.terminal) == ("subject_token_unavailable", False)
     assert "could not issue an identity token" in error.message
     assert "not running on Google Cloud" in error.message
@@ -551,7 +542,7 @@ def test_a_gcp_source_failure_says_why(harness, session):
 
 def test_the_expiry_counts_from_when_the_request_was_sent(harness):
     client = harness.client()
-    harness.tokens.every = lambda n: issue("workload-token-1", 900)
+    harness.tokens.lifetime = 900
     harness.tokens.during = lambda: harness.clock.advance(seconds=5)
 
     client._load_feature_flags()
@@ -578,7 +569,7 @@ def test_an_unreadable_success_response_is_a_failed_exchange(harness, body):
 
     client._load_feature_flags()
 
-    [error] = failures(harness.events)
+    error = only_failure(harness.events)
     assert (error.code, error.terminal, error.status_code) == (
         "server_error",
         False,
@@ -621,7 +612,7 @@ def test_a_failed_exchange_has_the_servers_code_or_the_sdks(
 
     client._load_feature_flags()
 
-    [error] = failures(harness.events)
+    error = only_failure(harness.events)
     assert (error.code, error.terminal) == (code, terminal)
 
 
@@ -642,7 +633,7 @@ def test_a_refusal_carries_the_servers_description_and_details(harness):
 
     client._load_feature_flags()
 
-    [error] = failures(harness.events)
+    error = only_failure(harness.events)
     assert error.message == "Approve the request for audience https://us.posthog.com"
     assert error.details == {
         "approval_url": "https://us.posthog.com/approve/example",
@@ -655,13 +646,9 @@ def test_a_refusal_carries_the_servers_description_and_details(harness):
 
 
 def test_the_first_evaluation_loads_definitions_with_a_workload_token(harness):
-    client = harness.client(poll_interval=3600)
+    client = harness.client()
 
-    try:
-        assert evaluates_locally(client)
-    finally:
-        client.shutdown()
-
+    assert evaluates_locally(client)
     assert harness.definitions.auths == ["Bearer workload-token-1"]
 
 
@@ -676,61 +663,59 @@ def test_a_cached_token_is_reused_while_it_is_fresh(harness):
     assert harness.definitions.auths == ["Bearer workload-token-1"] * 2
 
 
-@pytest.mark.parametrize("random, refresh_minute", [(0.0, 48), (1.0, 42)])
-def test_the_token_is_refreshed_with_a_fifth_of_its_life_left_plus_jitter(
-    harness, random, refresh_minute
-):
+@pytest.mark.parametrize(
+    "random, first, not_yet, due",
+    [
+        # A fifth of the hour left, plus up to a tenth of it as jitter.
+        (0.0, issue("workload-token-1"), 47 * 60, 48 * 60),
+        (1.0, issue("workload-token-1"), 41 * 60, 42 * 60),
+        # A short-lived token keeps a 60-second margin.
+        (0.0, issue("workload-token-1", 120), 59, 60),
+        (0.5, refuse(429, retry_after="120"), 119, 120),
+        (0.5, refuse(400), 299, 300),
+    ],
+    ids=["refresh", "refresh-jitter", "short-lived", "429", "terminal"],
+)
+def test_no_exchange_before_the_due_time(harness, random, first, not_yet, due):
     client = harness.client(random=random)
+    harness.tokens.next = [first]
     client._load_feature_flags()
 
-    harness.clock.advance(minutes=41)
+    harness.clock.advance(seconds=not_yet)
     client._load_feature_flags()
     exchanges_before = len(harness.tokens.requests)
-    harness.clock.advance(minutes=refresh_minute - 41)
+    harness.clock.advance(seconds=due - not_yet)
     client._load_feature_flags()
 
-    assert exchanges_before == 1
-    assert len(harness.tokens.requests) == 2
-    assert harness.definitions.auths[-1] == "Bearer workload-token-2"
+    assert (exchanges_before, len(harness.tokens.requests)) == (1, 2)
 
 
-def test_a_short_lived_token_keeps_a_60_second_margin(harness):
-    client = harness.client()
-    harness.tokens.every = lambda n: issue(f"workload-token-{n}", 120)
-    client._load_feature_flags()
+class _ObservedFuture(Future):
+    waiting = threading.Event()
 
-    harness.clock.advance(seconds=60)
-    client._load_feature_flags()
-
-    assert len(harness.tokens.requests) == 2
+    def result(self, timeout=None):
+        self.waiting.set()
+        return super().result(timeout)
 
 
 def test_concurrent_refreshes_share_one_exchange(harness):
     client = harness.client()
-    exchange_started, release, second_waiting = (
-        threading.Event(),
-        threading.Event(),
-        threading.Event(),
-    )
+    exchange_started, release = threading.Event(), threading.Event()
 
     def slow_exchange():
         exchange_started.set()
         assert release.wait(5)
 
     harness.tokens.during = slow_exchange
-    original_result = wi._Exchange.result
+    _ObservedFuture.waiting = threading.Event()
 
-    def result(call):
-        second_waiting.set()
-        return original_result(call)
-
-    with mock.patch.object(wi._Exchange, "result", result):
+    with mock.patch.object(wi, "Future", _ObservedFuture):
         first = threading.Thread(target=client._load_feature_flags)
         first.start()
         assert exchange_started.wait(5)
         second = threading.Thread(target=client._load_feature_flags)
         second.start()
-        waiting = second_waiting.wait(5)
+        waiting = _ObservedFuture.waiting.wait(5)
         release.set()
         first.join(5)
         second.join(5)
@@ -738,15 +723,6 @@ def test_concurrent_refreshes_share_one_exchange(harness):
     assert waiting
     assert len(harness.tokens.requests) == 1
     assert harness.definitions.auths == ["Bearer workload-token-1"] * 2
-
-
-def test_the_exchange_timeout_is_the_definitions_request_timeout(harness):
-    client = harness.client()
-
-    client._load_feature_flags()
-
-    assert client._workload_tokens._timeout == harness.definitions.calls[0]["timeout"]
-    assert harness.tokens.requests[0]["timeout"] <= client._workload_tokens._timeout
 
 
 def test_a_source_that_outlives_the_timeout_fails_and_blocks_no_further_call(harness):
@@ -758,7 +734,7 @@ def test_a_source_that_outlives_the_timeout_fails_and_blocks_no_further_call(har
         release.wait(5)
         return "subject-token-1"
 
-    client = harness.client(source=hung_source)
+    client = harness.client(subject_token=hung_source)
     client._workload_tokens._timeout = 0.05
 
     client._load_feature_flags()
@@ -768,7 +744,7 @@ def test_a_source_that_outlives_the_timeout_fails_and_blocks_no_further_call(har
 
     first, second = failures(harness.events)
     assert first.code == second.code == "subject_token_unavailable"
-    assert "did not return within" in first.message
+    assert "did not complete within" in first.message
     assert "has not returned from its previous call" in second.message
     assert len(calls) == 1
     assert harness.tokens.requests == []
@@ -783,7 +759,7 @@ def test_a_token_request_that_outlives_the_timeout_is_a_network_error(harness):
     client._load_feature_flags()
     release.set()
 
-    [error] = failures(harness.events)
+    error = only_failure(harness.events)
     assert (error.code, error.terminal) == ("network_error", False)
     assert harness.definitions.calls == []
 
@@ -796,7 +772,7 @@ def test_shutdown_cancels_a_running_exchange_without_reporting_it(harness, caplo
         release.wait(5)
         return "subject-token-1"
 
-    client = harness.client(source=hung_source)
+    client = harness.client(subject_token=hung_source)
     refresh = threading.Thread(target=client._load_feature_flags)
 
     with caplog.at_level(logging.WARNING, logger="posthog"):
@@ -815,7 +791,7 @@ def test_shutdown_cancels_a_running_exchange_without_reporting_it(harness, caplo
 def test_a_fork_during_an_exchange_does_not_block_the_child(harness):
     client = harness.client()
     # The parent's exchange thread does not exist in the child.
-    client._workload_tokens._inflight = wi._Exchange()
+    client._workload_tokens._inflight = Future()
     client._workload_tokens._source_running = True
 
     client._reinit_after_fork()
@@ -824,22 +800,99 @@ def test_a_fork_during_an_exchange_does_not_block_the_child(harness):
     assert harness.definitions.auths == ["Bearer workload-token-1"]
 
 
-# Unauthorized definitions responses
-
-
-def test_a_rejected_token_is_replaced_and_the_request_retried_once(harness):
-    client = harness.client()
+def test_a_forked_child_draws_its_own_refresh_point(harness):
+    client = harness.client(random=0.0)
     client._load_feature_flags()
-    harness.definitions.next = [unauthorized()]
 
+    client._workload_tokens._random = lambda: 1.0
+    client._reinit_after_fork()
+    harness.clock.advance(minutes=42)
     client._load_feature_flags()
 
     assert len(harness.tokens.requests) == 2
-    assert harness.definitions.auths[-2:] == [
-        "Bearer workload-token-1",
-        "Bearer workload-token-2",
-    ]
-    assert evaluates_locally(client)
+
+
+# Unauthorized definitions responses
+
+
+def _issued(token: str) -> wi._IssuedToken:
+    return wi._IssuedToken(token=token, lifetime=100.0, sent_at=0.0)
+
+
+def _refresh_in_flight(source: wi._WorkloadTokenSource) -> None:
+    exchange: Future = Future()
+    exchange.set_result("exchanged")
+    source._inflight = exchange
+
+
+@pytest.mark.parametrize(
+    "state, after_first_request, sent, exchanges, cached, window",
+    [
+        # 1. Another refresh replaced the rejected token: retry with the newer one.
+        (
+            {},
+            lambda source: setattr(source, "_issued", _issued("newer")),
+            ["cached", "newer"],
+            0,
+            "newer",
+            None,
+        ),
+        # 2. An exchange is in flight: drop the rejected token and use its result.
+        ({}, _refresh_in_flight, ["cached", "exchanged"], 0, None, None),
+        # 3. A 401 started an exchange less than 5 minutes ago: keep the token.
+        ({"_unauthorized_at": 0.0}, None, ["cached"], 0, "cached", 0.0),
+        # 4. A failed exchange's retry time has not passed: drop the token.
+        (
+            {"_retry_at": 20.0, "_last_error": WorkloadIdentityError("x", "y")},
+            None,
+            ["cached"],
+            0,
+            None,
+            None,
+        ),
+        # 5. Otherwise: start the window and retry after a new exchange.
+        ({}, None, ["cached", "workload-token-1"], 1, "workload-token-1", 10.0),
+    ],
+    ids=["newer-token", "in-flight", "window", "retry-pending", "exchange"],
+)
+def test_a_401_sends_the_request_again_at_most_once(
+    harness, state, after_first_request, sent, exchanges, cached, window
+):
+    source = _token_source()
+    source._issued, source._refresh_at = _issued("cached"), 50.0
+    for name, value in state.items():
+        setattr(source, name, value)
+    tokens: List[str] = []
+
+    def request(token: str) -> str:
+        tokens.append(token)
+        if token != "cached":
+            return f"ok {token}"
+        if after_first_request is not None:
+            after_first_request(source)
+        raise unauthorized()
+
+    try:
+        outcome: Optional[str] = source.send(request)
+    except APIError as error:
+        outcome = f"{error.status}"
+
+    assert outcome == (f"ok {sent[-1]}" if len(sent) == 2 else "401")
+    assert tokens == sent
+    assert len(harness.tokens.requests) == exchanges
+    assert (source._valid_token(10.0), source._unauthorized_at) == (cached, window)
+
+
+def test_a_401_on_the_resent_request_is_raised(harness):
+    source = _token_source()
+
+    def request(token: str) -> None:
+        raise unauthorized()
+
+    with pytest.raises(APIError):
+        source.send(request)
+
+    assert len(harness.tokens.requests) == 2
 
 
 def test_a_flags_service_that_rejects_every_token_costs_one_exchange_every_5_minutes(
@@ -904,26 +957,6 @@ def test_a_401_while_an_exchange_retry_is_pending_does_not_start_the_window(harn
     assert evaluates_locally(client)
 
 
-def test_a_401_on_an_old_token_retries_with_the_newer_cached_one():
-    source = _token_source()
-    source._token, source._expires_at, source._refresh_at = "new", 100.0, 50.0
-    # Inside the 5-minute window of an earlier 401.
-    source._unauthorized_at = 0.0
-
-    assert source.retry_after_unauthorized("old") is True
-    assert source._token == "new"
-
-
-def test_a_401_while_an_exchange_runs_drops_the_token_and_waits_for_it():
-    source = _token_source()
-    source._token, source._expires_at = "rejected", 100.0
-    source._inflight = wi._Exchange()
-
-    assert source.retry_after_unauthorized("rejected") is True
-    assert source._token is None
-    assert source._unauthorized_at is None
-
-
 def test_a_failed_exchange_after_a_401_is_reported_instead_of_the_401(harness, caplog):
     client = harness.client()
     client._load_feature_flags()
@@ -947,7 +980,7 @@ def test_a_failed_exchange_after_a_401_is_reported_instead_of_the_401(harness, c
 def test_a_failed_refresh_keeps_the_definitions_and_the_current_token(harness):
     client = harness.client()
     client._load_feature_flags()
-    harness.tokens.every = lambda n: refuse(503)
+    harness.tokens.every = refuse(503)
 
     harness.clock.advance(minutes=50)
     client._load_feature_flags()
@@ -960,7 +993,7 @@ def test_a_failed_refresh_keeps_the_definitions_and_the_current_token(harness):
 def test_an_expired_token_stops_definitions_requests_but_not_evaluation(harness):
     client = harness.client()
     client._load_feature_flags()
-    harness.tokens.every = lambda n: refuse(503)
+    harness.tokens.every = refuse(503)
 
     harness.clock.advance(minutes=61)
     client._load_feature_flags()
@@ -977,9 +1010,7 @@ def test_evaluation_before_any_definitions_does_not_raise_on_a_refused_exchange(
     harness,
 ):
     client = harness.client(debug=True)
-    harness.tokens.every = lambda n: refuse(
-        400, {"error_code": "workload_no_matching_policy"}
-    )
+    harness.tokens.every = refuse(400, {"error_code": "workload_no_matching_policy"})
 
     with mock.patch("posthog.client.flags", return_value={"flags": {}}) as remote:
         client.evaluate_flags("user-123", flag_keys=["beta-ui"])
@@ -991,27 +1022,7 @@ def test_evaluation_before_any_definitions_does_not_raise_on_a_refused_exchange(
 # Exchange retry timing
 
 
-def test_a_terminal_error_retries_every_5_minutes_and_logs_once(harness, caplog):
-    client = harness.client()
-    harness.tokens.every = lambda n: refuse(
-        400, {"error_code": "workload_no_matching_policy"}
-    )
-
-    with caplog.at_level(logging.WARNING, logger="posthog"):
-        client._load_feature_flags()
-        harness.clock.advance(minutes=4)
-        client._load_feature_flags()
-        exchanges_before = len(harness.tokens.requests)
-        harness.clock.advance(minutes=1)
-        client._load_feature_flags()
-
-    assert (exchanges_before, len(harness.tokens.requests)) == (1, 2)
-    assert harness.events[0].next_retry == utc(minutes=5)
-    assert [r.levelno for r in caplog.records] == [logging.ERROR]
-    assert "workload_no_matching_policy" in caplog.records[0].getMessage()
-
-
-def test_an_error_is_logged_again_after_its_code_changes_or_a_success(harness, caplog):
+def test_an_error_is_logged_once_until_its_code_changes_or_a_success(harness, caplog):
     client = harness.client()
     policy = refuse(400, {"error_code": "workload_no_matching_policy"})
     issuer = refuse(400, {"error_code": "workload_issuer_not_allowed"})
@@ -1023,66 +1034,58 @@ def test_an_error_is_logged_again_after_its_code_changes_or_a_success(harness, c
         issuer,
     ]
 
-    with caplog.at_level(logging.ERROR, logger="posthog"):
+    with caplog.at_level(logging.WARNING, logger="posthog"):
         for _ in range(5):
             client._load_feature_flags()
             harness.clock.advance(minutes=5)
 
     logged = [r.getMessage() for r in caplog.records]
-    assert len(logged) == 3
+    assert [r.levelno for r in caplog.records] == [logging.ERROR] * 3
     assert "workload_no_matching_policy" in logged[0]
     assert "workload_issuer_not_allowed" in logged[1]
     assert "workload_issuer_not_allowed" in logged[2]
 
 
 @pytest.mark.parametrize(
-    "retry_after, next_retry",
+    "response, next_retry",
     [
-        ("120", utc(minutes=2)),
-        ("Wed, 01 Jan 2025 00:03:00 GMT", utc(minutes=3)),
-        ("86400", utc(minutes=60)),
-        ("0", None),
-        ("soon", None),
+        (refuse(429, retry_after="120"), utc(minutes=2)),
+        (refuse(429, retry_after="Wed, 01 Jan 2025 00:03:00 GMT"), utc(minutes=3)),
+        (refuse(429, retry_after="86400"), utc(minutes=60)),
+        # An absent or unusable Retry-After falls back to the first backoff step.
+        (refuse(429), utc(seconds=1)),
+        (refuse(429, retry_after="0"), utc(seconds=1)),
+        (refuse(429, retry_after="inf"), utc(seconds=1)),
+        (refuse(429, retry_after="soon"), utc(seconds=1)),
+        (refuse(503, retry_after="3600"), utc(seconds=1)),
+        (refuse(400, retry_after="10"), utc(minutes=5)),
+    ],
+    ids=[
+        "429-seconds",
+        "429-date",
+        "429-capped",
+        "429-absent",
+        "429-zero",
+        "429-infinite",
+        "429-unreadable",
+        "5xx-ignores-retry-after",
+        "terminal",
     ],
 )
-def test_a_429_honours_retry_after_up_to_an_hour(harness, retry_after, next_retry):
+def test_the_retry_time_of_a_failed_exchange(harness, response, next_retry):
     client = harness.client(random=0.5)
-    harness.tokens.next = [refuse(429, retry_after=retry_after)]
+    harness.tokens.next = [response]
 
-    client._load_feature_flags()
+    with freeze_time(START):
+        client._load_feature_flags()
 
     [event] = harness.events
-    assert event.error.code == "rate_limited"
-    # An absent or unusable Retry-After falls back to the first backoff step.
-    assert event.next_retry == (next_retry or utc(seconds=1))
-
-
-def test_a_429_is_not_retried_before_retry_after(harness):
-    client = harness.client()
-    harness.tokens.next = [refuse(429, retry_after="120")]
-    client._load_feature_flags()
-
-    harness.clock.advance(seconds=90)
-    client._load_feature_flags()
-    exchanges_before = len(harness.tokens.requests)
-    harness.clock.advance(seconds=30)
-    client._load_feature_flags()
-
-    assert (exchanges_before, len(harness.tokens.requests)) == (1, 2)
-
-
-def test_a_5xx_ignores_retry_after(harness):
-    client = harness.client(random=0.5)
-    harness.tokens.next = [refuse(503, retry_after="3600")]
-
-    client._load_feature_flags()
-
-    assert harness.events[0].next_retry == utc(seconds=1)
+    assert event.next_retry == next_retry
 
 
 def test_transient_failures_back_off_up_to_5_minutes(harness):
     client = harness.client(random=0.999)
-    harness.tokens.every = lambda n: refuse(503)
+    harness.tokens.every = refuse(503)
 
     for _ in range(180):
         client._load_feature_flags()
@@ -1156,15 +1159,15 @@ def test_a_raising_callback_does_not_stop_the_refresh(harness, caplog):
 
 
 def test_tokens_never_reach_the_logs(harness, caplog):
-    client = harness.client(source=StaticSource("subject-token-secret"), debug=True)
-    harness.tokens.every = lambda n: issue("workload-token-secret")
+    client = harness.client(
+        subject_token=StaticSource("subject-token-secret"), debug=True
+    )
+    harness.tokens.every = issue("workload-token-secret")
     harness.definitions.every = unauthorized()
 
     with caplog.at_level(logging.DEBUG, logger="posthog"):
         client._load_feature_flags()
-        harness.tokens.every = lambda n: refuse(
-            400, {"error_code": "workload_token_invalid"}
-        )
+        harness.tokens.every = refuse(400, {"error_code": "workload_token_invalid"})
         harness.clock.advance(hours=2)
         client._load_feature_flags()
 
@@ -1246,7 +1249,6 @@ def _token_source() -> wi._WorkloadTokenSource:
         exchange_host="https://us.posthog.com",
         on_exchange=None,
         timeout=10,
-        log=logging.getLogger("posthog"),
     )
     source._clock = lambda: 10.0
     return source

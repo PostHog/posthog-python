@@ -207,9 +207,7 @@ from posthog.utils import (
 from posthog.version import VERSION
 from .workload_identity import (
     WorkloadIdentity,
-    WorkloadIdentityError,
     _create_token_source,
-    _ExchangeCancelled,
     _WorkloadTokenSource,
 )
 
@@ -378,20 +376,6 @@ def _get_atexit_deadline() -> float:
         if _atexit_deadline is None:
             _atexit_deadline = time.monotonic() + _ATEXIT_FLUSH_TIMEOUT_SECONDS
         return _atexit_deadline
-
-
-class _WorkloadUnauthorized(Exception):
-    """PostHog refused a definitions request sent with a workload token, and
-    the client won't exchange again for this refresh."""
-
-    def __init__(self, error: APIError) -> None:
-        super().__init__(error)
-        self.error = error
-
-
-class _WorkloadTokenUnavailable(Exception):
-    """A definitions request got a 401 and the exchange for a new workload
-    token failed, so the request is not sent again."""
 
 
 def _positive_config_value(
@@ -1851,7 +1835,6 @@ class Client(object):
                 app_host=app_host,
                 host=self.host,
                 timeout=_FLAG_DEFINITIONS_TIMEOUT_SECONDS,
-                log=self.log,
             )
         self.email_request_timeout_seconds = email_request_timeout_seconds
         self.email_request_max_retries = email_request_max_retries
@@ -4839,66 +4822,15 @@ class Client(object):
         """Whether the client can authenticate a flag definitions request."""
         return bool(self.personal_api_key) or self._workload_tokens is not None
 
-    def _workload_token(self) -> Optional[str]:
-        """A valid workload token, or None when there is none and the exchange
-        for one failed. The token source has already logged and reported it."""
-        assert self._workload_tokens is not None
-        try:
-            return self._workload_tokens.access_token()
-        except (WorkloadIdentityError, _ExchangeCancelled):
-            self.log.debug(
-                "[FEATURE FLAGS] No valid workload token; skipping the flag definitions request"
-            )
-            return None
-
-    def _get_flag_definitions(self, credential: str, etag: Optional[str]):
-        """Send the definitions request. With workload identity, a 401 may replace
-        the token and send the request once more, and raises
-        ``_WorkloadUnauthorized`` or ``_WorkloadTokenUnavailable`` instead of the
-        ``APIError`` that clears definitions for a refused key."""
-
-        def send(token: str):
-            # v=2 selects the feed with config version 2 definitions. For a project
-            # without them, and on a server that ignores v, the body is the same.
-            return get(
-                token,
-                f"/flags/definitions?token={self.api_key}&send_cohorts&v=2",
-                self.host,
-                timeout=_FLAG_DEFINITIONS_TIMEOUT_SECONDS,
-                etag=etag,
-            )
-
-        tokens = self._workload_tokens
-        try:
-            return send(credential)
-        except APIError as e:
-            if tokens is None or e.status != 401:
-                raise
-            if not tokens.retry_after_unauthorized(credential):
-                raise _WorkloadUnauthorized(e) from e
-        retry_token = self._workload_token()
-        if retry_token is None:
-            raise _WorkloadTokenUnavailable()
-        try:
-            return send(retry_token)
-        except APIError as e:
-            if e.status != 401:
-                raise
-            raise _WorkloadUnauthorized(e) from e
-
     def _fetch_feature_flags_from_api(self):
         """Fetch feature flags from the PostHog API."""
-        if self._workload_tokens is not None:
-            credential = self._workload_token()
-            if credential is None:
-                return
-        elif self.personal_api_key is None:
+        tokens = self._workload_tokens
+        personal_api_key = self.personal_api_key
+        if tokens is None and personal_api_key is None:
             self.log.warning(
                 "[FEATURE FLAGS] You have to specify a secret_key to use feature flags."
             )
             return
-        else:
-            credential = self.personal_api_key
 
         with self._flag_definition_publication_lock:
             self._flag_definition_fetch_generation += 1
@@ -4907,8 +4839,27 @@ class Client(object):
 
         cache_data_to_store: Optional[FlagDefinitionCacheData] = None
         old_fingerprint: Optional[str] = None
+
+        def send(credential: str):
+            # v=2 selects the feed with config version 2 definitions. For a project
+            # without them, and on a server that ignores v, the body is the same.
+            return get(
+                credential,
+                f"/flags/definitions?token={self.api_key}&send_cohorts&v=2",
+                self.host,
+                timeout=_FLAG_DEFINITIONS_TIMEOUT_SECONDS,
+                etag=request_etag,
+            )
+
         try:
-            response = self._get_flag_definitions(credential, request_etag)
+            if tokens is None:
+                response = send(cast(str, personal_api_key))
+            else:
+                response = tokens.send(send)
+                if response is None:
+                    # The skipped refresh leaves its fetch generation
+                    # unpublished, which neither blocks nor discards another fetch.
+                    return
 
             # Canonical serialization and parsing can be expensive; do them before
             # publication.
@@ -4992,23 +4943,19 @@ class Client(object):
                             )
                             # Flags are already in memory, so continue normally
 
-        except _WorkloadTokenUnavailable:
-            # The failed exchange is already logged and reported; the 401 that
-            # led to it is not an authorization failure of its own.
-            pass
-        except _WorkloadUnauthorized as e:
-            # Unlike a refused key, a refused workload token keeps the loaded
-            # definitions: the next exchange may be accepted.
-            self.log.error(
-                "[FEATURE FLAGS] Error loading feature flags: %s. PostHog refused "
-                "the workload identity token; check the project's workload trust "
-                "policy.",
-                e.error.message,
-            )
         except APIError as e:
             with self._flag_definition_publication_lock:
                 if fetch_generation <= self._flag_definition_published_generation:
                     self.log.debug("[FEATURE FLAGS] Ignoring stale API error response")
+                elif e.status == 401 and tokens is not None:
+                    # Unlike a refused key, a refused workload token keeps the
+                    # loaded definitions: the next exchange may be accepted.
+                    self.log.error(
+                        "[FEATURE FLAGS] Error loading feature flags: %s. PostHog "
+                        "refused the workload identity token; check the project's "
+                        "workload trust policy.",
+                        e.message,
+                    )
                 elif e.status == 401:
                     detail = (
                         f"Error loading feature flags: {e.message}. "
