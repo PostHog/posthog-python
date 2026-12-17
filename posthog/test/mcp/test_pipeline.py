@@ -200,8 +200,8 @@ def test_sanitize_redacts_sensitive_json_members_inside_strings(value, expected)
         pytest.param('{"note":[' + "1" * 40 + "!", id="digits"),
         pytest.param('{"note":[' + "1 " * 40 + "!", id="spaced digits"),
         pytest.param('{"note":[' + "1," * 20_000 + "!", id="long array"),
-        pytest.param('\\"' * 32_000, id="escaped quotes"),
-        pytest.param(json.dumps('"' * 32_000), id="JSON-encoded quotes"),
+        pytest.param('\\"' * 128_000, id="escaped quotes"),
+        pytest.param(json.dumps('"' * 128_000), id="JSON-encoded quotes"),
     ],
 )
 def test_json_member_redaction_runs_in_linear_time_on_adversarial_text(value):
@@ -1020,7 +1020,7 @@ def test_sanitize_url_key_parse_is_bounded() -> None:
 @pytest.mark.parametrize("opening", ["//", "?", "#", "ab:"])
 def test_sanitize_url_whole_string_check_is_linear(opening: str) -> None:
     # A trailing space fails `fullmatch`, which must not backtrack quadratically.
-    value = opening + "a" * 50_000 + " "
+    value = opening + "a" * 250_000 + " "
     sanitization._sanitize_urls(value)
 
 
@@ -1242,7 +1242,7 @@ def test_redact_pii_is_not_quadratic_on_pathological_input():
     # A 100k-char run with an `@` but no valid TLD is the worst case for an
     # unbounded email pattern. With bounded quantifiers this stays linear; a
     # regression to `+` would blow up the runtime instead.
-    pathological = f"{'a' * 50_000}@{'a' * 50_000}"
+    pathological = f"{'a' * 300_000}@{'a' * 300_000}"
     assert redact_pii(pathological) == pathological
 
 
