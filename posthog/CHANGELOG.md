@@ -1,5 +1,11 @@
 # posthog
 
+## 8.17.10 — 2026-12-17
+
+### Patch changes
+
+- [0828a154](https://github.com/posthog/posthog-python/commit/0828a154fba8982a5f184e4a78ef3b3dddc528e9) `posthog.ai.otel`: spans too large for one OpenTelemetry request are now sent without their content, with `$ai_content_removal_reason`, instead of failing the whole request, and requests are split by size as well as by span count, so one large span no longer fails the others. A span still too large without its content is dropped with a warning. — Thanks @carlos-marchal-ph!
+
 ## 8.17.9 — 2026-12-17
 
 ### Patch changes
