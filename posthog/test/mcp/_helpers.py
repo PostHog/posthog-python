@@ -7,6 +7,7 @@ flush logic can't drift between the FastMCP, low-level, PostHogMCP, and M4 tests
 import asyncio
 import concurrent.futures
 import importlib.metadata
+import threading
 
 import pytest
 
@@ -49,6 +50,40 @@ class FakeClient:
 
     def flush(self, timeout_seconds=10):
         self.event_counts_at_flush.append(len(self.events))
+
+
+# Bounds a wait that only a deadlock would exhaust, so the test fails instead of hanging.
+DEADLOCK_SECONDS = 10
+
+
+class StalledFlushClient(FakeClient):
+    """Its flush blocks until ``release`` is set; ``stalled()`` returns once a
+    flush is blocked in it."""
+
+    def __init__(self, release, error=None):
+        super().__init__()
+        self._release = release
+        self._error = error
+        self._loop = asyncio.get_running_loop()
+        self._entered: "asyncio.Queue[None]" = asyncio.Queue()
+
+    def flush(self, timeout_seconds=10):
+        self._loop.call_soon_threadsafe(self._entered.put_nowait, None)
+        self._release.wait()
+        if self._error is not None:
+            raise self._error
+
+    async def stalled(self):
+        await self._entered.get()
+
+
+def join_flush_threads():
+    """Wait until every client flush thread has finished, so whatever it does
+    after the client's flush returns has happened."""
+    for thread in threading.enumerate():
+        if thread.name == "posthog-mcp-flush":
+            thread.join(timeout=DEADLOCK_SECONDS)
+            assert not thread.is_alive()
 
 
 async def flush_background():

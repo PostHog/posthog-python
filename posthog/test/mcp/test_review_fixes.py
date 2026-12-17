@@ -27,6 +27,7 @@ from posthog.test.mcp._helpers_lowlevel import (
     tool_names,
 )
 from posthog.test.mcp._helpers import (
+    DEADLOCK_SECONDS,
     FakeClient,
     events_named as _events,
     flush_background as _flush,
@@ -239,7 +240,7 @@ def test_drain_pending_sync_waits_for_background_futures():
 
     owner = object()
     instr.fire_and_forget(slow_capture(), owner)
-    instr.drain_pending_sync(owner, timeout=2)
+    instr.drain_pending_sync(owner, timeout=DEADLOCK_SECONDS)
 
     assert done == [1]
 
@@ -358,7 +359,7 @@ def test_posthogmcp_can_disable_exception_fanout():
     client.capture = lambda event, **kw: captured.append({"event": event, **kw})
 
     client.capture_tool_call("boom", is_error=True, error="kaboom")
-    instr.drain_pending_sync(client, timeout=2)
+    instr.drain_pending_sync(client, timeout=DEADLOCK_SECONDS)
 
     names = [c["event"] for c in captured]
     assert "$mcp_tool_call" in names
