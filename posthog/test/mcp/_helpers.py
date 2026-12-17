@@ -71,12 +71,12 @@ class StalledFlushClient(FakeClient):
     def flush(self, timeout_seconds=10):
         self._flush_threads.append(threading.current_thread())
         self._loop.call_soon_threadsafe(self._entered.put_nowait, None)
-        self._release.wait()
+        self._release.wait(timeout=DEADLOCK_SECONDS)
         if self._error is not None:
             raise self._error
 
     async def stalled(self):
-        await self._entered.get()
+        await asyncio.wait_for(self._entered.get(), DEADLOCK_SECONDS)
 
     def join_flushes(self):
         """Wait until every thread that entered this client's flush has

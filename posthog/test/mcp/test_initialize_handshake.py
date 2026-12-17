@@ -465,6 +465,10 @@ class FileClient:
         with open(os.environ["EVENTS_FILE"], "a") as sink:
             sink.write(json.dumps({"event": event, "properties": properties or {}}, default=str) + "\\n")
 
+    def flush(self, timeout_seconds=10):
+        # Each capture is written as it happens, so there is nothing to send.
+        pass
+
 
 if int(importlib.metadata.version("mcp").split(".")[0]) < 2:
     from mcp.server.fastmcp import FastMCP as Server
@@ -525,11 +529,16 @@ class StdioServer:
                 len(_events(self.captured(), name)) < count
                 for name, count in counts.items()
             ):
+                if self.process.returncode is not None:
+                    _, stderr = await self.process.communicate()
+                    pytest.fail(f"the server exited early:\n{stderr.decode()}")
                 await asyncio.sleep(0.01)
 
         await asyncio.wait_for(all_captured(), DEADLOCK_SECONDS)
         self.process.stdin.close()
-        await asyncio.wait_for(self.process.wait(), DEADLOCK_SECONDS)
+        # Reads stderr while the child exits, so a full pipe cannot block it.
+        _, stderr = await asyncio.wait_for(self.process.communicate(), DEADLOCK_SECONDS)
+        assert self.process.returncode == 0, stderr.decode()
         return self.captured()
 
 
@@ -543,7 +552,7 @@ async def stdio_server(tmp_path):
         str(script),
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
         env={**os.environ, "EVENTS_FILE": str(events_file)},
         cwd=str(tmp_path),
     )
@@ -948,10 +957,12 @@ async def test_a_hung_identify_leaves_no_task_behind(kind):
             lb = RoundRobin([http])
             for _ in range(5):  # each client gives up, as a timeout would
                 held = asyncio.ensure_future(handshake(lb, send_initialized=False))
-                await asyncio.wait_for(identifying.get(), DEADLOCK_SECONDS)
-                held.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await held
+                try:
+                    await asyncio.wait_for(identifying.get(), DEADLOCK_SECONDS)
+                finally:
+                    held.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await held
             assert pending() == []
             await asyncio.wait_for(
                 McpAnalytics(tracking_key(server)).flush(), DEADLOCK_SECONDS

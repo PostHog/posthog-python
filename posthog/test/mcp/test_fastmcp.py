@@ -317,7 +317,7 @@ async def test_analytics_flush_leaves_the_default_executor_free():
         )
     finally:
         release.set()
-        await flushing
+        await asyncio.wait_for(flushing, DEADLOCK_SECONDS)
 
 
 async def test_analytics_flush_does_not_queue_behind_stalled_flushes():
@@ -340,7 +340,7 @@ async def test_analytics_flush_does_not_queue_behind_stalled_flushes():
         assert healthy_client.event_counts_at_flush == [0]
     finally:
         release.set()
-        await asyncio.gather(*flushing)
+        await asyncio.wait_for(asyncio.gather(*flushing), DEADLOCK_SECONDS)
 
 
 async def test_overlapping_analytics_flushes_run_one_client_flush_at_a_time():
@@ -364,8 +364,10 @@ async def test_overlapping_analytics_flushes_run_one_client_flush_at_a_time():
     client = CountingStalledFlushClient()
     handles = [instrument(make_server(), client) for _ in range(20)]
     flushing = [asyncio.ensure_future(analytics.flush()) for analytics in handles]
-    await client.stalled()
-    release.set()
+    try:
+        await client.stalled()
+    finally:
+        release.set()
     await asyncio.wait_for(asyncio.gather(*flushing), DEADLOCK_SECONDS)
 
     assert client.most_running == 1
@@ -392,11 +394,13 @@ async def test_a_failed_earlier_flush_does_not_reach_the_loop_exception_handler(
     release = threading.Event()
     client = StalledFlushClient(release, error=RuntimeError("network down"))
     first = asyncio.ensure_future(instrument(make_server(), client).flush())
-    await client.stalled()
-    second = asyncio.ensure_future(instrument(make_server(), client).flush())
-    # One loop turn runs the second flush up to its wait on the first.
-    await asyncio.sleep(0)
-    release.set()
+    try:
+        await client.stalled()
+        second = asyncio.ensure_future(instrument(make_server(), client).flush())
+        # One loop turn runs the second flush up to its wait on the first.
+        await asyncio.sleep(0)
+    finally:
+        release.set()
     await asyncio.wait_for(asyncio.gather(first, second), DEADLOCK_SECONDS)
     gc.collect()
     await asyncio.sleep(0)
