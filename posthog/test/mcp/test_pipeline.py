@@ -1016,6 +1016,7 @@ def test_sanitize_relative_url_scan_is_linear(char: str, expected_tail) -> None:
         ("?" + "https://a/p=" * 20_000, "?" + "[redacted]" * 20_000),
         ("https://a?x=https://a/p=" * 10_000, "[redacted]"),
     ],
+    ids=["addresses after a query", "addresses in one query", "addresses in values"],
 )
 def test_sanitize_url_address_split_is_bounded(value: str, expected: str) -> None:
     assert sanitization._sanitize_urls(value) == expected
