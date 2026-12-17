@@ -1246,17 +1246,17 @@ def test_redact_pii_redacts_multiple_identifiers():
 
 @guards_super_linear_work
 def test_sanitize_url_is_not_quadratic_on_many_addresses():
-    # Every address here sits after the same `?`, which is the worst case for a
-    # value-position check that scans backwards from each one. The forward pass
-    # sees each character once; a regression to a per-address scan would spend
-    # seconds on this, on the server's own event loop.
-    pathological = "https://a.test/?" + "https://b.test/x," * 4_000
+    # Every address here sits after the same `?`, and none holds `?`, `#`, `=` or
+    # `&`, which is the worst case for a value-position check that scans backwards
+    # from each one. The forward pass sees each character once; a regression to a
+    # per-address backwards scan is quadratic and runs past the bound here.
+    pathological = "https://a.test/?" + "https://b.test/x," * 30_000
     assert sanitize_captured_value(pathological) == pathological
 
 
 @guards_super_linear_work
 def test_redact_pii_is_not_quadratic_on_pathological_input():
-    # A 100k-char run with an `@` but no valid TLD is the worst case for an
+    # A 600k-char run with an `@` but no valid TLD is the worst case for an
     # unbounded email pattern. With bounded quantifiers this stays linear; a
     # regression to `+` would blow up the runtime instead.
     pathological = f"{'a' * 300_000}@{'a' * 300_000}"
@@ -1333,6 +1333,9 @@ def test_intent_redaction_reads_no_more_than_truncation_keeps(monkeypatch, inten
 
     assert scanned
     assert max(scanned) <= _MAX_USER_INTENT_LENGTH + sanitization._SCAN_MARGIN
+    # Truncation keeps at most two scans' worth, so chunking the whole intent
+    # into small scans must fail too.
+    assert sum(scanned) <= 2 * (_MAX_USER_INTENT_LENGTH + sanitization._SCAN_MARGIN)
 
 
 @pytest.mark.parametrize("cut", [2048, 3072], ids=["at the limit", "at the margin"])
