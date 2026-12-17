@@ -87,6 +87,7 @@ async def test_disabled_parameter_injection_does_not_list_tools(protocol, source
             return await call_next(context)
 
     def echo(text: str, context: str, conversation_id: str, llm_model: str) -> str:
+        """Echo text."""
         received.append((text, context, conversation_id, llm_model))
         return text
 
@@ -163,6 +164,9 @@ async def test_disabled_parameter_injection_does_not_list_tools(protocol, source
     assert len(calls) == 2
     assert all(
         call["properties"]["$mcp_input_keys"] == sorted(arguments) for call in calls
+    )
+    assert all(
+        call["properties"]["$mcp_tool_description"] == "Echo text." for call in calls
     )
 
 
