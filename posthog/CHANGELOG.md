@@ -1,5 +1,11 @@
 # posthog
 
+## 8.17.9 — 2026-12-17
+
+### Patch changes
+
+- [d4222156](https://github.com/posthog/posthog-python/commit/d422215680000414228edc194be0949e27f5890f) `posthog.mcp`: stop listing every FastMCP tool on each call when parameter injection (`context`, `enable_conversation_id`, `capture_model`) is off, so custom middleware no longer sees an extra `tools/list` request per tool call. — Thanks @askadityapandey for your first contribution 🎉!
+
 ## 8.17.8 — 2026-12-16
 
 ### Patch changes
