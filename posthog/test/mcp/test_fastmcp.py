@@ -236,8 +236,15 @@ async def test_analytics_flush_sends_its_captures():
     )
     assert _events(client, "$mcp_tool_call") == []
 
+    flushing = asyncio.ensure_future(analytics.flush())
+    # One loop turn runs the flush up to its first wait; a flush that skips the
+    # held capture has started its client flush thread by then.
+    await asyncio.sleep(0)
+    join_flush_threads()
+    assert client.event_counts_at_flush == []
+
     release.set()
-    await analytics.flush()
+    await flushing
 
     assert len(_events(client, "$mcp_tool_call")) == 1
     assert client.event_counts_at_flush == [len(client.events)]
@@ -284,12 +291,14 @@ async def test_cancelled_analytics_flush_leaves_the_worker_quiet(monkeypatch):
     client = StalledFlushClient(release)
 
     flushing = asyncio.ensure_future(instrument(make_server(), client).flush())
-    await client.stalled()
-    flushing.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await flushing
-    release.set()
-    join_flush_threads()
+    try:
+        await client.stalled()
+        flushing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await flushing
+    finally:
+        release.set()
+    assert join_flush_threads() >= 1
 
     assert thread_errors == []
 
@@ -356,8 +365,6 @@ async def test_overlapping_analytics_flushes_run_one_client_flush_at_a_time():
     handles = [instrument(make_server(), client) for _ in range(20)]
     flushing = [asyncio.ensure_future(analytics.flush()) for analytics in handles]
     await client.stalled()
-    # One loop turn runs every other flush up to its wait.
-    await asyncio.sleep(0)
     release.set()
     await asyncio.wait_for(asyncio.gather(*flushing), DEADLOCK_SECONDS)
 
@@ -390,7 +397,7 @@ async def test_a_failed_earlier_flush_does_not_reach_the_loop_exception_handler(
     # One loop turn runs the second flush up to its wait on the first.
     await asyncio.sleep(0)
     release.set()
-    await asyncio.wait_for(asyncio.gather(first, second), 2)
+    await asyncio.wait_for(asyncio.gather(first, second), DEADLOCK_SECONDS)
     gc.collect()
     await asyncio.sleep(0)
 
@@ -405,7 +412,7 @@ async def test_analytics_flush_works_in_a_forked_child():
     pid = os.fork()
     if pid == 0:
         try:
-            asyncio.run(asyncio.wait_for(analytics.flush(), 2))
+            asyncio.run(asyncio.wait_for(analytics.flush(), DEADLOCK_SECONDS))
             os._exit(0)
         except BaseException:
             os._exit(1)

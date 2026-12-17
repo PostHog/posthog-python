@@ -58,7 +58,7 @@ DEADLOCK_SECONDS = 10
 
 class StalledFlushClient(FakeClient):
     """Its flush blocks until ``release`` is set; ``stalled()`` returns once a
-    flush is blocked in it."""
+    flush has entered it."""
 
     def __init__(self, release, error=None):
         super().__init__()
@@ -79,11 +79,14 @@ class StalledFlushClient(FakeClient):
 
 def join_flush_threads():
     """Wait until every client flush thread has finished, so whatever it does
-    after the client's flush returns has happened."""
+    after the client's flush returns has happened. Returns how many it joined."""
+    joined = 0
     for thread in threading.enumerate():
         if thread.name == "posthog-mcp-flush":
             thread.join(timeout=DEADLOCK_SECONDS)
             assert not thread.is_alive()
+            joined += 1
+    return joined
 
 
 async def flush_background():
