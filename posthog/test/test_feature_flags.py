@@ -1,5 +1,6 @@
 import datetime
 import hashlib
+import logging
 import numbers
 import threading
 import unittest
@@ -4323,6 +4324,27 @@ class TestLocalEvaluation(unittest.TestCase):
 
     @mock.patch("posthog.client.Poller")
     @mock.patch("posthog.client.get")
+    def test_poll_interval_below_minimum_warning_is_logged_after_logger_level_is_set(
+        self, _patch_get, _patch_poll
+    ):
+        logger = logging.getLogger("posthog")
+        previous_level = logger.level
+        logger.setLevel(logging.ERROR)
+        self.addCleanup(logger.setLevel, previous_level)
+
+        with self.assertLogs("posthog", level="WARNING") as logs:
+            # assertLogs lowers the level itself; restore ERROR so the client
+            # must set its own level before warning.
+            logger.setLevel(logging.ERROR)
+            Client(FAKE_TEST_API_KEY, secret_key="test", poll_interval=1, send=False)
+
+        self.assertIn(
+            "WARNING:posthog:[PostHog] [FEATURE FLAGS] poll_interval 1 is below the minimum; raised to 5 seconds.",
+            logs.output,
+        )
+
+    @mock.patch("posthog.client.Poller")
+    @mock.patch("posthog.client.get")
     def test_poll_interval_at_minimum_is_kept_without_warning(
         self, patch_get, patch_poll
     ):
@@ -4643,6 +4665,41 @@ class TestLocalEvaluation(unittest.TestCase):
         self.assertFalse(first_thread.is_alive())
         self.assertFalse(second_thread.is_alive())
         self.assertEqual(results, {"first": True, "second": True})
+        self.assertEqual(patch_get.call_count, 1)
+
+    @mock.patch("posthog.client.Poller")
+    @mock.patch("posthog.client.get")
+    def test_poll_interval_disabled_read_waits_for_a_concurrent_failed_load_and_backs_off(
+        self, patch_get, _patch_poll
+    ):
+        first_request_started = threading.Event()
+        release_first_request = threading.Event()
+
+        def slow_failing_get(*_args, **_kwargs):
+            first_request_started.set()
+            release_first_request.wait(timeout=5)
+            raise Exception("503")
+
+        patch_get.side_effect = slow_failing_get
+        client, _now = self._polling_disabled_client_with_clock()
+        results = {}
+
+        def read(name):
+            results[name] = self._read_locally(client)
+
+        first_thread = threading.Thread(target=read, args=("first",))
+        second_thread = threading.Thread(target=read, args=("second",))
+        first_thread.start()
+        self.assertTrue(first_request_started.wait(timeout=5))
+        second_thread.start()
+        second_thread.join(timeout=0.2)
+        release_first_request.set()
+        first_thread.join(timeout=5)
+        second_thread.join(timeout=5)
+
+        self.assertFalse(first_thread.is_alive())
+        self.assertFalse(second_thread.is_alive())
+        self.assertEqual(results, {"first": None, "second": None})
         self.assertEqual(patch_get.call_count, 1)
 
     @mock.patch("posthog.client.Poller")

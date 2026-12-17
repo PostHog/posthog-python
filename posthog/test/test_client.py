@@ -4864,6 +4864,53 @@ class TestClient(unittest.TestCase):
             client.get_all_flags("distinct_id", only_evaluate_locally=True), {}
         )
 
+        with patch_capture_send("client") as mock_post:
+            capture_client = Client(
+                FAKE_TEST_API_KEY,
+                secret_key="test-personal-key",
+                enable_local_evaluation=False,
+                sync_mode=True,
+            )
+            capture_client.feature_flags = client.feature_flags
+            capture_client.capture(
+                "python test event", distinct_id="distinct_id", send_feature_flags=True
+            )
+        self.assertEqual(
+            sent_batch(mock_post)[0]["properties"]["$feature/beta-feature"], "remote"
+        )
+
+    @parameterized.expand(
+        [
+            ("get_feature_flag", "get_feature_flag"),
+            ("feature_enabled", "feature_enabled"),
+            ("get_feature_flag_result", "get_feature_flag_result"),
+        ]
+    )
+    @mock.patch("posthog.client.get")
+    def test_enable_local_evaluation_false_local_only_read_logs_local_evaluation_disabled(
+        self, _name, method_name, patch_get
+    ):
+        client = Client(
+            FAKE_TEST_API_KEY,
+            secret_key="test-personal-key",
+            enable_local_evaluation=False,
+            send=False,
+        )
+
+        with self.assertLogs("posthog", level="WARNING") as logs:
+            result = getattr(client, method_name)(
+                "beta-feature", "distinct_id", only_evaluate_locally=True
+            )
+
+        self.assertIsNone(result)
+        patch_get.assert_not_called()
+        self.assertFalse(
+            any("call load_feature_flags()" in line for line in logs.output)
+        )
+        self.assertTrue(
+            any("enable_local_evaluation=False" in line for line in logs.output)
+        )
+
     @mock.patch("posthog.client.Poller")
     @mock.patch("posthog.client.get")
     def test_enable_local_evaluation_true_starts_poller(self, patch_get, patch_poller):

@@ -525,7 +525,7 @@ secret_key = None  # type: Optional[str]
 personal_api_key = None  # type: Optional[str]  # Deprecated: use secret_key
 # Preferred project token setting; takes precedence over the legacy api_key alias.
 project_api_key = None  # type: Optional[str]
-poll_interval = 30  # type: Optional[int]
+poll_interval = 30  # type: Optional[float]
 disable_geoip = True  # type: bool
 is_server = True  # type: bool
 feature_flags_request_timeout_seconds = 3  # type: float
@@ -541,7 +541,9 @@ project_root = None  # type: Optional[str]
 # Used for our AI observability feature to not capture any prompt or output just usage + metadata
 privacy_mode = False  # type: bool
 before_send = None  # type: Optional[BeforeSendCallback]
-# Whether to enable feature flag polling for local evaluation by default. Defaults to True.
+# Whether to load flag definitions for local evaluation. Defaults to True. When False, the
+# client never loads definitions and `load_feature_flags()` does nothing; set `poll_interval`
+# to 0 or None instead to keep local evaluation but disable automatic polling.
 # We recommend setting this to False if you are only using the personalApiKey for evaluating remote config payloads via `get_remote_config_payload` and not using local evaluation.
 enable_local_evaluation = True  # type: bool
 flag_definition_cache_provider = None  # type: Optional[FlagDefinitionCacheProvider]
@@ -1439,6 +1441,12 @@ def get_feature_flag_keys_by_evaluation_runtime(
 def load_feature_flags():
     """
     Load feature flag definitions from PostHog.
+
+    Requires ``secret_key`` and ``enable_local_evaluation=True``. Fetches
+    definitions synchronously on the calling thread, and starts background
+    polling every ``poll_interval`` seconds unless ``poll_interval`` is ``0``
+    or ``None``. With ``enable_local_evaluation=False`` it logs a warning and
+    loads nothing.
 
     Examples:
         ```python

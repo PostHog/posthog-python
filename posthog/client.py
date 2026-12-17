@@ -1656,7 +1656,6 @@ class Client(object):
         self.cohorts: Optional[dict[str, Any]] = None
         self._property_matching_version = 1
         self._project_timezone = _UNKNOWN_TIMEZONE
-        self.poll_interval = self._normalize_poll_interval(poll_interval)
         self.feature_flags_request_timeout_seconds = (
             feature_flags_request_timeout_seconds
         )
@@ -1838,6 +1837,7 @@ class Client(object):
         else:
             self.log.setLevel(logging.WARNING)
 
+        self.poll_interval = self._normalize_poll_interval(poll_interval)
         if self.enable_local_evaluation and self.secret_key and not self.poll_interval:
             self.log.warning(
                 "[FEATURE FLAGS] Automatic flag definition polling is disabled (poll_interval=%s); definitions refresh only when you call load_feature_flags().",
@@ -5436,7 +5436,12 @@ class Client(object):
                     listing_digest=listing_digest,
                 )
         elif only_evaluate_locally:
-            if self.feature_flags is None:
+            if not self.enable_local_evaluation:
+                self.log.warning(
+                    "[FEATURE FLAGS] Local evaluation called but local evaluation is disabled with "
+                    "enable_local_evaluation=False. Returning None."
+                )
+            elif self.feature_flags is None:
                 self.log.warning(
                     "[FEATURE FLAGS] Local evaluation called but feature flag definitions are not loaded yet. "
                     "Returning None. You can call load_feature_flags() to load flags explicitly."
