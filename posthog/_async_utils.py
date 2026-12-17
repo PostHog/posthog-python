@@ -411,6 +411,12 @@ class _BlockingCallRunner:
 
         def call() -> None:
             outcome: Tuple[bool, Any]
+            if abandoned.is_set() or time.monotonic() >= deadline:
+                # Given up on before it started: never start it late.
+                with self._idle:
+                    self._release_locked(call_id)
+                outcomes.put((False, _RunnerTimeout("call expired before it started")))
+                return
             try:
                 outcome = (True, context.run(func))
             except BaseException as error:

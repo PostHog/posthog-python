@@ -467,6 +467,22 @@ class TestBlockingCallRunner(unittest.TestCase):
 
         self.assertNotEqual(runner.run(threading.get_ident, timeout=1), caller)
 
+    def test_a_call_given_up_on_before_it_starts_never_runs(self):
+        runner = _BlockingCallRunner()
+        runner.run(lambda: None, timeout=1)
+        hold = threading.Event()
+        # Keeps the worker busy so the next call stays queued past its deadline.
+        runner._work.put(lambda: hold.wait(2))
+        ran = []
+
+        with self.assertRaises(TimeoutError):
+            runner.run(lambda: ran.append(True), timeout=0.05)
+        runner.close()
+        hold.set()
+        time.sleep(0.1)
+
+        self.assertEqual(ran, [])
+
     def test_calls_share_one_worker_thread(self):
         runner = _BlockingCallRunner()
         local = threading.local()
