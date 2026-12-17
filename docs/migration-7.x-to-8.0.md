@@ -169,7 +169,7 @@ An MCP hook that returns a new dict must copy them, or the event is sent without
 | `capture_ai_timeout` | 30 seconds |
 | `capture_ai_max_event_bytes` | Unset: the cap PostHog reports, 12,000,000 bytes until the first response |
 
-`POSTHOG_CAPTURE_COMPRESSION` doesn't apply to `capture_ai_compression`. From 8.16.0, `capture_ai_max_event_bytes` accepts 1 to 48,000,000, and the SDK uses the smaller of it and the cap PostHog reports. Earlier 8.x.x releases accepted up to 8 MiB and could only lower the limit.
+`POSTHOG_CAPTURE_COMPRESSION` doesn't apply to `capture_ai_compression`. From 8.18.0, `capture_ai_max_event_bytes` accepts 1 to 48,000,000, and the SDK uses the smaller of it and the cap PostHog reports. Earlier 8.x.x releases accepted up to 8 MiB and could only lower the limit.
 
 The AI lane doesn't use `max_queue_size`, `timeout`, or `capture_compression`. An invalid `capture_ai_*` value raises `ValueError` when you create the client.
 
@@ -354,7 +354,7 @@ Capture v1 sends `$session_id` and `$window_id` as top-level event fields, not a
 
 - **Analytics events.** The SDK drops and logs an analytics event over 10 MiB, because no capture request can carry it. 7.x.x dropped events over 900 KiB.
 - **Capture's own limit.** Capture drops an event over its own per-event limit and reports it in `CaptureError.drops` as `event_too_big`.
-- **AI events.** From 8.8.0, an AI event over `capture_ai_max_event_bytes` is sent without its content properties (`$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools`), with `$ai_content_removal_reason` and `$ai_event_bytes_before_removal` added. The SDK drops and logs it only when it is still too large. Earlier 8.x.x releases dropped it. From 8.8.0, the SDK also measures an AI event by the serialized size of its properties, as capture does, so `$ai_event_bytes_before_removal` is that size. Earlier 8.x.x releases measured the whole event against 8 MiB plus 64 KiB. From 8.16.0, the limit follows the cap PostHog reports, and an AI event PostHog refuses as too large is resent once without its content, with the same uuid. `on_error` reports it only if the resend is refused too.
+- **AI events.** From 8.8.0, an AI event over `capture_ai_max_event_bytes` is sent without its content properties (`$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools`), with `$ai_content_removal_reason` and `$ai_event_bytes_before_removal` added. The SDK drops and logs it only when it is still too large. Earlier 8.x.x releases dropped it. From 8.8.0, the SDK also measures an AI event by the serialized size of its properties, as capture does, so `$ai_event_bytes_before_removal` is that size. Earlier 8.x.x releases measured the whole event against 8 MiB plus 64 KiB. From 8.18.0, the limit follows the cap PostHog reports, and an AI event PostHog refuses as too large is resent once without its content, with the same uuid. `on_error` reports it only if the resend is refused too.
 - **Batches.** A batch stops before an event that would take it past 5 MiB. A larger event is sent alone.
 - **Queues.** `flush()` and `shutdown()` drain the analytics and AI queues at the same time.
 

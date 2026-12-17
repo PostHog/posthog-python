@@ -880,10 +880,10 @@ class AsyncClient:
                     error_batch = [processed]
             if capped_size > max_msg_size:
                 self.log.error(
-                    "Event %s (%d bytes) exceeds the %dKiB limit for %s, dropping.",
+                    "Event %s (%d bytes) exceeds the %d byte limit for %s, dropping.",
                     processed.get("event"),
                     capped_size,
-                    max_msg_size // 1024,
+                    max_msg_size,
                     lane.endpoint,
                 )
                 return None

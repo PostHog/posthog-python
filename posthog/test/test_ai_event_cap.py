@@ -353,6 +353,62 @@ class TestLearnedAiEventCap(unittest.TestCase):
         self.assertFalse(has_content(fake.requests[1][0]))
         driver.on_error.assert_not_called()
 
+    @parameterized.expand(
+        [
+            ("too_big", too_big(limit=4_000_000, size=5_000_400)),
+            ("single_event_413", status(413)),
+        ]
+    )
+    def test_size_resend_spends_no_retry(self, _name, refusal):
+        fake = _FakeCapture(refusal, status(503), ok())
+        driver = self._drive(fake, "sync_mode", max_retries=1)
+
+        uid = driver.send(content(5_000_000))
+
+        self.assertEqual([[e["uuid"] for e in r] for r in fake.requests], [[uid]] * 3)
+        self.assertEqual(
+            [has_content(r[0]) for r in fake.requests], [True, False, False]
+        )
+        self.sleep.assert_called_once()
+        self.assertLessEqual(self.sleep.call_args.args[0], 0.125)
+        driver.on_error.assert_not_called()
+
+    def test_async_immediate_learns_the_cap_and_resends_a_too_big_event(self):
+        fake = _FakeCapture(too_big(limit=4_000_000, size=5_000_400), ok(), ok())
+        driver = self._drive(fake, "async")
+
+        def send_immediate(properties: dict) -> Optional[str]:
+            return driver._run(
+                driver.client.capture_ai_immediate(
+                    "$ai_generation", distinct_id="d", properties=properties
+                )
+            )
+
+        refused = send_immediate(content(5_000_000))
+        later = send_immediate(content(4_500_000))
+
+        self.assertEqual(
+            [[e["uuid"] for e in r] for r in fake.requests],
+            [[refused], [refused], [later]],
+        )
+        self.assertEqual(
+            [has_content(r[0]) for r in fake.requests], [True, False, False]
+        )
+        driver.on_error.assert_not_called()
+
+    def test_fork_replaces_a_held_warning_lock_and_keeps_the_learned_cap(self):
+        driver = self._drive(_FakeCapture(), capture_ai_max_event_bytes=30_000_000)
+        cap = driver.client._ai_lane.size_limit
+        held = cap._warn_lock
+        held.acquire()
+        try:
+            driver.client._ai_lane.rebuild_after_fork(closed=False)
+            self.assertIsNot(cap._warn_lock, held)
+            cap.observe_cap(12_000_000)
+            self.assertEqual(cap.limit(), 12_000_000)
+        finally:
+            held.release()
+
     def test_multi_event_413_is_reported_unchanged(self):
         fake = _FakeCapture(status(413))
         driver = self._drive(fake, flush_at=2, flush_interval=30)

@@ -224,7 +224,7 @@ class TestLaneSizeCaps(unittest.TestCase):
 
         self.assertIsNone(result)
         mock_send.assert_not_called()
-        self.assertIn("exceeds the 1024KiB limit", "\n".join(logs.output))
+        self.assertIn("exceeds the 1048576 byte limit", "\n".join(logs.output))
 
     def test_sync_mode_oversize_ai_event_is_sent_without_content(self):
         client = Client(

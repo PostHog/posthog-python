@@ -494,7 +494,7 @@ def _draw_jitter() -> float:
     return 1 - _BACKOFF_JITTER + random.random() * _BACKOFF_JITTER * 2
 
 
-def _backoff(attempt_index: int, retry_after: Optional[float]) -> None:
+def _backoff(retries_before: int, retry_after: Optional[float]) -> None:
     """Sleep before the next attempt.
 
     Exponential backoff, spread by :data:`_BACKOFF_JITTER` and then capped at
@@ -507,7 +507,7 @@ def _backoff(attempt_index: int, retry_after: Optional[float]) -> None:
     hostile/buggy header can't park the consumer thread.
     """
     configured = min(
-        _BACKOFF_BASE_SECONDS * 2**attempt_index * _draw_jitter(), _MAX_BACKOFF_SECONDS
+        _BACKOFF_BASE_SECONDS * 2**retries_before * _draw_jitter(), _MAX_BACKOFF_SECONDS
     )
     clamped_retry_after = (
         min(retry_after, _MAX_BACKOFF_SECONDS) if retry_after and retry_after > 0 else 0
@@ -636,10 +636,13 @@ def _send_v1_batch(
         log_content_removed_for_resend(log, event, size, stripped_size, limit)
         return stripped
 
+    # A size resend adds an attempt instead of spending one, so the budget and
+    # backoff count retries, not attempts.
+    retries = 0
     for attempt_index in itertools.count():
         attempt = attempt_index + 1
         # Attempts past the retry budget carry only size resends.
-        last_attempt = attempt_index >= max_retries
+        last_attempt = retries >= max_retries
         body = _build_v1_batch_body(
             pending_events, historical_migration, created_at=created_at
         )
@@ -663,7 +666,8 @@ def _send_v1_batch(
                 raise capture_error(
                     0, f"{type(e).__name__}: {e}", attempts=attempt
                 ) from e
-            _backoff(attempt_index, None)
+            _backoff(retries, None)
+            retries += 1
             continue
 
         parsed = _parse_v1_response(res)
@@ -742,7 +746,8 @@ def _send_v1_batch(
                 return
             pending_events, pending_uuids = next_events, next_uuids
             if retrying:
-                _backoff(attempt_index, parsed.retry_after)
+                _backoff(retries, parsed.retry_after)
+                retries += 1
             continue
 
         if parsed.status_code == _REQUEST_TOO_LARGE and len(pending_events) == 1:
@@ -761,6 +766,7 @@ def _send_v1_batch(
             attempts=attempt,
         )
         if parsed.status_code in _RETRYABLE_STATUSES and not last_attempt:
-            _backoff(attempt_index, parsed.retry_after)
+            _backoff(retries, parsed.retry_after)
+            retries += 1
             continue
         raise v1_error

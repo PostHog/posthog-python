@@ -147,4 +147,4 @@ async def test_ai_event_still_oversize_without_content_is_dropped(caplog):
         batch, _ = await make_ai_consumer(queue).next()
 
     assert batch == []
-    assert "exceeds the 2KiB limit" in caplog.text
+    assert "exceeds the 2048 byte limit" in caplog.text

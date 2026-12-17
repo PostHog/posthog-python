@@ -3692,10 +3692,10 @@ class Client(object):
                 # Log only name and size: AI events may carry unredacted
                 # multimodal payloads that must not leak into logs.
                 self.log.error(
-                    "Event %s (%d bytes) exceeds the %dKiB limit for %s, dropping.",
+                    "Event %s (%d bytes) exceeds the %d byte limit for %s, dropping.",
                     msg["event"],
                     capped_size,
-                    max_msg_size // 1024,
+                    max_msg_size,
                     lane.endpoint,
                 )
                 return None

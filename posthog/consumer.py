@@ -291,10 +291,10 @@ class Consumer(Thread):
                         # Log only name and size: AI events may carry unredacted
                         # multimodal payloads that must not leak into logs.
                         self.log.error(
-                            "Event %s (%d bytes) exceeds the %dKiB limit for %s, dropping.",
+                            "Event %s (%d bytes) exceeds the %d byte limit for %s, dropping.",
                             item.get("event") if isinstance(item, dict) else type(item),
                             capped_size,
-                            max_msg_size // 1024,
+                            max_msg_size,
                             self.endpoint,
                         )
                         queue.task_done()

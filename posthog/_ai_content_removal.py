@@ -42,10 +42,10 @@ def log_content_removed(
 ) -> None:
     # Name and sizes only: AI events may carry unredacted multimodal payloads.
     log.warning(
-        "Event %s (%d bytes) exceeds the %dKiB limit, sending it without its content (%d bytes).",
+        "Event %s (%d bytes) exceeds the %d byte limit, sending it without its content (%d bytes).",
         event.get("event"),
         bytes_before_removal,
-        limit // 1024,
+        limit,
         bytes_after_removal,
     )
 
