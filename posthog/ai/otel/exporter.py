@@ -12,8 +12,10 @@ from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 
 from ..gateway import warn_if_posthog_ai_gateway_otel_attributes
-from ._privacy import _otel_privacy_mode_enabled, _redacted_spans
-from .spans import _MAX_SPANS_PER_REQUEST, DEFAULT_HOST, is_ai_span
+from ._prepare import _prepared_spans
+from ._privacy import _otel_privacy_mode_enabled
+from ._size import _export_packed
+from .spans import DEFAULT_HOST, is_ai_span
 
 if TYPE_CHECKING:
     from ...client import Client
@@ -84,14 +86,8 @@ class PostHogTraceExporter(SpanExporter):
         for span in ai_spans:
             warn_if_posthog_ai_gateway_otel_attributes(span.attributes)
         privacy_mode = _otel_privacy_mode_enabled(self._privacy_mode, self._client)
-        ai_spans = _redacted_spans(ai_spans, privacy_mode)
-        for start in range(0, len(ai_spans), _MAX_SPANS_PER_REQUEST):
-            result = self._exporter.export(
-                ai_spans[start : start + _MAX_SPANS_PER_REQUEST]
-            )
-            if result != SpanExportResult.SUCCESS:
-                return result
-        return SpanExportResult.SUCCESS
+        ai_spans = _prepared_spans(ai_spans, privacy_mode)
+        return _export_packed(self._exporter, ai_spans)
 
     def shutdown(self) -> None:
         """Shut down the underlying OTLP exporter."""

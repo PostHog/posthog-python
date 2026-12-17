@@ -3,7 +3,7 @@
 import json
 import logging
 import re
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from opentelemetry.attributes import BoundedAttributes
 from opentelemetry.sdk.trace import Event, ReadableSpan
@@ -12,6 +12,7 @@ from opentelemetry.trace.status import Status
 from opentelemetry.util.types import Attributes, AttributeValue
 
 from ..utils import _redact_mcp_tool_credentials, _redact_mcp_tool_or_stub
+from ._span_copy import _replace_attributes
 
 if TYPE_CHECKING:
     from ...client import Client
@@ -278,24 +279,11 @@ def _without_content_span(span: ReadableSpan) -> ReadableSpan:
             if event.name == _EXCEPTION_EVENT_NAME
         ],
     )
-    attributes = _without_content(span.attributes)
-    links = BoundedList.from_seq(None, span.links)
-    attributes.dropped = span.dropped_attributes
-    events.dropped = span.dropped_events
-    links.dropped = span.dropped_links
-    return ReadableSpan(
-        name=span.name,
-        context=span.get_span_context(),
-        parent=span.parent,
-        resource=span.resource,
-        attributes=attributes,
-        events=events,
-        links=links,
-        kind=span.kind,
+    return _replace_attributes(
+        span,
+        _without_content(span.attributes),
+        events,
         status=Status(span.status.status_code),
-        start_time=span.start_time,
-        end_time=span.end_time,
-        instrumentation_scope=span.instrumentation_scope,
     )
 
 
@@ -314,26 +302,7 @@ def _without_mcp_credentials_span(span: ReadableSpan) -> ReadableSpan:
         redacted[key] is attributes[key] for key in attributes
     ):
         return span
-    redacted_attributes = BoundedAttributes(attributes=redacted)
-    events = BoundedList.from_seq(None, span.events)
-    links = BoundedList.from_seq(None, span.links)
-    redacted_attributes.dropped = span.dropped_attributes
-    events.dropped = span.dropped_events
-    links.dropped = span.dropped_links
-    return ReadableSpan(
-        name=span.name,
-        context=span.get_span_context(),
-        parent=span.parent,
-        resource=span.resource,
-        attributes=redacted_attributes,
-        events=events,
-        links=links,
-        kind=span.kind,
-        status=span.status,
-        start_time=span.start_time,
-        end_time=span.end_time,
-        instrumentation_scope=span.instrumentation_scope,
-    )
+    return _replace_attributes(span, redacted, span.events)
 
 
 def _redact_span(span: ReadableSpan, privacy_mode: bool) -> ReadableSpan:
@@ -344,16 +313,3 @@ def _redact_span(span: ReadableSpan, privacy_mode: bool) -> ReadableSpan:
     if privacy_mode:
         return _without_content_span(span)
     return _without_mcp_credentials_span(span)
-
-
-def _redacted_spans(
-    spans: Sequence[ReadableSpan], privacy_mode: bool
-) -> List[ReadableSpan]:
-    """Redact each span, dropping only a span whose redaction fails rather than leaking it."""
-    redacted = []
-    for span in spans:
-        try:
-            redacted.append(_redact_span(span, privacy_mode))
-        except Exception:
-            log.debug("Failed to redact span, dropping it", exc_info=True)
-    return redacted
