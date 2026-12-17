@@ -6,11 +6,11 @@ import copy
 import json
 import random
 import re
-import time
 import urllib.parse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
+from freezegun import freeze_time
 
 from posthog.mcp.constants import (
     POSTHOG_MCP_ANALYTICS_SOURCE,
@@ -53,7 +53,11 @@ from posthog.mcp._internal import MCPAnalyticsData, set_server_tracking_data
 from posthog.mcp.logger import set_logger
 from posthog.mcp.session import ResolvedSession
 from posthog.mcp.types import FeedbackReport, MCPAnalyticsOptions, UserIdentity
-from posthog.test.mcp._helpers import FakeClient, flush_background
+from posthog.test.mcp._helpers import (
+    FakeClient,
+    flush_background,
+    guards_super_linear_work,
+)
 
 # --- ids ---------------------------------------------------------------------
 
@@ -68,11 +72,10 @@ def test_new_prefixed_id_shape():
 
 
 def test_new_prefixed_id_unique_and_time_ordered():
-    import time
-
-    first = [new_prefixed_id("evt") for _ in range(25)]
-    time.sleep(0.005)
-    second = [new_prefixed_id("evt") for _ in range(25)]
+    with freeze_time("2026-11-25 12:00:00") as clock:
+        first = [new_prefixed_id("evt") for _ in range(25)]
+        clock.tick(timedelta(milliseconds=1))
+        second = [new_prefixed_id("evt") for _ in range(25)]
     assert len(set(first + second)) == 50  # unique
     # uuidv7 is time-ordered across milliseconds: every id minted later sorts after earlier ones
     assert max(first) < min(second)
@@ -190,7 +193,7 @@ def test_sanitize_redacts_sensitive_json_members_inside_strings(value, expected)
     assert sanitize_captured_value(value) == expected
 
 
-@pytest.mark.timeout(5)
+@guards_super_linear_work
 @pytest.mark.parametrize(
     "value",
     [
@@ -986,14 +989,14 @@ def test_sanitize_relative_reference_without_credentials_is_unchanged(
     assert sanitize_captured_value(value) == value
 
 
+@guards_super_linear_work
 @pytest.mark.parametrize("char", ["/", "?", "#", "//a", "?a", "#a#", "/x?a=1 "])
 def test_sanitize_relative_url_scan_is_linear(char: str) -> None:
     value = char * (200_000 // len(char))
-    start = time.perf_counter()
     sanitization._sanitize_urls(value)
-    assert time.perf_counter() - start < 2
 
 
+@guards_super_linear_work
 @pytest.mark.parametrize(
     "value",
     [
@@ -1003,26 +1006,22 @@ def test_sanitize_relative_url_scan_is_linear(char: str) -> None:
     ],
 )
 def test_sanitize_url_address_split_is_bounded(value: str) -> None:
-    start = time.perf_counter()
     sanitization._sanitize_urls(value)
-    assert time.perf_counter() - start < 2
 
 
+@guards_super_linear_work
 def test_sanitize_url_key_parse_is_bounded() -> None:
     # A key holding an address is sanitized one level deep, like a value.
     value = "?" * 50 + "a" * 32768 + "@h"
-    start = time.perf_counter()
     sanitization._sanitize_urls(value)
-    assert time.perf_counter() - start < 0.5
 
 
+@guards_super_linear_work
 @pytest.mark.parametrize("opening", ["//", "?", "#", "ab:"])
 def test_sanitize_url_whole_string_check_is_linear(opening: str) -> None:
     # A trailing space fails `fullmatch`, which must not backtrack quadratically.
     value = opening + "a" * 50_000 + " "
-    start = time.perf_counter()
     sanitization._sanitize_urls(value)
-    assert time.perf_counter() - start < 1
 
 
 def test_sanitize_event_replaces_image_and_audio_blocks():
@@ -1228,29 +1227,23 @@ def test_redact_pii_redacts_multiple_identifiers():
     )
 
 
+@guards_super_linear_work
 def test_sanitize_url_is_not_quadratic_on_many_addresses():
     # Every address here sits after the same `?`, which is the worst case for a
     # value-position check that scans backwards from each one. The forward pass
     # sees each character once; a regression to a per-address scan would spend
     # seconds on this, on the server's own event loop.
-    import time
-
     pathological = "https://a.test/?" + "https://b.test/x," * 4_000
-    start = time.monotonic()
     assert sanitize_captured_value(pathological) == pathological
-    assert time.monotonic() - start < 1.0
 
 
+@guards_super_linear_work
 def test_redact_pii_is_not_quadratic_on_pathological_input():
     # A 100k-char run with an `@` but no valid TLD is the worst case for an
     # unbounded email pattern. With bounded quantifiers this stays linear; a
     # regression to `+` would blow up the runtime instead.
-    import time
-
     pathological = f"{'a' * 50_000}@{'a' * 50_000}"
-    start = time.monotonic()
     assert redact_pii(pathological) == pathological
-    assert time.monotonic() - start < 1.0
 
 
 @pytest.mark.parametrize(
@@ -1302,6 +1295,7 @@ def _straddling(identifier: str, cut: int) -> str:
     return f"{shrinking_start} {padding}{identifier} " + "tail " * 2000
 
 
+@guards_super_linear_work
 @pytest.mark.parametrize(
     "intent",
     [
@@ -1311,9 +1305,7 @@ def _straddling(identifier: str, cut: int) -> str:
     ],
 )
 def test_intent_scan_is_bounded_by_what_truncation_keeps(intent):
-    started = time.perf_counter()
     _captured_intent(intent)
-    assert time.perf_counter() - started < 0.5
 
 
 @pytest.mark.parametrize("cut", [2048, 3072], ids=["at the limit", "at the margin"])
