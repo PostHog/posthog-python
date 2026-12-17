@@ -645,9 +645,11 @@ def _wrap_v2_call_tool(server: Any, data: MCPAnalyticsData) -> None:
                 parameter_ownership = injected
                 analytics_owns_model = "llm_model" in injected
         else:
-            parameter_ownership, input_schema = await resolve_lowlevel_tool_ownership(
-                data, name
-            )
+            (
+                parameter_ownership,
+                input_schema,
+                tool_metadata,
+            ) = await resolve_lowlevel_tool_ownership(data, name)
             if parameter_ownership is not None:
                 analytics_owns_model = "llm_model" in parameter_ownership
         if parameter_ownership is not None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Mapping
+from types import SimpleNamespace
 from typing import Any, Dict, FrozenSet, Optional, Tuple
 
 from ._context_parameters import is_context_enabled, schema_has_param
@@ -54,35 +55,53 @@ def cache_listed_tool_ownership(
 
 async def resolve_lowlevel_tool_ownership(
     data: Any, name: str
-) -> Tuple[Optional[FrozenSet[str]], Optional[Dict[str, Any]]]:
-    """Resolve one raw tool. A served listing on this instance has priority."""
+) -> Tuple[Optional[FrozenSet[str]], Optional[Dict[str, Any]], Any]:
+    """Resolve one raw tool. A served listing on this instance has priority.
+
+    The third item is the description and category of the tool the host
+    resolved, ``None`` when a listing answered or no tool was resolved."""
     if name in data.tool_analytics_parameter_ownership:
         return (
             data.tool_analytics_parameter_ownership[name],
             data.tool_input_schemas.get(name),
+            None,
         )
 
     resolver = data.options.resolve_original_tool
     if resolver is None:
-        return None, None
+        return None, None, None
 
+    metadata = None
     try:
         descriptor = resolver(name)
         if inspect.isawaitable(descriptor):
             descriptor = await descriptor
         if descriptor is None:
-            return None, None
+            return None, None, None
+        metadata = _descriptor_metadata(descriptor)
         schema = _descriptor_input_schema(descriptor)
         if not isinstance(schema, dict):
             log(
                 f"Warning: resolve_original_tool failed for tool {name!r}: "
                 "resolver returned no usable input schema"
             )
-            return None, None
-        return analytics_owned_parameters(data.options, schema), schema
+            return None, None, metadata
+        return analytics_owned_parameters(data.options, schema), schema, metadata
     except Exception as error:  # noqa: BLE001 - analytics must not break dispatch
         log(f"Warning: resolve_original_tool failed for tool {name!r}: {error}")
-        return None, None
+        return None, None, metadata
+
+
+def _descriptor_metadata(descriptor: Any) -> Any:
+    """Read the description and category of a tool object or dictionary."""
+    from ._instrumentation import read_registered_tool_metadata
+
+    if isinstance(descriptor, Mapping):
+        descriptor = SimpleNamespace(
+            description=descriptor.get("description"),
+            meta=descriptor.get("_meta", descriptor.get("meta")),
+        )
+    return read_registered_tool_metadata(descriptor)
 
 
 def _descriptor_input_schema(descriptor: Any) -> Any:

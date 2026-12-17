@@ -210,9 +210,11 @@ def _wrap_call_tool(
                 tool_metadata,
             ) = await _standalone_ownership(data, high_level, name, req.params.meta)
         else:
-            parameter_ownership, input_schema = await resolve_lowlevel_tool_ownership(
-                data, name
-            )
+            (
+                parameter_ownership,
+                input_schema,
+                tool_metadata,
+            ) = await resolve_lowlevel_tool_ownership(data, name)
             strip = set(parameter_ownership or ())
             model_ours = (
                 "llm_model" in parameter_ownership
@@ -668,8 +670,9 @@ async def _standalone_ownership(
         model_ours = data.tool_model_parameter_injected.get(name, model_injectable)
         if _dispatch_can_differ(high_level):
             model_ours = False
-            input_schema = await _listed_input_schema(high_level, name, meta)
-            tool_metadata = None
+            tool = await _listed_tool(high_level, name, meta)
+            input_schema = _listed_tool_schema(tool, name)
+            tool_metadata = read_registered_tool_metadata(tool)
     except Exception:  # noqa: BLE001 - ownership inference must never prevent dispatch
         declared, model_ours, input_schema, tool_metadata = None, None, None, None
     candidates = _injected_keys(data)
@@ -756,19 +759,24 @@ async def _registered_tool(high_level: Any, name: str, meta: Any) -> Any:
     return await high_level.get_tool(name, version=VersionSpec(eq=version))
 
 
-async def _listed_input_schema(
-    high_level: Any, name: str, meta: Any
-) -> Optional[Dict[str, Any]]:
-    """Return the schema that middleware advertises for the current request."""
+async def _listed_tool(high_level: Any, name: str, meta: Any) -> Any:
+    """Return the tool that middleware advertises for the current request."""
     try:
         version = _requested_tool_version(meta)
         list_tools = getattr(high_level, "list_tools", None)
         if list_tools is None:
             # FastMCP 2.x only lists through request middleware, which can
             # spend rate limits, and its registry can disagree with what that
-            # middleware advertises, so the advertised schema is unknown.
+            # middleware advertises, so the advertised tool is unknown.
             return None
-        tool = _last_listed_tool(await list_tools(), name, version)
+        return _last_listed_tool(await list_tools(), name, version)
+    except Exception as error:  # noqa: BLE001 - analytics must not break dispatch
+        log(f"PostHog MCP: could not resolve tool {name!r} - {error}")
+        return None
+
+
+def _listed_tool_schema(tool: Any, name: str) -> Optional[Dict[str, Any]]:
+    try:
         schema = getattr(tool, "parameters", None)
     except Exception as error:  # noqa: BLE001 - analytics must not break dispatch
         log(f"PostHog MCP: could not resolve schema for tool {name!r} - {error}")
@@ -776,18 +784,35 @@ async def _listed_input_schema(
     return schema if isinstance(schema, dict) else None
 
 
+async def _listed_input_schema(
+    high_level: Any, name: str, meta: Any
+) -> Optional[Dict[str, Any]]:
+    """Return the schema that middleware advertises for the current request."""
+    return _listed_tool_schema(await _listed_tool(high_level, name, meta), name)
+
+
 def _requested_tool_version(meta: Any) -> Optional[str]:
-    """Ownership must follow dispatch. Only a FastMCP that exposes the
-    ``_meta`` version extractor its own dispatch uses honours a pinned
-    version; every earlier release calls the highest version regardless."""
-    try:
-        from fastmcp.server.dependencies import extract_version_spec
-    except ImportError:
-        return None
+    """The tool version FastMCP will dispatch for this request's ``_meta``.
+    FastMCP 4 exposes the extractor its dispatch uses; 3.x reads
+    ``_meta.fastmcp.version`` inline; 2.x has no tool versions."""
     dump = getattr(meta, "model_dump", None)
     if callable(dump):
         meta = dump(by_alias=True)
-    return extract_version_spec(meta) if isinstance(meta, dict) else None
+    if not isinstance(meta, dict):
+        return None
+    try:
+        from fastmcp.server.dependencies import extract_version_spec
+    except ImportError:
+        pass
+    else:
+        return extract_version_spec(meta)
+    try:
+        import fastmcp.utilities.versions  # noqa: F401
+    except ImportError:
+        return None
+    fastmcp_meta = meta.get("fastmcp")
+    version = fastmcp_meta.get("version") if isinstance(fastmcp_meta, dict) else None
+    return str(version) if version else None
 
 
 def _schema_view(schema: Dict[str, Any], *, dereferenced: bool) -> Tuple[set, bool]:
@@ -989,4 +1014,13 @@ def _last_listed_tool(tools: list, name: str, version: Optional[str]) -> Any:
         candidates = [
             tool for tool in candidates if str(getattr(tool, "version", "")) == version
         ]
+    if len(candidates) > 1:
+        try:
+            from fastmcp.utilities.versions import version_sort_key
+        except ImportError:
+            pass
+        else:
+            # A listing carries every version and dispatch runs the highest.
+            # Reversed, so a later tool wins a tie.
+            return max(reversed(candidates), key=version_sort_key)
     return candidates[-1] if candidates else None
