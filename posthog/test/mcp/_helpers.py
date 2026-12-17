@@ -66,8 +66,10 @@ class StalledFlushClient(FakeClient):
         self._error = error
         self._loop = asyncio.get_running_loop()
         self._entered: "asyncio.Queue[None]" = asyncio.Queue()
+        self._flush_threads: "list[threading.Thread]" = []
 
     def flush(self, timeout_seconds=10):
+        self._flush_threads.append(threading.current_thread())
         self._loop.call_soon_threadsafe(self._entered.put_nowait, None)
         self._release.wait()
         if self._error is not None:
@@ -76,17 +78,21 @@ class StalledFlushClient(FakeClient):
     async def stalled(self):
         await self._entered.get()
 
+    def join_flushes(self):
+        """Wait until every thread that entered this client's flush has
+        finished, so whatever it does after the flush returns has happened."""
+        for thread in self._flush_threads:
+            thread.join(timeout=DEADLOCK_SECONDS)
+            assert not thread.is_alive()
+
 
 def join_flush_threads():
     """Wait until every client flush thread has finished, so whatever it does
-    after the client's flush returns has happened. Returns how many it joined."""
-    joined = 0
+    after the client's flush returns has happened."""
     for thread in threading.enumerate():
         if thread.name == "posthog-mcp-flush":
             thread.join(timeout=DEADLOCK_SECONDS)
             assert not thread.is_alive()
-            joined += 1
-    return joined
 
 
 async def flush_background():

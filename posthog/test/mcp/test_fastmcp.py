@@ -298,7 +298,7 @@ async def test_cancelled_analytics_flush_leaves_the_worker_quiet(monkeypatch):
             await flushing
     finally:
         release.set()
-    assert join_flush_threads() >= 1
+    client.join_flushes()
 
     assert thread_errors == []
 
