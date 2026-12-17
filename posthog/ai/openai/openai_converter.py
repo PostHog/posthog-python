@@ -805,6 +805,16 @@ def _format_openai_tool_delta(tool_call: Any) -> Dict[str, Any]:
 
     if hasattr(tool_call, "function") and tool_call.function:
         tc_dict["function"] = _format_openai_function_delta(tool_call.function)
+    elif getattr(tool_call, "custom", None):
+        # Custom tools stream their name and free-form text in `custom.name` /
+        # `custom.input`, captured in the function shape as when not streamed.
+        custom = tool_call.custom
+        function_dict = {}
+        if _item_attr(custom, "name"):
+            function_dict["name"] = _item_attr(custom, "name")
+        if _item_attr(custom, "input"):
+            function_dict["arguments"] = _item_attr(custom, "input")
+        tc_dict["function"] = function_dict
 
     return tc_dict
 
