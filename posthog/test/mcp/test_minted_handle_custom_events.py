@@ -134,7 +134,7 @@ async def test_a_held_back_custom_event_keeps_the_duration_it_had_when_captured(
     (event,) = events_named(client, "inside_tool")
     (call,) = events_named(client, "$mcp_tool_call")
     assert call["properties"]["$mcp_duration_ms"] == 5000
-    assert event["properties"].get("$mcp_duration_ms", 0) == 0
+    assert event["properties"]["$mcp_duration_ms"] == 0
 
 
 @pytest.mark.parametrize("anchored", [True, False], ids=["anchored", "not anchored"])

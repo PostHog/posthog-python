@@ -991,38 +991,53 @@ def test_sanitize_relative_reference_without_credentials_is_unchanged(
 
 
 @guards_super_linear_work
-@pytest.mark.parametrize("char", ["/", "?", "#", "//a", "?a", "#a#", "/x?a=1 "])
-def test_sanitize_relative_url_scan_is_linear(char: str) -> None:
+@pytest.mark.parametrize(
+    "char, expected_tail",
+    [
+        ("/", None),
+        ("?", None),
+        ("#", "##[redacted]"),
+        ("//a", None),
+        ("?a", None),
+        ("#a#", "#a#[redacted]"),
+        ("/x?a=1 ", None),
+    ],
+)
+def test_sanitize_relative_url_scan_is_linear(char: str, expected_tail) -> None:
     value = char * (200_000 // len(char))
-    sanitization._sanitize_urls(value)
+    assert sanitization._sanitize_urls(value) == (expected_tail or value)
 
 
 @guards_super_linear_work
 @pytest.mark.parametrize(
-    "value",
+    "value, expected",
     [
-        "?" + "https://a?https://a/p=" * 10_000,
-        "?" + "https://a/p=" * 20_000,
-        "https://a?x=https://a/p=" * 10_000,
+        ("?" + "https://a?https://a/p=" * 10_000, "?" + "[redacted]" * 20_000),
+        ("?" + "https://a/p=" * 20_000, "?" + "[redacted]" * 20_000),
+        ("https://a?x=https://a/p=" * 10_000, "[redacted]"),
     ],
 )
-def test_sanitize_url_address_split_is_bounded(value: str) -> None:
-    sanitization._sanitize_urls(value)
+def test_sanitize_url_address_split_is_bounded(value: str, expected: str) -> None:
+    assert sanitization._sanitize_urls(value) == expected
 
 
 @guards_super_linear_work
 def test_sanitize_url_key_parse_is_bounded() -> None:
     # A key holding an address is sanitized one level deep, like a value.
     value = "?" * 50 + "a" * 32768 + "@h"
-    sanitization._sanitize_urls(value)
+    assert sanitization._sanitize_urls(value) == "?%5Bredacted%5D="
 
 
 @guards_super_linear_work
-@pytest.mark.parametrize("opening", ["//", "?", "#", "ab:"])
-def test_sanitize_url_whole_string_check_is_linear(opening: str) -> None:
+@pytest.mark.parametrize(
+    "opening, redacted", [("//", True), ("?", False), ("#", False), ("ab:", False)]
+)
+def test_sanitize_url_whole_string_check_is_linear(
+    opening: str, redacted: bool
+) -> None:
     # A trailing space fails `fullmatch`, which must not backtrack quadratically.
     value = opening + "a" * 250_000 + " "
-    sanitization._sanitize_urls(value)
+    assert sanitization._sanitize_urls(value) == ("[redacted] " if redacted else value)
 
 
 def test_sanitize_event_replaces_image_and_audio_blocks():
@@ -1304,7 +1319,7 @@ def _straddling(identifier: str, cut: int) -> str:
         pytest.param("-----BEGIN PRIVATE KEY ----- " * 50_000, id="pem headers"),
     ],
 )
-def test_intent_scan_is_bounded_by_what_truncation_keeps(monkeypatch, intent):
+def test_intent_redaction_reads_no_more_than_truncation_keeps(monkeypatch, intent):
     redact = sanitization._redact_free_text
     scanned = []
 
