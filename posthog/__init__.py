@@ -543,7 +543,7 @@ enable_local_evaluation = True  # type: bool
 flag_definition_cache_provider = None  # type: Optional[FlagDefinitionCacheProvider]
 # Captures full AI content in AI SDK wrapper events: skips truncation and
 # passes media unredacted. `privacy_mode` always wins.
-enable_full_ai_capture = None  # type: Optional[bool]
+enable_full_ai_capture = False  # type: bool
 # Queue, retry and timeout settings for the global client's two capture lanes.
 # `None` keeps the client's own default.
 max_queue_size = None  # type: Optional[int]
@@ -1710,9 +1710,6 @@ def setup() -> Client:
     default_client.privacy_mode = bool(privacy_mode)
     default_client._set_before_send(before_send)
     default_client.enable_full_ai_capture = _full_ai_capture_enabled()
-    default_client._enable_full_ai_capture_explicit = (
-        True if default_client.enable_full_ai_capture else enable_full_ai_capture
-    )
     # Metrics config is consumed lazily on first `.metrics` access, so late
     # module-attr assignment (e.g. a Django ready() hook running after something
     # already forced setup()) still applies until the metrics API is first used.

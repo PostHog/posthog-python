@@ -155,9 +155,9 @@ async def test_fastmcp_captures_safe_input_names_and_aliases():
         server,
         client,
         MCPAnalyticsOptions(
-            resolve_input_aliases=lambda name: (
-                {"a": ["first"]} if name == "add" else None
-            )
+            resolve_input_aliases=lambda name: {"a": ["first"]}
+            if name == "add"
+            else None
         ),
     )
 

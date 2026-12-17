@@ -1,10 +1,7 @@
-import json
 import unittest
 
 from opentelemetry.sdk.trace import ReadableSpan
 
-import posthog
-from posthog.client import Client
 from unittest.mock import patch
 
 from opentelemetry.sdk.trace.export import SpanExportResult
@@ -155,13 +152,6 @@ def large_span(name="chat"):
 
 
 class TestPostHogTraceExporterMediaAndSize(unittest.TestCase):
-    def setUp(self):
-        self._module_value = posthog.enable_full_ai_capture
-        posthog.enable_full_ai_capture = None
-
-    def tearDown(self):
-        posthog.enable_full_ai_capture = self._module_value
-
     def _export(self, spans, **kwargs):
         with patch("posthog.ai.otel.exporter.OTLPSpanExporter") as mock_otlp_cls:
             inner = mock_otlp_cls.return_value
@@ -170,17 +160,10 @@ class TestPostHogTraceExporterMediaAndSize(unittest.TestCase):
         self.assertEqual(result, SpanExportResult.SUCCESS)
         return [call.args[0] for call in inner.export.call_args_list]
 
-    def test_sends_media_when_full_ai_capture_is_unset(self):
+    def test_sends_media(self):
         requests = self._export([media_span()])
 
         self.assertEqual(blob_content(requests[0][0]), IMAGE_BASE64)
-
-    def test_removes_media_when_full_ai_capture_is_explicitly_off(self):
-        client = Client("phc_test", send=False, enable_full_ai_capture=False)
-
-        requests = self._export([media_span()], client=client)
-
-        self.assertEqual(blob_content(requests[0][0]), "[base64 image redacted]")
 
     def test_removes_content_of_a_span_too_large_for_one_request(self):
         exported = self._export([large_span()])[0][0]
@@ -218,37 +201,3 @@ class TestPostHogTraceExporterMediaAndSize(unittest.TestCase):
         exported = [span.name for request in self._export(spans) for span in request]
 
         self.assertEqual(exported, ["gen_ai.before", "gen_ai.after"])
-
-    def test_removes_media_before_checking_the_size(self):
-        image = {
-            "type": "blob",
-            "modality": "image",
-            "mime_type": "image/png",
-            "content": "A" * 4_100_000,
-        }
-        text = {"type": "text", "content": "Evaluate this chart."}
-        span = make_readable_span(
-            {
-                "gen_ai.input.messages": json.dumps(
-                    [{"role": "user", "parts": [image, text]}]
-                )
-            }
-        )
-        client = Client("phc_test", send=False, enable_full_ai_capture=False)
-
-        exported = self._export([span], client=client)[0][0]
-
-        self.assertNotIn("$ai_content_removal_reason", exported.attributes)
-        parts = json.loads(exported.attributes["gen_ai.input.messages"])[0]["parts"]
-        self.assertEqual(parts[1], text)
-
-    def test_privacy_mode_replaces_media_outside_the_privacy_list(self):
-        span = make_readable_span(
-            {"custom.avatar": "data:image/png;base64," + IMAGE_BASE64}, "gen_ai.chat"
-        )
-
-        exported = self._export([span], privacy_mode=True)[0][0]
-
-        self.assertEqual(
-            exported.attributes["custom.avatar"], "[base64 image redacted]"
-        )

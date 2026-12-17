@@ -22,7 +22,6 @@ from ._request_context import (
     capture_request_context,
     with_request_context,
 )
-from ._media import _otel_media_redaction_enabled
 from ._prepare import _prepared_spans
 from ._privacy import _otel_privacy_mode_enabled
 from ._size import _PackingExporter
@@ -109,9 +108,8 @@ class PostHogSpanProcessor(SpanProcessor):
             host: PostHog host URL. Defaults to US cloud.
             privacy_mode: Drop prompts, completions, tool arguments and results,
                 and error messages from exported spans.
-            client: PostHog client whose ``privacy_mode`` also applies, and
-                whose ``enable_full_ai_capture=False`` removes base64 media.
-                Without one, the module-level settings apply.
+            client: PostHog client whose ``privacy_mode`` also applies. Without
+                one, the module-level ``posthog.privacy_mode`` setting applies.
         """
         self._api_key = api_key
         self._host = host.rstrip("/")
@@ -193,8 +191,7 @@ class PostHogSpanProcessor(SpanProcessor):
             except Exception:
                 log.debug("Failed to add PostHog context to span", exc_info=True)
         privacy_mode = _otel_privacy_mode_enabled(self._privacy_mode, self._client)
-        redact_media = _otel_media_redaction_enabled(self._client)
-        for prepared in _prepared_spans([span], privacy_mode, redact_media):
+        for prepared in _prepared_spans([span], privacy_mode):
             self._processor.on_end(prepared)
 
     def shutdown(self) -> None:

@@ -23,14 +23,7 @@ _STRONG_KEYS = {
     "file_data",
     "fileData",
 }
-_MIME_HINT_KEYS = {
-    "mime_type",
-    "mimeType",
-    "media_type",
-    "mediaType",
-    "format",
-    "modality",
-}
+_MIME_HINT_KEYS = {"mime_type", "mimeType", "media_type", "mediaType", "format"}
 
 # Container keys whose nested {"url": ...} value carries base64 media in the
 # Chat Completions / LangChain dict shape ({"image_url": {"url": <b64>}}). The
@@ -102,8 +95,6 @@ def _word_hint(parent: Optional[dict]) -> Optional[str]:
 # bare "result" also shows up on tool outputs, where it must stay untouched).
 _SIBLING_TYPE_STRONG_KEYS = {
     "result": {"image_generation_call"},
-    # OpenTelemetry GenAI message parts carry media as {"type": "blob", "content": <base64>}.
-    "content": {"blob"},
 }
 
 
@@ -128,13 +119,9 @@ def _redact_string(
         or _has_strong_sibling_type(key, parent)
         or (key == "url" and parent_key in _MEDIA_URL_CONTAINER_KEYS)
     )
-    # A part typed as a blob declares its content binary, so even a tiny file counts.
-    typed_blob = (
-        key == "content" and isinstance(parent, dict) and parent.get("type") == "blob"
-    )
     if (
         strong
-        and (typed_blob or len(value) >= _STRONG_CONTEXT_MIN_LEN)
+        and len(value) >= _STRONG_CONTEXT_MIN_LEN
         and _BASE64_BODY_RE.match(value)
     ):
         return _placeholder(_word_hint(parent))

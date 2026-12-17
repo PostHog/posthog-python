@@ -211,15 +211,15 @@ SYNC_READS: Dict[str, Callable[..., Any]] = {
     "get_feature_flag": lambda client, key, distinct_id, groups: (
         client.get_feature_flag(key, distinct_id, groups=groups)
     ),
-    "feature_enabled": lambda client, key, distinct_id, groups: client.feature_enabled(
-        key, distinct_id, groups=groups
+    "feature_enabled": lambda client, key, distinct_id, groups: (
+        client.feature_enabled(key, distinct_id, groups=groups)
     ),
     "get_feature_flag_result": lambda client, key, distinct_id, groups: (
         client.get_feature_flag_result(key, distinct_id, groups=groups)
     ),
-    "snapshot.get_flag": lambda client, key, distinct_id, groups: client.evaluate_flags(
-        distinct_id, groups=groups
-    ).get_flag(key),
+    "snapshot.get_flag": lambda client, key, distinct_id, groups: (
+        client.evaluate_flags(distinct_id, groups=groups).get_flag(key)
+    ),
     "snapshot.is_enabled": lambda client, key, distinct_id, groups: (
         client.evaluate_flags(distinct_id, groups=groups).is_enabled(key)
     ),

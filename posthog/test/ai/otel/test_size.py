@@ -1,10 +1,13 @@
 import json
+import re
 import unittest
 from unittest.mock import MagicMock
 
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import Event, ReadableSpan
+from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
 from opentelemetry.sdk.trace.export import SpanExportResult
+from opentelemetry.trace import Link, SpanContext
 
 from posthog.test.ai.otel.conftest import make_readable_span
 from posthog.ai.otel._size import (
@@ -15,6 +18,7 @@ from posthog.ai.otel._size import (
     _span_bytes,
 )
 
+CONTEXT = SpanContext(trace_id=1, span_id=1, is_remote=False)
 METADATA = {
     "gen_ai.request.model": "claude-sonnet-4-6",
     "gen_ai.usage.input_tokens": 1240,
@@ -100,6 +104,46 @@ class TestFitSpan(unittest.TestCase):
         self.assertNotIn("gen_ai.tool.definitions", out.attributes)
         self.assertEqual(out.attributes["gen_ai.request.model"], "claude-sonnet-4-6")
 
+    def test_counts_a_lone_surrogate_without_failing(self):
+        span = span_with_messages("before \ud800 after")
+
+        self.assertIs(_fit_span(span), span)
+
+    def test_counts_span_links(self):
+        link = Link(
+            SpanContext(trace_id=2, span_id=2, is_remote=False),
+            attributes={"link.note": "B" * 450_000},
+        )
+        span = ReadableSpan(
+            name="chat",
+            attributes={**METADATA, "gen_ai.input.messages": "A" * 3_600_000},
+            links=[link],
+        )
+
+        out = _fit_span(span)
+
+        self.assertEqual(
+            out.attributes["$ai_content_removal_reason"], "event_too_large"
+        )
+
+    def test_counts_negative_integers_at_their_varint_size(self):
+        span = make_readable_span({"custom.ids": [-1] * 350_000})
+
+        self.assertGreaterEqual(_span_bytes(span), 350_000 * 13)
+
+    def test_drop_warning_counts_the_resource(self):
+        span = ReadableSpan(
+            name="chat",
+            attributes={**METADATA},
+            resource=Resource({"service.instance.metadata": "B" * 4_000_000}),
+        )
+
+        with self.assertLogs("posthog", level="WARNING") as logs:
+            self.assertIsNone(_fit_span(span))
+
+        logged = re.search(r"\((\d+) bytes", logs.output[0])
+        self.assertGreater(int(logged.group(1)), 4_000_000)
+
     def test_counts_multi_byte_text_in_utf8_bytes(self):
         out = _fit_span(span_with_messages("表" * 1_400_000))
 
@@ -118,6 +162,19 @@ class TestPackSpans(unittest.TestCase):
         spans = [span_with_messages("A" * 1_500_000, f"s{i}") for i in range(3)]
 
         self.assertEqual([len(c) for c in _pack_spans(spans)], [2, 1])
+
+    def test_carries_a_shared_resource_into_the_next_request(self):
+        resource = Resource({"service.instance.metadata": "B" * 1_000_000})
+        spans = [
+            ReadableSpan(
+                name=f"s{i}",
+                attributes={"gen_ai.input.messages": "A" * 1_000_000},
+                resource=resource,
+            )
+            for i in range(5)
+        ]
+
+        self.assertEqual([len(c) for c in _pack_spans(spans)], [2, 2, 1])
 
     def test_counts_a_resource_once_per_request(self):
         resource = Resource({"service.instance.metadata": "B" * 1_000_000})
@@ -176,3 +233,74 @@ class TestExportPacked(unittest.TestCase):
         inner.force_flush.assert_called_once_with(1000)
         exporter.shutdown()
         inner.shutdown.assert_called_once_with()
+
+
+class TestRequestsFitTheEncodedLimit(unittest.TestCase):
+    """Packs real shapes and encodes each request with the OTLP protobuf encoder."""
+
+    OTEL_BODY_SIZE = 4 * 1024 * 1024
+
+    def assert_requests_fit(self, spans):
+        prepared = [fitted for span in spans if (fitted := _fit_span(span)) is not None]
+        for chunk in _pack_spans(prepared):
+            self.assertLessEqual(encode_spans(chunk).ByteSize(), self.OTEL_BODY_SIZE)
+
+    def test_many_small_spans(self):
+        self.assert_requests_fit(
+            [
+                span_with_messages(
+                    '{"role": "user", "content": "' + "x" * 40_000 + '"}', f"s{i}"
+                )
+                for i in range(100)
+            ]
+        )
+
+    def test_float_embeddings(self):
+        self.assert_requests_fit(
+            [
+                make_readable_span(
+                    {
+                        f"embedding.embeddings.{i}.embedding.vector": [0.5] * 3_072
+                        for i in range(90)
+                    }
+                )
+            ]
+        )
+
+    def test_large_shared_resource(self):
+        resource = Resource({"service.instance.metadata": "B" * 1_000_000})
+        self.assert_requests_fit(
+            [
+                ReadableSpan(
+                    context=CONTEXT,
+                    name=f"s{i}",
+                    attributes={"gen_ai.input.messages": "A" * 1_000_000},
+                    resource=resource,
+                )
+                for i in range(5)
+            ]
+        )
+
+    def test_multi_byte_text(self):
+        self.assert_requests_fit(
+            [span_with_messages("表" * 600_000, f"s{i}") for i in range(4)]
+        )
+
+    def test_negative_integers(self):
+        self.assert_requests_fit([make_readable_span({"custom.ids": [-1] * 350_000})])
+
+    def test_links(self):
+        link = Link(
+            SpanContext(trace_id=2, span_id=2, is_remote=False),
+            attributes={"link.note": "B" * 450_000},
+        )
+        self.assert_requests_fit(
+            [
+                ReadableSpan(
+                    context=CONTEXT,
+                    name="chat",
+                    attributes={"gen_ai.input.messages": "A" * 3_600_000},
+                    links=[link],
+                )
+            ]
+        )

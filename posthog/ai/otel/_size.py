@@ -25,19 +25,30 @@ log = logging.getLogger("posthog")
 _ATTRIBUTE_OVERHEAD_BYTES = 10
 _ELEMENT_OVERHEAD_BYTES = 4
 _SCALAR_BYTES = 11
+# A negative int64 is a 10-byte varint.
+_INT_ELEMENT_BYTES = 13
+_BOOL_ELEMENT_BYTES = 4
 _EVENT_OVERHEAD_BYTES = 20
+# Trace id, span id, flags and their tags.
+_LINK_OVERHEAD_BYTES = 40
 
 
 def _value_bytes(value: object) -> int:
     if isinstance(value, str):
-        return len(value.encode("utf-8"))
+        # The encoder keeps a lone surrogate as an invalid string, so it must not fail the count.
+        return len(value.encode("utf-8", "surrogatepass"))
     if isinstance(value, (list, tuple)):
-        return sum(
-            _ELEMENT_OVERHEAD_BYTES + _value_bytes(item)
-            if isinstance(item, str)
-            else _SCALAR_BYTES
-            for item in value
-        )
+        return sum(_element_bytes(item) for item in value)
+    return _SCALAR_BYTES
+
+
+def _element_bytes(item: object) -> int:
+    if isinstance(item, str):
+        return _ELEMENT_OVERHEAD_BYTES + _value_bytes(item)
+    if isinstance(item, bool):
+        return _BOOL_ELEMENT_BYTES
+    if isinstance(item, int):
+        return _INT_ELEMENT_BYTES
     return _SCALAR_BYTES
 
 
@@ -60,6 +71,24 @@ def _span_bytes(span: ReadableSpan) -> int:
             + _attribute_bytes(event.attributes)
             for event in span.events
         )
+        + sum(
+            _LINK_OVERHEAD_BYTES + _attribute_bytes(link.attributes)
+            for link in span.links
+        )
+        + _scope_bytes(span)
+    )
+
+
+# Counted for every span, which overstates a scope shared within a request.
+def _scope_bytes(span: ReadableSpan) -> int:
+    scope = span.instrumentation_scope
+    if scope is None:
+        return 0
+    return (
+        _value_bytes(scope.name or "")
+        + _value_bytes(scope.version or "")
+        + _value_bytes(scope.schema_url or "")
+        + _attribute_bytes(scope.attributes)
     )
 
 
@@ -95,9 +124,9 @@ def _fit_span(span: ReadableSpan) -> Optional[ReadableSpan]:
     fitted_size = _span_bytes(fitted)
     if fitted_size > budget:
         log.warning(
-            "Span %s (%d bytes without its content) exceeds the %d-byte request limit, dropping it.",
+            "Span %s (%d bytes without its content, with its resource) exceeds the %d-byte request limit, dropping it.",
             span.name,
-            fitted_size,
+            fitted_size + _REQUEST_BUDGET_BYTES - budget,
             _REQUEST_BUDGET_BYTES,
         )
         return None

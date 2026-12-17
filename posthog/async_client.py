@@ -184,7 +184,7 @@ class AsyncClient:
         capture_ai_timeout: float = 30,
         capture_ai_max_event_bytes: int = AI_MAX_PROPERTIES_SIZE,
         privacy_mode: bool = False,
-        enable_full_ai_capture: Optional[bool] = None,
+        enable_full_ai_capture: bool = False,
         capture_trace_context: bool = False,
         secret_key: Optional[str] = None,
         personal_api_key: Optional[str] = None,
@@ -261,10 +261,6 @@ class AsyncClient:
         self.capture_trace_context = capture_trace_context
         self.privacy_mode = privacy_mode
         self.enable_full_ai_capture = enable_full_ai_capture is True
-        # Unset (None) and an explicit False differ only for the OpenTelemetry
-        # exporters, which keep sending media by default and remove it only on an
-        # explicit False. Temporary: goes when every SDK flips the default together.
-        self._enable_full_ai_capture_explicit: Optional[bool] = enable_full_ai_capture
         if personal_api_key is not None and secret_key is None:
             warnings.warn(
                 "`personal_api_key` is deprecated; use `secret_key` instead.",
