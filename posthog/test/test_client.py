@@ -2007,6 +2007,7 @@ class TestClient(unittest.TestCase):
                 ("non_string", 123, None),
                 ("empty", "", None),
                 ("set_by_before_send", "valid", 123),
+                ("lone_surrogate", "signup" + chr(0xD800), None),
             ]
             for method in ["capture", "capture_ai"]
         ]
@@ -2033,6 +2034,29 @@ class TestClient(unittest.TestCase):
         mock_post.assert_not_called()
         mock_warning.assert_called_once()
         mock_exception.assert_not_called()
+
+    @parameterized.expand(
+        [
+            ("distinct_id", {"distinct_id": "user" + chr(0xDC00)}, False),
+            ("session_id", {"properties": {"$session_id": chr(0xD800)}}, False),
+            ("window_id", {"properties": {"$window_id": chr(0xD800)}}, False),
+            ("other_property", {"properties": {"note": chr(0xD800)}}, True),
+        ]
+    )
+    def test_capture_drops_an_event_whose_id_holds_a_lone_surrogate(
+        self, _, call_kwargs, sent
+    ):
+        with (
+            patch_capture_send("client") as mock_post,
+            mock.patch("posthog.utils._warned_reasons", set()),
+            mock.patch.object(Client.log, "warning") as mock_warning,
+        ):
+            client = Client(FAKE_TEST_API_KEY, sync_mode=True)
+            result = client.capture("e", **{"distinct_id": "user", **call_kwargs})
+
+        self.assertEqual(result is not None, sent)
+        self.assertEqual(mock_post.called, sent)
+        self.assertEqual(mock_warning.called, not sent)
 
     @parameterized.expand(
         [
