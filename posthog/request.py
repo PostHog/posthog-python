@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Any, List, Optional, Tuple, Union, cast
-from urllib.parse import quote
+from urllib.parse import SplitResult, quote, urlsplit
 from uuid import UUID
 
 import requests
@@ -231,6 +231,55 @@ def determine_server_host(host: Optional[str]) -> str:
         return EU_INGESTION_ENDPOINT
     else:
         return host_or_default
+
+
+_CLOUD_APP_HOSTS = {
+    "us.i.posthog.com": US_APP_ENDPOINT,
+    "us.posthog.com": US_APP_ENDPOINT,
+    "app.posthog.com": US_APP_ENDPOINT,
+    "eu.i.posthog.com": EU_APP_ENDPOINT,
+    "eu.posthog.com": EU_APP_ENDPOINT,
+}
+
+
+def _json_object(body: bytes) -> dict[str, Any]:
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _split_origin(value: str) -> Optional[SplitResult]:
+    """``value`` split into its parts when it is an http or https URL with a host
+    and no credentials, query or fragment, else None. A ``?`` or ``#`` with
+    nothing after it counts as a query or a fragment."""
+    if "?" in value or "#" in value:
+        return None
+    try:
+        parts = urlsplit(value.strip())
+        _ = parts.port
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return None
+    if "@" in parts.netloc:
+        return None
+    return parts
+
+
+def _cloud_app_host(value: str) -> Optional[str]:
+    """The region's app host when ``value`` is exactly a PostHog Cloud https
+    origin: no port other than 443 and no path other than a trailing slash."""
+    parts = _split_origin(value)
+    if (
+        parts is None
+        or parts.scheme != "https"
+        or parts.port not in (None, 443)
+        or parts.path not in ("", "/")
+    ):
+        return None
+    return _CLOUD_APP_HOSTS.get(parts.hostname or "")
 
 
 def determine_app_host(host: Optional[str]) -> str:

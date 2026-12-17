@@ -96,6 +96,14 @@ from posthog.types import (
     FeatureFlagResult as FeatureFlagResult,
 )
 from posthog.version import VERSION
+from posthog.workload_identity import (
+    SubjectTokenSource as SubjectTokenSource,
+    WorkloadExchangeEvent as WorkloadExchangeEvent,
+    WorkloadIdentity as WorkloadIdentity,
+    WorkloadIdentityError as WorkloadIdentityError,
+    file_subject_token as file_subject_token,
+    gcp_subject_token as gcp_subject_token,
+)
 
 __version__ = VERSION
 

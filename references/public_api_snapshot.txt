@@ -30,8 +30,12 @@ alias posthog.OptionalSetArgs -> posthog.args.OptionalSetArgs
 alias posthog.RequiresServerEvaluation -> posthog.feature_flags.RequiresServerEvaluation
 alias posthog.SocketOptions -> posthog.request.SocketOptions
 alias posthog.Span -> posthog.tracing.span.Span
+alias posthog.SubjectTokenSource -> posthog.workload_identity.SubjectTokenSource
 alias posthog.UnresolvedFlagReason -> posthog.types.UnresolvedFlagReason
 alias posthog.VERSION -> posthog.version.VERSION
+alias posthog.WorkloadExchangeEvent -> posthog.workload_identity.WorkloadExchangeEvent
+alias posthog.WorkloadIdentity -> posthog.workload_identity.WorkloadIdentity
+alias posthog.WorkloadIdentityError -> posthog.workload_identity.WorkloadIdentityError
 alias posthog.ai.PromptResult -> posthog.ai.prompts.PromptResult
 alias posthog.ai.PromptSource -> posthog.ai.prompts.PromptSource
 alias posthog.ai.Prompts -> posthog.ai.prompts.Prompts
@@ -269,6 +273,7 @@ alias posthog.client.SizeLimitedDict -> posthog.utils.SizeLimitedDict
 alias posthog.client.Span -> posthog.tracing.span.Span
 alias posthog.client.UnresolvedFlagReason -> posthog.types.UnresolvedFlagReason
 alias posthog.client.VERSION -> posthog.version.VERSION
+alias posthog.client.WorkloadIdentity -> posthog.workload_identity.WorkloadIdentity
 alias posthog.client.clean -> posthog.utils.clean
 alias posthog.client.determine_server_host -> posthog.request.determine_server_host
 alias posthog.client.exc_info_from_error -> posthog.exception_utils.exc_info_from_error
@@ -315,6 +320,8 @@ alias posthog.feature_flags.UnresolvedFlagReason -> posthog.types.UnresolvedFlag
 alias posthog.feature_flags.convert_to_datetime_aware -> posthog.utils.convert_to_datetime_aware
 alias posthog.feature_flags.is_valid_regex -> posthog.utils.is_valid_regex
 alias posthog.feature_flags.utils -> posthog.utils
+alias posthog.file_subject_token -> posthog.workload_identity.file_subject_token
+alias posthog.gcp_subject_token -> posthog.workload_identity.gcp_subject_token
 alias posthog.inner_get_context_options -> posthog.contexts.get_context_options
 alias posthog.inner_get_tags -> posthog.contexts.get_tags
 alias posthog.inner_identify_context -> posthog.contexts.identify_context
@@ -1366,6 +1373,25 @@ attribute posthog.utils.RedisFlagCache.version_key = f'{key_prefix}version'
 attribute posthog.utils.SizeLimitedDict.max_size = max_size
 attribute posthog.utils.log = logging.getLogger('posthog')
 attribute posthog.version.VERSION = <version>
+attribute posthog.workload_identity.SubjectTokenSource = Callable[[str], Union[str, Awaitable[str]]]
+attribute posthog.workload_identity.WorkloadExchangeEvent.error: Optional[WorkloadIdentityError] = None
+attribute posthog.workload_identity.WorkloadExchangeEvent.expires_at: Optional[datetime] = None
+attribute posthog.workload_identity.WorkloadExchangeEvent.next_retry: Optional[datetime] = None
+attribute posthog.workload_identity.WorkloadIdentity.allow_http: bool = False
+attribute posthog.workload_identity.WorkloadIdentity.exchange_host: Optional[str] = None
+attribute posthog.workload_identity.WorkloadIdentity.on_exchange: Optional[Callable[[WorkloadExchangeEvent], None]] = field(default=None, repr=False)
+attribute posthog.workload_identity.WorkloadIdentity.project_id: Union[int, str]
+attribute posthog.workload_identity.WorkloadIdentity.subject_token: SubjectTokenSource
+attribute posthog.workload_identity.WorkloadIdentityError.EXCHANGE_REJECTED = 'exchange_rejected'
+attribute posthog.workload_identity.WorkloadIdentityError.NETWORK_ERROR = 'network_error'
+attribute posthog.workload_identity.WorkloadIdentityError.RATE_LIMITED = 'rate_limited'
+attribute posthog.workload_identity.WorkloadIdentityError.SERVER_ERROR = 'server_error'
+attribute posthog.workload_identity.WorkloadIdentityError.SUBJECT_TOKEN_UNAVAILABLE = 'subject_token_unavailable'
+attribute posthog.workload_identity.WorkloadIdentityError.code = code
+attribute posthog.workload_identity.WorkloadIdentityError.details: Dict[str, Any] = details or {}
+attribute posthog.workload_identity.WorkloadIdentityError.message = message
+attribute posthog.workload_identity.WorkloadIdentityError.status_code = status_code
+attribute posthog.workload_identity.WorkloadIdentityError.terminal = terminal
 class posthog.Posthog 
 class posthog.ai.anthropic.anthropic.Anthropic(posthog_client: Optional[PostHogClient] = None, **kwargs)
 class posthog.ai.anthropic.anthropic.WrappedMessages 
@@ -1476,7 +1502,7 @@ class posthog.capture_compression.CaptureCompression
 class posthog.capture_send.CaptureDroppedEvent 
 class posthog.capture_send.CaptureError(status: int | str, message: str, *, endpoint: str, retry_after: Optional[float] = None, request_id: Optional[str] = None, attempts: Optional[int] = None, retry_exhausted: Optional[list[str]] = None, drops: Optional[Sequence[tuple[str, Optional[str]]]] = None, event_results: Optional[dict[str, CaptureEventResult]] = None)
 class posthog.capture_send.CaptureEventResult(result: Optional[str], details: Optional[str] = None)
-class posthog.client.Client(project_api_key: str, host=None, *, debug=False, max_queue_size=10000, send=True, on_error=None, flush_at=100, flush_interval=5.0, max_retries=3, sync_mode=False, timeout: float = 15, thread=1, poll_interval=30, personal_api_key=None, disabled=False, disable_geoip=True, is_server=True, historical_migration=False, feature_flags_request_timeout_seconds: float = 3, feature_flags_request_max_retries=1, super_properties=None, super_options=None, enable_exception_autocapture=False, log_captured_exceptions=False, project_root=None, privacy_mode=False, before_send=None, flag_fallback_cache_url=None, enable_local_evaluation=True, flag_definition_cache_provider: Optional[FlagDefinitionCacheProvider] = None, capture_exception_code_variables=False, code_variables_mask_patterns=None, code_variables_ignore_patterns=None, code_variables_mask_url_credentials=None, code_variables_detect_secrets=None, in_app_modules: list[str] | None = None, enable_exception_autocapture_rate_limiting=False, exception_autocapture_bucket_size=ExceptionCapture.DEFAULT_BUCKET_SIZE, exception_autocapture_refill_rate=ExceptionCapture.DEFAULT_REFILL_RATE, exception_autocapture_refill_interval_seconds=ExceptionCapture.DEFAULT_REFILL_INTERVAL_SECONDS, capture_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_max_queue_size: int = 1000, capture_ai_timeout: float = 30, capture_ai_max_event_bytes: int = _AI_MAX_PROPERTIES_SIZE, secret_key=None, metrics: Optional[dict] = None, enable_full_ai_capture=False, capture_trace_context=False, _use_ai_lane=False, _enable_multimodal_capture=False, traces: Optional[dict] = None, app_host: Optional[str] = None, email_request_timeout_seconds: float = 15, email_request_max_retries: int = 2, migrated_from: Optional[str] = None, ai_trace_sample_rate: Optional[float] = None)
+class posthog.client.Client(project_api_key: str, host=None, *, debug=False, max_queue_size=10000, send=True, on_error=None, flush_at=100, flush_interval=5.0, max_retries=3, sync_mode=False, timeout: float = 15, thread=1, poll_interval=30, personal_api_key=None, disabled=False, disable_geoip=True, is_server=True, historical_migration=False, feature_flags_request_timeout_seconds: float = 3, feature_flags_request_max_retries=1, super_properties=None, super_options=None, enable_exception_autocapture=False, log_captured_exceptions=False, project_root=None, privacy_mode=False, before_send=None, flag_fallback_cache_url=None, enable_local_evaluation=True, flag_definition_cache_provider: Optional[FlagDefinitionCacheProvider] = None, capture_exception_code_variables=False, code_variables_mask_patterns=None, code_variables_ignore_patterns=None, code_variables_mask_url_credentials=None, code_variables_detect_secrets=None, in_app_modules: list[str] | None = None, enable_exception_autocapture_rate_limiting=False, exception_autocapture_bucket_size=ExceptionCapture.DEFAULT_BUCKET_SIZE, exception_autocapture_refill_rate=ExceptionCapture.DEFAULT_REFILL_RATE, exception_autocapture_refill_interval_seconds=ExceptionCapture.DEFAULT_REFILL_INTERVAL_SECONDS, capture_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_max_queue_size: int = 1000, capture_ai_timeout: float = 30, capture_ai_max_event_bytes: int = _AI_MAX_PROPERTIES_SIZE, secret_key=None, metrics: Optional[dict] = None, enable_full_ai_capture=False, capture_trace_context=False, _use_ai_lane=False, _enable_multimodal_capture=False, traces: Optional[dict] = None, app_host: Optional[str] = None, email_request_timeout_seconds: float = 15, email_request_max_retries: int = 2, migrated_from: Optional[str] = None, ai_trace_sample_rate: Optional[float] = None, workload_identity: Optional[WorkloadIdentity] = None)
 class posthog.consumer.Consumer(queue, api_key, flush_at=100, host=None, on_error=None, flush_interval=5.0, retries=3, timeout: float = 15, historical_migration=False, endpoint=_CAPTURE_V1_PATH, max_msg_size=MAX_MSG_SIZE, capture_compression=CaptureCompression.NONE)
 class posthog.contexts.ContextScope(parent=None, fresh: bool = False, capture_exceptions: bool = True, client: Optional[Client] = None)
 class posthog.emails.AsyncEmails(secret_key: Optional[str], *, host: Optional[str] = None, timeout: float = 15, max_retries: int = 2, disabled: bool = False, http_client: Any = None, migrated_from: Optional[str] = None)
@@ -1547,6 +1573,9 @@ class posthog.utils.FlagCache(max_size=CACHE_MAX_SIZE, default_ttl=CACHE_TTL)
 class posthog.utils.FlagCacheEntry(flag_result, flag_definition_version, timestamp=None)
 class posthog.utils.RedisFlagCache(redis_client, default_ttl=CACHE_TTL, stale_ttl=CACHE_STALE_TTL, key_prefix=CACHE_KEY_PREFIX)
 class posthog.utils.SizeLimitedDict(max_size, *args, **kwargs)
+class posthog.workload_identity.WorkloadExchangeEvent(expires_at: Optional[datetime] = None, error: Optional[WorkloadIdentityError] = None, next_retry: Optional[datetime] = None)
+class posthog.workload_identity.WorkloadIdentity(*, project_id: Union[int, str], subject_token: SubjectTokenSource, exchange_host: Optional[str] = None, on_exchange: Optional[Callable[[WorkloadExchangeEvent], None]] = None, allow_http: bool = False)
+class posthog.workload_identity.WorkloadIdentityError(code: str, message: str, *, terminal: bool = False, status_code: Optional[int] = None, details: Optional[Dict[str, Any]] = None)
 function posthog.ai.anthropic.anthropic_converter.extract_anthropic_stop_reason(response: Any) -> Optional[str]
 function posthog.ai.anthropic.anthropic_converter.extract_anthropic_tools(kwargs: Dict[str, Any]) -> Optional[Any]
 function posthog.ai.anthropic.anthropic_converter.extract_anthropic_usage_from_event(event: Any) -> TokenUsage
@@ -1780,6 +1809,8 @@ function posthog.utils.str_iequals(value, comparand)
 function posthog.utils.str_istartswith(source, search)
 function posthog.utils.system_context() -> dict[str, Any]
 function posthog.utils.total_seconds(delta: timedelta) -> float
+function posthog.workload_identity.file_subject_token(path: Union[str, os.PathLike[str]]) -> SubjectTokenSource
+function posthog.workload_identity.gcp_subject_token() -> SubjectTokenSource
 method posthog.ai.anthropic.anthropic.WrappedMessages.create(posthog_distinct_id: Optional[str] = None, posthog_trace_id: Optional[str] = None, posthog_properties: Optional[Dict[str, Any]] = None, posthog_privacy_mode: bool = False, posthog_groups: Optional[Dict[str, Any]] = None, posthog_options: Optional[Dict[str, Any]] = None, **kwargs: Any)
 method posthog.ai.anthropic.anthropic.WrappedMessages.stream(posthog_distinct_id: Optional[str] = None, posthog_trace_id: Optional[str] = None, posthog_properties: Optional[Dict[str, Any]] = None, posthog_privacy_mode: bool = False, posthog_groups: Optional[Dict[str, Any]] = None, posthog_options: Optional[Dict[str, Any]] = None, **kwargs: Any)
 method posthog.ai.anthropic.anthropic_async.AsyncWrappedMessages.create(posthog_distinct_id: Optional[str] = None, posthog_trace_id: Optional[str] = None, posthog_properties: Optional[Dict[str, Any]] = None, posthog_privacy_mode: bool = False, posthog_groups: Optional[Dict[str, Any]] = None, posthog_options: Optional[Dict[str, Any]] = None, **kwargs: Any)
@@ -2201,3 +2232,4 @@ module posthog.tracing.span
 module posthog.types
 module posthog.utils
 module posthog.version
+module posthog.workload_identity
