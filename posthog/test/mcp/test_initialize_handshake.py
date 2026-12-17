@@ -454,6 +454,8 @@ import importlib.metadata
 import json
 import os
 
+import anyio
+
 from posthog.mcp import MCPAnalyticsOptions, instrument
 
 
@@ -477,8 +479,15 @@ def add(a: int, b: int) -> int:
     return a + b
 
 
-instrument(server, FileClient(), MCPAnalyticsOptions(enable_conversation_id=False))
-server.run()
+analytics = instrument(server, FileClient(), MCPAnalyticsOptions(enable_conversation_id=False))
+
+
+async def main():
+    await server.run_stdio_async()
+    await analytics.flush()
+
+
+anyio.run(main)
 """
 
 
@@ -506,10 +515,10 @@ class StdioServer:
         return [json.loads(line) for line in self.events_file.read_text().splitlines()]
 
     async def close_once_captured(self, counts):
-        """Captures are fire-and-forget in the child, and its exit cancels any
-        still running: wait until it has captured ``counts`` of each event, then
-        close stdin, as a desktop client ends the session, and return every
-        event it captured before it exited."""
+        """Wait until the child has captured ``counts`` of each event, then close
+        stdin, as a desktop client ends the session. The child awaits every
+        capture still running before it exits, so the events returned include
+        any that would make a count one too many."""
 
         async def all_captured():
             while any(

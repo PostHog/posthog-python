@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures
 import threading
 
 from posthog.mcp import PostHogMCP
@@ -117,19 +118,16 @@ def test_sync_drain_is_scoped_to_owner():
     assert second_started.wait(timeout=DEADLOCK_SECONDS)
 
     # The second capture runs until released, so a drain that waits on it never returns.
-    drainer = threading.Thread(
-        target=instrumentation.drain_pending_sync, args=(first_owner,)
-    )
-    drainer.start()
-    try:
-        drainer.join(timeout=DEADLOCK_SECONDS)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        drained = executor.submit(instrumentation.drain_pending_sync, first_owner)
+        try:
+            drained.result(timeout=DEADLOCK_SECONDS)
 
-        assert not drainer.is_alive()
-        assert first_done == [True]
-        assert not second_done.is_set()
-    finally:
-        release_second.set()
-        instrumentation.drain_pending_sync(second_owner, timeout=DEADLOCK_SECONDS)
+            assert first_done == [True]
+            assert not second_done.is_set()
+        finally:
+            release_second.set()
+            instrumentation.drain_pending_sync(second_owner, timeout=DEADLOCK_SECONDS)
 
     assert second_done.is_set()
 
