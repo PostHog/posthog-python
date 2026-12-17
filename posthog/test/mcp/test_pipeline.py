@@ -34,6 +34,7 @@ from posthog.mcp._sink import McpCaptureOptions, McpEventSink, process_mcp_event
 from posthog.test.capture_helpers import patch_capture_send, sent_events
 from posthog.mcp._truncation import (
     MAX_EVENT_BYTES,
+    _MAX_USER_INTENT_LENGTH,
     normalize,
     truncate_event,
     truncate_text,
@@ -1295,7 +1296,6 @@ def _straddling(identifier: str, cut: int) -> str:
     return f"{shrinking_start} {padding}{identifier} " + "tail " * 2000
 
 
-@guards_super_linear_work
 @pytest.mark.parametrize(
     "intent",
     [
@@ -1304,8 +1304,19 @@ def _straddling(identifier: str, cut: int) -> str:
         pytest.param("-----BEGIN PRIVATE KEY ----- " * 50_000, id="pem headers"),
     ],
 )
-def test_intent_scan_is_bounded_by_what_truncation_keeps(intent):
+def test_intent_scan_is_bounded_by_what_truncation_keeps(monkeypatch, intent):
+    redact = sanitization._redact_free_text
+    scanned = []
+
+    def recording_redact(text):
+        scanned.append(len(text))
+        return redact(text)
+
+    monkeypatch.setattr(sanitization, "_redact_free_text", recording_redact)
     _captured_intent(intent)
+
+    assert scanned
+    assert max(scanned) <= _MAX_USER_INTENT_LENGTH + sanitization._SCAN_MARGIN
 
 
 @pytest.mark.parametrize("cut", [2048, 3072], ids=["at the limit", "at the margin"])
