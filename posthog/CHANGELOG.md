@@ -1,5 +1,11 @@
 # posthog
 
+## 8.17.12 — 2026-12-17
+
+### Patch changes
+
+- [789989b2](https://github.com/posthog/posthog-python/commit/789989b211ea546f61d0dd656dd8aeaba395681e) Avoid retrying async feature flag requests when the connection is refused. — Thanks @shuaiyafei!
+
 ## 8.17.11 — 2026-12-17
 
 ### Patch changes
