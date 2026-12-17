@@ -418,10 +418,14 @@ class _BlockingCallRunner:
             # Freed before the outcome is published, so the caller's next call
             # doesn't find the runner busy.
             with self._idle:
-                if release or abandoned.is_set():
+                late = abandoned.is_set()
+                if release or late:
                     self._release_locked(call_id)
                 else:
                     self._worker_done.add(call_id)
+            if late and outcome[0] and inspect.iscoroutine(outcome[1]):
+                # Nobody will await a coroutine returned after the caller gave up.
+                outcome[1].close()
             outcomes.put(outcome)
 
         try:

@@ -5,6 +5,7 @@ These tests follow the patterns from the TypeScript implementation in posthog-js
 """
 
 import asyncio
+import inspect
 import threading
 import time
 import unittest
@@ -868,6 +869,33 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
             client._load_feature_flags()
 
         mock_get.assert_not_called()
+
+    @unittest.skipUnless(
+        hasattr(inspect, "markcoroutinefunction"), "needs Python 3.12+"
+    )
+    def test_a_marked_coroutine_function_that_blocks_is_time_limited(self):
+        import asyncio
+
+        release = threading.Event()
+
+        class BlocksBeforeReturning(MockCacheProvider):
+            def get_flag_definitions(self):
+                release.wait(2)
+                return asyncio.sleep(0, None)
+
+        BlocksBeforeReturning.get_flag_definitions = inspect.markcoroutinefunction(
+            BlocksBeforeReturning.get_flag_definitions
+        )
+        self.cache_provider = BlocksBeforeReturning()
+        client = self._create_client_with_cache()
+
+        started = time.monotonic()
+        try:
+            with self.assertRaises(TimeoutError):
+                client._call_flag_definition_cache_provider("get_flag_definitions")
+            self.assertLess(time.monotonic() - started, 1)
+        finally:
+            release.set()
 
     def test_a_provider_timeout_error_does_not_block_later_calls(self):
         class FailsOnce(MockCacheProvider):

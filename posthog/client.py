@@ -4549,10 +4549,10 @@ class Client(object):
         """Call a provider method and return its result, awaiting it when it is
         awaitable.
 
-        Sync and async provider calls share one slot, so they run one at a time:
-        a sync method runs on the sync runner's worker thread, as it may block,
-        and an ``async def`` method is awaited on the async runner while holding
-        the slot. Each call, including awaiting what a sync method returns, gets
+        Provider calls run one at a time: each method is called on the sync
+        runner's worker thread, as it may block, and an awaitable it returns is
+        awaited on the async runner while still holding the slot. Each call,
+        including awaiting its result, gets
         ``_FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS`` in total and raises
         ``TimeoutError`` past that. While a call that timed out is still running,
         later calls raise ``TimeoutError`` at once, or with ``wait_for_idle`` once
@@ -4561,7 +4561,6 @@ class Client(object):
         """
         timeout = _FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS
         deadline = time.monotonic() + timeout
-        method = getattr(self._flag_definition_cache_provider, method_name)
         runner = self._flag_definition_cache_provider_sync_runner
 
         def admit() -> None:
@@ -4583,19 +4582,14 @@ class Client(object):
 
         token = self._lifecycle_callback_context.set(True)
         try:
-            if inspect.iscoroutinefunction(method):
-                return runner.run_held(
-                    lambda remaining: self._run_flag_definition_cache_provider_awaitable(
-                        method(*args), time.monotonic() + remaining
-                    ),
-                    timeout=timeout,
-                    wait_for_idle=wait_for_idle,
-                    admit=admit,
-                )
-            # Awaiting what a sync method returned keeps the slot and the callback
-            # context, in the same budget, so no other call or shutdown can get in.
+            # Every method, even one marked as a coroutine function, is called on
+            # the worker thread, since it may block before returning an awaitable.
+            # Awaiting the result keeps the slot and the callback context, in the
+            # same budget, so no other call or shutdown can get in.
             return runner.run_then_held(
-                lambda: method(*args),
+                lambda: getattr(self._flag_definition_cache_provider, method_name)(
+                    *args
+                ),
                 lambda result, remaining: (
                     self._run_flag_definition_cache_provider_awaitable(
                         result, time.monotonic() + remaining
