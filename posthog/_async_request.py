@@ -14,6 +14,7 @@ from .request import (
     USER_AGENT,
     normalize_host,
     _remote_config_path,
+    _is_connection_refused,
 )
 from .utils import remove_trailing_slash
 
@@ -100,8 +101,8 @@ async def async_flags(
                     "/flags/?v=4", content=data, headers=headers, timeout=timeout
                 )
                 return await asyncio.to_thread(_process_flags_response, response)
-            except httpx_module.TransportError:
-                if failed_attempt >= retries:
+            except httpx_module.TransportError as error:
+                if failed_attempt >= retries or _is_connection_refused(error):
                     raise
             except APIError as error:
                 if error.status not in (502, 504) or failed_attempt >= retries:

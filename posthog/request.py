@@ -311,7 +311,7 @@ def _process_response(
 
 
 def _is_connection_refused(exc: BaseException) -> bool:
-    """Return True when a requests transport error wraps a refused connection."""
+    """Return True when a transport error wraps a refused connection."""
     pending: List[Any] = [exc]
     seen = set()
     while pending:
@@ -321,6 +321,13 @@ def _is_connection_refused(exc: BaseException) -> bool:
         seen.add(id(current))
         if isinstance(current, ConnectionRefusedError):
             return True
+        # Multi-address hosts report one error per address in an exception group.
+        # Any address that failed another way keeps the failure transient.
+        group = getattr(current, "exceptions", None)
+        if isinstance(current, BaseException) and isinstance(group, tuple):
+            if group and all(_is_connection_refused(error) for error in group):
+                return True
+            continue
         if isinstance(current, BaseException):
             pending.extend(current.args)
             pending.append(current.__cause__)
