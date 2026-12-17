@@ -438,6 +438,31 @@ class TestBackgroundEventLoopRunner(unittest.TestCase):
         finally:
             runner.close()
 
+    def test_an_awaitable_given_up_on_before_it_starts_never_runs(self):
+        runner = _BackgroundEventLoopRunner()
+        release = threading.Event()
+        ran = []
+
+        async def block_loop():
+            release.wait(2)
+
+        async def provider():
+            ran.append(True)
+
+        try:
+            runner.run(asyncio.sleep(0))
+            loop = runner._loop
+            assert loop is not None
+            asyncio.run_coroutine_threadsafe(block_loop(), loop)
+            with self.assertRaises(TimeoutError):
+                runner.run(provider(), timeout=0.05)
+            release.set()
+            time.sleep(0.1)
+            self.assertEqual(ran, [])
+        finally:
+            release.set()
+            runner.close()
+
     def test_close_timeout_returns_while_loop_is_blocked(self):
         runner = _BackgroundEventLoopRunner()
         release = threading.Event()

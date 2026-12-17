@@ -97,7 +97,7 @@ class _BackgroundEventLoopRunner:
                 with self._lock:
                     if loop is self._loop and not self._close_requested:
                         finished = threading.Event()
-                        wrapped = self._await_result(awaitable, finished)
+                        wrapped = self._await_result(awaitable, finished, deadline)
                         try:
                             future = asyncio.run_coroutine_threadsafe(wrapped, loop)
                         except BaseException:
@@ -186,9 +186,15 @@ class _BackgroundEventLoopRunner:
 
     @staticmethod
     async def _await_result(
-        awaitable: Awaitable[Any], finished: Optional[threading.Event] = None
+        awaitable: Awaitable[Any],
+        finished: Optional[threading.Event] = None,
+        deadline: Optional[float] = None,
     ) -> Any:
         try:
+            if deadline is not None and time.monotonic() >= deadline:
+                # The loop picked this up after the caller gave up: never start it.
+                _BackgroundEventLoopRunner._close_awaitable(awaitable)
+                raise TimeoutError("awaitable expired before it started")
             return await awaitable
         finally:
             if finished is not None:
