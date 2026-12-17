@@ -71,7 +71,9 @@ class StalledFlushClient(FakeClient):
     def flush(self, timeout_seconds=10):
         self._flush_threads.append(threading.current_thread())
         self._loop.call_soon_threadsafe(self._entered.put_nowait, None)
-        self._release.wait(timeout=DEADLOCK_SECONDS)
+        # Outlasts every test's own DEADLOCK_SECONDS wait, so a test that needs the
+        # release fails on its deadline before this fake gives up and unblocks.
+        self._release.wait(timeout=2 * DEADLOCK_SECONDS)
         if self._error is not None:
             raise self._error
 
