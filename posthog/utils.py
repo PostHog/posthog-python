@@ -253,7 +253,11 @@ _LONE_SURROGATE = re.compile(
 
 
 def _has_lone_surrogate(value: Any) -> bool:
-    return isinstance(value, str) and _LONE_SURROGATE.search(value) is not None
+    return (
+        isinstance(value, str)
+        and not value.isascii()
+        and _LONE_SURROGATE.search(value) is not None
+    )
 
 
 def _drop_ill_formed_ids(logger: logging.Logger, msg: dict) -> bool:
@@ -262,14 +266,13 @@ def _drop_ill_formed_ids(logger: logging.Logger, msg: dict) -> bool:
     An ID is never repaired, because two broken IDs could become one.
     """
     properties = msg.get("properties")
-    session_ids = (
-        (properties.get("$session_id"), properties.get("$window_id"))
-        if isinstance(properties, dict)
-        else ()
-    )
-    if not any(
-        _has_lone_surrogate(value)
-        for value in (msg.get("event"), msg.get("distinct_id"), *session_ids)
+    if not isinstance(properties, dict):
+        properties = {}
+    if not (
+        _has_lone_surrogate(msg.get("event"))
+        or _has_lone_surrogate(msg.get("distinct_id"))
+        or _has_lone_surrogate(properties.get("$session_id"))
+        or _has_lone_surrogate(properties.get("$window_id"))
     ):
         return False
     _warn_once(
