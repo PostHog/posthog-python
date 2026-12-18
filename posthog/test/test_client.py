@@ -1299,6 +1299,14 @@ class TestClient(unittest.TestCase):
             self.assertTrue(polled_after_error.wait(5))
         self.assertTrue(client.poller.is_alive())
 
+    @mock.patch("posthog.client.get")
+    def test_load_feature_flags_interrupted_does_not_start_poller(self, patch_get):
+        patch_get.side_effect = KeyboardInterrupt
+        client = Client(FAKE_TEST_API_KEY, secret_key="test", debug=True)
+        with self.assertRaises(KeyboardInterrupt):
+            client.load_feature_flags()
+        self.assertIsNone(client.poller)
+
     @mock.patch("posthog.client.flags")
     def test_dont_override_capture_with_local_flags(self, patch_flags):
         patch_flags.return_value = {"featureFlags": {"beta-feature": "random-variant"}}
