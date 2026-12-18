@@ -324,6 +324,9 @@ def health():
         "feature_flags_local_evaluation_v2",
         # /init honors feature_flags_polling_interval_ms and feature_flags_polling_default.
         "feature_flags_definition_polling_v1",
+        # The SDK accepts negative feature_flags_polling_interval_ms values and
+        # applies the same floor as any interval below the minimum.
+        "feature_flags_definition_polling_negative_interval_v1",
         # Remote /flags requests send ?v=4 and read the v4 flag record.
         "flags_response_v4",
         # The legacy payload accessor is exposed on /get_feature_flag_payload.

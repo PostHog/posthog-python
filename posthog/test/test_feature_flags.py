@@ -4497,6 +4497,98 @@ class TestLocalEvaluation(unittest.TestCase):
 
         patch_poll.assert_not_called()
 
+    @parameterized.expand(
+        [("unauthorized", 401), ("quota_limited", 402), ("forbidden", 403)]
+    )
+    @mock.patch("posthog.client.Poller")
+    @mock.patch("posthog.client.get")
+    def test_poll_interval_disabled_reads_retry_after_unauthorized_or_quota_limited_first_load(
+        self, _name, status, patch_get, patch_poll
+    ):
+        patch_get.side_effect = APIError(status, f"status {status}")
+        client, now = self._polling_disabled_client_with_clock()
+
+        self.assertIsNone(self._read_locally(client))
+        for _ in range(3):
+            self.assertIsNone(self._read_locally(client))
+        self.assertEqual(patch_get.call_count, 1)
+
+        # A second failure counts toward the backoff: the next retry waits 10 seconds.
+        now[0] += 5
+        self.assertIsNone(self._read_locally(client))
+        self.assertEqual(patch_get.call_count, 2)
+        now[0] += 9
+        self.assertIsNone(self._read_locally(client))
+        self.assertEqual(patch_get.call_count, 2)
+
+        patch_get.side_effect = None
+        patch_get.return_value = GetResponse(
+            data={
+                "flags": [
+                    {
+                        "id": 1,
+                        "key": "beta-feature",
+                        "active": True,
+                        "filters": {
+                            "groups": [{"properties": [], "rollout_percentage": 100}]
+                        },
+                    }
+                ],
+                "group_type_mapping": {},
+                "cohorts": {},
+            }
+        )
+        now[0] += 1
+        self.assertTrue(self._read_locally(client))
+        self.assertEqual(patch_get.call_count, 3)
+
+        now[0] += 30 * 60
+        self._read_locally(client)
+        self.assertEqual(patch_get.call_count, 3)
+        patch_poll.assert_not_called()
+
+    @parameterized.expand([("unauthorized", 401), ("quota_limited", 402)])
+    @mock.patch("posthog.client.Poller")
+    @mock.patch("posthog.client.get")
+    def test_poll_interval_disabled_reads_retry_after_unauthorized_or_quota_limited_startup_load(
+        self, _name, status, patch_get, _patch_poll
+    ):
+        patch_get.side_effect = APIError(status, f"status {status}")
+        client, now = self._polling_disabled_client_with_clock()
+        client.load_feature_flags()
+        self.assertEqual(client.feature_flags, [])
+
+        self._read_locally(client)
+        self.assertEqual(patch_get.call_count, 1)
+
+        patch_get.side_effect = None
+        patch_get.return_value = GetResponse(
+            data={"flags": [], "group_type_mapping": {}, "cohorts": {}}
+        )
+        now[0] += 5
+        self._read_locally(client)
+        self.assertEqual(patch_get.call_count, 2)
+
+    @parameterized.expand([("unauthorized", 401), ("quota_limited", 402)])
+    @mock.patch("posthog.client.Poller")
+    @mock.patch("posthog.client.get")
+    def test_poll_interval_disabled_reads_do_not_retry_after_unauthorized_or_quota_limited_refresh_of_loaded_definitions(
+        self, _name, status, patch_get, _patch_poll
+    ):
+        patch_get.return_value = GetResponse(
+            data={"flags": [], "group_type_mapping": {}, "cohorts": {}}
+        )
+        client, now = self._polling_disabled_client_with_clock()
+        client.load_feature_flags()
+
+        patch_get.side_effect = APIError(status, f"status {status}")
+        client.load_feature_flags()
+        self.assertEqual(client.feature_flags, [])
+
+        now[0] += 30 * 60
+        self._read_locally(client)
+        self.assertEqual(patch_get.call_count, 2)
+
     @mock.patch("posthog.client.Poller")
     @mock.patch("posthog.client.get")
     def test_poll_interval_disabled_bulk_read_retries_failed_first_load_with_backoff(

@@ -108,6 +108,7 @@ def test_health_and_init_use_one_codec(adapter, monkeypatch, env_value, codec):
     assert "feature_flag_payloads" in capabilities
     assert "feature_flags_local_evaluation_v2" in capabilities
     assert "feature_flags_definition_polling_v1" in capabilities
+    assert "feature_flags_definition_polling_negative_interval_v1" in capabilities
     assert "capture_v0" not in capabilities
     assert "capture_ai_v0" not in capabilities
     assert [c for c in capabilities if c.startswith("encoding_")] == [

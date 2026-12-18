@@ -1670,6 +1670,9 @@ class Client(object):
         )
         self._definition_loads_in_flight = 0
         self._definition_loading_thread_ids: List[int] = []
+        # Separate from feature_flags being set: a 401 or 402 clears definitions to
+        # [] without loading any, and reads must keep retrying until one loads.
+        self._definitions_loaded = False
         self._failed_definition_loads = 0
         self._next_definition_load_retry_at = 0.0
         self.distinct_ids_feature_flags_reported = SizeLimitedDict(MAX_DICT_SIZE, set)
@@ -2308,6 +2311,7 @@ class Client(object):
         """
         flags = flags or []
         self._set_feature_flags(flags, _parse_definitions(flags))
+        self._definitions_loaded = True
 
     def _set_feature_flags(
         self, flags: List[Any], parsed_v2_definitions: Dict[str, _ParsedDefinition]
@@ -4638,6 +4642,7 @@ class Client(object):
                 self._flags_etag = None
             old_fingerprint = self._flag_definition_fingerprint
             self._set_feature_flags(flags, _parsed_v2_definitions)
+            self._definitions_loaded = True
             self.group_type_mapping = data["group_type_mapping"]
             self.cohorts = data["cohorts"]
             self._property_matching_version = data.get("property_matching_version", 1)
@@ -4946,7 +4951,7 @@ class Client(object):
                         "More information: https://posthog.com/docs/api/overview"
                     )
                     self.log.error("[FEATURE FLAGS] %s", detail)
-                    self.feature_flags = []
+                    self._set_feature_flags([], {})
                     self.group_type_mapping = {}
                     self.cohorts = {}
                     self._property_matching_version = 1
@@ -4971,7 +4976,7 @@ class Client(object):
                         "[FEATURE FLAGS] PostHog feature flags quota limited, resetting feature flag data.  Learn more about billing limits at https://posthog.com/docs/billing/limits-alerts"
                     )
                     # Reset all feature flag data when quota limited
-                    self.feature_flags = []
+                    self._set_feature_flags([], {})
                     self.group_type_mapping = {}
                     self.cohorts = {}
                     self._property_matching_version = 1
@@ -5072,16 +5077,14 @@ class Client(object):
         With polling disabled, a read retries only when no load is in flight and
         the backoff since the last failed attempt has passed.
         """
-        if not (
-            self.feature_flags is None
-            and self.personal_api_key
-            and self.enable_local_evaluation
-        ):
+        if not (self.personal_api_key and self.enable_local_evaluation):
             return
         if self.poll_interval or self.disabled:
-            self.load_feature_flags()
+            if self.feature_flags is None:
+                self.load_feature_flags()
             return
-        self._load_feature_flags_tracking_failures(from_read=True)
+        if not self._definitions_loaded:
+            self._load_feature_flags_tracking_failures(from_read=True)
 
     def _load_feature_flags_tracking_failures(self, *, from_read: bool) -> None:
         thread_id = threading.get_ident()
@@ -5094,12 +5097,12 @@ class Client(object):
                 # Use the in-flight load's result rather than evaluating without
                 # definitions. A read from the loading thread itself must not wait.
                 self._definition_load_finished.wait_for(
-                    lambda: self.feature_flags is not None
+                    lambda: self._definitions_loaded
                     or not self._definition_loads_in_flight,
                     timeout=_DEFINITION_LOAD_WAIT_SECONDS,
                 )
             if from_read and (
-                self.feature_flags is not None
+                self._definitions_loaded
                 or self._definition_loads_in_flight
                 or self._definition_load_clock() < self._next_definition_load_retry_at
             ):
@@ -5113,7 +5116,7 @@ class Client(object):
                 self._definition_loads_in_flight -= 1
                 self._definition_loading_thread_ids.remove(thread_id)
                 self._definition_load_finished.notify_all()
-                if self.feature_flags is None:
+                if not self._definitions_loaded:
                     self._failed_definition_loads += 1
                     backoff = min(
                         _DEFINITION_LOAD_RETRY_BACKOFF_SECONDS
