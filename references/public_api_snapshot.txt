@@ -1265,6 +1265,7 @@ attribute posthog.poller.Poller.execute = execute
 attribute posthog.poller.Poller.interval = interval
 attribute posthog.poller.Poller.kwargs = kwargs
 attribute posthog.poller.Poller.stopped = threading.Event()
+attribute posthog.poller.log = logging.getLogger('posthog')
 attribute posthog.privacy_mode = False
 attribute posthog.project_api_key = None
 attribute posthog.project_root = None
