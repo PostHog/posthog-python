@@ -1,5 +1,11 @@
 # posthog
 
+## 8.18.1 — 2026-12-18
+
+### Patch changes
+
+- [96bf8304](https://github.com/posthog/posthog-python/commit/96bf830422e6fdf8fd3c0a20daecbd46e035df91) Stop losing the whole batch when a string holds a lone surrogate. An event whose name, `distinct_id`, `$session_id` or `$window_id` holds one is now dropped with a warning, and one in a property or option is sent as U+FFFD. — Thanks @eli-r-ph!
+
 ## 8.18.0 — 2026-12-18
 
 ### Minor changes
