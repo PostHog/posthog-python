@@ -1671,6 +1671,7 @@ class Client(object):
                 self.flag_definition_version, self._flag_definition_fingerprint
             )
         self._flags_etag: Optional[str] = None
+        self._last_successful_flag_poll: Optional[datetime] = None
         self._flag_definition_fetch_generation = 0
         self._flag_definition_published_generation = 0
         self._flag_definition_cache_generation = 0
@@ -2287,6 +2288,28 @@ class Client(object):
         """
         flags = flags or []
         self._set_feature_flags(flags, _parse_definitions(flags))
+
+    @property
+    def last_successful_flag_poll(self) -> Optional[datetime]:
+        """
+        Get the UTC time of the last poll that confirmed the local flag
+        definitions are current.
+
+        It moves when a poll applies the definitions in a 200 response, and when a
+        304 confirms the definitions already loaded. It does not move on network
+        or API errors, quota limiting, a missing ``secret_key``, a stale response
+        that was ignored, or definitions read from a
+        ``flag_definition_cache_provider``, because none of those confirm the
+        definitions are current. A value that stops moving means polling is
+        failing and the client is evaluating the last definitions it loaded.
+
+        Returns:
+            The UTC datetime of that poll, or None before the first one.
+
+        Category:
+            Feature flags
+        """
+        return self._last_successful_flag_poll
 
     def _set_feature_flags(
         self, flags: List[Any], parsed_v2_definitions: Dict[str, _ParsedDefinition]
@@ -4847,6 +4870,7 @@ class Client(object):
                     self.log.debug(
                         "[FEATURE FLAGS] Flags not modified (304), using cached data"
                     )
+                    self._last_successful_flag_poll = datetime.now(tz=timezone.utc)
                     self._last_feature_flag_poll = datetime.now(tz=timezone.utc)
                     return
 
@@ -4870,6 +4894,7 @@ class Client(object):
                 self._flags_etag = response.etag
                 self._flag_definition_published_generation = fetch_generation
                 self._flag_definition_cache_generation = fetch_generation
+                self._last_successful_flag_poll = datetime.now(tz=timezone.utc)
 
             self._warn_unresolvable_flags()
 
