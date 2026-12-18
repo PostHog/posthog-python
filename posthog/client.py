@@ -202,8 +202,7 @@ from posthog.utils import (
     _normalize_timestamp,
     _rfc3339_timestamp,
     _is_personal_api_key,
-    _drop_invalid_distinct_id,
-    _drop_invalid_event_name,
+    _drop_unsendable_event,
     _log_before_send_bad_return,
     _log_before_send_error,
     guess_timezone as guess_timezone,
@@ -3647,9 +3646,7 @@ class Client(object):
         self._normalize_event_uuid(msg)
         sent_uuid = msg["uuid"]
 
-        if _drop_invalid_event_name(self.log, msg):
-            return None
-        if _drop_invalid_distinct_id(self.log, msg):
+        if _drop_unsendable_event(self.log, msg):
             return None
 
         self.log.debug("queueing %s on the %s lane", msg["event"], lane.name)
