@@ -1289,15 +1289,17 @@ class TestClient(unittest.TestCase):
         client = Client(
             FAKE_TEST_API_KEY, secret_key=secret_key, debug=True, poll_interval=0.01
         )
-        self.addCleanup(client.shutdown)
-        with self.assertLogs("posthog", level="ERROR"):
-            if first_load_fails:
-                with self.assertRaises(APIError):
+        try:
+            with self.assertLogs("posthog", level="ERROR"):
+                if first_load_fails:
+                    with self.assertRaises(APIError):
+                        client.load_feature_flags()
+                else:
                     client.load_feature_flags()
-            else:
-                client.load_feature_flags()
-            self.assertTrue(polled_after_error.wait(5))
-        self.assertTrue(client.poller.is_alive())
+                self.assertTrue(polled_after_error.wait(5))
+            self.assertTrue(client.poller.is_alive())
+        finally:
+            client.shutdown()
 
     @mock.patch("posthog.client.get")
     def test_load_feature_flags_interrupted_does_not_start_poller(self, patch_get):
