@@ -265,8 +265,6 @@ class TestClient(unittest.TestCase):
             ),
             # A circular value fails cleaning, so its event is dropped before it is queued.
             ("circular_reference", "private-key", _CIRCULAR, ["valid"]),
-            # A value that survives cleaning but not json costs only its queued event.
-            ("unserializable_value", "private-key", complex(1, 2), ["valid"]),
         ]
     )
     def test_malformed_before_send_event_does_not_stop_consumer_or_shutdown(
@@ -299,6 +297,29 @@ class TestClient(unittest.TestCase):
         self.assertTrue(all(not consumer.is_alive() for consumer in client.consumers))
         self.assertNotIn("private-key", "\n".join(logs.output))
         self.assertNotIn("private-value", "\n".join(logs.output))
+
+    def test_complex_property_is_nulled_instead_of_dropping_the_event(self):
+        """A complex number is cleaned to null, so its event is still sent."""
+
+        def add_complex_property(event):
+            if event["event"] == "malformed":
+                event["properties"]["private-key"] = complex(1, 2)
+            return event
+
+        client = Client(
+            FAKE_TEST_API_KEY,
+            before_send=add_complex_property,
+            flush_at=2,
+            flush_interval=0.01,
+        )
+        with patch_capture_send("consumer") as mock_post:
+            client.capture("malformed", distinct_id="user1")
+            client.capture("valid", distinct_id="user1")
+            client.shutdown()
+
+        sent = sent_batch(mock_post)
+        self.assertEqual([event["event"] for event in sent], ["malformed", "valid"])
+        self.assertIsNone(sent[0]["properties"]["private-key"])
 
     def test_before_send_callback_works_with_all_event_types(self):
         """Test that before_send works with capture, set, etc."""

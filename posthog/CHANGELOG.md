@@ -1,5 +1,18 @@
 # posthog
 
+## 8.17.12 — 2026-12-17
+
+### Patch changes
+
+- [789989b2](https://github.com/posthog/posthog-python/commit/789989b211ea546f61d0dd656dd8aeaba395681e) Avoid retrying async feature flag requests when the connection is refused. — Thanks @shuaiyafei!
+
+## 8.17.11 — 2026-12-17
+
+### Patch changes
+
+- [8a818ef2](https://github.com/posthog/posthog-python/commit/8a818ef20a2e95920fa39c5338efa7a1d782b390) Stop dropping whole events when a property is a complex number. The value is now sent as `null`. — Thanks @Harsh23Kashyap!
+- [02ed09d7](https://github.com/posthog/posthog-python/commit/02ed09d79c2893f807be473803f3b9bc5f4f0131) `posthog.ai.openai`: capture the name and input of custom tool calls in streamed Chat Completions. They stream in `custom` rather than `function`, so `$ai_output_choices` recorded them with an empty name and arguments; they are now captured in the same shape as non-streamed custom tool calls. — Thanks @MaiAditya!
+
 ## 8.17.10 — 2026-12-17
 
 ### Patch changes
