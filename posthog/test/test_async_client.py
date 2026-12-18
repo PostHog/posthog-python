@@ -13,7 +13,11 @@ import pytest
 
 from posthog import AsyncClient, AsyncPosthog, CaptureCompression
 from posthog.capture_send import _CAPTURE_AI_V1_PATH, _CAPTURE_V1_PATH
-from posthog.consumer import AI_MAX_PROPERTIES_SIZE, MAX_MSG_SIZE
+from posthog._event_limit import (
+    AI_MAX_EVENT_BYTES_CEILING,
+    AI_STARTING_MAX_EVENT_BYTES,
+)
+from posthog.consumer import MAX_MSG_SIZE
 from posthog.contexts import (
     identify_context,
     new_context,
@@ -372,8 +376,8 @@ async def test_capture_immediate_supports_async_before_send():
     ("method_name", "client_kwargs", "payload_size", "sent"),
     [
         ("capture_immediate", {}, MAX_MSG_SIZE, False),
-        ("capture_ai_immediate", {}, AI_MAX_PROPERTIES_SIZE - 1024, True),
-        ("capture_ai_immediate", {}, AI_MAX_PROPERTIES_SIZE, False),
+        ("capture_ai_immediate", {}, AI_STARTING_MAX_EVENT_BYTES - 1024, True),
+        ("capture_ai_immediate", {}, AI_STARTING_MAX_EVENT_BYTES, False),
         ("capture_ai_immediate", {"capture_ai_max_event_bytes": 1024}, 2048, False),
     ],
 )
@@ -470,7 +474,7 @@ async def test_ai_events_queue_on_their_own_lane_and_flush_drains_both():
         client.capture_ai(
             "$ai_generation",
             distinct_id="user-1",
-            properties={"$ai_input": "x" * AI_MAX_PROPERTIES_SIZE},
+            properties={"$ai_input": "x" * AI_STARTING_MAX_EVENT_BYTES},
         )
         await client.flush(timeout_seconds=1)
         assert sent == {
@@ -898,7 +902,7 @@ def test_capture_before_loop_starts_is_flushed_when_loop_runs():
         ("flush_interval", 0),
         ("capture_ai_max_queue_size", 0),
         ("capture_ai_timeout", 0),
-        ("capture_ai_max_event_bytes", AI_MAX_PROPERTIES_SIZE + 1),
+        ("capture_ai_max_event_bytes", AI_MAX_EVENT_BYTES_CEILING + 1),
     ],
 )
 def test_rejects_invalid_batch_settings(option, value):

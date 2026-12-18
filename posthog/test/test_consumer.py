@@ -253,6 +253,15 @@ class TestConsumer(unittest.TestCase):
         with self.assertLogs("posthog", level="ERROR"):
             self.assertEqual(consumer.next(), [])
 
+    def test_assigned_max_msg_size_applies_at_batch_build(self) -> None:
+        q = Queue()
+        consumer = Consumer(q, "")
+        consumer.max_msg_size = 2048
+        q.put(self._ai_event(**{"$ai_input": "x" * 4096}))
+
+        with self.assertLogs("posthog", level="ERROR"):
+            self.assertEqual(consumer.next(), [])
+
     def test_next_balances_dequeued_work_if_batching_is_interrupted(self) -> None:
         q = Queue()
         consumer = Consumer(q, "")
