@@ -21,7 +21,12 @@ Release tags use package-prefixed names:
 1. When making changes, include a changeset: `sampo add`
 2. Create a PR with your changes and the changeset file
 3. Merge to `main` (no release label required)
-4. Approve the release in Slack when prompted — this triggers the version bump, publishes packages with changed versions to PyPI, creates package tags, and creates GitHub Releases for tagged packages
+4. Before approval, the `Prepare release` job runs Sampo and regenerates the SDK reference without any release credentials, uploads the result as a `release-patch-<attempt>` artifact, and shows the version and changelog changes in its job summary. Review it before approving.
+5. Approve the release in Slack when prompted. The `Release packages` job is the only job in the `Release` environment, so each release needs one approval. It applies the approved patch, commits it to `main`, publishes packages with changed versions to PyPI, creates package tags, and creates GitHub Releases for tagged packages
+
+If the release fails after approval, re-run the failed jobs. If `main` already contains the release commit, the rerun skips the commit and publishes the missing packages from that commit. If the patch no longer applies to `main`, the rerun fails; use the latest release run for `main` instead.
+
+PyPI trusted publishing for `posthog`, `posthoganalytics` and `openfeature-provider-posthog` should require the `Release` environment and the `release.yml` workflow, so only the approved job can publish.
 
 You can also trigger a release manually via the workflow's `workflow_dispatch` trigger (still requires pending changesets).
 
@@ -30,9 +35,9 @@ You can also trigger a release manually via the workflow's `workflow_dispatch` t
 
 ## Failed or cancelled release
 
-The independent [release failure notification workflow](.github/workflows/release-failure-notification.yml) checks every completed `main` release attempt and alerts if a job failed, timed out, or was cancelled. This includes runner startup failures and cancellations with job records. It also alerts when the run did not succeed, no job failed, and a publish job (`Publish posthog`, `Publish posthoganalytics`, or `Publish openfeature-provider-posthog`) was never created, for example when GitHub Actions stops a run before the publish jobs start. Once every publish job succeeds, alerts describe follow-up problems rather than claiming the release failed, and the workflow alerts if the released Slack notification was skipped. It only acts on runs that a push or a manual dispatch started in this repository.
+The independent [release failure notification workflow](.github/workflows/release-failure-notification.yml) checks every completed `main` release attempt and alerts if a job failed, timed out, or was cancelled. This includes runner startup failures and cancellations with job records. It also alerts when the run did not succeed, no job failed, and the `Release packages` job was never created, for example when GitHub Actions stops a run before that job starts. Once the `Release packages` job succeeds, alerts describe follow-up problems rather than claiming the release failed, and the workflow alerts if the released Slack notification was skipped. It only acts on runs that a push or a manual dispatch started in this repository.
 
-Cancelled runs with no jobs are ignored, including superseded queued runs and manual cancellations before any job is created. A version-bump failure before any steps ran is also ignored when the rejection-reply step confirms an explicit rejection in the same attempt and no other job failed.
+Cancelled runs with no jobs are ignored, including superseded queued runs and manual cancellations before any job is created. A `Release packages` failure before any steps ran is also ignored when the rejection-reply step confirms an explicit rejection in the same attempt and no other job failed.
 
 Job inspection retries transient GitHub API failures up to three times. If inspection still fails, it logs the HTTP status or error type and message, then posts a fallback alert with the overall run status and logs link so the release can be checked manually. Error diagnostics stay in the run log, not in the Slack message.
 
