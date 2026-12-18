@@ -1672,8 +1672,6 @@ class Client(object):
                 self.flag_definition_version, self._flag_definition_fingerprint
             )
         self._flags_etag: Optional[str] = None
-        # Set only by a poll that confirms the definitions in memory are current,
-        # unlike _last_feature_flag_poll, which records that a poll ran at all.
         self._last_successful_flag_poll: Optional[datetime] = None
         self._flag_definition_fetch_generation = 0
         self._flag_definition_published_generation = 0
@@ -4899,7 +4897,6 @@ class Client(object):
                 self._flags_etag = response.etag
                 self._flag_definition_published_generation = fetch_generation
                 self._flag_definition_cache_generation = fetch_generation
-                # The definitions in memory are now the ones this ETag describes.
                 self._last_successful_flag_poll = datetime.now(tz=timezone.utc)
 
             self._warn_unresolvable_flags()

@@ -193,8 +193,9 @@ class TestLastSuccessfulFlagPoll(unittest.TestCase):
             client,
             GetResponse(data=_definitions(FLAG), etag="etag-1", not_modified=False),
         )
-        first = client.last_successful_flag_poll
-        self._poll(client, error=APIError(status=500, message="server error"))
+        self._poll_and_assert_untouched(
+            client, error=APIError(status=500, message="server error")
+        )
 
         self._poll(
             client,
@@ -205,4 +206,4 @@ class TestLastSuccessfulFlagPoll(unittest.TestCase):
             ),
         )
 
-        self.assertGreaterEqual(client.last_successful_flag_poll, first)
+        self.assertGreater(client.last_successful_flag_poll, UNTOUCHED)
