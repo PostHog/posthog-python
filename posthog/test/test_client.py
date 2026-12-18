@@ -1269,8 +1269,13 @@ class TestClient(unittest.TestCase):
         self, _name, status, first_load_fails, patch_get
     ):
         secret_key = "poller-debug-error-key"
+        recovered_flag = {
+            "id": 1,
+            "key": "recovered-flag",
+            "active": True,
+            "filters": {"groups": [{"properties": [], "rollout_percentage": 100}]},
+        }
         calls = 0
-        polled_after_error = threading.Event()
 
         def get(key, *args, **kwargs):
             nonlocal calls
@@ -1282,7 +1287,13 @@ class TestClient(unittest.TestCase):
                     data={"flags": [], "group_type_mapping": {}, "cohorts": {}}
                 )
             if calls > 2:
-                polled_after_error.set()
+                return GetResponse(
+                    data={
+                        "flags": [recovered_flag],
+                        "group_type_mapping": {},
+                        "cohorts": {},
+                    }
+                )
             raise APIError(status, "error")
 
         patch_get.side_effect = get
@@ -1296,7 +1307,17 @@ class TestClient(unittest.TestCase):
                         client.load_feature_flags()
                 else:
                     client.load_feature_flags()
-                self.assertTrue(polled_after_error.wait(5))
+                self.assertTrue(
+                    _wait_until(
+                        lambda: client.get_feature_flag(
+                            "recovered-flag",
+                            "user-1",
+                            only_evaluate_locally=True,
+                            send_feature_flag_events=False,
+                        ),
+                        timeout=5,
+                    )
+                )
             self.assertTrue(client.poller.is_alive())
         finally:
             client.shutdown()
