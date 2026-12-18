@@ -1,5 +1,11 @@
 # posthog
 
+## 8.19.0 — 2026-12-18
+
+### Minor changes
+
+- [be83d2b6](https://github.com/posthog/posthog-python/commit/be83d2b6f719d4892942036416d4dae4133d9478) `Client.last_successful_flag_poll` is a new read-only property holding the UTC time of the last poll that confirmed the local flag definitions are current: a 200 whose definitions were applied, or a 304 matching the ETag of the definitions already loaded. It stays put on network and API errors, on quota limiting, when `secret_key` is missing, on a response ignored as stale, and on definitions read from a `flag_definition_cache_provider`, so a value that stops moving means polling is failing. It is `None` until the first successful poll. — Thanks @dpgaharwal!
+
 ## 8.18.2 — 2026-12-18
 
 ### Patch changes
