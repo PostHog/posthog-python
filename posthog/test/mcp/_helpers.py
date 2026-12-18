@@ -8,9 +8,17 @@ import asyncio
 import concurrent.futures
 import importlib.metadata
 
+import pytest
+
 MCP_MAJOR = int(importlib.metadata.version("mcp").split(".")[0])
 """Installed MCP SDK major. The suite runs under both 1.x and 2.x in CI; use
 this (and ``conftest.collect_ignore``) to scope tests coupled to one major."""
+
+
+# Bounds super-linear work, not speed: a test marked with this scans input that
+# takes well under a second, so a slow runner passes and only a quadratic or
+# backtracking regression reaches the bound.
+guards_super_linear_work = pytest.mark.timeout(60)
 
 
 class FakeClient:
