@@ -274,8 +274,12 @@ def extract_gemini_tools(kwargs: Dict[str, Any]) -> Optional[Any]:
         Tool definitions if present, None otherwise
     """
 
-    if "config" in kwargs and hasattr(kwargs["config"], "tools"):
-        return _redact_mcp_tool_credentials(kwargs["config"].tools)
+    config: Any = kwargs.get("config")
+    if hasattr(config, "tools"):
+        return _redact_mcp_tool_credentials(config.tools)
+    # google-genai also accepts config as a GenerateContentConfigDict
+    if isinstance(config, dict) and "tools" in config:
+        return _redact_mcp_tool_credentials(config["tools"])
 
     return None
 

@@ -133,7 +133,9 @@ def _clean_number(item):
         return int(item)
     if isinstance(item, (Decimal, numbers.Real)):
         return float(item)
-    return item
+    # Remaining numbers are complex, which json cannot write at all. Send null, as for
+    # other unserializable values, rather than lose the event.
+    return None
 
 
 def _clean_pydantic_model(item):

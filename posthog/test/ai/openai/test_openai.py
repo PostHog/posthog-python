@@ -1281,6 +1281,118 @@ async def test_custom_tool_calls_are_captured(mock_client, is_async):
     ]
 
 
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_streamed_custom_tool_calls_are_captured(mock_client, is_async):
+    """A streamed custom tool call sends its name and input in `custom`, not
+    `function`. It must be captured like the non-streamed one."""
+    from openai._models import construct_type
+
+    def chunk(delta, finish_reason=None):
+        # The SDK builds stream chunks with construct_type, which keeps the
+        # `custom` field and `type: "custom"` its delta types don't declare.
+        return construct_type(
+            type_=ChatCompletionChunk,
+            value={
+                "id": "test",
+                "model": "gpt-5",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "choices": [
+                    {"index": 0, "delta": delta, "finish_reason": finish_reason}
+                ],
+            },
+        )
+
+    chunks = [
+        chunk(
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": "call_fn",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": ""},
+                    }
+                ],
+            }
+        ),
+        chunk(
+            {
+                "tool_calls": [
+                    {"index": 0, "function": {"arguments": '{"location": "NY"}'}}
+                ]
+            }
+        ),
+        chunk(
+            {
+                "tool_calls": [
+                    {
+                        "index": 1,
+                        "id": "call_custom",
+                        "type": "custom",
+                        "custom": {"name": "code_exec", "input": ""},
+                    }
+                ]
+            }
+        ),
+        chunk({"tool_calls": [{"index": 1, "custom": {"input": "print("}}]}),
+        chunk({"tool_calls": [{"index": 1, "custom": {"input": "1)"}}]}),
+        chunk({}, finish_reason="tool_calls"),
+    ]
+
+    kwargs = dict(
+        model="gpt-5",
+        messages=[{"role": "user", "content": "Run it"}],
+        tools=[{"type": "custom", "custom": {"name": "code_exec"}}],
+        stream=True,
+        posthog_distinct_id="test-id",
+    )
+
+    if is_async:
+
+        async def mock_create(self, **kwargs):
+            return RecordingAsyncStream(chunks)
+
+        with patch(
+            "openai.resources.chat.completions.AsyncCompletions.create",
+            new=mock_create,
+        ):
+            client = AsyncOpenAI(api_key="test-key", posthog_client=mock_client)
+            async for _ in await client.chat.completions.create(**kwargs):
+                pass
+    else:
+        with patch(
+            "openai.resources.chat.completions.Completions.create",
+            return_value=chunks,
+        ):
+            client = OpenAI(api_key="test-key", posthog_client=mock_client)
+            list(client.chat.completions.create(**kwargs))
+
+    assert mock_client.capture_ai.call_count == 1
+    props = mock_client.capture_ai.call_args[1]["properties"]
+    assert props["$ai_output_choices"] == [
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "function",
+                    "id": "call_fn",
+                    "function": {
+                        "name": "get_weather",
+                        "arguments": '{"location": "NY"}',
+                    },
+                },
+                {
+                    "type": "function",
+                    "id": "call_custom",
+                    "function": {"name": "code_exec", "arguments": "print(1)"},
+                },
+            ],
+        }
+    ]
+
+
 def test_responses_api_tool_calls(mock_client, mock_responses_api_with_tool_calls):
     with patch(
         "openai.resources.responses.Responses.create",

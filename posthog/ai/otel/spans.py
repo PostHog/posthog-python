@@ -12,6 +12,10 @@ AI_SPAN_PREFIXES = ("gen_ai.", "llm.", "ai.", "traceloop.")
 # The PostHog AI OTLP endpoint rejects requests with more than 100 spans with a
 # non-retryable HTTP 400, losing the whole batch.
 _MAX_SPANS_PER_REQUEST = 100
+# Capture reads at most 4,194,304 bytes of a decompressed OTel request; the rest of the
+# budget is left for the resource and the parts of each span outside its attributes.
+_REQUEST_BUDGET_BYTES = 3_900_000
+_SPAN_ENVELOPE_BYTES = 1_000
 
 
 def is_ai_span(span: "ReadableSpan") -> bool:
