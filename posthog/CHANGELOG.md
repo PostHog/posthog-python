@@ -1,5 +1,11 @@
 # posthog
 
+## 8.18.2 — 2026-12-18
+
+### Patch changes
+
+- [1bd5d562](https://github.com/posthog/posthog-python/commit/1bd5d5628b00c6b522ea40eb4ce5f09829056112) `posthog.mcp`: report the right `$mcp_tool_description` and `$mcp_tool_category` for calls pinned to a tool version on FastMCP 3, calls through FastMCP 3 application middleware, and cold calls to raw low-level servers that set `resolve_original_tool`. — Thanks @soleroa for your first contribution 🎉!
+
 ## 8.18.1 — 2026-12-18
 
 ### Patch changes
