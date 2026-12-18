@@ -1187,6 +1187,10 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
 
         self.assertLess(time.monotonic() - started, 2)
         self.assertEqual(len(client.feature_flags), 2)
+        # Let the abandoned poll finish here, so it can't reach a later test's mocks.
+        self.cache_provider.release.set()
+        client.poller.join(2)
+        self.assertFalse(client.poller.is_alive())
 
     def test_shutdown_stops_waiting_for_a_blocked_poll(self):
         release = threading.Event()
@@ -1479,6 +1483,12 @@ class TestCacheProviderWithoutSecretKey(TestFlagDefinitionCacheProvider):
 
     @mock.patch("posthog.client.get")
     def test_poller_after_fork_refreshes_from_cache(self, mock_get):
+        # Other tests' pollers can hit the shared mock, so only count requests
+        # made from this client's poller thread.
+        requesting_threads = []
+        mock_get.side_effect = lambda *args, **kwargs: requesting_threads.append(
+            threading.current_thread()
+        )
         self.cache_provider.stored_data = self.sample_flags_data
         client = self._create_keyless_client(poll_interval=0.01)
 
@@ -1492,7 +1502,7 @@ class TestCacheProviderWithoutSecretKey(TestFlagDefinitionCacheProvider):
         self.assertGreaterEqual(self.cache_provider.get_call_count, 1)
         self.assertEqual(len(client.feature_flags), 2)
         self.assertEqual(self.cache_provider.should_fetch_call_count, 0)
-        mock_get.assert_not_called()
+        self.assertNotIn(client.poller, requesting_threads)
 
         client.join()
 
