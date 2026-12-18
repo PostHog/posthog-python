@@ -1252,12 +1252,6 @@ class TestMalformedCacheData(TestFlagDefinitionCacheProvider):
             "group_type_mapping": {},
             "cohorts": [],
         },
-        "flags_v2 a dict": {
-            "flags": [{"key": "x"}],
-            "group_type_mapping": {},
-            "cohorts": {},
-            "flags_v2": {"key": "y"},
-        },
         "group_type_mapping null": {
             "flags": [{"key": "x"}],
             "group_type_mapping": None,
@@ -1267,12 +1261,6 @@ class TestMalformedCacheData(TestFlagDefinitionCacheProvider):
             "flags": [{"key": "x"}],
             "group_type_mapping": {},
             "cohorts": None,
-        },
-        "flags_v2 null": {
-            "flags": [{"key": "x"}],
-            "group_type_mapping": {},
-            "cohorts": {},
-            "flags_v2": None,
         },
         "flags_v2 flag without key": {
             "flags": [{"key": "x"}],
@@ -1396,6 +1384,47 @@ class TestCacheProviderWithoutSecretKey(TestFlagDefinitionCacheProvider):
         self.assertEqual(self.cache_provider.on_received_call_count, 0)
         mock_get.assert_not_called()
 
+        client.join()
+
+    @mock.patch("posthog.client.get")
+    def test_flags_v2_that_is_null_or_not_a_list_counts_as_omitted(self, mock_get):
+        for name, flags_v2 in (("null", None), ("dict", {"key": "y"}), ("string", "x")):
+            with self.subTest(name):
+                self.cache_provider = MockCacheProvider()
+                self.cache_provider.stored_data = {
+                    "flags": [{"key": "legacy-banner", "active": True, "filters": {}}],
+                    "group_type_mapping": {},
+                    "cohorts": {},
+                    "flags_v2": flags_v2,
+                }
+                client = self._create_keyless_client()
+
+                with self.assertNoLogs("posthog", level="ERROR"):
+                    client.load_feature_flags()
+
+                self.assertEqual(
+                    [flag["key"] for flag in client.feature_flags], ["legacy-banner"]
+                )
+                mock_get.assert_not_called()
+                client.join()
+
+    @mock.patch("posthog.client.get")
+    def test_falsey_provider_stores_fetched_definitions(self, mock_get):
+        class EmptyIsFalseyProvider(MockCacheProvider):
+            def __len__(self):
+                return 0
+
+        self.cache_provider = EmptyIsFalseyProvider()
+        self.cache_provider.should_fetch_return_value = True
+        mock_get.return_value = GetResponse(
+            data=self.sample_flags_data, etag="test-etag", not_modified=False
+        )
+        client = self._create_client_with_cache()
+
+        client._load_feature_flags()
+
+        self.assertEqual(self.cache_provider.should_fetch_call_count, 1)
+        self.assertEqual(self.cache_provider.on_received_call_count, 1)
         client.join()
 
     @mock.patch("posthog.client.get")

@@ -277,9 +277,13 @@ def _validated_cache_data(data: Any) -> FlagDefinitionCacheData:
     if "flags" not in data:
         raise _MalformedFlagDefinitionCacheData("flags is missing")
     _check_cached_flags(data["flags"], "flags")
-    if _V2_FLAGS_CACHE_FIELD in data:
-        _check_cached_flags(data[_V2_FLAGS_CACHE_FIELD], _V2_FLAGS_CACHE_FIELD)
     validated = dict(data)
+    # A serializer can write an absent list as null, so a flags_v2 that isn't a
+    # list counts as omitted rather than making the whole snapshot malformed.
+    if isinstance(data.get(_V2_FLAGS_CACHE_FIELD), list):
+        _check_cached_flags(data[_V2_FLAGS_CACHE_FIELD], _V2_FLAGS_CACHE_FIELD)
+    else:
+        validated.pop(_V2_FLAGS_CACHE_FIELD, None)
     for field in ("group_type_mapping", "cohorts"):
         if field not in data:
             validated[field] = {}
@@ -5027,7 +5031,7 @@ class Client(object):
                     _project_timezone=project_timezone,
                 )
 
-                if self._flag_definition_cache_provider:
+                if self._flag_definition_cache_provider is not None:
                     cache_data_to_store = self._flag_definitions_for_cache()
 
                 # Publish the ETag only after its matching flag state is installed.
@@ -5037,7 +5041,7 @@ class Client(object):
 
             self._warn_unresolvable_flags()
 
-            if cache_data_to_store and self._flag_definition_cache_provider:
+            if cache_data_to_store and self._flag_definition_cache_provider is not None:
                 # Keep provider I/O out of the publication lock. The separate lock
                 # preserves cache write order without delaying newer API fetches or
                 # in-memory publication.
