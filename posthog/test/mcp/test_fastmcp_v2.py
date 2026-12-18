@@ -701,7 +701,7 @@ async def test_a_failed_registry_lookup_delegates_instead_of_swallowing():
 async def test_schema_lookup_on_fastmcp_2_runs_no_request_middleware_and_trusts_no_schema():
     from fastmcp.server.middleware import Middleware
 
-    from posthog.mcp._instrument_lowlevel import _listed_input_schema
+    from posthog.mcp._instrument_lowlevel import _listed_tool, _listed_tool_schema
 
     listings = []
 
@@ -713,7 +713,7 @@ async def test_schema_lookup_on_fastmcp_2_runs_no_request_middleware_and_trusts_
     server = make_server()
     server.add_middleware(CountListings())
 
-    schema = await _listed_input_schema(server, "add", None)
+    schema = _listed_tool_schema(await _listed_tool(server, "add", None), "add")
 
     assert schema is None
     assert listings == []

@@ -769,7 +769,7 @@ async def _listed_tool(high_level: Any, name: str, meta: Any) -> Any:
             # spend rate limits, and its registry can disagree with what that
             # middleware advertises, so the advertised tool is unknown.
             return None
-        return _last_listed_tool(await list_tools(), name, version)
+        return _pick_listed_tool(await list_tools(), name, version)
     except Exception as error:  # noqa: BLE001 - analytics must not break dispatch
         log(f"PostHog MCP: could not resolve tool {name!r} - {error}")
         return None
@@ -782,13 +782,6 @@ def _listed_tool_schema(tool: Any, name: str) -> Optional[Dict[str, Any]]:
         log(f"PostHog MCP: could not resolve schema for tool {name!r} - {error}")
         return None
     return schema if isinstance(schema, dict) else None
-
-
-async def _listed_input_schema(
-    high_level: Any, name: str, meta: Any
-) -> Optional[Dict[str, Any]]:
-    """Return the schema that middleware advertises for the current request."""
-    return _listed_tool_schema(await _listed_tool(high_level, name, meta), name)
 
 
 def _requested_tool_version(meta: Any) -> Optional[str]:
@@ -1008,7 +1001,7 @@ def _declared_injected_keys(nodes: List[Dict[str, Any]]) -> set:
     return declared
 
 
-def _last_listed_tool(tools: list, name: str, version: Optional[str]) -> Any:
+def _pick_listed_tool(tools: list, name: str, version: Optional[str]) -> Any:
     candidates = [tool for tool in tools if tool.name == name]
     if version is not None:
         candidates = [

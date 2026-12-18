@@ -5,11 +5,14 @@ from __future__ import annotations
 import inspect
 from collections.abc import Mapping
 from types import SimpleNamespace
-from typing import Any, Dict, FrozenSet, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, FrozenSet, Optional, Tuple
 
 from ._context_parameters import is_context_enabled, schema_has_param
 from ._model_parameters import is_capture_model_enabled
 from .logger import log
+
+if TYPE_CHECKING:
+    from ._instrumentation import RegisteredToolMetadata
 
 _COMPLEX_SCHEMA_KEYS = ("$ref", "oneOf", "allOf", "anyOf")
 
@@ -55,7 +58,9 @@ def cache_listed_tool_ownership(
 
 async def resolve_lowlevel_tool_ownership(
     data: Any, name: str
-) -> Tuple[Optional[FrozenSet[str]], Optional[Dict[str, Any]], Any]:
+) -> Tuple[
+    Optional[FrozenSet[str]], Optional[Dict[str, Any]], Optional[RegisteredToolMetadata]
+]:
     """Resolve one raw tool. A served listing on this instance has priority.
 
     The third item is the description and category of the tool the host
@@ -71,7 +76,7 @@ async def resolve_lowlevel_tool_ownership(
     if resolver is None:
         return None, None, None
 
-    metadata = None
+    metadata: Optional[RegisteredToolMetadata] = None
     try:
         descriptor = resolver(name)
         if inspect.isawaitable(descriptor):
@@ -92,7 +97,7 @@ async def resolve_lowlevel_tool_ownership(
         return None, None, metadata
 
 
-def _descriptor_metadata(descriptor: Any) -> Any:
+def _descriptor_metadata(descriptor: Any) -> Optional[RegisteredToolMetadata]:
     """Read the description and category of a tool object or dictionary."""
     from ._instrumentation import read_registered_tool_metadata
 
