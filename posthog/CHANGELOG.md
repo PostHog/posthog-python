@@ -1,5 +1,11 @@
 # posthog
 
+## 8.19.1 — 2026-12-18
+
+### Patch changes
+
+- [c82fb4c0](https://github.com/posthog/posthog-python/commit/c82fb4c056c94df389594e4c654dd2c593f4f483) Keep polling for flag definitions after a `401` or `402` when `debug=True`. The error escaped the background poller thread and stopped it, so local evaluation stayed empty until restart, even after the key or quota was fixed. `load_feature_flags()` still raises these errors in debug mode, and now starts background polling even when its first load fails this way. — Thanks @turnipdabeets!
+
 ## 8.19.0 — 2026-12-18
 
 ### Minor changes
