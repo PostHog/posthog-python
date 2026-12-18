@@ -1256,6 +1256,49 @@ class TestClient(unittest.TestCase):
             self.assertIn("project_api_key", logs.output[0])
             self.assertIn("secret_key", logs.output[0])
 
+    @parameterized.expand(
+        [
+            ("401_after_load", 401, False),
+            ("402_after_load", 402, False),
+            ("401_on_first_load", 401, True),
+            ("402_on_first_load", 402, True),
+        ]
+    )
+    @mock.patch("posthog.client.get")
+    def test_poller_keeps_polling_after_debug_api_error(
+        self, _name, status, first_load_fails, patch_get
+    ):
+        secret_key = "poller-debug-error-key"
+        calls = 0
+        polled_after_error = threading.Event()
+
+        def get(key, *args, **kwargs):
+            nonlocal calls
+            if key != secret_key:
+                raise APIError(status, "error")
+            calls += 1
+            if calls == 1 and not first_load_fails:
+                return GetResponse(
+                    data={"flags": [], "group_type_mapping": {}, "cohorts": {}}
+                )
+            if calls > 2:
+                polled_after_error.set()
+            raise APIError(status, "error")
+
+        patch_get.side_effect = get
+        client = Client(
+            FAKE_TEST_API_KEY, secret_key=secret_key, debug=True, poll_interval=0.01
+        )
+        self.addCleanup(client.shutdown)
+        with self.assertLogs("posthog", level="ERROR"):
+            if first_load_fails:
+                with self.assertRaises(APIError):
+                    client.load_feature_flags()
+            else:
+                client.load_feature_flags()
+            self.assertTrue(polled_after_error.wait(5))
+        self.assertTrue(client.poller.is_alive())
+
     @mock.patch("posthog.client.flags")
     def test_dont_override_capture_with_local_flags(self, patch_flags):
         patch_flags.return_value = {"featureFlags": {"beta-feature": "random-variant"}}

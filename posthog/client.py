@@ -5007,17 +5007,18 @@ class Client(object):
                 self._project_timezone = _UNKNOWN_TIMEZONE
             return
 
-        self._load_feature_flags()
-
-        # Only start the poller if local evaluation is enabled
-        if self.enable_local_evaluation and not (
-            self.poller and self.poller.is_alive()
-        ):
-            self.poller = Poller(
-                interval=timedelta(seconds=self.poll_interval),
-                execute=self._load_feature_flags,
-            )
-            self.poller.start()
+        try:
+            self._load_feature_flags()
+        finally:
+            # Only start the poller if local evaluation is enabled
+            if self.enable_local_evaluation and not (
+                self.poller and self.poller.is_alive()
+            ):
+                self.poller = Poller(
+                    interval=timedelta(seconds=self.poll_interval),
+                    execute=self._load_feature_flags,
+                )
+                self.poller.start()
 
     def _compute_flag_locally(
         self,
