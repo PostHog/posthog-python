@@ -155,7 +155,14 @@ async def test_disabled_parameter_injection_does_not_list_tools(protocol, source
             assert not result.get("isError", False), result
             assert result["content"][0]["text"] == "hi"
         await flush_background()
-    assert methods == ["tools/call", "tools/call"]
+    expected = ["tools/call"]
+    # FastMCP <4.2 has no schema hook, so the MCP SDK lists tools to validate headers.
+    if (
+        protocol == MODERN_PROTOCOL_VERSION
+        and server._mcp_server.get_tool_input_schema is None
+    ):
+        expected = ["tools/list", "tools/call"]
+    assert methods == expected * 2
     assert (
         received
         == [("hi", "application-context", "application-id", "application-model")] * 2
