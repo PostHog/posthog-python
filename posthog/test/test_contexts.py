@@ -256,6 +256,23 @@ class TestContexts(unittest.TestCase):
             identify_context("user123")
             assert get_context_distinct_id() == "user123"
 
+    def test_get_distinct_id_reports_no_ambient_identity(self):
+        client = Client("phc_test", sync_mode=True, disabled=True)
+
+        assert posthog.get_distinct_id() is None
+        assert client.get_distinct_id() is None
+
+        with new_context(fresh=True):
+            assert posthog.get_distinct_id() is None
+            assert client.get_distinct_id() is None
+
+            identify_context("user123")
+            assert posthog.get_distinct_id() == "user123"
+            assert client.get_distinct_id() == "user123"
+
+        assert posthog.get_distinct_id() is None
+        assert client.get_distinct_id() is None
+
     def test_set_context_session(self):
         with new_context(fresh=True):
             # Initially no session ID
