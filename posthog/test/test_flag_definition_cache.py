@@ -1262,14 +1262,53 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
                 shutdown_thread.start()
                 time.sleep(0.05)
                 started = time.monotonic()
-                with self.assertLogs("posthog", level="ERROR") as logs:
-                    client._load_feature_flags()
+                with self.assertRaisesRegex(RuntimeError, "has been shut down"):
+                    client._call_flag_definition_cache_provider("get_flag_definitions")
                 self.assertLess(time.monotonic() - started, 0.15)
-                self.assertIn("has been shut down", "\n".join(logs.output))
             finally:
                 release.set()
                 if shutdown_thread is not None:
                     shutdown_thread.join(2.0)
+
+    def test_shutdown_during_a_blocked_should_fetch_does_not_fetch(self):
+        self.cache_provider = BlockingCacheProvider(set())
+        self.cache_provider.should_fetch_return_value = False
+        self.cache_provider.stored_data = self.sample_flags_data
+
+        with (
+            mock.patch(
+                "posthog.client._FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS", 0.08
+            ),
+            mock.patch(
+                "posthog.client.get",
+                return_value=GetResponse(
+                    data=self.sample_flags_data, etag="e1", not_modified=False
+                ),
+            ) as mock_get,
+        ):
+            client = Client(
+                FAKE_TEST_API_KEY,
+                secret_key="test-personal-key",
+                flag_definition_cache_provider=self.cache_provider,
+                sync_mode=True,
+                poll_interval=0.01,
+            )
+            try:
+                client.load_feature_flags()
+                self.cache_provider.blocking_methods.add("should_fetch")
+                for _ in range(200):
+                    if "should_fetch" in self.cache_provider.blocked_methods:
+                        break
+                    time.sleep(0.01)
+                self.assertIn("should_fetch", self.cache_provider.blocked_methods)
+                time.sleep(0.03)
+                client.shutdown()
+                self.cache_provider.release.set()
+                if client.poller is not None:
+                    client.poller.join(2.0)
+                mock_get.assert_not_called()
+            finally:
+                self.cache_provider.release.set()
 
     def test_shutdown_stops_waiting_for_a_blocked_poll(self):
         release = threading.Event()

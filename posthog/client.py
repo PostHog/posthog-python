@@ -4556,6 +4556,9 @@ class Client(object):
         if self._flag_definition_cache_provider is None:
             poller.stop()
             return
+        # Closed before stopping, so a poll still running can't start another
+        # provider call or fetch definitions while shutdown waits for it.
+        self._flag_definition_cache_provider_closed = True
         # A poll blocked in a provider call is abandoned after the call's limit,
         # so stop waiting for it then.
         poller.stopped.set()
@@ -4936,7 +4939,10 @@ class Client(object):
         Returns False, keeping the loaded definitions, when the cache is empty or
         the provider fails.
         """
-        if self._flag_definition_cache_provider is None:
+        if (
+            self._flag_definition_cache_provider is None
+            or self._flag_definition_cache_provider_closed
+        ):
             return False
         try:
             cached_data = self._call_flag_definition_cache_provider(
