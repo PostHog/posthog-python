@@ -198,77 +198,97 @@ class _AsyncConsumer:
         items: list[dict[str, Any]] = []
         total_size = 0
         stop = False
+        pending_items = 0
         started = asyncio.get_running_loop().time()
 
-        if self._carryover is not None:
-            # The cap may have dropped since the event was carried over.
-            carried = await self._fit_to_limit(*self._carryover)
-            self._carryover = None
-            if carried is None:
-                self.queue.task_done()
-            else:
-                items.append(carried[0])
-                total_size = carried[1]
+        try:
+            if self._carryover is not None:
+                # The cap may have dropped since the event was carried over.
+                carryover = self._carryover
+                self._carryover = None
+                pending_items += 1
+                carried = await self._fit_to_limit(*carryover)
+                if carried is None:
+                    self.queue.task_done()
+                    pending_items -= 1
+                else:
+                    items.append(carried[0])
+                    total_size = carried[1]
 
-        while len(items) < self.flush_at:
-            remaining = self.flush_interval - (
-                asyncio.get_running_loop().time() - started
-            )
-            if remaining <= 0:
-                break
-
-            queued, flush_requested = await self._get_or_flush(remaining)
-            if flush_requested or queued is None:
-                break
-
-            if queued is _STOP:
-                self.queue.task_done()
-                stop = True
-                break
-
-            try:
-                process_task = queued.context.run(
-                    asyncio.create_task, self._process_queued_event(queued)
+            while len(items) < self.flush_at:
+                remaining = self.flush_interval - (
+                    asyncio.get_running_loop().time() - started
                 )
-                item = await process_task
-            except Exception as error:
-                self.log.error(
-                    "unable to process queued event, dropping (%s)",
-                    type(error).__name__,
-                )
+                if remaining <= 0:
+                    break
+
+                queued, flush_requested = await self._get_or_flush(remaining)
+                if flush_requested or queued is None:
+                    break
+
+                pending_items += 1
+                if queued is _STOP:
+                    self.queue.task_done()
+                    pending_items -= 1
+                    stop = True
+                    break
+
+                try:
+                    process_task = queued.context.run(
+                        asyncio.create_task, self._process_queued_event(queued)
+                    )
+                    item = await process_task
+                except Exception as error:
+                    self.log.error(
+                        "unable to process queued event, dropping (%s)",
+                        type(error).__name__,
+                    )
+                    self.queue.task_done()
+                    pending_items -= 1
+                    continue
+
+                if item is None:
+                    self.queue.task_done()
+                    pending_items -= 1
+                    continue
+
+                ai_event = self.endpoint == _CAPTURE_AI_V1_PATH
+                try:
+                    item_size = await _serialized_event_size(item)
+                    capped_size = (
+                        await serialized_properties_size_async(item)
+                        if ai_event
+                        else item_size
+                    )
+                except Exception:
+                    self.log.error(
+                        "unable to serialize queued event for sizing, dropping"
+                    )
+                    self.queue.task_done()
+                    pending_items -= 1
+                    continue
+
+                fitted = await self._fit_to_limit(item, item_size, capped_size)
+                if fitted is None:
+                    self.queue.task_done()
+                    pending_items -= 1
+                    continue
+                item, item_size, capped_size = fitted
+
+                if items and total_size + item_size > BATCH_SIZE_LIMIT:
+                    self._carryover = (item, item_size, capped_size)
+                    pending_items -= 1
+                    self.log.debug("hit async batch size limit (size: %d)", total_size)
+                    break
+
+                items.append(item)
+                total_size += item_size
+        except BaseException:
+            # Mirror Consumer.next(): release dequeued events not returned for
+            # upload so cancellation or unexpected errors cannot stall queue.join().
+            for _ in range(pending_items):
                 self.queue.task_done()
-                continue
-
-            if item is None:
-                self.queue.task_done()
-                continue
-
-            ai_event = self.endpoint == _CAPTURE_AI_V1_PATH
-            try:
-                item_size = await _serialized_event_size(item)
-                capped_size = (
-                    await serialized_properties_size_async(item)
-                    if ai_event
-                    else item_size
-                )
-            except Exception:
-                self.log.error("unable to serialize queued event for sizing, dropping")
-                self.queue.task_done()
-                continue
-
-            fitted = await self._fit_to_limit(item, item_size, capped_size)
-            if fitted is None:
-                self.queue.task_done()
-                continue
-            item, item_size, capped_size = fitted
-
-            if items and total_size + item_size > BATCH_SIZE_LIMIT:
-                self._carryover = (item, item_size, capped_size)
-                self.log.debug("hit async batch size limit (size: %d)", total_size)
-                break
-
-            items.append(item)
-            total_size += item_size
+            raise
 
         return items, stop
 
