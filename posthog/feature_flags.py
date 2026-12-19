@@ -2842,7 +2842,9 @@ def _count_back(value: str, now: datetime.datetime) -> Optional[datetime.datetim
 
 def _semver_numeric_identifier(part: str) -> int:
     # Semver 2.0.0 §2: numeric identifiers MUST NOT include leading zeros.
-    if not part or not part.isdigit():
+    # str.isdigit() also accepts Arabic-Indic, fullwidth and other Unicode digits,
+    # which int() then reads as numbers. Semver identifiers are ASCII digits only.
+    if not part or not part.isascii() or not part.isdigit():
         raise ValueError(f"Invalid semver numeric identifier: '{part}'")
     if len(part) > 1 and part[0] == "0":
         raise ValueError(f"Semver numeric identifier has leading zero: '{part}'")

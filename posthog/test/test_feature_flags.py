@@ -7365,6 +7365,36 @@ class TestMatchProperties(unittest.TestCase):
         with self.assertRaises(InconclusiveMatchError):
             match_property(prop, {"version": "1.2.0"})
 
+    # Semver numeric identifiers are ASCII digits; int() would read these as numbers.
+    @parameterized.expand(
+        [
+            ("arabic_indic_major", "\u0661\u0662.0.0"),
+            ("arabic_indic_minor", "1.\u0662.0"),
+            ("fullwidth_patch", "1.2.\uff13"),
+        ]
+    )
+    def test_match_properties_semver_rejects_non_ascii_digits_override_value(
+        self, _name, bad_value
+    ):
+        prop = self.property(key="version", value="1.0.0", operator="semver_gt")
+        with self.assertRaises(InconclusiveMatchError):
+            match_property(prop, {"version": bad_value})
+
+    @parameterized.expand(
+        [
+            ("semver_gt", "\u0661\u0662.0.0"),
+            ("semver_caret", "1.\u0662.0"),
+            ("semver_tilde", "1.\u0662.0"),
+            ("semver_wildcard", "\uff11.*"),
+        ]
+    )
+    def test_match_properties_semver_rejects_non_ascii_digits_flag_value(
+        self, operator, flag_value
+    ):
+        prop = self.property(key="version", value=flag_value, operator=operator)
+        with self.assertRaises(InconclusiveMatchError):
+            match_property(prop, {"version": "1.2.0"})
+
     def test_unknown_operator(self):
         property_a = self.property(key="key", value="2022-05-01", operator="is_unknown")
         with self.assertRaises(InconclusiveMatchError) as exception_context:
