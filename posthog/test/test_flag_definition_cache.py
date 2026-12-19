@@ -1355,6 +1355,32 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
             finally:
                 self.cache_provider.release.set()
 
+    @mock.patch("posthog.client.get")
+    def test_shutdown_closes_the_provider_before_flushing_events(self, mock_get):
+        self.cache_provider = MockCacheProvider()
+        self.cache_provider.should_fetch_return_value = False
+        self.cache_provider.stored_data = self.sample_flags_data
+        client = Client(
+            FAKE_TEST_API_KEY,
+            secret_key="test-personal-key",
+            flag_definition_cache_provider=self.cache_provider,
+            sync_mode=True,
+            poll_interval=3600,
+        )
+        closed_during_flush = []
+        original = client._flush_or_discard_queues
+
+        def flush(errors):
+            closed_during_flush.append(client._flag_definition_cache_provider_closed)
+            return original(errors)
+
+        client._flush_or_discard_queues = flush
+        client.load_feature_flags()
+
+        client.shutdown()
+
+        self.assertEqual(closed_during_flush, [True])
+
     def test_shutdown_stops_waiting_for_a_blocked_poll(self):
         release = threading.Event()
         polling = threading.Event()

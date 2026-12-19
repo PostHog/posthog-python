@@ -4257,6 +4257,7 @@ class Client(object):
         *,
         lanes_prepared: bool = False,
     ) -> None:
+        self._close_flag_definition_cache_provider_early()
         if not self._workers_joined:
             if not lanes_prepared:
                 for lane in self._lanes:
@@ -4309,7 +4310,19 @@ class Client(object):
             )
             self._join_cleanup_complete = True
 
+    def _close_flag_definition_cache_provider_early(self) -> None:
+        # Closed before the lanes flush, which can take a while, so a poll still
+        # running can't start a provider call or a definitions fetch meanwhile.
+        # _stop_poller() would close it later anyway.
+        if (
+            not self._join_cleanup_complete
+            and self.poller
+            and self._flag_definition_cache_provider is not None
+        ):
+            self._flag_definition_cache_provider_closed = True
+
     def _shutdown_once(self, errors: list[Exception]) -> None:
+        self._close_flag_definition_cache_provider_early()
         if not self._workers_joined:
             # Close every lane before draining any of them so no producer can be
             # admitted between a completed flush and consumer shutdown.
