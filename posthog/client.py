@@ -249,6 +249,10 @@ _V2_FLAGS_CACHE_FIELD = "flags_v2"
 _FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS = 10.0
 
 
+class _AbandonedAsyncProviderCallRunning(TimeoutError):
+    """An async cache provider call that timed out is still being cancelled."""
+
+
 class _MalformedFlagDefinitionCacheData(ValueError):
     """Cache provider data that is not a complete definition set."""
 
@@ -4594,7 +4598,7 @@ class Client(object):
             # An async call that timed out may still be cancelling on the loop.
             async_runner = self._flag_definition_cache_provider_async_runner
             if async_runner is not None and not async_runner.wait_for_abandoned(wait):
-                raise TimeoutError(
+                raise _AbandonedAsyncProviderCallRunning(
                     "an earlier async cache provider call is still running"
                 )
 
@@ -4606,31 +4610,38 @@ class Client(object):
             check_no_abandoned_async_call(0.0)
 
         check_open()
-        if wait_for_idle:
-            # Waited for before taking the slot, so other callers aren't held up.
-            check_no_abandoned_async_call(max(0.0, deadline - time.monotonic()))
-
         token = self._lifecycle_callback_context.set(True)
         try:
-            # Every method, even one marked as a coroutine function, is called on
-            # the worker thread, since it may block before returning an awaitable.
-            # Awaiting the result keeps the slot and the callback context, in the
-            # same budget, so no other call or shutdown can get in.
-            return runner.run_then_held(
-                lambda: getattr(self._flag_definition_cache_provider, method_name)(
-                    *args
-                ),
-                lambda result, remaining: (
-                    self._run_flag_definition_cache_provider_awaitable(
-                        result, time.monotonic() + remaining
+            while True:
+                if wait_for_idle:
+                    # Waited for outside the slot, so other callers aren't held up.
+                    check_no_abandoned_async_call(max(0.0, deadline - time.monotonic()))
+                try:
+                    # Every method, even one marked as a coroutine function, is
+                    # called on the worker thread, since it may block before
+                    # returning an awaitable. Awaiting the result keeps the slot
+                    # and the callback context, in the same budget, so no other
+                    # call or shutdown can get in.
+                    return runner.run_then_held(
+                        lambda: getattr(
+                            self._flag_definition_cache_provider, method_name
+                        )(*args),
+                        lambda result, remaining: (
+                            self._run_flag_definition_cache_provider_awaitable(
+                                result, time.monotonic() + remaining
+                            )
+                            if inspect.isawaitable(result)
+                            else result
+                        ),
+                        timeout=max(0.0, deadline - time.monotonic()),
+                        wait_for_idle=wait_for_idle,
+                        admit=admit,
                     )
-                    if inspect.isawaitable(result)
-                    else result
-                ),
-                timeout=max(0.0, deadline - time.monotonic()),
-                wait_for_idle=wait_for_idle,
-                admit=admit,
-            )
+                except _AbandonedAsyncProviderCallRunning:
+                    # An async call timed out while this one was queued behind
+                    # it: wait for its cancellation within this call's budget.
+                    if not wait_for_idle or time.monotonic() >= deadline:
+                        raise
         finally:
             self._lifecycle_callback_context.reset(token)
 

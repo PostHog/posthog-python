@@ -1270,6 +1270,45 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
                 if shutdown_thread is not None:
                     shutdown_thread.join(2.0)
 
+    def test_shutdown_queued_behind_an_async_call_waits_for_its_cancellation(self):
+        call_started = threading.Event()
+        events = []
+
+        class SlowCleanupProvider(MockCacheProvider):
+            async def get_flag_definitions(self):
+                call_started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    # Cancellation cleanup that ends within shutdown's own limit.
+                    time.sleep(0.2)
+                    events.append("get finished")
+
+            def shutdown(self) -> None:
+                events.append("shutdown")
+
+        self.cache_provider = SlowCleanupProvider()
+        with mock.patch(
+            "posthog.client._FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS", 1.0
+        ):
+            client = Client(
+                FAKE_TEST_API_KEY,
+                flag_definition_cache_provider=self.cache_provider,
+                sync_mode=True,
+                enable_local_evaluation=False,
+            )
+            load = threading.Thread(target=client._load_feature_flags)
+            with self.assertLogs("posthog", level="ERROR"):
+                load.start()
+                self.assertTrue(call_started.wait(1))
+                # Queued behind the async call, which times out while it waits,
+                # with time left for the call's cancellation cleanup.
+                time.sleep(0.4)
+                client._shutdown_flag_definition_cache_provider()
+                load.join(2)
+
+        self.assertEqual(events, ["get finished", "shutdown"])
+
     def test_shutdown_during_a_blocked_should_fetch_does_not_fetch(self):
         self.cache_provider = BlockingCacheProvider(set())
         self.cache_provider.should_fetch_return_value = False
