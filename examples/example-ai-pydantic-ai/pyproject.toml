@@ -1,0 +1,17 @@
+[project]
+name = "example-ai-pydantic-ai"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = [
+    "pydantic-ai==1.107.7",
+    "opentelemetry-sdk==1.39.1",
+    "posthog[otel]>=7.11.0",
+]
+
+[tool.uv.sources]
+posthog = { path = "../.." }
+
+[tool.uv]
+exclude-newer = "7 days"
+# dnspython 2.9.x (security fixes) needs Python >=3.11, so Python 3.10 stays on 2.8.0.
+constraint-dependencies = ["dnspython>=2.9.2; python_version >= '3.11'"]

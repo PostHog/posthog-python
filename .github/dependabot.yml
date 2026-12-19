@@ -1,0 +1,82 @@
+version: 2
+updates:
+  - package-ecosystem: "uv"
+    cooldown:
+      default-days: 7
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "10:00"
+      timezone: "UTC"
+    exclude-paths:
+      - "examples/**"
+      - "integration_tests/**"
+    groups:
+      ai-providers:
+        patterns:
+          - "openai"
+          - "anthropic"
+          - "google-genai"
+          - "langchain*"
+          - "langgraph"
+    allow:
+      - dependency-name: "openai"
+      - dependency-name: "anthropic"
+      - dependency-name: "google-genai"
+      - dependency-name: "langchain*"
+      - dependency-name: "langgraph"
+    open-pull-requests-limit: 1
+    versioning-strategy: increase-if-necessary
+    reviewers:
+      - "PostHog/team-llm-analytics"
+
+  - package-ecosystem: "pip"
+    cooldown:
+      default-days: 7
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "10:00"
+      timezone: "UTC"
+    exclude-paths:
+      - "examples/**"
+      - "integration_tests/**"
+    groups:
+      ai-providers:
+        patterns:
+          - "openai"
+          - "anthropic"
+          - "google-genai"
+          - "langchain*"
+          - "langgraph"
+    allow:
+      - dependency-name: "openai"
+      - dependency-name: "anthropic"
+      - dependency-name: "google-genai"
+      - dependency-name: "langchain*"
+      - dependency-name: "langgraph"
+    open-pull-requests-limit: 1
+    versioning-strategy: increase-if-necessary
+    reviewers:
+      - "PostHog/team-llm-analytics"
+    # Uncomment below to enable auto-merge for minor updates when CI passes
+    # pull-request-branch-name:
+    #   separator: "/"
+    # assignees:
+    #   - "PostHog/ai-team"
+
+  - package-ecosystem: "github-actions"
+    cooldown:
+      default-days: 7
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "10:00"
+      timezone: "UTC"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
