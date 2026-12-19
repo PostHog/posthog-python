@@ -6,7 +6,7 @@ import sys
 import threading
 import time
 from collections.abc import Awaitable
-from contextvars import Context, copy_context
+from contextvars import Context, ContextVar, copy_context
 from typing import Any, Callable, Optional, Tuple
 
 
@@ -18,6 +18,128 @@ class _PlainExecutorCall:
 
     def __call__(self):
         return self._func(*self._args, **self._kwargs)
+
+
+class _InvocationWork:
+    """Executor calls one runner invocation submitted that may still be running.
+
+    Cancelling an awaitable doesn't stop executor work it started, such as
+    ``asyncio.to_thread()``, so a timed-out invocation stays outstanding until
+    that work ends too. A call cancelled before it starts never runs.
+    """
+
+    def __init__(self) -> None:
+        self._idle = threading.Condition(threading.Lock())
+        self._outstanding = 0
+
+    def submit(self, submit_call: Callable[[Any], Any], func: Any):
+        """Submit ``func`` to the loop's default executor, a thread pool, and
+        track it until it ends."""
+        call = _TrackedExecutorCall(func, self)
+        with self._idle:
+            self._outstanding += 1
+        try:
+            future = submit_call(call)
+        except BaseException:
+            self._settle()
+            raise
+        future.add_done_callback(lambda _: call.settle_if_not_started())
+        return future
+
+    def started(self, future: "concurrent.futures.Future[Any]") -> None:
+        """Track work submitted to an explicit executor through the executor's
+        own future. It settles only once the work has ended, even when the work
+        runs in another process or its awaiter was cancelled while it ran."""
+        with self._idle:
+            self._outstanding += 1
+        future.add_done_callback(lambda _: self._settle())
+
+    def _settle(self) -> None:
+        with self._idle:
+            self._outstanding -= 1
+            if self._outstanding == 0:
+                self._idle.notify_all()
+
+    def wait_idle(self, timeout: Optional[float]) -> bool:
+        with self._idle:
+            return self._idle.wait_for(lambda: self._outstanding == 0, timeout)
+
+
+class _TrackedExecutor(concurrent.futures.Executor):
+    """Passes submissions through to an explicit executor, tracking each."""
+
+    def __init__(self, executor: concurrent.futures.Executor, work: _InvocationWork):
+        self._executor = executor
+        self._work = work
+
+    def submit(self, fn, /, *args, **kwargs):
+        future = self._executor.submit(fn, *args, **kwargs)
+        self._work.started(future)
+        return future
+
+
+class _TrackedExecutorCall:
+    """An executor call that settles its ``_InvocationWork`` once, when it ends."""
+
+    def __init__(self, func: Any, work: _InvocationWork) -> None:
+        self._func = func
+        self._work = work
+        self._lock = threading.Lock()
+        self._state = "new"
+
+    def __call__(self):
+        with self._lock:
+            if self._state != "new":
+                raise asyncio.CancelledError()
+            self._state = "running"
+        try:
+            return self._func()
+        finally:
+            self._work._settle()
+
+    def settle_if_not_started(self) -> None:
+        # A call cancelled before it started, or run in another process, settles
+        # when its future does.
+        with self._lock:
+            if self._state != "new":
+                return
+            self._state = "settled"
+        self._work._settle()
+
+    def __reduce__(self):
+        # Executors that serialize work run it elsewhere, so only the call travels.
+        return self._func.__reduce__()
+
+
+_invocation_work: "ContextVar[Optional[_InvocationWork]]" = ContextVar(
+    "posthog_invocation_work", default=None
+)
+
+
+def _run_in_executor_tracked(loop, original_run_in_executor, executor, func, args):
+    call = _ContextExecutorCall(copy_context(), func, args)
+    work = _invocation_work.get()
+    if work is None:
+        return original_run_in_executor(executor, call)
+    if executor is None:
+        default = getattr(loop, "_default_executor", None)
+        # A plain thread pool runs the call in this process, so the call itself
+        # can report when it ends. Any other default, such as an
+        # InterpreterPoolExecutor, may serialize it, so its future is tracked.
+        if (
+            default is not None
+            and type(default) is not concurrent.futures.ThreadPoolExecutor
+        ):
+            # Passing the default explicitly skips asyncio's own check that it
+            # hasn't been shut down, so run that check here.
+            check = getattr(loop, "_check_default_executor", None)
+            if check is not None:
+                check()
+            executor = default
+    if executor is not None:
+        return original_run_in_executor(_TrackedExecutor(executor, work), call)
+    # Left to the loop, which keeps asyncio's own default executor handling.
+    return work.submit(lambda wrapped: original_run_in_executor(None, wrapped), call)
 
 
 class _ContextExecutorCall:
@@ -46,8 +168,9 @@ else:
 
 class _ContextEventLoop(_PlatformEventLoop):
     def run_in_executor(self, executor, func, *args):  # type: ignore[override]
-        call = _ContextExecutorCall(copy_context(), func, args)
-        return super().run_in_executor(executor, call)
+        return _run_in_executor_tracked(
+            self, super().run_in_executor, executor, func, args
+        )
 
 
 class _LoopStartup:
@@ -70,7 +193,12 @@ class _BackgroundEventLoopRunner:
         # The loop and an event set once the last timed-out awaitable has finished
         # on it. Until then no more work is queued, so a stuck awaitable can't
         # make tasks pile up.
-        self._abandoned: tuple[asyncio.AbstractEventLoop, threading.Event] | None = None
+        # Every invocation that timed out and may still be running, with its loop,
+        # an event set once its awaitable ends, and the executor work it started.
+        self._abandoned: list[
+            tuple[asyncio.AbstractEventLoop, threading.Event, _InvocationWork]
+        ] = []
+        self._abandoned_lock = threading.Lock()
 
     def run(self, awaitable: Awaitable[Any], timeout: Optional[float] = None) -> Any:
         """Return the awaitable's result.
@@ -83,13 +211,12 @@ class _BackgroundEventLoopRunner:
             raise RuntimeError("cannot synchronously run from the runner thread")
 
         deadline = None if timeout is None else time.monotonic() + timeout
-        abandoned = self._abandoned
-        if abandoned is not None and abandoned[0] is self._loop:
-            # Within this call's own time budget, let the earlier awaitable finish
-            # cancelling, so a call right after a timeout still runs.
-            if not abandoned[1].wait(timeout):
-                self._close_awaitable(awaitable)
-                raise TimeoutError("an earlier awaitable is still running")
+        # Within this call's own time budget, let an earlier awaitable that timed
+        # out finish cancelling, along with executor work it started, so a call
+        # right after a timeout still runs but stuck work can't pile up.
+        if not self.wait_for_abandoned(timeout):
+            self._close_awaitable(awaitable)
+            raise TimeoutError("an earlier awaitable is still running")
 
         try:
             while True:
@@ -97,7 +224,10 @@ class _BackgroundEventLoopRunner:
                 with self._lock:
                     if loop is self._loop and not self._close_requested:
                         finished = threading.Event()
-                        wrapped = self._await_result(awaitable, finished, deadline)
+                        work = _InvocationWork()
+                        wrapped = self._await_result(
+                            awaitable, finished, deadline, work
+                        )
                         try:
                             future = asyncio.run_coroutine_threadsafe(wrapped, loop)
                         except BaseException:
@@ -120,7 +250,8 @@ class _BackgroundEventLoopRunner:
             timed_out = True
             # Cancels the task on the loop, which throws CancelledError into the
             # running awaitable, so it must not also be closed from this thread.
-            self._abandoned = (loop, finished)
+            with self._abandoned_lock:
+                self._abandoned.append((loop, finished, work))
             future.cancel()
             raise TimeoutError(
                 f"awaitable did not finish within {timeout} seconds"
@@ -129,13 +260,37 @@ class _BackgroundEventLoopRunner:
             if future.cancelled() and not timed_out:
                 self._close_awaitable(awaitable)
 
-    def wait_for_abandoned(self, timeout: float) -> bool:
-        """Wait up to ``timeout`` seconds for an awaitable that timed out to
-        finish on the current loop, and report whether none is still running."""
-        abandoned = self._abandoned
-        if abandoned is None or abandoned[0] is not self._loop:
-            return True
-        return abandoned[1].wait(timeout)
+    def wait_for_abandoned(self, timeout: Optional[float]) -> bool:
+        """Wait up to ``timeout`` seconds, or forever with ``None``, for the last
+        awaitable that timed out on the current loop to finish, together with the
+        executor work it started, and report whether none of it is still running."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+
+        def remaining() -> Optional[float]:
+            return None if deadline is None else max(0.0, deadline - time.monotonic())
+
+        while True:
+            # Read again on each pass: another call can time out while this one
+            # is waiting for an earlier one.
+            with self._abandoned_lock:
+                # Invocations on an earlier loop can't hold this loop's work.
+                self._abandoned = [a for a in self._abandoned if a[0] is self._loop]
+                if not self._abandoned:
+                    return True
+                # Called from executor work of one of these invocations, which
+                # would otherwise wait for itself.
+                current = _invocation_work.get()
+                if current is not None and any(
+                    a[2] is current for a in self._abandoned
+                ):
+                    return False
+                entry = self._abandoned[0]
+            _loop, finished, work = entry
+            if not finished.wait(remaining()) or not work.wait_idle(remaining()):
+                return False
+            with self._abandoned_lock:
+                if entry in self._abandoned:
+                    self._abandoned.remove(entry)
 
     def close(self, timeout: Optional[float] = None) -> None:
         """Stop the loop and wait for its thread.
@@ -189,12 +344,16 @@ class _BackgroundEventLoopRunner:
         awaitable: Awaitable[Any],
         finished: Optional[threading.Event] = None,
         deadline: Optional[float] = None,
+        work: Optional[_InvocationWork] = None,
     ) -> Any:
         try:
             if deadline is not None and time.monotonic() >= deadline:
                 # The loop picked this up after the caller gave up: never start it.
                 _BackgroundEventLoopRunner._close_awaitable(awaitable)
                 raise TimeoutError("awaitable expired before it started")
+            # This task runs in its own copy of the context, so only executor work
+            # this invocation starts is tracked against it.
+            _invocation_work.set(work)
             return await awaitable
         finally:
             if finished is not None:
@@ -295,8 +454,9 @@ class _BackgroundEventLoopRunner:
         original_run_in_executor = loop.run_in_executor
 
         def run_in_executor(executor, func, *args):
-            call = _ContextExecutorCall(copy_context(), func, args)
-            return original_run_in_executor(executor, call)
+            return _run_in_executor_tracked(
+                loop, original_run_in_executor, executor, func, args
+            )
 
         try:
             setattr(loop, "run_in_executor", run_in_executor)

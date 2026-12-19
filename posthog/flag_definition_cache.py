@@ -70,9 +70,10 @@ class FlagDefinitionCacheProvider(Protocol):
     functions. Each call is limited to 10 seconds, and a timeout is treated as
     an error of that method. The SDK cancels an awaitable that times out. It
     calls a synchronous method on a separate thread, and stops waiting for it
-    at the limit. Synchronous calls run one at a time: until a timed-out
-    call returns, later calls fail straight away, and `shutdown()` waits for
-    it within its own 10 seconds, then is skipped.
+    at the limit. Calls run one at a time: until a timed-out call has ended,
+    including executor work it started, such as ``asyncio.to_thread()``, later
+    calls fail straight away, and `shutdown()` waits for it within its own 10
+    seconds, then is skipped.
 
     A client without ``secret_key`` cannot fetch definitions, so it only calls
     `get_flag_definitions()` on each poll, and `shutdown()`.
