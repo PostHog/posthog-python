@@ -225,14 +225,18 @@ class _BackgroundEventLoopRunner:
                     if loop is self._loop and not self._close_requested:
                         finished = threading.Event()
                         work = _InvocationWork()
-                        wrapped = self._await_result(
-                            awaitable, finished, deadline, work
+                        future: "concurrent.futures.Future[Any]" = (
+                            concurrent.futures.Future()
                         )
-                        try:
-                            future = asyncio.run_coroutine_threadsafe(wrapped, loop)
-                        except BaseException:
-                            wrapped.close()
-                            raise
+                        loop.call_soon_threadsafe(
+                            self._start_task,
+                            loop,
+                            awaitable,
+                            future,
+                            finished,
+                            deadline,
+                            work,
+                        )
                         break
         except BaseException:
             self._close_awaitable(awaitable)
@@ -340,24 +344,93 @@ class _BackgroundEventLoopRunner:
             awaitable.close()
 
     @staticmethod
+    def _start_task(
+        loop: asyncio.AbstractEventLoop,
+        awaitable: Awaitable[Any],
+        future: "concurrent.futures.Future[Any]",
+        finished: threading.Event,
+        deadline: Optional[float],
+        work: _InvocationWork,
+    ) -> None:
+        """Run on the loop: start ``awaitable`` as a task whose outcome goes to
+        ``future``, and set ``finished`` once it has ended or will never start."""
+        if future.cancelled() or (
+            deadline is not None and time.monotonic() >= deadline
+        ):
+            # The loop picked this up after the caller gave up: never start it.
+            _BackgroundEventLoopRunner._close_awaitable(awaitable)
+            finished.set()
+            _BackgroundEventLoopRunner._settle_future(
+                future, error=TimeoutError("awaitable expired before it started")
+            )
+            return
+        started = threading.Event()
+        task = loop.create_task(
+            _BackgroundEventLoopRunner._await_result(
+                awaitable, future, deadline, started, work
+            )
+        )
+
+        def task_done(task: "asyncio.Task[Any]") -> None:
+            if not started.is_set():
+                # Cancelled before its first step, which never enters the body.
+                _BackgroundEventLoopRunner._close_awaitable(awaitable)
+            finished.set()
+            if task.cancelled():
+                future.cancel()
+            elif task.exception() is not None:
+                _BackgroundEventLoopRunner._settle_future(
+                    future, error=task.exception()
+                )
+            else:
+                _BackgroundEventLoopRunner._settle_future(future, result=task.result())
+
+        def future_done(future: "concurrent.futures.Future[Any]") -> None:
+            if not future.cancelled():
+                return
+            try:
+                loop.call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                # The loop has closed, which already cancelled the task.
+                pass
+
+        task.add_done_callback(task_done)
+        future.add_done_callback(future_done)
+
+    @staticmethod
+    def _settle_future(
+        future: "concurrent.futures.Future[Any]",
+        result: Any = None,
+        error: Optional[BaseException] = None,
+    ) -> None:
+        try:
+            if error is not None:
+                future.set_exception(error)
+            else:
+                future.set_result(result)
+        except concurrent.futures.InvalidStateError:
+            # The caller cancelled it after giving up.
+            pass
+
+    @staticmethod
     async def _await_result(
         awaitable: Awaitable[Any],
-        finished: Optional[threading.Event] = None,
-        deadline: Optional[float] = None,
-        work: Optional[_InvocationWork] = None,
+        future: "concurrent.futures.Future[Any]",
+        deadline: Optional[float],
+        started: threading.Event,
+        work: _InvocationWork,
     ) -> Any:
-        try:
-            if deadline is not None and time.monotonic() >= deadline:
-                # The loop picked this up after the caller gave up: never start it.
-                _BackgroundEventLoopRunner._close_awaitable(awaitable)
-                raise TimeoutError("awaitable expired before it started")
-            # This task runs in its own copy of the context, so only executor work
-            # this invocation starts is tracked against it.
-            _invocation_work.set(work)
-            return await awaitable
-        finally:
-            if finished is not None:
-                finished.set()
+        started.set()
+        if future.cancelled() or (
+            deadline is not None and time.monotonic() >= deadline
+        ):
+            # The caller gave up before the task's first step: never start it.
+            _BackgroundEventLoopRunner._close_awaitable(awaitable)
+            raise TimeoutError("awaitable expired before it started")
+        # This task runs in its own copy of the context, so only executor work
+        # this invocation starts is tracked against it.
+        _invocation_work.set(work)
+        return await awaitable
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
         with self._lock:

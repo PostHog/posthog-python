@@ -516,6 +516,41 @@ class TestAsyncCacheProvider(TestFlagDefinitionCacheProvider):
         self.assertEqual(len(set(self.cache_provider.thread_ids)), 1)
 
     @mock.patch("posthog.client.get")
+    def test_an_awaitable_with_no_time_left_does_not_block_later_calls(self, mock_get):
+        self.cache_provider.should_fetch_return_value = False
+        self.cache_provider.stored_data = self.sample_flags_data
+        client = self._create_client_with_cache()
+        client._load_feature_flags()
+        loop = client._flag_definition_cache_provider_async_runner._loop
+        blocked = threading.Event()
+        release = threading.Event()
+
+        async def block_loop():
+            blocked.set()
+            release.wait(2)
+
+        # Keeps the loop busy, so it can only pick the awaitable up after the
+        # caller has given up on it.
+        asyncio.run_coroutine_threadsafe(block_loop(), loop)
+        self.assertTrue(blocked.wait(1))
+        awaitable = self.cache_provider.get_flag_definitions()
+        try:
+            with self.assertRaises(TimeoutError):
+                client._run_flag_definition_cache_provider_awaitable(
+                    awaitable, time.monotonic()
+                )
+        finally:
+            release.set()
+        self.assertIsNone(awaitable.cr_frame)
+
+        client.feature_flags = None
+        client._load_feature_flags()
+        self.assertEqual(len(client.feature_flags), 2)
+        client.join()
+        self.assertEqual(self.cache_provider.shutdown_call_count, 1)
+        mock_get.assert_not_called()
+
+    @mock.patch("posthog.client.get")
     def test_async_provider_can_load_while_caller_loop_is_running(self, mock_get):
         """Async providers work even when called from an async app context."""
         self.cache_provider.should_fetch_return_value = True

@@ -195,16 +195,17 @@ class TestBackgroundEventLoopRunner(unittest.TestCase):
         release_loop = threading.Event()
         scheduled = threading.Event()
         run_errors = []
-        original_run_coroutine_threadsafe = asyncio.run_coroutine_threadsafe
+        original_call_soon_threadsafe = loop.call_soon_threadsafe  # type: ignore[union-attr]
 
         def block_loop():
             loop_blocked.set()
             self.assertTrue(release_loop.wait(2))
 
-        def schedule(coro, target_loop):
-            future = original_run_coroutine_threadsafe(coro, target_loop)
-            scheduled.set()
-            return future
+        def schedule(callback, *args):
+            handle = original_call_soon_threadsafe(callback, *args)
+            if callback == runner._start_task:
+                scheduled.set()
+            return handle
 
         loop.call_soon_threadsafe(block_loop)  # type: ignore[union-attr]
         self.assertTrue(loop_blocked.wait(1))
@@ -216,10 +217,7 @@ class TestBackgroundEventLoopRunner(unittest.TestCase):
             except BaseException as error:
                 run_errors.append(error)
 
-        with mock.patch(
-            "posthog._async_utils.asyncio.run_coroutine_threadsafe",
-            side_effect=schedule,
-        ):
+        with mock.patch.object(loop, "call_soon_threadsafe", side_effect=schedule):
             run_thread = threading.Thread(target=run)
             run_thread.start()
             self.assertTrue(scheduled.wait(1))
@@ -459,11 +457,42 @@ class TestBackgroundEventLoopRunner(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 runner.run(provider(), timeout=0.05)
             release.set()
-            time.sleep(0.1)
+            self.assertTrue(runner.wait_for_abandoned(0.5))
             self.assertEqual(ran, [])
         finally:
             release.set()
             runner.close()
+
+    def test_runner_recovers_after_awaitable_times_out_before_starting(self):
+        runner = _BackgroundEventLoopRunner()
+        blocked = threading.Event()
+        release = threading.Event()
+        ran = []
+
+        async def block_loop():
+            blocked.set()
+            release.wait(2)
+
+        async def provider():
+            ran.append(True)
+
+        try:
+            runner.run(asyncio.sleep(0))
+            loop = runner._loop
+            assert loop is not None
+            asyncio.run_coroutine_threadsafe(block_loop(), loop)
+            self.assertTrue(blocked.wait(1.0))
+            awaitable = provider()
+            with self.assertRaises(TimeoutError):
+                runner.run(awaitable, timeout=0.05)
+            release.set()
+            self.assertTrue(runner.wait_for_abandoned(0.5))
+            self.assertIsNone(awaitable.cr_frame)
+            self.assertEqual(runner.run(asyncio.sleep(0, "ok"), timeout=0.5), "ok")
+            self.assertEqual(ran, [])
+        finally:
+            release.set()
+            runner.close(timeout=0.5)
 
     def test_executor_work_of_a_timed_out_awaitable_blocks_later_calls(self):
         runner = _BackgroundEventLoopRunner()

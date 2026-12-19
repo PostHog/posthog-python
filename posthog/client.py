@@ -4627,6 +4627,10 @@ class Client(object):
     ) -> Any:
         """Await a provider result on the async runner, raising ``TimeoutError``
         and cancelling it when it does not finish by ``deadline``."""
+        if deadline - time.monotonic() <= 0:
+            if inspect.iscoroutine(awaitable):
+                awaitable.close()
+            raise TimeoutError("no time left to await the cache provider result")
         if not self._flag_definition_cache_provider_async_runner_lock.acquire(
             timeout=max(0.0, deadline - time.monotonic())
         ):
