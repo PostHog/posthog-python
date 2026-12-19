@@ -204,6 +204,46 @@ class TestPostV1(unittest.TestCase):
         self.assertIsNone(properties["score"])
         self.assertEqual(properties["nested"], [None, 1.5])
 
+    @parameterized.expand(
+        [
+            ("lone_high", "a" + chr(0xD800) + "b", "a\ufffdb"),
+            ("lone_low", chr(0xDC00), "\ufffd"),
+            ("pair_kept", chr(0xD83E) + chr(0xDD94), "\U0001f994"),
+            ("emoji_kept", "\U0001f994", "\U0001f994"),
+            ("reversed_pair", chr(0xDFFF) + chr(0xD800), "\ufffd\ufffd"),
+            ("high_before_pair", chr(0xD800) + "\U0001f994", "\ufffd\U0001f994"),
+            ("escaped_backslash_text", "\\ud800", "\\ud800"),
+            ("backslash_before_lone", "\\" + chr(0xD800), "\\\ufffd"),
+            ("plain", "plain", "plain"),
+        ]
+    )
+    def test_repair_lone_surrogate_escapes(self, _name, value, expected) -> None:
+        data = json.dumps({"k": value})
+        repaired = capture_send._repair_lone_surrogate_escapes(data)
+        self.assertEqual(json.loads(repaired), {"k": expected})
+        self.assertEqual(len(repaired), len(data))
+
+    def test_lone_surrogates_in_properties_and_options_are_sent_as_replacement_characters(
+        self,
+    ) -> None:
+        session = _RecordingSession(_results_response({}))
+        event = _msg(
+            "u-1",
+            properties={"note": "a" + chr(0xD800), "k" + chr(0xDC00): True},
+            options={"custom": chr(0xDBFF)},
+        )
+        _post_v1(
+            "phc_key",
+            "https://app.posthog.com/",
+            _build_v1_batch_body([_to_v1_event(event)]),
+            attempt=1,
+            request_id="req-123",
+            session=session,
+        )
+        sent = json.loads(session.calls[0]["data"])["batch"][0]
+        self.assertEqual(sent["properties"], {"note": "a\ufffd", "k\ufffd": True})
+        self.assertEqual(sent["options"], {"custom": "\ufffd"})
+
     def test_no_api_key_in_body(self) -> None:
         # v1 authenticates via the Bearer header; the key must not leak into the body.
         data = self._post(_results_response({}))["data"]

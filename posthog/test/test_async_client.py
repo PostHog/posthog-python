@@ -249,6 +249,29 @@ async def test_capture_drops_an_event_whose_before_send_distinct_id_is_not_a_str
 
 
 @pytest.mark.asyncio
+async def test_capture_drops_an_event_whose_distinct_id_holds_a_lone_surrogate():
+    batches = []
+
+    async def send_batch(api_key, host, batch, **kwargs):
+        batches.append(batch)
+
+    with (
+        patch_async_capture_send(side_effect=send_batch),
+        mock.patch("posthog.utils._warned_reasons", set()),
+        mock.patch.object(AsyncPosthog.log, "warning") as mock_warning,
+    ):
+        async with AsyncPosthog("test-key", flush_interval=30) as client:
+            client.capture("bad", distinct_id="user" + chr(0xD800))
+            client.capture("good", distinct_id="user")
+            await client.flush(timeout_seconds=1)
+
+    events = [event for batch in batches for event in batch]
+    assert [e["event"] for e in events] == ["good"]
+    mock_warning.assert_called_once()
+    assert "lone surrogate" in mock_warning.call_args[0][0]
+
+
+@pytest.mark.asyncio
 async def test_capture_preserves_context_for_each_buffered_event():
     request_id = contextvars.ContextVar("request_id")
     batches = []

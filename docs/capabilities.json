@@ -33,6 +33,7 @@
   "Client.get_feature_variants": "get-feature-flags",
   "Client.group_identify": "group-identify",
   "Client.join": "shutdown",
+  "Client.last_successful_flag_poll": "flag-definition-loader",
   "Client.load_feature_flags": "flag-definition-loader",
   "Client.set": "identify",
   "Client.set_once": "identify",

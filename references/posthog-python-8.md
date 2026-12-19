@@ -1896,6 +1896,22 @@ posthog.shutdown()
 
 ## Flag definition loader
 
+### `Client.last_successful_flag_poll`
+
+```python
+last_successful_flag_poll: Optional[datetime]
+```
+
+Get the UTC time of the last poll that confirmed the local flag definitions are current.
+
+It moves when a poll applies the definitions in a 200 response, and when a 304 confirms the definitions already loaded. It does not move on network or API errors, quota limiting, a missing `secret_key`, a stale response that was ignored, or definitions read from a `flag_definition_cache_provider`, because none of those confirm the definitions are current. A value that stops moving means polling is failing and the client is evaluating the last definitions it loaded.
+
+**Returns:**
+
+Type | Description
+---- | -----------
+`Optional[datetime]` | The UTC datetime of that poll, or None before the first one.
+
 ### `Client.load_feature_flags`
 
 ```python

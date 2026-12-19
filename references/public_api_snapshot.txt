@@ -895,6 +895,7 @@ attribute posthog.client.Client.historical_migration = historical_migration
 attribute posthog.client.Client.host = determine_server_host(host)
 attribute posthog.client.Client.in_app_modules = in_app_modules
 attribute posthog.client.Client.is_server = is_server
+attribute posthog.client.Client.last_successful_flag_poll: Optional[datetime]
 attribute posthog.client.Client.log = logging.getLogger('posthog')
 attribute posthog.client.Client.log_captured_exceptions = log_captured_exceptions
 attribute posthog.client.Client.max_retries = max(0, max_retries)

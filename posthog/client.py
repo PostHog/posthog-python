@@ -202,8 +202,7 @@ from posthog.utils import (
     _normalize_timestamp,
     _rfc3339_timestamp,
     _is_personal_api_key,
-    _drop_invalid_distinct_id,
-    _drop_invalid_event_name,
+    _drop_unsendable_event,
     _log_before_send_bad_return,
     _log_before_send_error,
     guess_timezone as guess_timezone,
@@ -1698,6 +1697,7 @@ class Client(object):
                 self.flag_definition_version, self._flag_definition_fingerprint
             )
         self._flags_etag: Optional[str] = None
+        self._last_successful_flag_poll: Optional[datetime] = None
         self._flag_definition_fetch_generation = 0
         self._flag_definition_published_generation = 0
         self._flag_definition_cache_generation = 0
@@ -2322,6 +2322,28 @@ class Client(object):
         flags = flags or []
         self._set_feature_flags(flags, _parse_definitions(flags))
         self._definitions_loaded = True
+
+    @property
+    def last_successful_flag_poll(self) -> Optional[datetime]:
+        """
+        Get the UTC time of the last poll that confirmed the local flag
+        definitions are current.
+
+        It moves when a poll applies the definitions in a 200 response, and when a
+        304 confirms the definitions already loaded. It does not move on network
+        or API errors, quota limiting, a missing ``secret_key``, a stale response
+        that was ignored, or definitions read from a
+        ``flag_definition_cache_provider``, because none of those confirm the
+        definitions are current. A value that stops moving means polling is
+        failing and the client is evaluating the last definitions it loaded.
+
+        Returns:
+            The UTC datetime of that poll, or None before the first one.
+
+        Category:
+            Feature flags
+        """
+        return self._last_successful_flag_poll
 
     def _set_feature_flags(
         self, flags: List[Any], parsed_v2_definitions: Dict[str, _ParsedDefinition]
@@ -3701,9 +3723,7 @@ class Client(object):
         self._normalize_event_uuid(msg)
         sent_uuid = msg["uuid"]
 
-        if _drop_invalid_event_name(self.log, msg):
-            return None
-        if _drop_invalid_distinct_id(self.log, msg):
+        if _drop_unsendable_event(self.log, msg):
             return None
 
         self.log.debug("queueing %s on the %s lane", msg["event"], lane.name)
@@ -4906,6 +4926,7 @@ class Client(object):
                     self.log.debug(
                         "[FEATURE FLAGS] Flags not modified (304), using cached data"
                     )
+                    self._last_successful_flag_poll = datetime.now(tz=timezone.utc)
                     self._last_feature_flag_poll = datetime.now(tz=timezone.utc)
                     return
 
@@ -4929,6 +4950,7 @@ class Client(object):
                 self._flags_etag = response.etag
                 self._flag_definition_published_generation = fetch_generation
                 self._flag_definition_cache_generation = fetch_generation
+                self._last_successful_flag_poll = datetime.now(tz=timezone.utc)
 
             self._warn_unresolvable_flags()
 
@@ -5076,7 +5098,11 @@ class Client(object):
                 self._project_timezone = _UNKNOWN_TIMEZONE
             return
 
-        self._load_feature_flags_tracking_failures(from_read=False)
+        load_error = None
+        try:
+            self._load_feature_flags_tracking_failures(from_read=False)
+        except Exception as e:
+            load_error = e
 
         if self.poll_interval and not (self.poller and self.poller.is_alive()):
             self.poller = Poller(
@@ -5084,6 +5110,9 @@ class Client(object):
                 execute=self._load_feature_flags,
             )
             self.poller.start()
+
+        if load_error is not None:
+            raise load_error
 
     def _load_feature_flags_for_read(self) -> None:
         """Load definitions for a read that needs them and none have loaded yet.

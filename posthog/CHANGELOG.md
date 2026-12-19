@@ -1,5 +1,29 @@
 # posthog
 
+## 8.19.1 — 2026-12-18
+
+### Patch changes
+
+- [c82fb4c0](https://github.com/posthog/posthog-python/commit/c82fb4c056c94df389594e4c654dd2c593f4f483) Keep polling for flag definitions after a `401` or `402` when `debug=True`. The error escaped the background poller thread and stopped it, so local evaluation stayed empty until restart, even after the key or quota was fixed. `load_feature_flags()` still raises these errors in debug mode, and now starts background polling even when its first load fails this way. — Thanks @turnipdabeets!
+
+## 8.19.0 — 2026-12-18
+
+### Minor changes
+
+- [be83d2b6](https://github.com/posthog/posthog-python/commit/be83d2b6f719d4892942036416d4dae4133d9478) `Client.last_successful_flag_poll` is a new read-only property holding the UTC time of the last poll that confirmed the local flag definitions are current: a 200 whose definitions were applied, or a 304 matching the ETag of the definitions already loaded. It stays put on network and API errors, on quota limiting, when `secret_key` is missing, on a response ignored as stale, and on definitions read from a `flag_definition_cache_provider`, so a value that stops moving means polling is failing. It is `None` until the first successful poll. — Thanks @dpgaharwal!
+
+## 8.18.2 — 2026-12-18
+
+### Patch changes
+
+- [1bd5d562](https://github.com/posthog/posthog-python/commit/1bd5d5628b00c6b522ea40eb4ce5f09829056112) `posthog.mcp`: report the right `$mcp_tool_description` and `$mcp_tool_category` for calls pinned to a tool version on FastMCP 3, calls through FastMCP 3 application middleware, and cold calls to raw low-level servers that set `resolve_original_tool`. — Thanks @soleroa for your first contribution 🎉!
+
+## 8.18.1 — 2026-12-18
+
+### Patch changes
+
+- [96bf8304](https://github.com/posthog/posthog-python/commit/96bf830422e6fdf8fd3c0a20daecbd46e035df91) Stop losing the whole batch when a string holds a lone surrogate. An event whose name, `distinct_id`, `$session_id` or `$window_id` holds one is now dropped with a warning, and one in a property or option is sent as U+FFFD. — Thanks @eli-r-ph!
+
 ## 8.18.0 — 2026-12-18
 
 ### Minor changes

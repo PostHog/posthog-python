@@ -27,6 +27,7 @@ import itertools
 import json
 import logging
 import random
+import re
 import time
 import zlib
 from dataclasses import dataclass, field
@@ -95,6 +96,24 @@ _DUPLICATE_EVENT_UUID = "duplicate_event_uuid"
 
 _AI_EVENT_TOO_BIG = "ai_event_too_big"
 _REQUEST_TOO_LARGE = 413
+
+# json.dumps escapes every non-ASCII character and backslash, so a pair is two escapes and a lone surrogate one.
+_LONE_SURROGATE_ESCAPE = re.compile(
+    r"\\\\|\\ud[89ab][0-9a-f]{2}\\ud[c-f][0-9a-f]{2}|\\ud[89a-f][0-9a-f]{2}"
+)
+
+
+def _repair_lone_surrogate_escapes(data: str) -> str:
+    """Write each lone surrogate escape as U+FFFD, as posthog-node does; the body keeps its size.
+
+    Capture rejects a request with one outside `properties`; the client already dropped bad names and IDs.
+    """
+    if "\\ud" not in data:
+        return data
+    return _LONE_SURROGATE_ESCAPE.sub(
+        lambda match: match[0] if len(match[0]) != 6 else "\\ufffd", data
+    )
+
 
 # HTTP status classification. 404 and 429 can come from a proxy in front of capture.
 _RETRYABLE_STATUSES = frozenset({404, 408, 429, 500, 502, 503, 504})
@@ -396,7 +415,9 @@ def _post_v1(
     url = trimmed_host + path
     # Every event was serialized on its own with allow_nan=False before it
     # joined the batch, so this never raises for an event the SDK accepted.
-    data = json.dumps(batch_body, cls=DatetimeSerializer, allow_nan=False)
+    data = _repair_lone_surrogate_escapes(
+        json.dumps(batch_body, cls=DatetimeSerializer, allow_nan=False)
+    )
     headers = {
         "Content-Type": "application/json",
         "User-Agent": sdk_info,

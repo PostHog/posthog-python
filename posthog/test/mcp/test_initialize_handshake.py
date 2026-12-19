@@ -36,6 +36,7 @@ from posthog.mcp import (
     instrument,
 )
 from posthog.test.mcp._helpers import (
+    DEADLOCK_SECONDS,
     MCP_MAJOR,
     FakeClient,
     events_named as _events,
@@ -453,6 +454,8 @@ import importlib.metadata
 import json
 import os
 
+import anyio
+
 from posthog.mcp import MCPAnalyticsOptions, instrument
 
 
@@ -461,6 +464,10 @@ class FileClient:
     def capture(self, event, distinct_id=None, properties=None, **kwargs):
         with open(os.environ["EVENTS_FILE"], "a") as sink:
             sink.write(json.dumps({"event": event, "properties": properties or {}}, default=str) + "\\n")
+
+    def flush(self, timeout_seconds=10):
+        # Each capture is written as it happens, so there is nothing to send.
+        pass
 
 
 if int(importlib.metadata.version("mcp").split(".")[0]) < 2:
@@ -476,8 +483,15 @@ def add(a: int, b: int) -> int:
     return a + b
 
 
-instrument(server, FileClient(), MCPAnalyticsOptions(enable_conversation_id=False))
-server.run()
+analytics = instrument(server, FileClient(), MCPAnalyticsOptions(enable_conversation_id=False))
+
+
+async def main():
+    await server.run_stdio_async()
+    await analytics.flush()
+
+
+anyio.run(main)
 """
 
 
@@ -499,19 +513,33 @@ class StdioServer:
         line = await asyncio.wait_for(self.process.stdout.readline(), timeout=20)
         return json.loads(line)
 
-    async def events(self, name, count):
-        """Captures are fire-and-forget in the child: wait for ``count`` of them,
-        then a moment more for any that would make it one too many."""
-        for _ in range(100):
-            if self.events_file.exists():
-                lines = self.events_file.read_text().splitlines()
-                found = [e for e in map(json.loads, lines) if e["event"] == name]
-                if len(found) >= count:
-                    break
-            await asyncio.sleep(0.05)
-        await asyncio.sleep(0.2)
-        lines = self.events_file.read_text().splitlines()
-        return [e for e in map(json.loads, lines) if e["event"] == name]
+    def captured(self):
+        if not self.events_file.exists():
+            return []
+        return [json.loads(line) for line in self.events_file.read_text().splitlines()]
+
+    async def close_once_captured(self, counts):
+        """Wait until the child has captured ``counts`` of each event, then close
+        stdin, as a desktop client ends the session. The child awaits every
+        capture still running before it exits, so the events returned include
+        any that would make a count one too many."""
+
+        async def all_captured():
+            while any(
+                len(_events(self.captured(), name)) < count
+                for name, count in counts.items()
+            ):
+                if self.process.returncode is not None:
+                    _, stderr = await self.process.communicate()
+                    pytest.fail(f"the server exited early:\n{stderr.decode()}")
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(all_captured(), DEADLOCK_SECONDS)
+        self.process.stdin.close()
+        # Reads stderr while the child exits, so a full pipe cannot block it.
+        _, stderr = await asyncio.wait_for(self.process.communicate(), DEADLOCK_SECONDS)
+        assert self.process.returncode == 0, stderr.decode()
+        return self.captured()
 
 
 @asynccontextmanager
@@ -524,7 +552,7 @@ async def stdio_server(tmp_path):
         str(script),
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
         env={**os.environ, "EVENTS_FILE": str(events_file)},
         cwd=str(tmp_path),
     )
@@ -553,9 +581,12 @@ async def test_stdio_handshake_then_calls(tmp_path):
                 request_id,
             )
             assert reply["result"]["isError"] is False, reply
-        calls = await server.events("$mcp_tool_call", 2)
-        inits = await server.events("$mcp_initialize", 1)
+        events = await server.close_once_captured(
+            {"$mcp_tool_call": 2, "$mcp_initialize": 1}
+        )
 
+    calls = _events(events, "$mcp_tool_call")
+    inits = _events(events, "$mcp_initialize")
     assert len(calls) == 2
     assert len(inits) == 1
     props = inits[0]["properties"]
@@ -568,7 +599,10 @@ async def test_stdio_bare_handshake_is_counted(tmp_path):
     async with stdio_server(tmp_path) as server:
         reply = await server.send("initialize", initialize_params("claude-desktop"), 1)
         assert "result" in reply, reply
-        inits = await server.events("$mcp_initialize", 1)
+        inits = _events(
+            await server.close_once_captured({"$mcp_initialize": 1}),
+            "$mcp_initialize",
+        )
 
     assert len(inits) == 1
     assert (
@@ -899,8 +933,10 @@ async def test_a_hung_identify_leaves_no_task_behind(kind):
     from posthog.mcp._internal import get_server_tracking_data, tracking_key
 
     recovered = asyncio.Event()
+    identifying: "asyncio.Queue[None]" = asyncio.Queue()
 
     async def identify(request, extra):
+        identifying.put_nowait(None)
         await recovered.wait()
         return UserIdentity(distinct_id="user_1")
 
@@ -920,10 +956,17 @@ async def test_a_hung_identify_leaves_no_task_behind(kind):
         ) as http:
             lb = RoundRobin([http])
             for _ in range(5):  # each client gives up, as a timeout would
-                with contextlib.suppress(asyncio.TimeoutError):
-                    await asyncio.wait_for(handshake(lb, send_initialized=False), 0.2)
+                held = asyncio.ensure_future(handshake(lb, send_initialized=False))
+                try:
+                    await asyncio.wait_for(identifying.get(), DEADLOCK_SECONDS)
+                finally:
+                    held.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await held
             assert pending() == []
-            await asyncio.wait_for(McpAnalytics(tracking_key(server)).flush(), 1)
+            await asyncio.wait_for(
+                McpAnalytics(tracking_key(server)).flush(), DEADLOCK_SECONDS
+            )
 
             recovered.set()
             await handshake(lb, client_name="after-recovery", send_initialized=False)

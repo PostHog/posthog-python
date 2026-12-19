@@ -5,9 +5,11 @@ adapters."""
 import asyncio
 from collections.abc import Mapping
 from contextvars import ContextVar
+from datetime import timedelta
 
 import mcp.types as mcp_types
 import pytest
+from freezegun import freeze_time
 from pydantic import BaseModel, ConfigDict
 from mcp.server.fastmcp import FastMCP
 from mcp.server.lowlevel import Server
@@ -114,21 +116,25 @@ async def test_a_held_back_custom_event_keeps_the_duration_it_had_when_captured(
     server = FastMCP("t")
     analytics: list[McpAnalytics] = []
 
-    @server.tool()
-    async def tool() -> str:
-        await analytics[0].capture("inside_tool")
-        await asyncio.sleep(0.2)
-        return "ok"
+    with freeze_time("2026-11-25 12:00:00", real_asyncio=True) as clock:
 
-    analytics.append(instrument(server, client, anchored()))
-    async with create_connected_server_and_client_session(
-        server._mcp_server
-    ) as session:
-        await session.call_tool("tool", {})
-    await flush_background()
+        @server.tool()
+        async def tool() -> str:
+            await analytics[0].capture("inside_tool")
+            clock.tick(timedelta(seconds=5))
+            return "ok"
+
+        analytics.append(instrument(server, client, anchored()))
+        async with create_connected_server_and_client_session(
+            server._mcp_server
+        ) as session:
+            await session.call_tool("tool", {})
+        await flush_background()
 
     (event,) = events_named(client, "inside_tool")
-    assert event["properties"].get("$mcp_duration_ms", 0) < 50
+    (call,) = events_named(client, "$mcp_tool_call")
+    assert call["properties"]["$mcp_duration_ms"] == 5000
+    assert event["properties"]["$mcp_duration_ms"] == 0
 
 
 @pytest.mark.parametrize("anchored", [True, False], ids=["anchored", "not anchored"])
