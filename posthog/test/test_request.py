@@ -801,6 +801,10 @@ def test_post_serializes_non_finite_floats_as_null():
             {"n": float("nan"), "l": [float("inf"), (float("-inf"), 2.5)]},
             '{"n": null, "l": [null, [null, 2.5]]}',
         ),
+        (
+            {float("inf"): 1, float("nan"): 2, "nested": {float("-inf"): 3}},
+            '{"Infinity": 1, "NaN": 2, "nested": {"-Infinity": 3}}',
+        ),
     ],
 )
 def test_datetime_serializer_writes_non_finite_floats_as_null(

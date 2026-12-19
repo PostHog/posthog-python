@@ -483,10 +483,21 @@ def _replace_non_finite_floats(value: Any) -> Any:
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     if isinstance(value, dict):
-        return {key: _replace_non_finite_floats(item) for key, item in value.items()}
+        return {
+            # A non-finite float key fails the strict encode just as a value
+            # does; write it as the string json itself uses for the key.
+            _non_finite_key(key): _replace_non_finite_floats(item)
+            for key, item in value.items()
+        }
     if isinstance(value, (list, tuple)):
         return [_replace_non_finite_floats(item) for item in value]
     return value
+
+
+def _non_finite_key(key: Any) -> Any:
+    if isinstance(key, float) and not math.isfinite(key):
+        return "NaN" if math.isnan(key) else "Infinity" if key > 0 else "-Infinity"
+    return key
 
 
 class DatetimeSerializer(json.JSONEncoder):
