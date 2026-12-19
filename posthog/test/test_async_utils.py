@@ -464,6 +464,32 @@ class TestBackgroundEventLoopRunner(unittest.TestCase):
             release.set()
             runner.close()
 
+    def test_a_task_creation_error_is_raised_and_does_not_block_later_calls(self):
+        runner = _BackgroundEventLoopRunner()
+
+        def failing_task_factory(loop, coro, **kwargs):
+            raise RuntimeError("task factory failed")
+
+        async def provider():
+            pass
+
+        try:
+            runner.run(asyncio.sleep(0))
+            loop = runner._loop
+            assert loop is not None
+            loop.set_task_factory(failing_task_factory)
+            awaitable = provider()
+            started = time.monotonic()
+            with self.assertRaisesRegex(RuntimeError, "task factory failed"):
+                runner.run(awaitable, timeout=1)
+            self.assertLess(time.monotonic() - started, 0.5)
+            self.assertIsNone(awaitable.cr_frame)
+            loop.set_task_factory(None)
+            self.assertTrue(runner.wait_for_abandoned(0))
+            self.assertEqual(runner.run(asyncio.sleep(0, "ok"), timeout=0.5), "ok")
+        finally:
+            runner.close(timeout=0.5)
+
     def test_runner_recovers_after_awaitable_times_out_before_starting(self):
         runner = _BackgroundEventLoopRunner()
         blocked = threading.Event()

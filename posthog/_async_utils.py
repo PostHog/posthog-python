@@ -365,11 +365,20 @@ class _BackgroundEventLoopRunner:
             )
             return
         started = threading.Event()
-        task = loop.create_task(
-            _BackgroundEventLoopRunner._await_result(
-                awaitable, future, deadline, started, work
-            )
+        wrapped = _BackgroundEventLoopRunner._await_result(
+            awaitable, future, deadline, started, work
         )
+        try:
+            task = loop.create_task(wrapped)
+        except BaseException as error:
+            # Such as an installed task factory raising: report it to the caller.
+            wrapped.close()
+            _BackgroundEventLoopRunner._close_awaitable(awaitable)
+            finished.set()
+            _BackgroundEventLoopRunner._settle_future(future, error=error)
+            if not isinstance(error, Exception):
+                raise
+            return
 
         def task_done(task: "asyncio.Task[Any]") -> None:
             if not started.is_set():
