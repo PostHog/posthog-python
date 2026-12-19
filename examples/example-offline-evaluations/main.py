@@ -61,8 +61,44 @@ def exact_match_result(item: EvaluationItem, version_id: str) -> EvaluationResul
         item=item,
         scorer_version_id=version_id,
         value=payload["output"] == payload["expected_output"],
-        reasoning="Exact string comparison",
+        reasoning="Exact comparison with the expected output",
     )
+
+
+def invoice_review_items() -> list[EvaluationItem]:
+    """Hand-worked controls for a structured invoice reconciliation report."""
+    source = {"currency": "USD", "quoted_cents": 15000, "invoiced_cents": 14999}
+    expected = {"currency": "USD", "variance_cents": -1}
+    mixed_source = {
+        "quote_currency": "USD",
+        "invoice_currency": "EUR",
+        "quoted_cents": 15000,
+        "invoiced_cents": 14999,
+    }
+    mixed_expected = {"status": "mixed_currency", "variance_cents": None}
+    return [
+        EvaluationItem(
+            case_key="exact", input=source, output=expected, expected_output=expected
+        ),
+        EvaluationItem(
+            case_key="one-cent-off",
+            input=source,
+            output={"currency": "USD", "variance_cents": 0},
+            expected_output=expected,
+        ),
+        EvaluationItem(
+            case_key="mixed-currency",
+            input=mixed_source,
+            output=mixed_expected,
+            expected_output=mixed_expected,
+        ),
+        EvaluationItem(
+            case_key="missing-output",
+            input=source,
+            output=None,
+            expected_output=expected,
+        ),
+    ]
 
 
 def prepare_state(
@@ -73,6 +109,7 @@ def prepare_state(
     dataset_id: str | None = None,
     dataset_revision: int | None = None,
     composite_version_id: str | None = None,
+    suite: str = "capital",
 ) -> dict[str, Any]:
     version_id = resolve_version(evaluations)
     cases = [
@@ -90,7 +127,9 @@ def prepare_state(
         },
     ]
     snapshot = None
-    if dataset_id is not None:
+    if suite == "invoice-review":
+        items = invoice_review_items()
+    elif dataset_id is not None:
         snapshot = evaluations.datasets.snapshot(dataset_id, revision=dataset_revision)
         items = [
             EvaluationItem.from_dataset_item(case, output=capital_answer(case.input))
@@ -108,7 +147,17 @@ def prepare_state(
         ]
     results = []
     for item in items:
-        results.append(exact_match_result(item, version_id))
+        if suite == "invoice-review" and item.to_dict()["payload"]["output"] is None:
+            results.append(
+                EvaluationResult(
+                    item=item,
+                    scorer_version_id=version_id,
+                    status="skipped",
+                    reasoning="No application output was available to score.",
+                )
+            )
+        else:
+            results.append(exact_match_result(item, version_id))
         if composite_version_id is not None:
             results.append(
                 EvaluationResult(
@@ -122,7 +171,9 @@ def prepare_state(
         "host": host,
         "experiment": {
             "id": str(uuid4()),
-            "name": "Capital city example",
+            "name": "Invoice review example"
+            if suite == "invoice-review"
+            else "Capital city example",
             "started_at": datetime.now(timezone.utc).isoformat(),
             "run_source": "local",
             "expected_item_count": len(items),
@@ -151,6 +202,12 @@ def save_state(path: Path, state: dict[str, Any]) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--suite",
+        choices=("capital", "invoice-review"),
+        default="capital",
+        help="Choose a bundled synthetic evaluation suite.",
+    )
+    parser.add_argument(
         "--create-scorer",
         action="store_true",
         help="Create a boolean scorer once and print its IDs, then exit.",
@@ -176,6 +233,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.dataset_revision is not None and args.dataset_id is None:
         parser.error("--dataset-revision requires --dataset-id")
+    if args.suite == "invoice-review" and args.dataset_id is not None:
+        parser.error("--dataset-id is supported only by the capital example")
     project_id = int(os.environ["POSTHOG_PROJECT_ID"])
     host = os.environ.get("POSTHOG_HOST", "https://us.posthog.com")
     with OfflineEvaluations(
@@ -183,7 +242,9 @@ def main() -> None:
     ) as evaluations:
         if args.create_scorer:
             scorer = evaluations.scorers.create(
-                name="Capital exact match",
+                name="Invoice exact match"
+                if args.suite == "invoice-review"
+                else "Capital exact match",
                 kind="boolean",
                 config=BooleanScorerConfig(
                     true_is_failure=False, true_label="Correct", false_label="Incorrect"
@@ -207,6 +268,7 @@ def main() -> None:
                 dataset_id=args.dataset_id,
                 dataset_revision=args.dataset_revision,
                 composite_version_id=args.composite_version_id,
+                suite=args.suite,
             )
             save_state(args.state, state)
 

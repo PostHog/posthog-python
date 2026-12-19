@@ -44,6 +44,17 @@ uv run python examples/example-offline-evaluations/main.py --state capital-run.j
 
 Alternatively, set `POSTHOG_SCORER_VERSION_ID` to an existing **boolean** version UUID. This takes precedence over `POSTHOG_SCORER_ID` and avoids discovery. The synthetic example stores its experiment, items, and results in the state file before uploading. Rerunning with that file replays the same experiment; a new file starts a new experiment. The state includes evaluation data and never includes your API key. No LLM provider or API key is needed for this example.
 
+## Evaluate an invoice reconciliation report
+
+Use the bundled `invoice-review` suite to try exact scoring of a structured billing artifact. Monetary values are integers in the currency’s minor unit. The controls include an exact reconciliation, a one-cent error, a mixed-currency input with an explicit unavailable variance, and a missing application output. Missing output is uploaded as skipped and counts toward experiment completion.
+
+```bash
+uv run python examples/example-offline-evaluations/main.py \
+  --suite invoice-review --state invoice-review.json
+```
+
+Use a reported boolean scorer version, or pass `--suite invoice-review --create-scorer` once and configure its version ID. This suite uses synthetic results and can run without an external LLM provider. The PostHog upload uses the credentials and scopes above.
+
 ## Upload a run
 
 ```python

@@ -1199,3 +1199,36 @@ def test_example_persists_before_writes_and_replays_the_same_run(
     assert len(requests) == 6
     assert requests[:3] == requests[3:]
     assert transport.close.call_count == 2
+
+
+def test_example_invoice_suite_uploads_directional_controls_and_missingness(
+    monkeypatch, tmp_path
+):
+    example = Path(__file__).parents[3] / "examples/example-offline-evaluations/main.py"
+    spec = importlib.util.spec_from_file_location("offline_evaluation_example", example)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    state_path = tmp_path / "invoice-review.json"
+    monkeypatch.setenv("POSTHOG_PROJECT_ID", "123")
+    monkeypatch.setenv("POSTHOG_SECRET_KEY", "synthetic-key")
+    monkeypatch.setenv("POSTHOG_SCORER_VERSION_ID", VERSION_ID)
+    monkeypatch.setattr(
+        "sys.argv",
+        [str(example), "--suite", "invoice-review", "--state", str(state_path)],
+    )
+    transport = Mock(spec=SyncTransport, **{"request.side_effect": respond})
+    monkeypatch.setattr(_client, "SyncTransport", lambda *args: transport)
+
+    module.main()
+
+    experiment, upload, complete = transport.request.call_args_list
+    assert json.loads(experiment.kwargs["body"])["expected_result_count"] == 4
+    assert complete.args[1].endswith("/complete/")
+    body = json.loads(upload.kwargs["body"])
+    assert [(row["status"], row.get("value")) for row in body["results"]] == [
+        ("ok", True),
+        ("ok", False),
+        ("ok", True),
+        ("skipped", None),
+    ]
+    assert "synthetic-key" not in state_path.read_text()
