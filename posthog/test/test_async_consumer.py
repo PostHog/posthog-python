@@ -148,3 +148,55 @@ async def test_ai_event_still_oversize_without_content_is_dropped(caplog):
 
     assert batch == []
     assert "exceeds the 2048 byte limit" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_next_marks_dequeued_items_done_on_cancellation():
+    consumer = make_consumer(retries=0)
+    consumer.flush_at = 10
+    consumer.flush_interval = 60
+    processed = asyncio.Event()
+
+    async def process_event(event, defaults):
+        processed.set()
+        return event
+
+    consumer.process_event = process_event
+    await consumer.queue.put(_queued({"event": "first"}))
+
+    task = asyncio.create_task(consumer.next())
+    await processed.wait()
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert consumer.queue._unfinished_tasks == 0
+    await asyncio.wait_for(consumer.queue.join(), timeout=0.2)
+
+
+@pytest.mark.asyncio
+async def test_next_marks_carryover_done_on_cancellation():
+    consumer = make_consumer(retries=0)
+    consumer.flush_at = 10
+    consumer.flush_interval = 60
+    fit_started = asyncio.Event()
+    await consumer.queue.put(_queued({"event": "carried"}))
+    # Simulate an event already dequeued and saved as carryover from the previous batch.
+    queued = consumer.queue.get_nowait()
+    consumer._carryover = (queued.event, 16, 16)
+
+    async def block_fit(*args, **kwargs):
+        fit_started.set()
+        await asyncio.Event().wait()
+
+    with mock.patch.object(consumer, "_fit_to_limit", side_effect=block_fit):
+        task = asyncio.create_task(consumer.next())
+        await fit_started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert consumer._carryover is None
+    assert consumer.queue._unfinished_tasks == 0
+    await asyncio.wait_for(consumer.queue.join(), timeout=0.2)
