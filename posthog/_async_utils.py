@@ -567,9 +567,9 @@ class _BlockingCallRunner:
 
     Blocking calls run on a single daemon worker thread, so thread-local state in
     the callee, such as a lock owned by the thread that took it, carries over
-    between calls. ``run_held`` instead runs a call on the caller's thread while
-    holding the same slot, for work that has its own time limit, such as an
-    awaitable run on an event loop.
+    between calls. ``run_then_held`` also runs a follow-up on the caller's thread
+    while holding the same slot, for work that has its own time limit, such as
+    awaiting on an event loop an awaitable the call returned.
 
     A call waits, within its own time limit, for the one before it. While a call
     that timed out is still running, later calls raise ``TimeoutError`` straight
@@ -709,22 +709,6 @@ class _BlockingCallRunner:
         if succeeded:
             return value
         raise value
-
-    def run_held(
-        self,
-        func: Callable[[float], Any],
-        timeout: float,
-        wait_for_idle: bool = False,
-        admit: Optional[Callable[[], None]] = None,
-    ) -> Any:
-        """Return ``func(remaining_seconds)`` run on the caller's thread while
-        holding the slot. ``func`` must enforce the time limit itself."""
-        deadline = time.monotonic() + timeout
-        call_id = self._acquire(deadline, wait_for_idle, admit)
-        try:
-            return func(max(0.0, deadline - time.monotonic()))
-        finally:
-            self._release(call_id)
 
     def close(self) -> None:
         """Stop the worker thread once its current call, if any, returns."""
