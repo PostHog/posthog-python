@@ -403,6 +403,8 @@ Attributes:
         feature flag evaluation and remote config payloads.
     personal_api_key: Deprecated alias for secret_key.
     poll_interval: Seconds between local feature flag definition refreshes.
+        Defaults to 30. Values below 5, including negative values, are raised to
+        5 with a warning. ``0`` or ``None`` disables background polling.
     disable_geoip: Whether to disable server-side GeoIP enrichment. Defaults to
         True.
     is_server: Whether events are emitted from a server-side runtime. Defaults to
@@ -458,8 +460,10 @@ Attributes:
         Return ``None`` to drop an event. Context tags, context options,
         ``super_properties`` and ``super_options`` fill in before it runs, so
         it can change or remove them.
-    enable_local_evaluation: Whether to poll feature flag definitions for local
-        evaluation when a personal API key is configured.
+    enable_local_evaluation: Whether to load feature flag definitions and
+        evaluate flags locally when a secret key is configured. ``False`` turns
+        local evaluation off and evaluates flags remotely. Use ``poll_interval``
+        to only stop background polling.
     flag_definition_cache_provider: Optional external cache provider for sharing
         feature flag definitions across workers.
     capture_exception_code_variables: Capture local variable values on exception
@@ -524,7 +528,7 @@ secret_key = None  # type: Optional[str]
 personal_api_key = None  # type: Optional[str]  # Deprecated: use secret_key
 # Preferred project token setting; takes precedence over the legacy api_key alias.
 project_api_key = None  # type: Optional[str]
-poll_interval = 30  # type: int
+poll_interval = 30  # type: Optional[float]
 disable_geoip = True  # type: bool
 is_server = True  # type: bool
 feature_flags_request_timeout_seconds = 3  # type: float
@@ -540,7 +544,9 @@ project_root = None  # type: Optional[str]
 # Used for our AI observability feature to not capture any prompt or output just usage + metadata
 privacy_mode = False  # type: bool
 before_send = None  # type: Optional[BeforeSendCallback]
-# Whether to enable feature flag polling for local evaluation by default. Defaults to True.
+# Whether to load flag definitions for local evaluation. Defaults to True. When False, the
+# client never loads definitions and `load_feature_flags()` does nothing; set `poll_interval`
+# to 0 or None instead to keep local evaluation but disable automatic polling.
 # We recommend setting this to False if you are only using the personalApiKey for evaluating remote config payloads via `get_remote_config_payload` and not using local evaluation.
 enable_local_evaluation = True  # type: bool
 flag_definition_cache_provider = None  # type: Optional[FlagDefinitionCacheProvider]
@@ -1440,6 +1446,12 @@ def get_feature_flag_keys_by_evaluation_runtime(
 def load_feature_flags():
     """
     Load feature flag definitions from PostHog.
+
+    Requires ``secret_key`` and ``enable_local_evaluation=True``. Fetches
+    definitions synchronously on the calling thread, and starts background
+    polling every ``poll_interval`` seconds unless ``poll_interval`` is ``0``
+    or ``None``. With ``enable_local_evaluation=False`` it logs a warning and
+    loads nothing.
 
     Examples:
         ```python

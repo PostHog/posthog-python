@@ -1264,6 +1264,8 @@ class TestClient(unittest.TestCase):
             ("402_on_first_load", 402, True),
         ]
     )
+    # Poll every 10ms so recovery is observable quickly; the 5s minimum would hide it.
+    @mock.patch("posthog.client._MIN_POLL_INTERVAL_SECONDS", 0)
     @mock.patch("posthog.client.get")
     def test_poller_keeps_polling_after_debug_api_error(
         self, _name, status, first_load_fails, patch_get
@@ -4871,12 +4873,13 @@ class TestClient(unittest.TestCase):
                     msg["properties"]["$session_id"], "explicit-session-override"
                 )
 
+    @mock.patch("posthog.client.flags")
     @mock.patch("posthog.client.Poller")
     @mock.patch("posthog.client.get")
-    def test_enable_local_evaluation_false_disables_poller(
-        self, patch_get, patch_poller
+    def test_enable_local_evaluation_false_turns_local_evaluation_off(
+        self, patch_get, patch_poller, patch_flags
     ):
-        """Test that when enable_local_evaluation=False, the poller is not started"""
+        """enable_local_evaluation=False loads no definitions and evaluates remotely."""
         patch_get.return_value = GetResponse(
             data={
                 "flags": [
@@ -4885,6 +4888,9 @@ class TestClient(unittest.TestCase):
                         "name": "Beta Feature",
                         "key": "beta-feature",
                         "active": True,
+                        "filters": {
+                            "groups": [{"properties": [], "rollout_percentage": 100}]
+                        },
                     }
                 ],
                 "group_type_mapping": {},
@@ -4892,22 +4898,118 @@ class TestClient(unittest.TestCase):
             },
             etag='"test-etag"',
         )
+        patch_flags.return_value = {"featureFlags": {"beta-feature": "remote"}}
 
         client = Client(
             FAKE_TEST_API_KEY,
             secret_key="test-personal-key",
             enable_local_evaluation=False,
+            send=False,
         )
 
-        # Load feature flags should not start the poller
-        client.load_feature_flags()
+        with self.assertLogs("posthog", level="WARNING") as logs:
+            client.load_feature_flags()
+        self.assertIn("enable_local_evaluation=False", logs.output[0])
 
-        # Assert that the poller was not created/started
+        self.assertEqual(
+            client.get_feature_flag("beta-feature", "distinct_id"), "remote"
+        )
+        self.assertIsNone(
+            client.get_feature_flag(
+                "beta-feature", "distinct_id", only_evaluate_locally=True
+            )
+        )
+        self.assertEqual(
+            client.get_all_flags("distinct_id"), {"beta-feature": "remote"}
+        )
+
+        patch_get.assert_not_called()
         patch_poller.assert_not_called()
-        # But the feature flags should still be loaded
-        patch_get.assert_called_once()
-        self.assertEqual(len(client.feature_flags), 1)
-        self.assertEqual(client.feature_flags[0]["key"], "beta-feature")
+        self.assertIsNone(client.feature_flags)
+        self.assertGreaterEqual(patch_flags.call_count, 2)
+
+    @mock.patch("posthog.client.flags")
+    def test_enable_local_evaluation_false_ignores_installed_definitions(
+        self, patch_flags
+    ):
+        """Definitions set directly are not evaluated while local evaluation is off."""
+        patch_flags.return_value = {"featureFlags": {"beta-feature": "remote"}}
+        client = Client(
+            FAKE_TEST_API_KEY,
+            secret_key="test-personal-key",
+            enable_local_evaluation=False,
+            send=False,
+        )
+        client.feature_flags = [
+            {
+                "id": 1,
+                "key": "beta-feature",
+                "active": True,
+                "filters": {"groups": [{"properties": [], "rollout_percentage": 100}]},
+            }
+        ]
+
+        self.assertEqual(
+            client.get_feature_flag("beta-feature", "distinct_id"), "remote"
+        )
+        self.assertIsNone(
+            client.get_feature_flag(
+                "beta-feature", "distinct_id", only_evaluate_locally=True
+            )
+        )
+        self.assertEqual(
+            client.get_all_flags("distinct_id"), {"beta-feature": "remote"}
+        )
+        self.assertEqual(
+            client.get_all_flags("distinct_id", only_evaluate_locally=True), {}
+        )
+
+        with patch_capture_send("client") as mock_post:
+            capture_client = Client(
+                FAKE_TEST_API_KEY,
+                secret_key="test-personal-key",
+                enable_local_evaluation=False,
+                sync_mode=True,
+            )
+            capture_client.feature_flags = client.feature_flags
+            capture_client.capture(
+                "python test event", distinct_id="distinct_id", send_feature_flags=True
+            )
+        self.assertEqual(
+            sent_batch(mock_post)[0]["properties"]["$feature/beta-feature"], "remote"
+        )
+
+    @parameterized.expand(
+        [
+            ("get_feature_flag", "get_feature_flag"),
+            ("feature_enabled", "feature_enabled"),
+            ("get_feature_flag_result", "get_feature_flag_result"),
+        ]
+    )
+    @mock.patch("posthog.client.get")
+    def test_enable_local_evaluation_false_local_only_read_logs_local_evaluation_disabled(
+        self, _name, method_name, patch_get
+    ):
+        client = Client(
+            FAKE_TEST_API_KEY,
+            secret_key="test-personal-key",
+            enable_local_evaluation=False,
+            send=False,
+        )
+
+        with self.assertLogs("posthog", level="WARNING") as logs:
+            result = getattr(client, method_name)(
+                "beta-feature", "distinct_id", only_evaluate_locally=True
+            )
+
+        self.assertIsNone(result)
+        patch_get.assert_not_called()
+        self.assertFalse(
+            any("call load_feature_flags()" in line for line in logs.output)
+        )
+        self.assertTrue(
+            any("enable_local_evaluation=False" in line for line in logs.output)
+        )
 
     @mock.patch("posthog.client.Poller")
     @mock.patch("posthog.client.get")

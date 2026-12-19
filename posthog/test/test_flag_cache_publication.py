@@ -29,7 +29,7 @@ def client(request):
         FAKE_TEST_API_KEY,
         secret_key="test-secret",
         send=False,
-        enable_local_evaluation=False,
+        poll_interval=0,
     )
     client.flag_cache = (
         FlagCache() if request.param == "memory" else RedisFlagCache(FakeRedis())

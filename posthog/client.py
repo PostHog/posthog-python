@@ -222,6 +222,13 @@ _ATEXIT_FLUSH_TIMEOUT_SECONDS = 1.0
 # The final span flush shutdown() allows; a request already in flight may
 # overrun it by up to the client's request timeout.
 _TRACES_SHUTDOWN_FLUSH_SECONDS = 30.0
+_MIN_POLL_INTERVAL_SECONDS = 5
+# With polling disabled, reads retry a failed first definition load after this
+# backoff, doubled after each further failure up to the maximum.
+_DEFINITION_LOAD_RETRY_BACKOFF_SECONDS = 5
+_MAX_DEFINITION_LOAD_RETRY_BACKOFF_SECONDS = 60
+# Matches the flag definitions request timeout.
+_DEFINITION_LOAD_WAIT_SECONDS = 10
 _atexit_deadline: Optional[float] = None
 # Marks a thread that is running a sync-mode `on_error`, so a capture that fails
 # inside the callback logs instead of re-entering it.
@@ -1387,6 +1394,10 @@ class Client(object):
             timeout: HTTP request timeout in seconds for event uploads.
             thread: Number of background consumer threads.
             poll_interval: Seconds between local feature flag definition refreshes.
+                Defaults to 30. Values below 5, including negative values, are
+                raised to 5 with a warning. ``0`` or ``None`` disables background
+                polling; definitions still load once and ``load_feature_flags()``
+                still refreshes them.
             secret_key: A Personal API Key or Project Secret API Key, used to
                 authenticate local feature flag evaluation, remote config
                 payloads, and decrypted flag payloads. ``emails`` needs a
@@ -1424,11 +1435,11 @@ class Client(object):
                 part of this client that uses ``app_host``. Feature flag methods,
                 such as ``get_feature_flag``, ``feature_enabled`` and
                 ``evaluate_flags``, load flag definitions from ``host`` with
-                ``secret_key``, even with ``enable_local_evaluation=False``, and
+                ``secret_key`` unless ``enable_local_evaluation=False``, and
                 ``get_remote_config_payload`` sends it to ``host`` too. With
-                ``enable_local_evaluation=True``, a process forked after this
-                client is created, such as a gunicorn or Celery worker, polls
-                ``host`` with it. When ``host`` must not see the key, send email
+                local evaluation enabled, a process forked after this client is
+                created, such as a gunicorn or Celery worker, polls ``host``
+                with it. When ``host`` must not see the key, send email
                 from a standalone ``posthog.emails.Emails(secret_key, host=app_host)``
                 and leave ``secret_key`` off this client.
             email_request_timeout_seconds: Timeout in seconds for each email send
@@ -1492,10 +1503,14 @@ class Client(object):
                 capture options.
             flag_fallback_cache_url: Optional feature flag fallback cache URL,
                 such as ``memory://local/?ttl=300&size=10000`` or a Redis URL.
-            enable_local_evaluation: Whether to poll feature flag definitions for
-                local evaluation when ``secret_key`` is configured with a
+            enable_local_evaluation: Whether to load feature flag definitions and
+                evaluate flags locally when ``secret_key`` is configured with a
                 [personal API key](https://app.posthog.com/settings/user-api-keys) or
                 [project secret API key](https://app.posthog.com/settings/environment-secret-api-keys).
+                Defaults to ``True``. ``False`` turns local evaluation off: the
+                client never loads definitions, ``load_feature_flags()`` does
+                nothing, and flags are evaluated remotely. Use ``poll_interval``
+                to only stop background polling.
             flag_definition_cache_provider: Optional external cache provider for
                 sharing feature flag definitions across workers, such as in Redis,
                 rather than polling in each worker.
@@ -1649,7 +1664,6 @@ class Client(object):
         self.cohorts: Optional[dict[str, Any]] = None
         self._property_matching_version = 1
         self._project_timezone = _UNKNOWN_TIMEZONE
-        self.poll_interval = poll_interval
         self.feature_flags_request_timeout_seconds = (
             feature_flags_request_timeout_seconds
         )
@@ -1657,6 +1671,18 @@ class Client(object):
             0, feature_flags_request_max_retries
         )
         self.poller: Optional[Poller] = None
+        self._definition_load_clock: Callable[[], float] = time.monotonic
+        self._definition_load_retry_lock = threading.Lock()
+        self._definition_load_finished = threading.Condition(
+            self._definition_load_retry_lock
+        )
+        self._definition_loads_in_flight = 0
+        self._definition_loading_thread_ids: List[int] = []
+        # Separate from feature_flags being set: a 401 or 402 clears definitions to
+        # [] without loading any, and reads must keep retrying until one loads.
+        self._definitions_loaded = False
+        self._failed_definition_loads = 0
+        self._next_definition_load_retry_at = 0.0
         self.distinct_ids_feature_flags_reported = SizeLimitedDict(MAX_DICT_SIZE, set)
         # $experiment_exposure dedupe, kept apart from $feature_flag_called's so that a
         # reported call never suppresses its exposure. Same bound and eviction.
@@ -1823,6 +1849,13 @@ class Client(object):
             self.log.setLevel(logging.DEBUG)
         else:
             self.log.setLevel(logging.WARNING)
+
+        self.poll_interval = self._normalize_poll_interval(poll_interval)
+        if self.enable_local_evaluation and self.secret_key and not self.poll_interval:
+            self.log.warning(
+                "[FEATURE FLAGS] Automatic flag definition polling is disabled (poll_interval=%s); definitions refresh only when you call load_feature_flags().",
+                self.poll_interval,
+            )
 
         if not self.api_key:
             self.log.error(
@@ -2288,6 +2321,7 @@ class Client(object):
         """
         flags = flags or []
         self._set_feature_flags(flags, _parse_definitions(flags))
+        self._definitions_loaded = True
 
     @property
     def last_successful_flag_poll(self) -> Optional[datetime]:
@@ -2850,7 +2884,7 @@ class Client(object):
                                 "group_property_keys_known_absent"
                             ),
                         )
-                    elif self.feature_flags:
+                    elif self.feature_flags and self.enable_local_evaluation:
                         # Local flags available, prefer local evaluation
                         feature_variants = self.get_all_flags(
                             distinct_id,
@@ -3501,6 +3535,12 @@ class Client(object):
         # fork time.
         self._flag_definition_publication_lock = threading.RLock()
         self._flag_definition_cache_write_lock = threading.RLock()
+        self._definition_load_retry_lock = threading.Lock()
+        self._definition_load_finished = threading.Condition(
+            self._definition_load_retry_lock
+        )
+        self._definition_loads_in_flight = 0
+        self._definition_loading_thread_ids = []
 
         # Metrics locks may have been held by a parent thread at fork time; replace
         # them (never acquire them) so the child can't deadlock on a vanished holder.
@@ -3534,7 +3574,7 @@ class Client(object):
         # Start child threads only after replacing every lock they can touch.
         if terminal_requested:
             self.poller = None
-        elif self.enable_local_evaluation:
+        elif self.enable_local_evaluation and self.poll_interval:
             self.poller = Poller(
                 interval=timedelta(seconds=self.poll_interval),
                 execute=self._load_feature_flags,
@@ -3542,6 +3582,20 @@ class Client(object):
             self.poller.start()
         else:
             self.poller = None
+
+    def _normalize_poll_interval(self, poll_interval):
+        # type: (Optional[float]) -> Optional[float]
+        """Return the polling interval to use; ``0`` or ``None`` disables polling."""
+        if poll_interval is None or poll_interval == 0:
+            return poll_interval
+        if poll_interval < _MIN_POLL_INTERVAL_SECONDS:
+            self.log.warning(
+                "[FEATURE FLAGS] poll_interval %s is below the minimum; raised to %s seconds.",
+                poll_interval,
+                _MIN_POLL_INTERVAL_SECONDS,
+            )
+            return _MIN_POLL_INTERVAL_SECONDS
+        return poll_interval
 
     def _normalize_event_uuid(self, msg):
         # type: (...) -> None
@@ -4622,6 +4676,7 @@ class Client(object):
                 self._flags_etag = None
             old_fingerprint = self._flag_definition_fingerprint
             self._set_feature_flags(flags, _parsed_v2_definitions)
+            self._definitions_loaded = True
             self.group_type_mapping = data["group_type_mapping"]
             self.cohorts = data["cohorts"]
             self._property_matching_version = data.get("property_matching_version", 1)
@@ -4748,10 +4803,11 @@ class Client(object):
     def _local_evaluation_snapshot(self) -> _LocalEvaluationSnapshot:
         # Capture references together. Publication replaces these collections, so
         # recursive and multi-flag evaluations can finish on their original rules.
+        local = self.enable_local_evaluation
         with self._flag_definition_publication_lock:
             return {
-                "flags": self.feature_flags or [],
-                "flags_by_key": self.feature_flags_by_key or {},
+                "flags": (self.feature_flags or []) if local else [],
+                "flags_by_key": (self.feature_flags_by_key or {}) if local else {},
                 "group_type_mapping": self.group_type_mapping or {},
                 "cohorts": self.cohorts or {},
                 "property_matching_version": self._property_matching_version,
@@ -4931,7 +4987,7 @@ class Client(object):
                         "More information: https://posthog.com/docs/api/overview"
                     )
                     self.log.error("[FEATURE FLAGS] %s", detail)
-                    self.feature_flags = []
+                    self._set_feature_flags([], {})
                     self.group_type_mapping = {}
                     self.cohorts = {}
                     self._property_matching_version = 1
@@ -4956,7 +5012,7 @@ class Client(object):
                         "[FEATURE FLAGS] PostHog feature flags quota limited, resetting feature flag data.  Learn more about billing limits at https://posthog.com/docs/billing/limits-alerts"
                     )
                     # Reset all feature flag data when quota limited
-                    self.feature_flags = []
+                    self._set_feature_flags([], {})
                     self.group_type_mapping = {}
                     self.cohorts = {}
                     self._property_matching_version = 1
@@ -4983,10 +5039,15 @@ class Client(object):
                 else:
                     self.log.error(f"[FEATURE FLAGS] Error loading feature flags: {e}")
         except Exception as e:
-            self.log.warning(
-                "[FEATURE FLAGS] Fetching feature flags failed with following error. We will retry in %s seconds."
-                % self.poll_interval
-            )
+            if self.poll_interval:
+                self.log.warning(
+                    "[FEATURE FLAGS] Fetching feature flags failed with following error. We will retry in %s seconds."
+                    % self.poll_interval
+                )
+            else:
+                self.log.warning(
+                    "[FEATURE FLAGS] Fetching feature flags failed with following error."
+                )
             self.log.warning(e)
         finally:
             # Legacy readers ignore snapshot metadata. Cleanup is best effort and
@@ -5000,9 +5061,11 @@ class Client(object):
         """
         Load feature flags for local evaluation.
 
-        Requires ``secret_key``. Fetches definitions synchronously on the calling
-        thread, and starts background polling every ``poll_interval`` seconds when
-        ``enable_local_evaluation=True``.
+        Requires ``secret_key`` and ``enable_local_evaluation=True``. Fetches
+        definitions synchronously on the calling thread, and starts background
+        polling every ``poll_interval`` seconds unless ``poll_interval`` is ``0``
+        or ``None``. With ``enable_local_evaluation=False`` it logs a warning and
+        loads nothing.
 
         Examples:
             ```python
@@ -5019,6 +5082,12 @@ class Client(object):
                 self._project_timezone = _UNKNOWN_TIMEZONE
             return
 
+        if not self.enable_local_evaluation:
+            self.log.warning(
+                "[FEATURE FLAGS] Local evaluation is disabled with enable_local_evaluation=False; not loading flag definitions."
+            )
+            return
+
         if not self.personal_api_key:
             self.log.warning(
                 "[FEATURE FLAGS] You have to specify a secret_key to use feature flags."
@@ -5031,14 +5100,11 @@ class Client(object):
 
         load_error = None
         try:
-            self._load_feature_flags()
+            self._load_feature_flags_tracking_failures(from_read=False)
         except Exception as e:
             load_error = e
 
-        # Only start the poller if local evaluation is enabled
-        if self.enable_local_evaluation and not (
-            self.poller and self.poller.is_alive()
-        ):
+        if self.poll_interval and not (self.poller and self.poller.is_alive()):
             self.poller = Poller(
                 interval=timedelta(seconds=self.poll_interval),
                 execute=self._load_feature_flags,
@@ -5047,6 +5113,62 @@ class Client(object):
 
         if load_error is not None:
             raise load_error
+
+    def _load_feature_flags_for_read(self) -> None:
+        """Load definitions for a read that needs them and none have loaded yet.
+
+        With polling disabled, a read retries only when no load is in flight and
+        the backoff since the last failed attempt has passed.
+        """
+        if not (self.personal_api_key and self.enable_local_evaluation):
+            return
+        if self.poll_interval or self.disabled:
+            if self.feature_flags is None:
+                self.load_feature_flags()
+            return
+        if not self._definitions_loaded:
+            self._load_feature_flags_tracking_failures(from_read=True)
+
+    def _load_feature_flags_tracking_failures(self, *, from_read: bool) -> None:
+        thread_id = threading.get_ident()
+        with self._definition_load_retry_lock:
+            if (
+                from_read
+                and self._definition_loads_in_flight
+                and thread_id not in self._definition_loading_thread_ids
+            ):
+                # Use the in-flight load's result rather than evaluating without
+                # definitions. A read from the loading thread itself must not wait.
+                self._definition_load_finished.wait_for(
+                    lambda: self._definitions_loaded
+                    or not self._definition_loads_in_flight,
+                    timeout=_DEFINITION_LOAD_WAIT_SECONDS,
+                )
+            if from_read and (
+                self._definitions_loaded
+                or self._definition_loads_in_flight
+                or self._definition_load_clock() < self._next_definition_load_retry_at
+            ):
+                return
+            self._definition_loads_in_flight += 1
+            self._definition_loading_thread_ids.append(thread_id)
+        try:
+            self._load_feature_flags()
+        finally:
+            with self._definition_load_retry_lock:
+                self._definition_loads_in_flight -= 1
+                self._definition_loading_thread_ids.remove(thread_id)
+                self._definition_load_finished.notify_all()
+                if not self._definitions_loaded:
+                    self._failed_definition_loads += 1
+                    backoff = min(
+                        _DEFINITION_LOAD_RETRY_BACKOFF_SECONDS
+                        * 2 ** min(self._failed_definition_loads - 1, 4),
+                        _MAX_DEFINITION_LOAD_RETRY_BACKOFF_SECONDS,
+                    )
+                    self._next_definition_load_retry_at = (
+                        self._definition_load_clock() + backoff
+                    )
 
     def _compute_flag_locally(
         self,
@@ -5360,7 +5482,12 @@ class Client(object):
                     listing_digest=listing_digest,
                 )
         elif only_evaluate_locally:
-            if self.feature_flags is None:
+            if not self.enable_local_evaluation:
+                self.log.warning(
+                    "[FEATURE FLAGS] Local evaluation called but local evaluation is disabled with "
+                    "enable_local_evaluation=False. Returning None."
+                )
+            elif self.feature_flags is None:
                 self.log.warning(
                     "[FEATURE FLAGS] Local evaluation called but feature flag definitions are not loaded yet. "
                     "Returning None. You can call load_feature_flags() to load flags explicitly."
@@ -5674,8 +5801,7 @@ class Client(object):
         evaluating the flag. When the value has no payload in a config version 2 flag,
         return its result with no payload, without evaluating the flag.
         """
-        if self.feature_flags is None and self.personal_api_key:
-            self.load_feature_flags()
+        self._load_feature_flags_for_read()
         response: Optional[Union[FlagValue, FeatureFlag, FeatureFlagResult]] = None
 
         snapshot = self._local_evaluation_snapshot()
@@ -6493,8 +6619,7 @@ class Client(object):
         """Evaluate the loaded flags. ``unresolved`` receives the reason of each flag
         left without a value, and ``records`` the record of each config version 2 flag.
         """
-        if self.feature_flags is None and self.personal_api_key:
-            self.load_feature_flags()
+        self._load_feature_flags_for_read()
 
         flags: dict[str, FlagValue] = {}
         payloads: dict[str, str] = {}
