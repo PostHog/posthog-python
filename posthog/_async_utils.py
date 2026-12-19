@@ -1,10 +1,13 @@
 import asyncio
+import concurrent.futures
 import inspect
+import queue
 import sys
 import threading
+import time
 from collections.abc import Awaitable
-from contextvars import Context, copy_context
-from typing import Any
+from contextvars import Context, ContextVar, copy_context
+from typing import Any, Callable, Optional, Tuple
 
 
 class _PlainExecutorCall:
@@ -15,6 +18,128 @@ class _PlainExecutorCall:
 
     def __call__(self):
         return self._func(*self._args, **self._kwargs)
+
+
+class _InvocationWork:
+    """Executor calls one runner invocation submitted that may still be running.
+
+    Cancelling an awaitable doesn't stop executor work it started, such as
+    ``asyncio.to_thread()``, so a timed-out invocation stays outstanding until
+    that work ends too. A call cancelled before it starts never runs.
+    """
+
+    def __init__(self) -> None:
+        self._idle = threading.Condition(threading.Lock())
+        self._outstanding = 0
+
+    def submit(self, submit_call: Callable[[Any], Any], func: Any):
+        """Submit ``func`` to the loop's default executor, a thread pool, and
+        track it until it ends."""
+        call = _TrackedExecutorCall(func, self)
+        with self._idle:
+            self._outstanding += 1
+        try:
+            future = submit_call(call)
+        except BaseException:
+            self._settle()
+            raise
+        future.add_done_callback(lambda _: call.settle_if_not_started())
+        return future
+
+    def started(self, future: "concurrent.futures.Future[Any]") -> None:
+        """Track work submitted to an explicit executor through the executor's
+        own future. It settles only once the work has ended, even when the work
+        runs in another process or its awaiter was cancelled while it ran."""
+        with self._idle:
+            self._outstanding += 1
+        future.add_done_callback(lambda _: self._settle())
+
+    def _settle(self) -> None:
+        with self._idle:
+            self._outstanding -= 1
+            if self._outstanding == 0:
+                self._idle.notify_all()
+
+    def wait_idle(self, timeout: Optional[float]) -> bool:
+        with self._idle:
+            return self._idle.wait_for(lambda: self._outstanding == 0, timeout)
+
+
+class _TrackedExecutor(concurrent.futures.Executor):
+    """Passes submissions through to an explicit executor, tracking each."""
+
+    def __init__(self, executor: concurrent.futures.Executor, work: _InvocationWork):
+        self._executor = executor
+        self._work = work
+
+    def submit(self, fn, /, *args, **kwargs):
+        future = self._executor.submit(fn, *args, **kwargs)
+        self._work.started(future)
+        return future
+
+
+class _TrackedExecutorCall:
+    """An executor call that settles its ``_InvocationWork`` once, when it ends."""
+
+    def __init__(self, func: Any, work: _InvocationWork) -> None:
+        self._func = func
+        self._work = work
+        self._lock = threading.Lock()
+        self._state = "new"
+
+    def __call__(self):
+        with self._lock:
+            if self._state != "new":
+                raise asyncio.CancelledError()
+            self._state = "running"
+        try:
+            return self._func()
+        finally:
+            self._work._settle()
+
+    def settle_if_not_started(self) -> None:
+        # A call cancelled before it started, or run in another process, settles
+        # when its future does.
+        with self._lock:
+            if self._state != "new":
+                return
+            self._state = "settled"
+        self._work._settle()
+
+    def __reduce__(self):
+        # Executors that serialize work run it elsewhere, so only the call travels.
+        return self._func.__reduce__()
+
+
+_invocation_work: "ContextVar[Optional[_InvocationWork]]" = ContextVar(
+    "posthog_invocation_work", default=None
+)
+
+
+def _run_in_executor_tracked(loop, original_run_in_executor, executor, func, args):
+    call = _ContextExecutorCall(copy_context(), func, args)
+    work = _invocation_work.get()
+    if work is None:
+        return original_run_in_executor(executor, call)
+    if executor is None:
+        default = getattr(loop, "_default_executor", None)
+        # A plain thread pool runs the call in this process, so the call itself
+        # can report when it ends. Any other default, such as an
+        # InterpreterPoolExecutor, may serialize it, so its future is tracked.
+        if (
+            default is not None
+            and type(default) is not concurrent.futures.ThreadPoolExecutor
+        ):
+            # Passing the default explicitly skips asyncio's own check that it
+            # hasn't been shut down, so run that check here.
+            check = getattr(loop, "_check_default_executor", None)
+            if check is not None:
+                check()
+            executor = default
+    if executor is not None:
+        return original_run_in_executor(_TrackedExecutor(executor, work), call)
+    # Left to the loop, which keeps asyncio's own default executor handling.
+    return work.submit(lambda wrapped: original_run_in_executor(None, wrapped), call)
 
 
 class _ContextExecutorCall:
@@ -43,8 +168,9 @@ else:
 
 class _ContextEventLoop(_PlatformEventLoop):
     def run_in_executor(self, executor, func, *args):  # type: ignore[override]
-        call = _ContextExecutorCall(copy_context(), func, args)
-        return super().run_in_executor(executor, call)
+        return _run_in_executor_tracked(
+            self, super().run_in_executor, executor, func, args
+        )
 
 
 class _LoopStartup:
@@ -64,34 +190,118 @@ class _BackgroundEventLoopRunner:
         self._startup: _LoopStartup | None = None
         self._close_requested = False
         self._lock = threading.Lock()
+        # The loop and an event set once the last timed-out awaitable has finished
+        # on it. Until then no more work is queued, so a stuck awaitable can't
+        # make tasks pile up.
+        # Every invocation that timed out and may still be running, with its loop,
+        # an event set once its awaitable ends, and the executor work it started.
+        self._abandoned: list[
+            tuple[asyncio.AbstractEventLoop, threading.Event, _InvocationWork]
+        ] = []
+        self._abandoned_lock = threading.Lock()
 
-    def run(self, awaitable: Awaitable[Any]) -> Any:
+    def run(self, awaitable: Awaitable[Any], timeout: Optional[float] = None) -> Any:
+        """Return the awaitable's result.
+
+        With ``timeout``, raise ``TimeoutError`` after that many seconds and
+        cancel the awaitable on the loop.
+        """
         if threading.current_thread() is self._thread:
             self._close_awaitable(awaitable)
             raise RuntimeError("cannot synchronously run from the runner thread")
+
+        deadline = None if timeout is None else time.monotonic() + timeout
+        # Within this call's own time budget, let an earlier awaitable that timed
+        # out finish cancelling, along with executor work it started, so a call
+        # right after a timeout still runs but stuck work can't pile up.
+        if not self.wait_for_abandoned(timeout):
+            self._close_awaitable(awaitable)
+            raise TimeoutError("an earlier awaitable is still running")
 
         try:
             while True:
                 loop = self._ensure_loop()
                 with self._lock:
                     if loop is self._loop and not self._close_requested:
-                        wrapped = self._await_result(awaitable)
-                        try:
-                            future = asyncio.run_coroutine_threadsafe(wrapped, loop)
-                        except BaseException:
-                            wrapped.close()
-                            raise
+                        finished = threading.Event()
+                        work = _InvocationWork()
+                        future: "concurrent.futures.Future[Any]" = (
+                            concurrent.futures.Future()
+                        )
+                        loop.call_soon_threadsafe(
+                            self._start_task,
+                            loop,
+                            awaitable,
+                            future,
+                            finished,
+                            deadline,
+                            work,
+                        )
                         break
         except BaseException:
             self._close_awaitable(awaitable)
             raise
+        timed_out = False
         try:
-            return future.result()
+            return future.result(
+                None if deadline is None else max(0.0, deadline - time.monotonic())
+            )
+        except concurrent.futures.TimeoutError:
+            if future.done():
+                # On Python 3.11+ this is the builtin TimeoutError, which the
+                # awaitable itself may have raised.
+                raise
+            timed_out = True
+            # Cancels the task on the loop, which throws CancelledError into the
+            # running awaitable, so it must not also be closed from this thread.
+            with self._abandoned_lock:
+                self._abandoned.append((loop, finished, work))
+            future.cancel()
+            raise TimeoutError(
+                f"awaitable did not finish within {timeout} seconds"
+            ) from None
         finally:
-            if future.cancelled():
+            if future.cancelled() and not timed_out:
                 self._close_awaitable(awaitable)
 
-    def close(self) -> None:
+    def wait_for_abandoned(self, timeout: Optional[float]) -> bool:
+        """Wait up to ``timeout`` seconds, or forever with ``None``, for the last
+        awaitable that timed out on the current loop to finish, together with the
+        executor work it started, and report whether none of it is still running."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+
+        def remaining() -> Optional[float]:
+            return None if deadline is None else max(0.0, deadline - time.monotonic())
+
+        while True:
+            # Read again on each pass: another call can time out while this one
+            # is waiting for an earlier one.
+            with self._abandoned_lock:
+                # Invocations on an earlier loop can't hold this loop's work.
+                self._abandoned = [a for a in self._abandoned if a[0] is self._loop]
+                if not self._abandoned:
+                    return True
+                # Called from executor work of one of these invocations, which
+                # would otherwise wait for itself.
+                current = _invocation_work.get()
+                if current is not None and any(
+                    a[2] is current for a in self._abandoned
+                ):
+                    return False
+                entry = self._abandoned[0]
+            _loop, finished, work = entry
+            if not finished.wait(remaining()) or not work.wait_idle(remaining()):
+                return False
+            with self._abandoned_lock:
+                if entry in self._abandoned:
+                    self._abandoned.remove(entry)
+
+    def close(self, timeout: Optional[float] = None) -> None:
+        """Stop the loop and wait for its thread.
+
+        With ``timeout``, stop waiting after that many seconds. A loop blocked
+        by its awaitables is then left to finish on its daemon thread.
+        """
         current = threading.current_thread()
         with self._lock:
             loop = self._loop
@@ -109,7 +319,7 @@ class _BackgroundEventLoopRunner:
 
         if loop is None:
             if thread is not current:
-                thread.join()
+                thread.join(timeout)
             return
 
         if loop.is_closed():
@@ -122,7 +332,7 @@ class _BackgroundEventLoopRunner:
             return
 
         loop.call_soon_threadsafe(loop.stop)
-        thread.join()
+        thread.join(timeout)
 
     def owns_thread(self, thread: threading.Thread) -> bool:
         with self._lock:
@@ -134,7 +344,101 @@ class _BackgroundEventLoopRunner:
             awaitable.close()
 
     @staticmethod
-    async def _await_result(awaitable: Awaitable[Any]) -> Any:
+    def _start_task(
+        loop: asyncio.AbstractEventLoop,
+        awaitable: Awaitable[Any],
+        future: "concurrent.futures.Future[Any]",
+        finished: threading.Event,
+        deadline: Optional[float],
+        work: _InvocationWork,
+    ) -> None:
+        """Run on the loop: start ``awaitable`` as a task whose outcome goes to
+        ``future``, and set ``finished`` once it has ended or will never start."""
+        if future.cancelled() or (
+            deadline is not None and time.monotonic() >= deadline
+        ):
+            # The loop picked this up after the caller gave up: never start it.
+            _BackgroundEventLoopRunner._close_awaitable(awaitable)
+            finished.set()
+            _BackgroundEventLoopRunner._settle_future(
+                future, error=TimeoutError("awaitable expired before it started")
+            )
+            return
+        started = threading.Event()
+        wrapped = _BackgroundEventLoopRunner._await_result(
+            awaitable, future, deadline, started, work
+        )
+        try:
+            task = loop.create_task(wrapped)
+        except BaseException as error:
+            # Such as an installed task factory raising: report it to the caller.
+            wrapped.close()
+            _BackgroundEventLoopRunner._close_awaitable(awaitable)
+            finished.set()
+            _BackgroundEventLoopRunner._settle_future(future, error=error)
+            if not isinstance(error, Exception):
+                raise
+            return
+
+        def task_done(task: "asyncio.Task[Any]") -> None:
+            if not started.is_set():
+                # Cancelled before its first step, which never enters the body.
+                _BackgroundEventLoopRunner._close_awaitable(awaitable)
+            finished.set()
+            if task.cancelled():
+                future.cancel()
+            elif task.exception() is not None:
+                _BackgroundEventLoopRunner._settle_future(
+                    future, error=task.exception()
+                )
+            else:
+                _BackgroundEventLoopRunner._settle_future(future, result=task.result())
+
+        def future_done(future: "concurrent.futures.Future[Any]") -> None:
+            if not future.cancelled():
+                return
+            try:
+                loop.call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                # The loop has closed, which already cancelled the task.
+                pass
+
+        task.add_done_callback(task_done)
+        future.add_done_callback(future_done)
+
+    @staticmethod
+    def _settle_future(
+        future: "concurrent.futures.Future[Any]",
+        result: Any = None,
+        error: Optional[BaseException] = None,
+    ) -> None:
+        try:
+            if error is not None:
+                future.set_exception(error)
+            else:
+                future.set_result(result)
+        except concurrent.futures.InvalidStateError:
+            # The caller cancelled it after giving up.
+            pass
+
+    @staticmethod
+    async def _await_result(
+        awaitable: Awaitable[Any],
+        future: "concurrent.futures.Future[Any]",
+        deadline: Optional[float],
+        started: threading.Event,
+        work: _InvocationWork,
+    ) -> Any:
+        started.set()
+        if future.cancelled() or (
+            deadline is not None and time.monotonic() >= deadline
+        ):
+            # The caller gave up before the task's first step: never start it.
+            _BackgroundEventLoopRunner._close_awaitable(awaitable)
+            raise TimeoutError("awaitable expired before it started")
+        # This task runs in its own copy of the context, so only executor work
+        # this invocation starts is tracked against it.
+        _invocation_work.set(work)
         return await awaitable
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
@@ -232,8 +536,9 @@ class _BackgroundEventLoopRunner:
         original_run_in_executor = loop.run_in_executor
 
         def run_in_executor(executor, func, *args):
-            call = _ContextExecutorCall(copy_context(), func, args)
-            return original_run_in_executor(executor, call)
+            return _run_in_executor_tracked(
+                loop, original_run_in_executor, executor, func, args
+            )
 
         try:
             setattr(loop, "run_in_executor", run_in_executor)
@@ -259,3 +564,216 @@ class _BackgroundEventLoopRunner:
             if self._thread is threading.current_thread():
                 self._thread = None
             startup.done.set()
+
+
+class _RunnerTimeout(TimeoutError):
+    """Raised when the runner stops waiting for a call, as opposed to a
+    ``TimeoutError`` raised by the call itself."""
+
+
+class _BlockingCallRunner:
+    """Run calls one at a time, with a time limit.
+
+    Blocking calls run on a single daemon worker thread, so thread-local state in
+    the callee, such as a lock owned by the thread that took it, carries over
+    between calls. ``run_then_held`` also runs a follow-up on the caller's thread
+    while holding the same slot, for work that has its own time limit, such as
+    awaiting on an event loop an awaitable the call returned.
+
+    A call waits, within its own time limit, for the one before it. While a call
+    that timed out is still running, later calls raise ``TimeoutError`` straight
+    away, or with ``wait_for_idle`` once it outlasts their own time limit, so a
+    stuck call can't pile up work or let an old call finish after a newer one.
+    ``admit`` runs when a call takes the slot, so it sees the state at the moment
+    the call starts.
+    """
+
+    def __init__(self) -> None:
+        self._idle = threading.Condition(threading.Lock())
+        self._running: Optional[object] = None
+        self._abandoned: Optional[object] = None
+        self._work: "queue.SimpleQueue[Optional[Callable[[], None]]]" = (
+            queue.SimpleQueue()
+        )
+        self._worker: Optional[threading.Thread] = None
+        self._closed = False
+        self._worker_done: set = set()
+
+    def run(
+        self,
+        func: Callable[[], Any],
+        timeout: float,
+        wait_for_idle: bool = False,
+        admit: Optional[Callable[[], None]] = None,
+    ) -> Any:
+        """Return ``func()``, or re-raise its error, run on the worker thread.
+
+        Raise ``TimeoutError`` when it does not return within ``timeout`` seconds;
+        it then keeps running and its result is discarded.
+        """
+        deadline = time.monotonic() + timeout
+        call_id = self._acquire(deadline, wait_for_idle, admit)
+        return self._run_on_worker(call_id, func, deadline, timeout, release=True)
+
+    def run_then_held(
+        self,
+        func: Callable[[], Any],
+        then: Callable[[Any, float], Any],
+        timeout: float,
+        wait_for_idle: bool = False,
+        admit: Optional[Callable[[], None]] = None,
+    ) -> Any:
+        """Run ``func()`` on the worker thread, then ``then(result, remaining)``
+        on the caller's thread, holding the slot across both and sharing one time
+        limit. ``then`` must enforce the remaining time itself."""
+        deadline = time.monotonic() + timeout
+        call_id = self._acquire(deadline, wait_for_idle, admit)
+        try:
+            result = self._run_on_worker(
+                call_id, func, deadline, timeout, release=False
+            )
+        except _RunnerTimeout:
+            # The slot passed to the abandoned call, or was already freed.
+            raise
+        except BaseException:
+            self._release(call_id)
+            raise
+        try:
+            return then(result, max(0.0, deadline - time.monotonic()))
+        finally:
+            self._release(call_id)
+
+    def _run_on_worker(
+        self,
+        call_id: object,
+        func: Callable[[], Any],
+        deadline: float,
+        timeout: float,
+        release: bool,
+    ) -> Any:
+        outcomes: "queue.SimpleQueue[Tuple[bool, Any]]" = queue.SimpleQueue()
+        context = copy_context()
+        # Set by the caller when it stops waiting, so the worker frees the slot it
+        # would otherwise leave to the caller.
+        abandoned = threading.Event()
+
+        def call() -> None:
+            outcome: Tuple[bool, Any]
+            if abandoned.is_set() or time.monotonic() >= deadline:
+                # Given up on before it started: never start it late.
+                with self._idle:
+                    self._release_locked(call_id)
+                outcomes.put((False, _RunnerTimeout("call expired before it started")))
+                return
+            try:
+                outcome = (True, context.run(func))
+            except BaseException as error:
+                outcome = (False, error)
+            # Freed before the outcome is published, so the caller's next call
+            # doesn't find the runner busy.
+            with self._idle:
+                late = abandoned.is_set()
+                if release or late:
+                    self._release_locked(call_id)
+                else:
+                    self._worker_done.add(call_id)
+            if late and outcome[0] and inspect.iscoroutine(outcome[1]):
+                # Nobody will await a coroutine returned after the caller gave up.
+                outcome[1].close()
+            outcomes.put(outcome)
+
+        try:
+            self._ensure_worker()
+        except BaseException:
+            self._release(call_id)
+            raise
+        self._work.put(call)
+
+        try:
+            succeeded, value = outcomes.get(
+                timeout=max(0.0, deadline - time.monotonic())
+            )
+        except queue.Empty:
+            with self._idle:
+                finished_as_wait_ended = call_id in self._worker_done
+                if finished_as_wait_ended:
+                    # Finished just as the wait ended; the caller still holds the slot.
+                    self._worker_done.discard(call_id)
+                    self._release_locked(call_id)
+                elif self._running is call_id:
+                    abandoned.set()
+                    self._abandoned = call_id
+                    # Waiters without wait_for_idle now give up at once.
+                    self._idle.notify_all()
+            if finished_as_wait_ended:
+                # The worker publishes the outcome right after marking it done.
+                succeeded, value = outcomes.get()
+                if succeeded and inspect.iscoroutine(value):
+                    value.close()
+            raise _RunnerTimeout(
+                f"call did not return within {timeout} seconds"
+            ) from None
+        with self._idle:
+            self._worker_done.discard(call_id)
+        if succeeded:
+            return value
+        raise value
+
+    def close(self) -> None:
+        """Stop the worker thread once its current call, if any, returns."""
+        with self._idle:
+            self._closed = True
+            worker = self._worker
+            self._worker = None
+        if worker is not None:
+            self._work.put(None)
+
+    def _acquire(
+        self,
+        deadline: float,
+        wait_for_idle: bool,
+        admit: Optional[Callable[[], None]],
+    ) -> object:
+        call_id = object()
+        with self._idle:
+            while self._running is not None:
+                remaining = deadline - time.monotonic()
+                abandoned = self._abandoned is self._running
+                if remaining <= 0 or (abandoned and not wait_for_idle):
+                    raise TimeoutError("an earlier call is still running")
+                self._idle.wait(remaining)
+            if admit is not None:
+                admit()
+            self._running = call_id
+        return call_id
+
+    def _ensure_worker(self) -> None:
+        with self._idle:
+            if self._closed:
+                raise RuntimeError("the runner is closed")
+            if self._worker is not None and self._worker.is_alive():
+                return
+            worker = threading.Thread(
+                target=self._work_loop, name="PostHogBlockingCallRunner", daemon=True
+            )
+            worker.start()
+            self._worker = worker
+
+    def _work_loop(self) -> None:
+        while True:
+            call = self._work.get()
+            if call is None:
+                return
+            call()
+            # Drop the finished call, so the idle worker holds no references.
+            call = None
+
+    def _release(self, call_id: object) -> None:
+        with self._idle:
+            self._release_locked(call_id)
+
+    def _release_locked(self, call_id: object) -> None:
+        if self._running is call_id:
+            self._running = None
+            self._abandoned = None
+            self._idle.notify_all()

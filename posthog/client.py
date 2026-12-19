@@ -41,7 +41,7 @@ from ._event_limit import (
     EventLimit,
     FixedEventLimit,
 )
-from posthog._async_utils import _BackgroundEventLoopRunner
+from posthog._async_utils import _BackgroundEventLoopRunner, _BlockingCallRunner
 from posthog._disabled_lane_queue import _DisabledLaneQueue
 from posthog.args import (
     ID_TYPES,
@@ -242,6 +242,57 @@ class _LocalEvaluationSnapshot(FlagDefinitionCacheData):
 # version is not 1. ``flags`` keeps the version 1 definitions only, so a release that
 # reads only ``flags`` never evaluates a definition it cannot read.
 _V2_FLAGS_CACHE_FIELD = "flags_v2"
+
+# Limit on each flag definition cache provider call, so a hung provider cannot
+# block the poller, the first load or shutdown.
+_FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS = 10.0
+
+
+class _AbandonedAsyncProviderCallRunning(TimeoutError):
+    """An async cache provider call that timed out is still being cancelled."""
+
+
+class _MalformedFlagDefinitionCacheData(ValueError):
+    """Cache provider data that is not a complete definition set."""
+
+
+def _check_cached_flags(flags: Any, field: str) -> None:
+    if not isinstance(flags, list):
+        raise _MalformedFlagDefinitionCacheData(f"{field} is not a list")
+    for flag in flags:
+        if not isinstance(flag, dict):
+            raise _MalformedFlagDefinitionCacheData(f"{field} has a non-dict item")
+        key = flag.get("key")
+        if not isinstance(key, str) or not key:
+            raise _MalformedFlagDefinitionCacheData(
+                f"{field} has a flag without a non-empty string key"
+            )
+
+
+def _validated_cache_data(data: Any) -> FlagDefinitionCacheData:
+    """Cache provider data checked before anything is published, with a missing
+    ``group_type_mapping`` or ``cohorts`` read as empty.
+
+    Raises ``_MalformedFlagDefinitionCacheData`` with the reason otherwise.
+    """
+    if not isinstance(data, dict):
+        raise _MalformedFlagDefinitionCacheData("data is not a dict")
+    if "flags" not in data:
+        raise _MalformedFlagDefinitionCacheData("flags is missing")
+    _check_cached_flags(data["flags"], "flags")
+    validated = dict(data)
+    # A serializer can write an absent list as null, so a flags_v2 that isn't a
+    # list counts as omitted rather than making the whole snapshot malformed.
+    if isinstance(data.get(_V2_FLAGS_CACHE_FIELD), list):
+        _check_cached_flags(data[_V2_FLAGS_CACHE_FIELD], _V2_FLAGS_CACHE_FIELD)
+    else:
+        validated.pop(_V2_FLAGS_CACHE_FIELD, None)
+    for field in ("group_type_mapping", "cohorts"):
+        if field not in data:
+            validated[field] = {}
+        elif not isinstance(data[field], dict):
+            raise _MalformedFlagDefinitionCacheData(f"{field} is not a dict")
+    return cast(FlagDefinitionCacheData, validated)
 
 
 def _split_by_config_version(flags: List[Any]) -> Tuple[List[Any], List[Any]]:
@@ -1495,10 +1546,13 @@ class Client(object):
             enable_local_evaluation: Whether to poll feature flag definitions for
                 local evaluation when ``secret_key`` is configured with a
                 [personal API key](https://app.posthog.com/settings/user-api-keys) or
-                [project secret API key](https://app.posthog.com/settings/environment-secret-api-keys).
+                [project secret API key](https://app.posthog.com/settings/environment-secret-api-keys),
+                or when ``flag_definition_cache_provider`` is configured.
             flag_definition_cache_provider: Optional external cache provider for
                 sharing feature flag definitions across workers, such as in Redis,
-                rather than polling in each worker.
+                rather than polling in each worker. Without ``secret_key``, the
+                client reads definitions only from this cache, and never asks the
+                provider whether to fetch or makes a definitions request.
             capture_exception_code_variables: Capture local variable values on
                 exception stack frames.
             capture_trace_context: When OpenTelemetry is installed and a valid span is
@@ -1687,6 +1741,8 @@ class Client(object):
             _BackgroundEventLoopRunner
         ] = None
         self._flag_definition_cache_provider_async_runner_lock = threading.Lock()
+        self._flag_definition_cache_provider_sync_runner = _BlockingCallRunner()
+        self._flag_definition_cache_provider_closed = False
         self.disabled = (
             disabled or not self.api_key or _is_personal_api_key(self.api_key)
         )
@@ -2315,16 +2371,14 @@ class Client(object):
         self, flags: List[Any], parsed_v2_definitions: Dict[str, _ParsedDefinition]
     ) -> None:
         """Install definitions with the config version 2 documents parsed from them."""
-        self._feature_flags = flags
-        self.feature_flags_by_key = {
-            flag["key"]: flag
-            for flag in self._feature_flags
-            if flag.get("key") is not None
+        # Built before anything is assigned, so a malformed flag leaves the loaded
+        # definitions as they were.
+        feature_flags_by_key = {
+            flag["key"]: flag for flag in flags if flag.get("key") is not None
         }
+        self._feature_flags = flags
+        self.feature_flags_by_key = feature_flags_by_key
         self._parsed_v2_definitions = parsed_v2_definitions
-        assert self.feature_flags_by_key is not None, (
-            "feature_flags_by_key should be initialized when feature_flags is set"
-        )
 
     def get_feature_variants(
         self,
@@ -3496,6 +3550,8 @@ class Client(object):
         # Async runner threads do not survive fork(); recreate lazily on next async cache call.
         self._flag_definition_cache_provider_async_runner = None
         self._flag_definition_cache_provider_async_runner_lock = threading.Lock()
+        # A call the parent gave up on does not run in the child.
+        self._flag_definition_cache_provider_sync_runner = _BlockingCallRunner()
 
         # A parent thread may have been publishing or caching flag definitions at
         # fork time.
@@ -4221,6 +4277,7 @@ class Client(object):
         *,
         lanes_prepared: bool = False,
     ) -> None:
+        self._close_flag_definition_cache_provider_early()
         if not self._workers_joined:
             if not lanes_prepared:
                 for lane in self._lanes:
@@ -4251,7 +4308,7 @@ class Client(object):
             if self.poller:
                 self._run_lifecycle_cleanup(
                     "Failed to stop feature flag poller during lifecycle cleanup",
-                    self.poller.stop,
+                    self._stop_poller,
                     errors,
                 )
 
@@ -4273,7 +4330,19 @@ class Client(object):
             )
             self._join_cleanup_complete = True
 
+    def _close_flag_definition_cache_provider_early(self) -> None:
+        # Closed before the lanes flush, which can take a while, so a poll still
+        # running can't start a provider call or a definitions fetch meanwhile.
+        # _stop_poller() would close it later anyway.
+        if (
+            not self._join_cleanup_complete
+            and self.poller
+            and self._flag_definition_cache_provider is not None
+        ):
+            self._flag_definition_cache_provider_closed = True
+
     def _shutdown_once(self, errors: list[Exception]) -> None:
+        self._close_flag_definition_cache_provider_early()
         if not self._workers_joined:
             # Close every lane before draining any of them so no producer can be
             # admitted between a completed flush and consumer shutdown.
@@ -4517,35 +4586,142 @@ class Client(object):
             return
         self._run_lifecycle(require_shutdown=True)
 
-    def _resolve_flag_definition_cache_provider_result(self, result):
-        if not inspect.isawaitable(result):
-            return result
+    def _stop_poller(self) -> None:
+        poller = self.poller
+        if poller is None:
+            return
+        if self._flag_definition_cache_provider is None:
+            poller.stop()
+            return
+        # Closed before stopping, so a poll still running can't start another
+        # provider call or fetch definitions while shutdown waits for it.
+        self._flag_definition_cache_provider_closed = True
+        # A poll blocked in a provider call is abandoned after the call's limit,
+        # so stop waiting for it then.
+        poller.stopped.set()
+        poller.join(_FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS)
 
-        with self._flag_definition_cache_provider_async_runner_lock:
+    def _call_flag_definition_cache_provider(
+        self, method_name: str, *args: Any, wait_for_idle: bool = False
+    ) -> Any:
+        """Call a provider method and return its result, awaiting it when it is
+        awaitable.
+
+        Provider calls run one at a time: each method is called on the sync
+        runner's worker thread, as it may block, and an awaitable it returns is
+        awaited on the async runner while still holding the slot. Each call,
+        including awaiting its result, gets
+        ``_FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS`` in total and raises
+        ``TimeoutError`` past that. While a call that timed out is still running,
+        later calls raise ``TimeoutError`` at once, or with ``wait_for_idle`` once
+        it outlasts their own limit. After shutdown, no call other than
+        ``shutdown`` itself is started.
+        """
+        deadline = time.monotonic() + _FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS
+        runner = self._flag_definition_cache_provider_sync_runner
+
+        def check_open() -> None:
+            if (
+                self._flag_definition_cache_provider_closed
+                and method_name != "shutdown"
+            ):
+                raise RuntimeError("the cache provider has been shut down")
+
+        def check_no_abandoned_async_call(wait: float) -> None:
+            # An async call that timed out may still be cancelling on the loop.
+            async_runner = self._flag_definition_cache_provider_async_runner
+            if async_runner is not None and not async_runner.wait_for_abandoned(wait):
+                raise _AbandonedAsyncProviderCallRunning(
+                    "an earlier async cache provider call is still running"
+                )
+
+        def admit() -> None:
+            # Checked again when the call takes the slot, so a call queued behind
+            # shutdown, or behind an async call that has since timed out, doesn't
+            # run after it. This must not block, as the slot's lock is held.
+            check_open()
+            check_no_abandoned_async_call(0.0)
+
+        check_open()
+        token = self._lifecycle_callback_context.set(True)
+        try:
+            while True:
+                if wait_for_idle:
+                    # Waited for outside the slot, so other callers aren't held up.
+                    check_no_abandoned_async_call(max(0.0, deadline - time.monotonic()))
+                try:
+                    # Every method, even one marked as a coroutine function, is
+                    # called on the worker thread, since it may block before
+                    # returning an awaitable. Awaiting the result keeps the slot
+                    # and the callback context, in the same budget, so no other
+                    # call or shutdown can get in.
+                    return runner.run_then_held(
+                        lambda: getattr(
+                            self._flag_definition_cache_provider, method_name
+                        )(*args),
+                        lambda result, remaining: (
+                            self._run_flag_definition_cache_provider_awaitable(
+                                result, time.monotonic() + remaining
+                            )
+                            if inspect.isawaitable(result)
+                            else result
+                        ),
+                        timeout=max(0.0, deadline - time.monotonic()),
+                        wait_for_idle=wait_for_idle,
+                        admit=admit,
+                    )
+                except _AbandonedAsyncProviderCallRunning:
+                    # An async call timed out while this one was queued behind
+                    # it: wait for its cancellation within this call's budget.
+                    if not wait_for_idle or time.monotonic() >= deadline:
+                        raise
+        finally:
+            self._lifecycle_callback_context.reset(token)
+
+    def _run_flag_definition_cache_provider_awaitable(
+        self, awaitable: Any, deadline: float
+    ) -> Any:
+        """Await a provider result on the async runner, raising ``TimeoutError``
+        and cancelling it when it does not finish by ``deadline``."""
+        if deadline - time.monotonic() <= 0:
+            if inspect.iscoroutine(awaitable):
+                awaitable.close()
+            raise TimeoutError("no time left to await the cache provider result")
+        if not self._flag_definition_cache_provider_async_runner_lock.acquire(
+            timeout=max(0.0, deadline - time.monotonic())
+        ):
+            if inspect.iscoroutine(awaitable):
+                awaitable.close()
+            raise TimeoutError("the async cache provider runner is busy")
+        try:
             if self._flag_definition_cache_provider_async_runner is None:
                 self._flag_definition_cache_provider_async_runner = (
                     _BackgroundEventLoopRunner()
                 )
-            token = self._lifecycle_callback_context.set(True)
-            try:
-                return self._flag_definition_cache_provider_async_runner.run(result)
-            finally:
-                self._lifecycle_callback_context.reset(token)
+            return self._flag_definition_cache_provider_async_runner.run(
+                awaitable, timeout=max(0.0, deadline - time.monotonic())
+            )
+        finally:
+            self._flag_definition_cache_provider_async_runner_lock.release()
 
     def _shutdown_flag_definition_cache_provider(self):
-        if not self._flag_definition_cache_provider:
+        if self._flag_definition_cache_provider is None:
             return
 
+        # Set first, so a poll still running after shutdown stopped waiting for it
+        # can't call the provider again or publish to it.
+        self._flag_definition_cache_provider_closed = True
         try:
-            self._resolve_flag_definition_cache_provider_result(
-                self._flag_definition_cache_provider.shutdown()
-            )
+            self._call_flag_definition_cache_provider("shutdown", wait_for_idle=True)
         except Exception as e:
             self.log.error(f"[FEATURE FLAGS] Cache provider shutdown error: {e}")
         finally:
+            self._flag_definition_cache_provider_sync_runner.close()
             with self._flag_definition_cache_provider_async_runner_lock:
                 if self._flag_definition_cache_provider_async_runner:
-                    self._flag_definition_cache_provider_async_runner.close()
+                    self._flag_definition_cache_provider_async_runner.close(
+                        timeout=_FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS
+                    )
                     self._flag_definition_cache_provider_async_runner = None
 
     def _flag_definitions_for_cache(self) -> FlagDefinitionCacheData:
@@ -4614,22 +4790,24 @@ class Client(object):
             _parsed_v2_definitions = _parse_definitions(flags)
         if _project_timezone is None:
             _project_timezone = _read_project_timezone(data)
+        group_type_mapping = data["group_type_mapping"]
+        cohorts = data["cohorts"]
+        property_matching_version = data.get("property_matching_version", 1)
+        # Absent server-controlled metadata resets to its legacy default.
+        minimal_flag_called_events = data.get("minimal_flag_called_events") is True
         with self._flag_definition_publication_lock:
-            if _from_cache and fingerprint != self._flag_definition_fingerprint:
+            old_fingerprint = self._flag_definition_fingerprint
+            self._set_feature_flags(flags, _parsed_v2_definitions)
+            if _from_cache and fingerprint != old_fingerprint:
                 # The ETag validates the definitions this client fetched. A 304 for it
                 # would keep other definitions read from the cache, such as those
                 # another release wrote, until the feed changes.
                 self._flags_etag = None
-            old_fingerprint = self._flag_definition_fingerprint
-            self._set_feature_flags(flags, _parsed_v2_definitions)
-            self.group_type_mapping = data["group_type_mapping"]
-            self.cohorts = data["cohorts"]
-            self._property_matching_version = data.get("property_matching_version", 1)
+            self.group_type_mapping = group_type_mapping
+            self.cohorts = cohorts
+            self._property_matching_version = property_matching_version
             self._project_timezone = _project_timezone
-            # Absent server-controlled metadata resets to its legacy default.
-            self._minimal_flag_called_events = (
-                data.get("minimal_flag_called_events") is True
-            )
+            self._minimal_flag_called_events = minimal_flag_called_events
 
             if fingerprint != self._flag_definition_fingerprint:
                 self._flag_definition_fingerprint = fingerprint
@@ -4762,11 +4940,19 @@ class Client(object):
             }
 
     def _load_feature_flags(self):
+        if (
+            self._flag_definition_cache_provider is not None
+            and not self.personal_api_key
+        ):
+            # Without a key this client cannot fetch, so it only reads the cache.
+            self._load_flag_definitions_from_cache_provider()
+            return
+
         should_fetch = True
-        if self._flag_definition_cache_provider:
+        if self._flag_definition_cache_provider is not None:
             try:
-                should_fetch = self._resolve_flag_definition_cache_provider_result(
-                    self._flag_definition_cache_provider.should_fetch_flag_definitions()
+                should_fetch = self._call_flag_definition_cache_provider(
+                    "should_fetch_flag_definitions"
                 )
             except Exception as e:
                 self.log.error(
@@ -4775,39 +4961,61 @@ class Client(object):
                 # Fail-safe: fetch from API if cache provider errors
                 should_fetch = True
 
-        # If not fetching, try to get from cache
-        if not should_fetch and self._flag_definition_cache_provider:
-            try:
-                cached_data = self._resolve_flag_definition_cache_provider_result(
-                    self._flag_definition_cache_provider.get_flag_definitions()
-                )
-                if cached_data:
-                    self.log.debug(
-                        "[FEATURE FLAGS] Using cached flag definitions from external cache"
-                    )
-                    old_fingerprint = self._update_flag_state(
-                        _with_cached_v2_flags(cached_data), _from_cache=True
-                    )
-                    self._warn_unresolvable_flags()
-                    if isinstance(self.flag_cache, RedisFlagCache):
-                        self.flag_cache._invalidate_snapshot(old_fingerprint)
-                    self._last_feature_flag_poll = datetime.now(tz=timezone.utc)
-                    return
-                else:
-                    # Emergency fallback: if cache is empty and we have no flags, fetch anyway.
-                    # There's really no other way of recovering in this case.
-                    if not self.feature_flags:
-                        self.log.debug(
-                            "[FEATURE FLAGS] Cache empty and no flags loaded, falling back to API fetch"
-                        )
-                        should_fetch = True
-            except Exception as e:
-                self.log.error(f"[FEATURE FLAGS] Cache provider get error: {e}")
-                # Fail-safe: fetch from API if cache provider errors
-                should_fetch = True
+        if not should_fetch:
+            if self._load_flag_definitions_from_cache_provider():
+                return
+            if self.feature_flags is not None:
+                return
+            # Emergency fallback: with no flags loaded there is no other way to
+            # recover from an empty or failing cache.
+            self.log.debug(
+                "[FEATURE FLAGS] Cache unavailable and no flags loaded, falling back to API fetch"
+            )
 
-        if should_fetch:
-            self._fetch_feature_flags_from_api()
+        if self._flag_definition_cache_provider_closed:
+            # A poll that outlived shutdown must not start a fetch either.
+            return
+        self._fetch_feature_flags_from_api()
+
+    def _load_flag_definitions_from_cache_provider(self) -> bool:
+        """Install definitions from the cache provider.
+
+        Returns False, keeping the loaded definitions, when the cache is empty or
+        the provider fails.
+        """
+        if (
+            self._flag_definition_cache_provider is None
+            or self._flag_definition_cache_provider_closed
+        ):
+            return False
+        try:
+            cached_data = self._call_flag_definition_cache_provider(
+                "get_flag_definitions"
+            )
+            if not cached_data:
+                return False
+            try:
+                cached_data = _validated_cache_data(cached_data)
+            except _MalformedFlagDefinitionCacheData as e:
+                self.log.error(
+                    f"[FEATURE FLAGS] Cache provider returned malformed flag definitions: {e}"
+                )
+                return False
+            self.log.debug(
+                "[FEATURE FLAGS] Using cached flag definitions from external cache"
+            )
+            old_fingerprint = self._update_flag_state(
+                _with_cached_v2_flags(cached_data), _from_cache=True
+            )
+        except Exception as e:
+            self.log.error(f"[FEATURE FLAGS] Cache provider get error: {e}")
+            return False
+
+        self._warn_unresolvable_flags()
+        if isinstance(self.flag_cache, RedisFlagCache):
+            self.flag_cache._invalidate_snapshot(old_fingerprint)
+        self._last_feature_flag_poll = datetime.now(tz=timezone.utc)
+        return True
 
     def _fetch_feature_flags_from_api(self):
         """Fetch feature flags from the PostHog API."""
@@ -4887,7 +5095,7 @@ class Client(object):
                     _project_timezone=project_timezone,
                 )
 
-                if self._flag_definition_cache_provider:
+                if self._flag_definition_cache_provider is not None:
                     cache_data_to_store = self._flag_definitions_for_cache()
 
                 # Publish the ETag only after its matching flag state is installed.
@@ -4898,7 +5106,7 @@ class Client(object):
 
             self._warn_unresolvable_flags()
 
-            if cache_data_to_store and self._flag_definition_cache_provider:
+            if cache_data_to_store and self._flag_definition_cache_provider is not None:
                 # Keep provider I/O out of the publication lock. The separate lock
                 # preserves cache write order without delaying newer API fetches or
                 # in-memory publication.
@@ -4909,10 +5117,8 @@ class Client(object):
                         )
                     if should_store:
                         try:
-                            self._resolve_flag_definition_cache_provider_result(
-                                self._flag_definition_cache_provider.on_flag_definitions_received(
-                                    cache_data_to_store
-                                )
+                            self._call_flag_definition_cache_provider(
+                                "on_flag_definitions_received", cache_data_to_store
                             )
                         except Exception as e:
                             self.log.error(
@@ -4996,11 +5202,20 @@ class Client(object):
 
         self._last_feature_flag_poll = datetime.now(tz=timezone.utc)
 
+    def _can_load_flag_definitions(self) -> bool:
+        # A provider alone does not enable local evaluation: the opt-out wins.
+        return bool(self.personal_api_key) or bool(
+            self._flag_definition_cache_provider is not None
+            and self.enable_local_evaluation
+        )
+
     def load_feature_flags(self):
         """
         Load feature flags for local evaluation.
 
-        Requires ``secret_key``. Fetches definitions synchronously on the calling
+        Requires ``secret_key``, or a ``flag_definition_cache_provider`` with
+        ``enable_local_evaluation=True``, in which case definitions are read only
+        from the provider cache. Loads definitions synchronously on the calling
         thread, and starts background polling every ``poll_interval`` seconds when
         ``enable_local_evaluation=True``.
 
@@ -5019,7 +5234,7 @@ class Client(object):
                 self._project_timezone = _UNKNOWN_TIMEZONE
             return
 
-        if not self.personal_api_key:
+        if not self._can_load_flag_definitions():
             self.log.warning(
                 "[FEATURE FLAGS] You have to specify a secret_key to use feature flags."
             )
@@ -5674,7 +5889,7 @@ class Client(object):
         evaluating the flag. When the value has no payload in a config version 2 flag,
         return its result with no payload, without evaluating the flag.
         """
-        if self.feature_flags is None and self.personal_api_key:
+        if self.feature_flags is None and self._can_load_flag_definitions():
             self.load_feature_flags()
         response: Optional[Union[FlagValue, FeatureFlag, FeatureFlagResult]] = None
 
@@ -6493,7 +6708,7 @@ class Client(object):
         """Evaluate the loaded flags. ``unresolved`` receives the reason of each flag
         left without a value, and ``records`` the record of each config version 2 flag.
         """
-        if self.feature_flags is None and self.personal_api_key:
+        if self.feature_flags is None and self._can_load_flag_definitions():
             self.load_feature_flags()
 
         flags: dict[str, FlagValue] = {}

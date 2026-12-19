@@ -67,17 +67,28 @@ class FlagDefinitionCacheProvider(Protocol):
     calls while ensuring all workers have consistent data.
 
     Methods may be implemented as either synchronous functions or async
-    functions. If a method returns an awaitable, the SDK runs it to completion
-    before continuing.
+    functions. Each call is limited to 10 seconds, and a timeout is treated as
+    an error of that method. The SDK cancels an awaitable that times out. It
+    calls a synchronous method on a separate thread, and stops waiting for it
+    at the limit. Calls run one at a time: until a timed-out call has ended,
+    including executor work it started, such as ``asyncio.to_thread()``, later
+    calls fail straight away, and `shutdown()` waits for it within its own 10
+    seconds, then is skipped. Once the client starts shutting down, a poll
+    still running makes no further provider calls and fetches nothing.
+
+    A client without ``secret_key`` cannot fetch definitions, so it only calls
+    `get_flag_definitions()` on each poll, and `shutdown()`.
 
     The four methods handle the complete lifecycle of flag definition caching:
 
-    1. `should_fetch_flag_definitions()` - Called before each poll to determine
-       if this worker should fetch new definitions. Use for distributed lock
+    1. `should_fetch_flag_definitions()` - Called before each poll, when the
+       client has a ``secret_key``, to determine if this worker should fetch
+       new definitions. Use for distributed lock
        coordination to ensure only one worker fetches at a time.
 
     2. `get_flag_definitions()` - Called when `should_fetch_flag_definitions()`
-       returns False. Returns cached definitions if available.
+       returns False, or on each poll without a ``secret_key``. Returns cached
+       definitions if available.
 
     3. `on_flag_definitions_received()` - Called after successfully fetching
        new definitions from the API. Store the data in your external cache
@@ -90,7 +101,13 @@ class FlagDefinitionCacheProvider(Protocol):
         All methods are wrapped in try/except. Errors will be logged but will
         never break flag evaluation. On error:
         - `should_fetch_flag_definitions()` errors default to fetching (fail-safe)
-        - `get_flag_definitions()` errors fall back to API fetch
+        - `get_flag_definitions()` errors, and malformed data, keep the loaded
+          definitions, and fall back to an API fetch only when none are loaded
+          and a ``secret_key`` is configured. Data is malformed unless it is a
+          dict whose ``flags`` (and ``flags_v2``, when present) is a list of
+          dicts each with a non-empty string ``key``, and whose
+          ``group_type_mapping`` and ``cohorts`` are dicts when present. When
+          missing, those two are read as empty.
         - `on_flag_definitions_received()` errors are logged but flags remain in memory
         - `shutdown()` errors are logged but shutdown continues
     """
@@ -106,8 +123,9 @@ class FlagDefinitionCacheProvider(Protocol):
         Returns:
             Cached flag definitions if available and valid, None otherwise.
             May return an awaitable resolving to the same value. Returning None
-            will trigger a fetch from the API if this worker has no flags loaded
-            yet.
+            or malformed data keeps the loaded definitions, or triggers a fetch
+            from the API if this worker has no flags loaded yet and has a
+            ``secret_key``.
         """
         ...
 
