@@ -73,7 +73,8 @@ class FlagDefinitionCacheProvider(Protocol):
     at the limit. Calls run one at a time: until a timed-out call has ended,
     including executor work it started, such as ``asyncio.to_thread()``, later
     calls fail straight away, and `shutdown()` waits for it within its own 10
-    seconds, then is skipped.
+    seconds, then is skipped. Once the client starts shutting down, a poll
+    still running makes no further provider calls and fetches nothing.
 
     A client without ``secret_key`` cannot fetch definitions, so it only calls
     `get_flag_definitions()` on each poll, and `shutdown()`.
