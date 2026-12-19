@@ -1,5 +1,6 @@
 import asyncio
 import os
+import queue
 import concurrent.futures
 import threading
 import time
@@ -859,6 +860,44 @@ class TestBlockingCallRunner(unittest.TestCase):
         time.sleep(0.1)
 
         self.assertEqual(ran, [])
+
+    def test_a_coroutine_returned_just_as_the_wait_ends_is_closed(self):
+        runner = _BlockingCallRunner()
+        runner.run(lambda: None, timeout=1)
+        wait_ended = threading.Event()
+
+        class OutcomeWhenTheWaitHasEnded(queue.SimpleQueue):
+            def get(self, block=True, timeout=None):
+                try:
+                    return super().get(block, timeout)
+                except queue.Empty:
+                    wait_ended.set()
+                    raise
+
+            def put(self, item, block=True, timeout=None):
+                # The worker has finished and marked the call done, but the
+                # caller's wait ends before the outcome is published.
+                self.assert_wait_ended()
+                super().put(item, block, timeout)
+
+            @staticmethod
+            def assert_wait_ended():
+                assert wait_ended.wait(2)
+
+        async def provider():
+            pass
+
+        awaitable = provider()
+        with mock.patch(
+            "posthog._async_utils.queue.SimpleQueue", OutcomeWhenTheWaitHasEnded
+        ):
+            with self.assertRaises(TimeoutError):
+                runner.run_then_held(
+                    lambda: awaitable, lambda result, remaining: result, timeout=0.05
+                )
+
+        self.assertIsNone(awaitable.cr_frame)
+        self.assertEqual(runner.run(lambda: "ok", timeout=1), "ok")
 
     def test_calls_share_one_worker_thread(self):
         runner = _BlockingCallRunner()

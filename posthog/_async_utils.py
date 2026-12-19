@@ -686,7 +686,8 @@ class _BlockingCallRunner:
             )
         except queue.Empty:
             with self._idle:
-                if call_id in self._worker_done:
+                finished_as_wait_ended = call_id in self._worker_done
+                if finished_as_wait_ended:
                     # Finished just as the wait ended; the caller still holds the slot.
                     self._worker_done.discard(call_id)
                     self._release_locked(call_id)
@@ -695,6 +696,11 @@ class _BlockingCallRunner:
                     self._abandoned = call_id
                     # Waiters without wait_for_idle now give up at once.
                     self._idle.notify_all()
+            if finished_as_wait_ended:
+                # The worker publishes the outcome right after marking it done.
+                succeeded, value = outcomes.get()
+                if succeeded and inspect.iscoroutine(value):
+                    value.close()
             raise _RunnerTimeout(
                 f"call did not return within {timeout} seconds"
             ) from None
