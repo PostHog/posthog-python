@@ -4577,26 +4577,35 @@ class Client(object):
         it outlasts their own limit. After shutdown, no call other than
         ``shutdown`` itself is started.
         """
-        timeout = _FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + _FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS
         runner = self._flag_definition_cache_provider_sync_runner
 
-        def admit() -> None:
-            # Checked when the call takes the slot, so a call queued behind
-            # shutdown doesn't run after it.
+        def check_open() -> None:
             if (
                 self._flag_definition_cache_provider_closed
                 and method_name != "shutdown"
             ):
                 raise RuntimeError("the cache provider has been shut down")
+
+        def check_no_abandoned_async_call(wait: float) -> None:
             # An async call that timed out may still be cancelling on the loop.
             async_runner = self._flag_definition_cache_provider_async_runner
-            if async_runner is not None and not async_runner.wait_for_abandoned(
-                max(0.0, deadline - time.monotonic()) if wait_for_idle else 0.0
-            ):
+            if async_runner is not None and not async_runner.wait_for_abandoned(wait):
                 raise TimeoutError(
                     "an earlier async cache provider call is still running"
                 )
+
+        def admit() -> None:
+            # Checked again when the call takes the slot, so a call queued behind
+            # shutdown, or behind an async call that has since timed out, doesn't
+            # run after it. This must not block, as the slot's lock is held.
+            check_open()
+            check_no_abandoned_async_call(0.0)
+
+        check_open()
+        if wait_for_idle:
+            # Waited for before taking the slot, so other callers aren't held up.
+            check_no_abandoned_async_call(max(0.0, deadline - time.monotonic()))
 
         token = self._lifecycle_callback_context.set(True)
         try:
@@ -4615,7 +4624,7 @@ class Client(object):
                     if inspect.isawaitable(result)
                     else result
                 ),
-                timeout=timeout,
+                timeout=max(0.0, deadline - time.monotonic()),
                 wait_for_idle=wait_for_idle,
                 admit=admit,
             )

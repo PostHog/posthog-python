@@ -1227,6 +1227,50 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
         client.poller.join(2)
         self.assertFalse(client.poller.is_alive())
 
+    def test_concurrent_call_fails_at_once_while_shutdown_waits_for_an_async_call(
+        self,
+    ):
+        cleanup_started = threading.Event()
+        release = threading.Event()
+
+        class StuckCleanupProvider(MockCacheProvider):
+            async def get_flag_definitions(self):
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cleanup_started.set()
+                    release.wait(5)
+
+        self.cache_provider = StuckCleanupProvider()
+        shutdown_thread = None
+        with mock.patch(
+            "posthog.client._FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS", 0.5
+        ):
+            client = Client(
+                FAKE_TEST_API_KEY,
+                flag_definition_cache_provider=self.cache_provider,
+                sync_mode=True,
+                enable_local_evaluation=False,
+            )
+            try:
+                with self.assertLogs("posthog", level="ERROR"):
+                    client._load_feature_flags()
+                self.assertTrue(cleanup_started.wait(1.0))
+                shutdown_thread = threading.Thread(
+                    target=client._shutdown_flag_definition_cache_provider
+                )
+                shutdown_thread.start()
+                time.sleep(0.05)
+                started = time.monotonic()
+                with self.assertLogs("posthog", level="ERROR") as logs:
+                    client._load_feature_flags()
+                self.assertLess(time.monotonic() - started, 0.15)
+                self.assertIn("has been shut down", "\n".join(logs.output))
+            finally:
+                release.set()
+                if shutdown_thread is not None:
+                    shutdown_thread.join(2.0)
+
     def test_shutdown_stops_waiting_for_a_blocked_poll(self):
         release = threading.Event()
         polling = threading.Event()
