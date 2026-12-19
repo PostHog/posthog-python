@@ -4876,10 +4876,10 @@ class TestClient(unittest.TestCase):
     @mock.patch("posthog.client.flags")
     @mock.patch("posthog.client.Poller")
     @mock.patch("posthog.client.get")
-    def test_enable_local_evaluation_false_turns_local_evaluation_off(
+    def test_enable_local_evaluation_false_only_stops_the_poller(
         self, patch_get, patch_poller, patch_flags
     ):
-        """enable_local_evaluation=False loads no definitions and evaluates remotely."""
+        """In 8.x, enable_local_evaluation=False keeps local evaluation and only stops polling."""
         patch_get.return_value = GetResponse(
             data={
                 "flags": [
@@ -4898,7 +4898,6 @@ class TestClient(unittest.TestCase):
             },
             etag='"test-etag"',
         )
-        patch_flags.return_value = {"featureFlags": {"beta-feature": "remote"}}
 
         client = Client(
             FAKE_TEST_API_KEY,
@@ -4907,108 +4906,49 @@ class TestClient(unittest.TestCase):
             send=False,
         )
 
-        with self.assertLogs("posthog", level="WARNING") as logs:
-            client.load_feature_flags()
-        self.assertIn("enable_local_evaluation=False", logs.output[0])
-
-        self.assertEqual(
-            client.get_feature_flag("beta-feature", "distinct_id"), "remote"
-        )
-        self.assertIsNone(
+        self.assertTrue(
             client.get_feature_flag(
                 "beta-feature", "distinct_id", only_evaluate_locally=True
             )
         )
-        self.assertEqual(
-            client.get_all_flags("distinct_id"), {"beta-feature": "remote"}
-        )
+        self.assertTrue(client.get_feature_flag("beta-feature", "distinct_id"))
+        client.load_feature_flags()
 
-        patch_get.assert_not_called()
         patch_poller.assert_not_called()
-        self.assertIsNone(client.feature_flags)
-        self.assertGreaterEqual(patch_flags.call_count, 2)
+        patch_flags.assert_not_called()
+        self.assertEqual(patch_get.call_count, 2)
+        self.assertEqual(client.feature_flags[0]["key"], "beta-feature")
 
-    @mock.patch("posthog.client.flags")
-    def test_enable_local_evaluation_false_ignores_installed_definitions(
-        self, patch_flags
+    @mock.patch("posthog.client.Poller")
+    def test_enable_local_evaluation_false_logs_a_deprecation_warning_once(
+        self, _patch_poller
     ):
-        """Definitions set directly are not evaluated while local evaluation is off."""
-        patch_flags.return_value = {"featureFlags": {"beta-feature": "remote"}}
-        client = Client(
-            FAKE_TEST_API_KEY,
-            secret_key="test-personal-key",
-            enable_local_evaluation=False,
-            send=False,
-        )
-        client.feature_flags = [
-            {
-                "id": 1,
-                "key": "beta-feature",
-                "active": True,
-                "filters": {"groups": [{"properties": [], "rollout_percentage": 100}]},
-            }
-        ]
-
-        self.assertEqual(
-            client.get_feature_flag("beta-feature", "distinct_id"), "remote"
-        )
-        self.assertIsNone(
-            client.get_feature_flag(
-                "beta-feature", "distinct_id", only_evaluate_locally=True
-            )
-        )
-        self.assertEqual(
-            client.get_all_flags("distinct_id"), {"beta-feature": "remote"}
-        )
-        self.assertEqual(
-            client.get_all_flags("distinct_id", only_evaluate_locally=True), {}
-        )
-
-        with patch_capture_send("client") as mock_post:
-            capture_client = Client(
+        with self.assertWarns(DeprecationWarning) as warning:
+            Client(
                 FAKE_TEST_API_KEY,
                 secret_key="test-personal-key",
                 enable_local_evaluation=False,
-                sync_mode=True,
+                send=False,
             )
-            capture_client.feature_flags = client.feature_flags
-            capture_client.capture(
-                "python test event", distinct_id="distinct_id", send_feature_flags=True
-            )
-        self.assertEqual(
-            sent_batch(mock_post)[0]["properties"]["$feature/beta-feature"], "remote"
-        )
+        message = str(warning.warning)
+        self.assertIn("enable_local_evaluation=False", message)
+        self.assertIn("poll_interval=0", message)
 
-    @parameterized.expand(
-        [
-            ("get_feature_flag", "get_feature_flag"),
-            ("feature_enabled", "feature_enabled"),
-            ("get_feature_flag_result", "get_feature_flag_result"),
-        ]
-    )
-    @mock.patch("posthog.client.get")
-    def test_enable_local_evaluation_false_local_only_read_logs_local_evaluation_disabled(
-        self, _name, method_name, patch_get
+    @mock.patch("posthog.client.Poller")
+    def test_enable_local_evaluation_false_without_secret_key_does_not_warn(
+        self, _patch_poller
     ):
-        client = Client(
-            FAKE_TEST_API_KEY,
-            secret_key="test-personal-key",
-            enable_local_evaluation=False,
-            send=False,
-        )
+        import warnings as _warnings
 
-        with self.assertLogs("posthog", level="WARNING") as logs:
-            result = getattr(client, method_name)(
-                "beta-feature", "distinct_id", only_evaluate_locally=True
-            )
-
-        self.assertIsNone(result)
-        patch_get.assert_not_called()
+        with _warnings.catch_warnings(record=True) as caught:
+            _warnings.simplefilter("always")
+            Client(FAKE_TEST_API_KEY, enable_local_evaluation=False, send=False)
         self.assertFalse(
-            any("call load_feature_flags()" in line for line in logs.output)
-        )
-        self.assertTrue(
-            any("enable_local_evaluation=False" in line for line in logs.output)
+            any(
+                "enable_local_evaluation=False" in str(w.message)
+                for w in caught
+                if issubclass(w.category, DeprecationWarning)
+            )
         )
 
     @mock.patch("posthog.client.Poller")

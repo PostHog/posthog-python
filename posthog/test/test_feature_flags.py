@@ -4434,6 +4434,10 @@ class TestLocalEvaluation(unittest.TestCase):
                 },
             ),
             ("no_secret_key", {"poll_interval": 0}),
+            (
+                "client_disabled",
+                {"secret_key": "test", "poll_interval": 0, "disabled": True},
+            ),
         ]
     )
     @mock.patch("posthog.client.Poller")

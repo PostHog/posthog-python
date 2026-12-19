@@ -168,6 +168,7 @@ def test_init_enables_explicit_definitions_loading_without_polling(adapter):
     [
         ({"feature_flags_polling_default": True}, 30, True),
         ({"feature_flags_polling_interval_ms": 1000}, 5, True),
+        ({"feature_flags_polling_interval_ms": -1000}, 5, True),
         ({"feature_flags_polling_interval_ms": 0}, 0, False),
     ],
 )

@@ -93,9 +93,7 @@ class PostHogProvider(AbstractProvider):
         # client is configured for local evaluation. We do not otherwise mutate
         # the caller-owned client, and a preload failure must not make the
         # OpenFeature client un-ready (remote evaluation still works).
-        if getattr(self._client, "secret_key", None) and getattr(
-            self._client, "enable_local_evaluation", True
-        ):
+        if getattr(self._client, "secret_key", None):
             try:
                 self._client.load_feature_flags()
             except Exception:
