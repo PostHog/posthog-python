@@ -846,7 +846,13 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
         self.cache_provider.stored_data = self.sample_flags_data
 
         client = self._create_client_with_cache()
-        client._load_feature_flags()
+        # The first call also starts the worker thread, which can take longer than
+        # the short limit on a slow machine; only the blocking call needs it.
+        with mock.patch(
+            "posthog.client._FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS", 5
+        ):
+            client._load_feature_flags()
+        self.assertEqual(len(client.feature_flags), 2)
         self.cache_provider.blocking_methods.add("get")
         with self.assertLogs("posthog", level="ERROR") as logs:
             client._load_feature_flags()
