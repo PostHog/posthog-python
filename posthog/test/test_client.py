@@ -3590,7 +3590,7 @@ class TestClient(unittest.TestCase):
 
         self.assertTrue(client._workers_joined)
         self.assertTrue(client._join_cleanup_complete)
-        cleanup.assert_called_once_with()
+        cleanup.assert_called_once()
         unregister.assert_called_once_with()
 
     def test_concurrent_debug_join_callers_observe_cleanup_failure(self):
@@ -3600,7 +3600,7 @@ class TestClient(unittest.TestCase):
         owner_errors = []
         waiter_errors = []
 
-        def cleanup():
+        def cleanup(_deadline):
             cleanup_started.set()
             self.assertTrue(release_cleanup.wait(2))
             raise ValueError("cleanup failed")
@@ -3643,7 +3643,7 @@ class TestClient(unittest.TestCase):
         cleanup_calls = 0
         join_errors = []
 
-        def cleanup():
+        def cleanup(_deadline):
             nonlocal cleanup_calls
             cleanup_calls += 1
             if cleanup_calls == 1:

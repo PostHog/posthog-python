@@ -7,7 +7,7 @@ import threading
 import time
 from collections.abc import Awaitable
 from contextvars import Context, ContextVar, copy_context
-from typing import Any, Callable, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 
 class _PlainExecutorCall:
@@ -241,27 +241,31 @@ class _BackgroundEventLoopRunner:
         except BaseException:
             self._close_awaitable(awaitable)
             raise
-        timed_out = False
+        abandoned = False
         try:
             return future.result(
                 None if deadline is None else max(0.0, deadline - time.monotonic())
             )
-        except concurrent.futures.TimeoutError:
+        except BaseException as error:
             if future.done():
-                # On Python 3.11+ this is the builtin TimeoutError, which the
-                # awaitable itself may have raised.
+                # The awaitable's own outcome, which on Python 3.11+ may be the
+                # builtin TimeoutError.
                 raise
-            timed_out = True
+            # The wait timed out or was interrupted, such as by KeyboardInterrupt,
+            # while the awaitable may still be running: give up on it either way.
+            abandoned = True
             # Cancels the task on the loop, which throws CancelledError into the
             # running awaitable, so it must not also be closed from this thread.
             with self._abandoned_lock:
                 self._abandoned.append((loop, finished, work))
             future.cancel()
-            raise TimeoutError(
-                f"awaitable did not finish within {timeout} seconds"
-            ) from None
+            if isinstance(error, concurrent.futures.TimeoutError):
+                raise TimeoutError(
+                    f"awaitable did not finish within {timeout} seconds"
+                ) from None
+            raise
         finally:
-            if future.cancelled() and not timed_out:
+            if future.cancelled() and not abandoned:
                 self._close_awaitable(awaitable)
 
     def wait_for_abandoned(self, timeout: Optional[float]) -> bool:
@@ -571,6 +575,15 @@ class _RunnerTimeout(TimeoutError):
     ``TimeoutError`` raised by the call itself."""
 
 
+class _CallExpiredBeforeStart(_RunnerTimeout):
+    """Raised when the runner gives up on a call before it started."""
+
+
+class _EarlierCallRunning(TimeoutError):
+    """Raised when a call can't start because an earlier call still holds the
+    runner, as opposed to the call itself timing out."""
+
+
 class _BlockingCallRunner:
     """Run calls one at a time, with a time limit.
 
@@ -632,11 +645,9 @@ class _BlockingCallRunner:
             result = self._run_on_worker(
                 call_id, func, deadline, timeout, release=False
             )
-        except _RunnerTimeout:
-            # The slot passed to the abandoned call, or was already freed.
-            raise
         except BaseException:
-            self._release(call_id)
+            # A call given up on keeps the slot until it ends; otherwise free it.
+            self._release_unless_abandoned(call_id)
             raise
         try:
             return then(result, max(0.0, deadline - time.monotonic()))
@@ -656,14 +667,25 @@ class _BlockingCallRunner:
         # Set by the caller when it stops waiting, so the worker frees the slot it
         # would otherwise leave to the caller.
         abandoned = threading.Event()
+        # Set by the worker under the runner lock when it starts the call.
+        started = threading.Event()
+        # The outcome, recorded under the runner lock as the call finishes, so a
+        # caller whose wait ends just then can read it without another wait.
+        finished: List[Tuple[bool, Any]] = []
 
         def call() -> None:
             outcome: Tuple[bool, Any]
-            if abandoned.is_set() or time.monotonic() >= deadline:
-                # Given up on before it started: never start it late.
-                with self._idle:
+            with self._idle:
+                expired = abandoned.is_set() or time.monotonic() >= deadline
+                if expired:
+                    # Given up on before it started: never start it late.
                     self._release_locked(call_id)
-                outcomes.put((False, _RunnerTimeout("call expired before it started")))
+                else:
+                    started.set()
+            if expired:
+                outcomes.put(
+                    (False, _CallExpiredBeforeStart("call expired before it started"))
+                )
                 return
             try:
                 outcome = (True, context.run(func))
@@ -676,12 +698,17 @@ class _BlockingCallRunner:
                 if release or late:
                     self._release_locked(call_id)
                 else:
+                    finished.append(outcome)
                     self._worker_done.add(call_id)
             if late and outcome[0] and inspect.iscoroutine(outcome[1]):
                 # Nobody will await a coroutine returned after the caller gave up.
                 outcome[1].close()
             outcomes.put(outcome)
 
+        if time.monotonic() >= deadline:
+            # Expired already: don't start the worker thread just to reject it.
+            self._release(call_id)
+            raise _CallExpiredBeforeStart("call expired before it started")
         try:
             self._ensure_worker()
         except BaseException:
@@ -693,12 +720,20 @@ class _BlockingCallRunner:
             succeeded, value = outcomes.get(
                 timeout=max(0.0, deadline - time.monotonic())
             )
-        except queue.Empty:
+        except BaseException as error:
+            # Timed out, or interrupted, such as by KeyboardInterrupt: either way
+            # the call may still be queued or running, so give up on it.
+            never_started = False
             with self._idle:
                 finished_as_wait_ended = call_id in self._worker_done
                 if finished_as_wait_ended:
                     # Finished just as the wait ended; the caller still holds the slot.
                     self._worker_done.discard(call_id)
+                    self._release_locked(call_id)
+                elif not started.is_set():
+                    # The worker drops it unstarted, or already has: free the slot.
+                    abandoned.set()
+                    never_started = True
                     self._release_locked(call_id)
                 elif self._running is call_id:
                     abandoned.set()
@@ -706,10 +741,15 @@ class _BlockingCallRunner:
                     # Waiters without wait_for_idle now give up at once.
                     self._idle.notify_all()
             if finished_as_wait_ended:
-                # The worker publishes the outcome right after marking it done.
-                succeeded, value = outcomes.get()
+                succeeded, value = finished[0]
                 if succeeded and inspect.iscoroutine(value):
                     value.close()
+            if not isinstance(error, queue.Empty):
+                raise
+            if never_started:
+                raise _CallExpiredBeforeStart(
+                    "call expired before it started"
+                ) from None
             raise _RunnerTimeout(
                 f"call did not return within {timeout} seconds"
             ) from None
@@ -718,6 +758,12 @@ class _BlockingCallRunner:
         if succeeded:
             return value
         raise value
+
+    def wait_idle(self, timeout: Optional[float] = None) -> bool:
+        """Wait up to ``timeout`` seconds, or forever with ``None``, until no call
+        holds the runner, and report whether none does."""
+        with self._idle:
+            return self._idle.wait_for(lambda: self._running is None, timeout)
 
     def close(self) -> None:
         """Stop the worker thread once its current call, if any, returns."""
@@ -740,7 +786,7 @@ class _BlockingCallRunner:
                 remaining = deadline - time.monotonic()
                 abandoned = self._abandoned is self._running
                 if remaining <= 0 or (abandoned and not wait_for_idle):
-                    raise TimeoutError("an earlier call is still running")
+                    raise _EarlierCallRunning("an earlier call is still running")
                 self._idle.wait(remaining)
             if admit is not None:
                 admit()
@@ -771,6 +817,11 @@ class _BlockingCallRunner:
     def _release(self, call_id: object) -> None:
         with self._idle:
             self._release_locked(call_id)
+
+    def _release_unless_abandoned(self, call_id: object) -> None:
+        with self._idle:
+            if self._abandoned is not call_id:
+                self._release_locked(call_id)
 
     def _release_locked(self, call_id: object) -> None:
         if self._running is call_id:

@@ -12,6 +12,7 @@ import pytest
 from posthog._async_utils import (
     _BackgroundEventLoopRunner,
     _BlockingCallRunner,
+    _CallExpiredBeforeStart,
     _LoopStartup,
 )
 
@@ -464,6 +465,43 @@ class TestBackgroundEventLoopRunner(unittest.TestCase):
             release.set()
             runner.close()
 
+    def test_an_interrupted_wait_cancels_and_tracks_the_awaitable(self):
+        runner = _BackgroundEventLoopRunner()
+        started = threading.Event()
+        cancelled = threading.Event()
+        release_cleanup = threading.Event()
+
+        async def hang():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                # Cancellation cleanup that blocks the loop until released.
+                release_cleanup.wait(2)
+                raise
+
+        class InterruptedFuture(concurrent.futures.Future):
+            def result(self, timeout=None):
+                assert started.wait(2)
+                raise KeyboardInterrupt
+
+        try:
+            runner.run(asyncio.sleep(0))
+            with mock.patch(
+                "posthog._async_utils.concurrent.futures.Future", InterruptedFuture
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    runner.run(hang(), timeout=5)
+            self.assertTrue(cancelled.wait(2))
+            self.assertFalse(runner.wait_for_abandoned(0.05))
+            release_cleanup.set()
+            self.assertTrue(runner.wait_for_abandoned(2))
+            self.assertEqual(runner.run(asyncio.sleep(0, "ok"), timeout=1), "ok")
+        finally:
+            release_cleanup.set()
+            runner.close()
+
     def test_a_task_creation_error_is_raised_and_does_not_block_later_calls(self):
         runner = _BackgroundEventLoopRunner()
 
@@ -711,6 +749,7 @@ class TestBackgroundEventLoopRunner(unittest.TestCase):
         async def stuck_on(event):
             await asyncio.to_thread(event.wait, 5)
 
+        releaser = None
         try:
             with self.assertRaises(TimeoutError):
                 runner.run(stuck_on(release_first), timeout=0.1)
@@ -728,19 +767,26 @@ class TestBackgroundEventLoopRunner(unittest.TestCase):
                 runner._abandoned_lock.release()
             self.assertEqual(len(pending), 1)
             second_started = threading.Event()
+            second_scheduled = threading.Event()
 
             def wait_then_release_first():
                 second_started.wait(2)
                 time.sleep(0.4)
                 release_first.set()
 
-            threading.Thread(target=wait_then_release_first).start()
+            releaser = threading.Thread(target=wait_then_release_first, daemon=True)
+            releaser.start()
             # Bypass run()'s own admission so the second call is in flight
             # alongside the waiter, as it is when two callers overlap.
             original = runner.wait_for_abandoned
-            runner.wait_for_abandoned = lambda timeout: True
+
+            def admit_second(timeout):
+                second_scheduled.set()
+                return True
+
+            runner.wait_for_abandoned = admit_second
             second.start()
-            time.sleep(0.05)
+            self.assertTrue(second_scheduled.wait(2))
             runner.wait_for_abandoned = original
             second_started.set()
 
@@ -751,6 +797,8 @@ class TestBackgroundEventLoopRunner(unittest.TestCase):
         finally:
             release_first.set()
             release_second.set()
+            if releaser is not None:
+                releaser.join(2)
             runner.close()
 
     def test_executor_work_of_a_timed_out_call_does_not_wait_for_itself(self):
@@ -784,6 +832,7 @@ class TestBackgroundEventLoopRunner(unittest.TestCase):
         release_first = threading.Event()
         release_second = threading.Event()
         nested = []
+        nested_done = threading.Event()
 
         def second_worker():
             release_second.wait(5)
@@ -792,6 +841,8 @@ class TestBackgroundEventLoopRunner(unittest.TestCase):
                 nested.append("ran")
             except TimeoutError:
                 nested.append("refused")
+            finally:
+                nested_done.set()
 
         async def first():
             # Stands in for a worker blocked on something only the second worker
@@ -814,9 +865,7 @@ class TestBackgroundEventLoopRunner(unittest.TestCase):
             finally:
                 runner.wait_for_abandoned = original
             release_second.set()
-            deadline = time.monotonic() + 2
-            while not nested and time.monotonic() < deadline:
-                time.sleep(0.01)
+            self.assertTrue(nested_done.wait(2))
             # Refused straight away, not after the first call's worker ends.
             self.assertEqual(nested, ["refused"])
         finally:
@@ -865,30 +914,186 @@ class TestBackgroundEventLoopRunner(unittest.TestCase):
 
 
 class TestBlockingCallRunner(unittest.TestCase):
-    def test_run_returns_result_from_another_thread(self):
+    def _runner(self) -> _BlockingCallRunner:
         runner = _BlockingCallRunner()
+        self.addCleanup(runner.close)
+        return runner
+
+    @staticmethod
+    def _interrupting_outcome_queue(started: threading.Event):
+        class InterruptedWait(queue.SimpleQueue):
+            def get(self, block=True, timeout=None):
+                if timeout is None:
+                    return super().get(block)
+                assert started.wait(2)
+                raise KeyboardInterrupt
+
+        return mock.patch("posthog._async_utils.queue.SimpleQueue", InterruptedWait)
+
+    def test_an_interrupted_wait_keeps_the_slot_until_the_call_ends(self):
+        for name in ("run", "run_then_held"):
+            with self.subTest(name):
+                runner = self._runner()
+                started = threading.Event()
+                release = threading.Event()
+                ended = threading.Event()
+                self.addCleanup(release.set)
+
+                def blocked():
+                    started.set()
+                    release.wait(2)
+                    ended.set()
+
+                with self._interrupting_outcome_queue(started):
+                    with self.assertRaises(KeyboardInterrupt):
+                        if name == "run":
+                            runner.run(blocked, timeout=5)
+                        else:
+                            runner.run_then_held(
+                                blocked, lambda result, remaining: result, timeout=5
+                            )
+
+                with self.assertRaisesRegex(TimeoutError, "earlier call"):
+                    runner.run(lambda: "too soon", timeout=1)
+                release.set()
+                self.assertTrue(ended.wait(2))
+                self.assertEqual(
+                    runner.run(lambda: "ok", timeout=1, wait_for_idle=True), "ok"
+                )
+                self.assertEqual(runner._worker_done, set())
+
+    def test_a_call_whose_wait_is_interrupted_before_it_starts_never_runs(self):
+        runner = self._runner()
+        runner.run(lambda: None, timeout=1)
+        hold_started = threading.Event()
+        hold = threading.Event()
+        self.addCleanup(hold.set)
+        ran = []
+
+        def hold_worker():
+            hold_started.set()
+            hold.wait(2)
+
+        # Keeps the worker busy so the interrupted call is still queued.
+        runner._work.put(hold_worker)
+        with self._interrupting_outcome_queue(hold_started):
+            with self.assertRaises(KeyboardInterrupt):
+                runner.run(lambda: ran.append(True), timeout=5)
+        hold.set()
+
+        self.assertEqual(runner.run(lambda: "ok", timeout=1, wait_for_idle=True), "ok")
+        self.assertEqual(ran, [])
+
+    def test_an_interrupt_after_the_outcome_is_taken_does_not_hang(self):
+        runner = self._runner()
+
+        class InterruptedAfterTaking(queue.SimpleQueue):
+            def get(self, block=True, timeout=None):
+                super().get(block, timeout)
+                raise KeyboardInterrupt
+
+        errors = []
+
+        def call():
+            with mock.patch(
+                "posthog._async_utils.queue.SimpleQueue", InterruptedAfterTaking
+            ):
+                try:
+                    runner.run_then_held(
+                        lambda: "done", lambda result, remaining: result, timeout=5
+                    )
+                except BaseException as error:
+                    errors.append(error)
+
+        caller = threading.Thread(target=call, daemon=True)
+        caller.start()
+        caller.join(2)
+
+        self.assertFalse(caller.is_alive())
+        self.assertEqual([type(error) for error in errors], [KeyboardInterrupt])
+        self.assertEqual(runner.run(lambda: "ok", timeout=1), "ok")
+
+    def test_a_call_still_queued_when_its_wait_ends_frees_the_slot(self):
+        runner = self._runner()
+        runner.run(lambda: None, timeout=1)
+        hold = threading.Event()
+        self.addCleanup(hold.set)
+        ran = []
+        # Keeps the worker busy so the next call is still queued at its deadline.
+        runner._work.put(lambda: hold.wait(2))
+
+        with self.assertRaises(_CallExpiredBeforeStart):
+            runner.run(lambda: ran.append(True), timeout=0.05)
+        hold.set()
+
+        self.assertEqual(runner.run(lambda: "ok", timeout=1), "ok")
+        self.assertEqual(ran, [])
+
+    def test_a_call_dropped_by_the_worker_before_the_wait_ends_never_started(self):
+        runner = self._runner()
+        runner.run(lambda: None, timeout=1)
+        hold = threading.Event()
+        self.addCleanup(hold.set)
+        ran = []
+        runner._work.put(lambda: hold.wait(2))
+
+        class WorkerDropsTheCallFirst(queue.SimpleQueue):
+            def get(self, block=True, timeout=None):
+                try:
+                    return super().get(block, timeout)
+                except queue.Empty:
+                    # Let the worker drop the expired call, and free the slot,
+                    # before the caller handles its own timeout.
+                    hold.set()
+                    super().get(timeout=2)
+                    raise
+
+        with mock.patch(
+            "posthog._async_utils.queue.SimpleQueue", WorkerDropsTheCallFirst
+        ):
+            with self.assertRaises(_CallExpiredBeforeStart):
+                runner.run(lambda: ran.append(True), timeout=0.05)
+
+        self.assertEqual(runner.run(lambda: "ok", timeout=1), "ok")
+        self.assertEqual(ran, [])
+
+    def test_an_expired_call_does_not_start_the_worker(self):
+        runner = self._runner()
+
+        with self.assertRaises(TimeoutError):
+            runner.run_then_held(
+                lambda: None, lambda result, remaining: result, timeout=0.0
+            )
+
+        self.assertIsNone(runner._worker)
+
+    def test_run_returns_result_from_another_thread(self):
+        runner = self._runner()
         caller = threading.get_ident()
 
         self.assertNotEqual(runner.run(threading.get_ident, timeout=1), caller)
 
     def test_a_call_given_up_on_before_it_starts_never_runs(self):
-        runner = _BlockingCallRunner()
+        runner = self._runner()
         runner.run(lambda: None, timeout=1)
         hold = threading.Event()
         # Keeps the worker busy so the next call stays queued past its deadline.
         runner._work.put(lambda: hold.wait(2))
         ran = []
+        drained = threading.Event()
 
         with self.assertRaises(TimeoutError):
             runner.run(lambda: ran.append(True), timeout=0.05)
+        # Runs after the expired call has been picked up and dropped.
+        runner._work.put(drained.set)
         runner.close()
         hold.set()
-        time.sleep(0.1)
+        self.assertTrue(drained.wait(2))
 
         self.assertEqual(ran, [])
 
     def test_a_coroutine_returned_just_as_the_wait_ends_is_closed(self):
-        runner = _BlockingCallRunner()
+        runner = self._runner()
         runner.run(lambda: None, timeout=1)
         wait_ended = threading.Event()
 
@@ -926,7 +1131,7 @@ class TestBlockingCallRunner(unittest.TestCase):
         self.assertEqual(runner.run(lambda: "ok", timeout=1), "ok")
 
     def test_calls_share_one_worker_thread(self):
-        runner = _BlockingCallRunner()
+        runner = self._runner()
         local = threading.local()
 
         def remember():
@@ -939,7 +1144,7 @@ class TestBlockingCallRunner(unittest.TestCase):
         )
 
     def test_run_reraises_the_call_error(self):
-        runner = _BlockingCallRunner()
+        runner = self._runner()
 
         def fail():
             raise ValueError("provider failed")
@@ -948,7 +1153,7 @@ class TestBlockingCallRunner(unittest.TestCase):
             runner.run(fail, timeout=1)
 
     def test_run_timeout_raises_without_waiting_for_the_call(self):
-        runner = _BlockingCallRunner()
+        runner = self._runner()
         release = threading.Event()
 
         try:
@@ -960,7 +1165,7 @@ class TestBlockingCallRunner(unittest.TestCase):
             release.set()
 
     def test_run_refuses_calls_while_a_timed_out_call_is_running(self):
-        runner = _BlockingCallRunner()
+        runner = self._runner()
         release = threading.Event()
         calls = []
 
@@ -974,19 +1179,13 @@ class TestBlockingCallRunner(unittest.TestCase):
             self.assertEqual(calls, [])
 
             release.set()
-            for _ in range(100):
-                try:
-                    self.assertEqual(runner.run(lambda: "ok", timeout=1), "ok")
-                    break
-                except TimeoutError:
-                    time.sleep(0.01)
-            else:
-                self.fail("runner did not accept calls after the earlier one finished")
+            self.assertTrue(runner.wait_idle(2))
+            self.assertEqual(runner.run(lambda: "ok", timeout=1), "ok")
         finally:
             release.set()
 
     def test_run_waiting_for_idle_shares_its_timeout(self):
-        runner = _BlockingCallRunner()
+        runner = self._runner()
         release = threading.Event()
 
         try:
@@ -1000,13 +1199,15 @@ class TestBlockingCallRunner(unittest.TestCase):
             release.set()
 
     def test_run_waiting_for_idle_runs_once_the_earlier_call_finishes(self):
-        runner = _BlockingCallRunner()
+        runner = self._runner()
         release = threading.Event()
 
         try:
             with self.assertRaises(TimeoutError):
                 runner.run(release.wait, timeout=0.05)
-            threading.Timer(0.05, release.set).start()
+            timer = threading.Timer(0.05, release.set)
+            timer.start()
+            self.addCleanup(timer.join, 2)
             self.assertEqual(
                 runner.run(lambda: "ok", timeout=1, wait_for_idle=True), "ok"
             )
@@ -1014,7 +1215,7 @@ class TestBlockingCallRunner(unittest.TestCase):
             release.set()
 
     def test_concurrent_calls_run_one_at_a_time(self):
-        runner = _BlockingCallRunner()
+        runner = self._runner()
         running = 0
         most_running = 0
         lock = threading.Lock()
@@ -1035,6 +1236,6 @@ class TestBlockingCallRunner(unittest.TestCase):
         for thread in threads:
             thread.start()
         for thread in threads:
-            thread.join()
+            thread.join(5)
 
         self.assertEqual(most_running, 1)

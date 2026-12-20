@@ -41,7 +41,12 @@ from ._event_limit import (
     EventLimit,
     FixedEventLimit,
 )
-from posthog._async_utils import _BackgroundEventLoopRunner, _BlockingCallRunner
+from posthog._async_utils import (
+    _BackgroundEventLoopRunner,
+    _BlockingCallRunner,
+    _CallExpiredBeforeStart,
+    _EarlierCallRunning,
+)
 from posthog._disabled_lane_queue import _DisabledLaneQueue
 from posthog.args import (
     ID_TYPES,
@@ -264,9 +269,13 @@ def _check_cached_flags(flags: Any, field: str) -> None:
         if not isinstance(flag, dict):
             raise _MalformedFlagDefinitionCacheData(f"{field} has a non-dict item")
         key = flag.get("key")
-        if not isinstance(key, str) or not key:
+        if not isinstance(key, str) or not key.strip():
             raise _MalformedFlagDefinitionCacheData(
-                f"{field} has a flag without a non-empty string key"
+                f"{field} has a flag without a non-blank string key"
+            )
+        if "filters" not in flag:
+            raise _MalformedFlagDefinitionCacheData(
+                f"{field} has a flag without filters"
             )
 
 
@@ -4285,16 +4294,23 @@ class Client(object):
             self._workers_joined = True
 
         if not self._join_cleanup_complete:
+            # Stopping the poller and shutting the cache provider down share one
+            # time limit, so a stuck provider can't hold shutdown up repeatedly.
+            provider_deadline = (
+                time.monotonic() + _FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS
+            )
             if self.poller:
                 self._run_lifecycle_cleanup(
                     "Failed to stop feature flag poller during lifecycle cleanup",
-                    self._stop_poller,
+                    lambda: self._stop_poller(provider_deadline),
                     errors,
                 )
 
             self._run_lifecycle_cleanup(
                 "Failed to shut down feature flag cache provider during lifecycle cleanup",
-                self._shutdown_flag_definition_cache_provider,
+                lambda: self._shutdown_flag_definition_cache_provider(
+                    provider_deadline
+                ),
                 errors,
             )
             if self._emails is not None:
@@ -4316,7 +4332,6 @@ class Client(object):
         # _stop_poller() would close it later anyway.
         if (
             not self._join_cleanup_complete
-            and self.poller
             and self._flag_definition_cache_provider is not None
         ):
             self._flag_definition_cache_provider_closed = True
@@ -4566,7 +4581,7 @@ class Client(object):
             return
         self._run_lifecycle(require_shutdown=True)
 
-    def _stop_poller(self) -> None:
+    def _stop_poller(self, deadline: float) -> None:
         poller = self.poller
         if poller is None:
             return
@@ -4579,10 +4594,14 @@ class Client(object):
         # A poll blocked in a provider call is abandoned after the call's limit,
         # so stop waiting for it then.
         poller.stopped.set()
-        poller.join(_FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS)
+        poller.join(max(0.0, deadline - time.monotonic()))
 
     def _call_flag_definition_cache_provider(
-        self, method_name: str, *args: Any, wait_for_idle: bool = False
+        self,
+        method_name: str,
+        *args: Any,
+        wait_for_idle: bool = False,
+        deadline: Optional[float] = None,
     ) -> Any:
         """Call a provider method and return its result, awaiting it when it is
         awaitable.
@@ -4595,9 +4614,12 @@ class Client(object):
         ``TimeoutError`` past that. While a call that timed out is still running,
         later calls raise ``TimeoutError`` at once, or with ``wait_for_idle`` once
         it outlasts their own limit. After shutdown, no call other than
-        ``shutdown`` itself is started.
+        ``shutdown`` itself is started. ``deadline`` replaces the call's own limit.
         """
-        deadline = time.monotonic() + _FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS
+        if deadline is None:
+            deadline = (
+                time.monotonic() + _FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS
+            )
         runner = self._flag_definition_cache_provider_sync_runner
 
         def check_open() -> None:
@@ -4684,25 +4706,76 @@ class Client(object):
         finally:
             self._flag_definition_cache_provider_async_runner_lock.release()
 
-    def _shutdown_flag_definition_cache_provider(self):
+    def _shutdown_flag_definition_cache_provider(
+        self, deadline: Optional[float] = None
+    ):
         if self._flag_definition_cache_provider is None:
             return
+        if deadline is None:
+            deadline = (
+                time.monotonic() + _FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS
+            )
 
         # Set first, so a poll still running after shutdown stopped waiting for it
         # can't call the provider again or publish to it.
         self._flag_definition_cache_provider_closed = True
+        deferred = False
         try:
-            self._call_flag_definition_cache_provider("shutdown", wait_for_idle=True)
+            self._call_flag_definition_cache_provider(
+                "shutdown", wait_for_idle=True, deadline=deadline
+            )
+        except (
+            _EarlierCallRunning,
+            _AbandonedAsyncProviderCallRunning,
+            _CallExpiredBeforeStart,
+        ):
+            # An earlier call outlasted the wait, so shutdown() never started.
+            self.log.warning(
+                "[FEATURE FLAGS] Cache provider shutdown deferred until an earlier "
+                "cache provider call ends"
+            )
+            self._defer_flag_definition_cache_provider_shutdown()
+            deferred = True
         except Exception as e:
             self.log.error(f"[FEATURE FLAGS] Cache provider shutdown error: {e}")
         finally:
-            self._flag_definition_cache_provider_sync_runner.close()
-            with self._flag_definition_cache_provider_async_runner_lock:
-                if self._flag_definition_cache_provider_async_runner:
-                    self._flag_definition_cache_provider_async_runner.close(
-                        timeout=_FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS
-                    )
-                    self._flag_definition_cache_provider_async_runner = None
+            if not deferred:
+                self._close_flag_definition_cache_provider_runners(deadline)
+
+    def _defer_flag_definition_cache_provider_shutdown(self) -> None:
+        """Call the provider's shutdown() on a daemon thread once the call holding
+        the provider has ended, then close the runners."""
+        sync_runner = self._flag_definition_cache_provider_sync_runner
+
+        def run() -> None:
+            sync_runner.wait_idle()
+            async_runner = self._flag_definition_cache_provider_async_runner
+            if async_runner is not None:
+                async_runner.wait_for_abandoned(None)
+            deadline = (
+                time.monotonic() + _FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS
+            )
+            try:
+                self._call_flag_definition_cache_provider(
+                    "shutdown", wait_for_idle=True, deadline=deadline
+                )
+            except Exception as e:
+                self.log.error(f"[FEATURE FLAGS] Cache provider shutdown error: {e}")
+            finally:
+                self._close_flag_definition_cache_provider_runners(deadline)
+
+        threading.Thread(
+            target=run, name="posthog-flag-cache-provider-shutdown", daemon=True
+        ).start()
+
+    def _close_flag_definition_cache_provider_runners(self, deadline: float) -> None:
+        self._flag_definition_cache_provider_sync_runner.close()
+        with self._flag_definition_cache_provider_async_runner_lock:
+            if self._flag_definition_cache_provider_async_runner:
+                self._flag_definition_cache_provider_async_runner.close(
+                    timeout=max(0.0, deadline - time.monotonic())
+                )
+                self._flag_definition_cache_provider_async_runner = None
 
     def _flag_definitions_for_cache(self) -> FlagDefinitionCacheData:
         """The loaded definitions as the external definition cache stores them."""
@@ -4972,7 +5045,7 @@ class Client(object):
             cached_data = self._call_flag_definition_cache_provider(
                 "get_flag_definitions"
             )
-            if not cached_data:
+            if cached_data is None:
                 return False
             try:
                 cached_data = _validated_cache_data(cached_data)
@@ -5084,14 +5157,21 @@ class Client(object):
 
             self._warn_unresolvable_flags()
 
-            if cache_data_to_store and self._flag_definition_cache_provider is not None:
+            if (
+                cache_data_to_store
+                and self._flag_definition_cache_provider is not None
+                and not self._flag_definition_cache_provider_closed
+            ):
                 # Keep provider I/O out of the publication lock. The separate lock
                 # preserves cache write order without delaying newer API fetches or
                 # in-memory publication.
                 with self._flag_definition_cache_write_lock:
                     with self._flag_definition_publication_lock:
+                        # Shutdown may have closed the provider while this fetch
+                        # ran: skip the store quietly.
                         should_store = (
                             fetch_generation == self._flag_definition_cache_generation
+                            and not self._flag_definition_cache_provider_closed
                         )
                     if should_store:
                         try:
@@ -5187,6 +5267,16 @@ class Client(object):
             and self.enable_local_evaluation
         )
 
+    def _should_lazy_load_flag_definitions(self) -> bool:
+        if self.feature_flags is not None or not self._can_load_flag_definitions():
+            return False
+        # A client without a key only reads the cache, which its running poller
+        # keeps retrying, so a cold cache doesn't cost every flag read a provider
+        # call on the caller's thread.
+        return bool(
+            self.personal_api_key or not (self.poller and self.poller.is_alive())
+        )
+
     def load_feature_flags(self):
         """
         Load feature flags for local evaluation.
@@ -5225,14 +5315,20 @@ class Client(object):
         self._load_feature_flags()
 
         # Only start the poller if local evaluation is enabled
-        if self.enable_local_evaluation and not (
-            self.poller and self.poller.is_alive()
-        ):
-            self.poller = Poller(
-                interval=timedelta(seconds=self.poll_interval),
-                execute=self._load_feature_flags,
-            )
-            self.poller.start()
+        with self._lifecycle_lock:
+            # A load that finishes after shutdown or join started must not start
+            # a poller that nothing would stop.
+            if (
+                self.enable_local_evaluation
+                and not (self.poller and self.poller.is_alive())
+                and not self._shutdown_requested
+                and not self._join_requested
+            ):
+                self.poller = Poller(
+                    interval=timedelta(seconds=self.poll_interval),
+                    execute=self._load_feature_flags,
+                )
+                self.poller.start()
 
     def _compute_flag_locally(
         self,
@@ -5860,7 +5956,7 @@ class Client(object):
         evaluating the flag. When the value has no payload in a config version 2 flag,
         return its result with no payload, without evaluating the flag.
         """
-        if self.feature_flags is None and self._can_load_flag_definitions():
+        if self._should_lazy_load_flag_definitions():
             self.load_feature_flags()
         response: Optional[Union[FlagValue, FeatureFlag, FeatureFlagResult]] = None
 
@@ -6679,7 +6775,7 @@ class Client(object):
         """Evaluate the loaded flags. ``unresolved`` receives the reason of each flag
         left without a value, and ``records`` the record of each config version 2 flag.
         """
-        if self.feature_flags is None and self._can_load_flag_definitions():
+        if self._should_lazy_load_flag_definitions():
             self.load_feature_flags()
 
         flags: dict[str, FlagValue] = {}

@@ -69,12 +69,14 @@ class FlagDefinitionCacheProvider(Protocol):
     Methods may be implemented as either synchronous functions or async
     functions. Each call is limited to 10 seconds, and a timeout is treated as
     an error of that method. The SDK cancels an awaitable that times out. It
-    calls a synchronous method on a separate thread, and stops waiting for it
-    at the limit. Calls run one at a time: until a timed-out call has ended,
-    including executor work it started, such as ``asyncio.to_thread()``, later
-    calls fail straight away, and `shutdown()` waits for it within its own 10
-    seconds, then is skipped. Once the client starts shutting down, a poll
-    still running makes no further provider calls and fetches nothing.
+    calls every method on a separate thread, and stops waiting for it at the
+    limit. Calls run one at a time: until a timed-out call has ended, later
+    calls fail straight away. For an async method, that includes executor work
+    it started, such as ``asyncio.to_thread()``. Client shutdown waits for
+    the provider within one 10-second limit in total. When a timed-out call
+    is still running then, `shutdown()` is called once that call ends, and no
+    other method after it. Once the client starts shutting down, a poll still
+    running makes no further provider calls and fetches nothing.
 
     A client without ``secret_key`` cannot fetch definitions, so it only calls
     `get_flag_definitions()` on each poll, and `shutdown()`.
@@ -104,10 +106,11 @@ class FlagDefinitionCacheProvider(Protocol):
         - `get_flag_definitions()` errors, and malformed data, keep the loaded
           definitions, and fall back to an API fetch only when none are loaded
           and a ``secret_key`` is configured. Data is malformed unless it is a
-          dict whose ``flags`` (and ``flags_v2``, when present) is a list of
-          dicts each with a non-empty string ``key``, and whose
-          ``group_type_mapping`` and ``cohorts`` are dicts when present. When
-          missing, those two are read as empty.
+          dict whose ``flags`` is a list of dicts each with a non-blank string
+          ``key`` and a ``filters`` entry, and whose ``group_type_mapping`` and
+          ``cohorts`` are dicts when present. When missing, those two are read
+          as empty. A ``flags_v2`` that is a list is checked like ``flags``; any
+          other value, such as ``None``, counts as omitted.
         - `on_flag_definitions_received()` errors are logged but flags remain in memory
         - `shutdown()` errors are logged but shutdown continues
     """

@@ -789,11 +789,13 @@ class BlockingCacheProvider(MockCacheProvider):
         super().__init__()
         self.blocking_methods = set(blocking_methods)
         self.release = threading.Event()
+        self.blocked = threading.Event()
         self.blocked_methods: list = []
 
     def _maybe_block(self, method):
         if method in self.blocking_methods:
             self.blocked_methods.append(method)
+            self.blocked.set()
             self.release.wait()
 
     def get_flag_definitions(self) -> Optional[FlagDefinitionCacheData]:
@@ -870,10 +872,12 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
     @mock.patch("posthog.client.get")
     def test_async_shutdown_waits_for_a_timed_out_sync_call(self, mock_get):
         events = []
+        shut_down = threading.Event()
 
         class MixedProvider(BlockingCacheProvider):
             async def shutdown(self) -> None:
                 events.append(("shutdown", self.release.is_set()))
+                shut_down.set()
 
         self.cache_provider = MixedProvider({"get"})
         self.cache_provider.should_fetch_return_value = False
@@ -884,11 +888,14 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
         with self.assertLogs("posthog", level="ERROR"):
             client._load_feature_flags()
 
-        with self.assertLogs("posthog", level="ERROR") as logs:
+        with self.assertLogs("posthog", level="WARNING") as logs:
             client._shutdown_flag_definition_cache_provider()
 
         self.assertEqual(events, [])
-        self.assertIn("Cache provider shutdown error", "\n".join(logs.output))
+        self.assertIn("Cache provider shutdown deferred", "\n".join(logs.output))
+        self.cache_provider.release.set()
+        self.assertTrue(shut_down.wait(2))
+        self.assertEqual(events, [("shutdown", True)])
 
     @mock.patch("posthog.client.get")
     def test_read_failure_keeps_an_empty_loaded_snapshot_without_calling_the_api(
@@ -1028,6 +1035,7 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
 
         events = []
         release = threading.Event()
+        shut_down = threading.Event()
 
         class MixedProvider(MockCacheProvider):
             async def get_flag_definitions(self):
@@ -1040,6 +1048,7 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
 
             def shutdown(self) -> None:
                 events.append("shutdown")
+                shut_down.set()
 
         self.cache_provider = MixedProvider()
         self.cache_provider.should_fetch_return_value = False
@@ -1050,12 +1059,16 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
         with self.assertLogs("posthog", level="ERROR"):
             client._load_feature_flags()
 
-        with self.assertLogs("posthog", level="ERROR") as logs:
-            client._shutdown_flag_definition_cache_provider()
-        release.set()
+        try:
+            with self.assertLogs("posthog", level="WARNING") as logs:
+                client._shutdown_flag_definition_cache_provider()
 
-        self.assertNotIn("shutdown", events)
-        self.assertIn("Cache provider shutdown error", "\n".join(logs.output))
+            self.assertNotIn("shutdown", events)
+            self.assertIn("Cache provider shutdown deferred", "\n".join(logs.output))
+        finally:
+            release.set()
+        self.assertTrue(shut_down.wait(2))
+        self.assertEqual(events, ["get finished", "shutdown"])
 
     def test_a_call_queued_behind_shutdown_does_not_run_after_it(self):
         started = threading.Event()
@@ -1186,8 +1199,21 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
         self.assertEqual(self.cache_provider.blocked_methods, ["shutdown"])
         self.assertIn("Cache provider shutdown error", "\n".join(logs.output))
 
-    def test_shutdown_is_skipped_while_a_timed_out_call_is_running(self):
-        self.cache_provider = BlockingCacheProvider({"get"})
+    def test_shutdown_is_deferred_until_a_timed_out_call_ends(self):
+        shut_down = threading.Event()
+        calls_after_shutdown = []
+
+        class RecordsShutdown(BlockingCacheProvider):
+            def get_flag_definitions(self):
+                if shut_down.is_set():
+                    calls_after_shutdown.append("get")
+                return super().get_flag_definitions()
+
+            def shutdown(self) -> None:
+                super().shutdown()
+                shut_down.set()
+
+        self.cache_provider = RecordsShutdown({"get"})
         self.cache_provider.should_fetch_return_value = False
         self.cache_provider.stored_data = self.sample_flags_data
         client = self._create_client_with_cache()
@@ -1196,12 +1222,47 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
             client._load_feature_flags()
 
         started = time.monotonic()
-        with self.assertLogs("posthog", level="ERROR") as logs:
+        with self.assertLogs("posthog", level="WARNING") as logs:
             client.shutdown()
 
         self.assertLess(time.monotonic() - started, 2)
         self.assertEqual(self.cache_provider.shutdown_call_count, 0)
-        self.assertIn("Cache provider shutdown error", "\n".join(logs.output))
+        self.assertIn("Cache provider shutdown deferred", "\n".join(logs.output))
+
+        self.cache_provider.release.set()
+        self.assertTrue(shut_down.wait(2))
+        worker = client._flag_definition_cache_provider_sync_runner._worker
+        if worker is not None:
+            worker.join(2)
+        self.assertEqual(self.cache_provider.shutdown_call_count, 1)
+        self.assertEqual(calls_after_shutdown, [])
+        self.assertTrue(client._flag_definition_cache_provider_sync_runner._closed)
+
+    def test_shutdown_still_queued_when_its_wait_ends_is_deferred(self):
+        shut_down = threading.Event()
+
+        class RecordsShutdown(MockCacheProvider):
+            def shutdown(self) -> None:
+                super().shutdown()
+                shut_down.set()
+
+        self.cache_provider = RecordsShutdown()
+        client = self._create_client_with_cache()
+        runner = client._flag_definition_cache_provider_sync_runner
+        runner.run(lambda: None, timeout=1)
+        hold = threading.Event()
+        self.addCleanup(hold.set)
+        # Work outside a provider call, such as a dropped call, keeps the worker
+        # busy until shutdown's wait has ended.
+        runner._work.put(lambda: hold.wait(2))
+
+        with self.assertLogs("posthog", level="WARNING") as logs:
+            client._shutdown_flag_definition_cache_provider(time.monotonic() + 0.05)
+        self.assertIn("Cache provider shutdown deferred", "\n".join(logs.output))
+        hold.set()
+
+        self.assertTrue(shut_down.wait(2))
+        self.assertEqual(self.cache_provider.shutdown_call_count, 1)
 
     def test_shutdown_does_not_hang_on_a_poller_blocked_in_the_provider(self):
         self.cache_provider = BlockingCacheProvider(set())
@@ -1216,15 +1277,13 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
         )
         client.load_feature_flags()
         self.cache_provider.blocking_methods.add("get")
-        for _ in range(200):
-            if self.cache_provider.blocked_methods:
-                break
-            time.sleep(0.01)
+        self.assertTrue(self.cache_provider.blocked.wait(2))
         self.assertEqual(self.cache_provider.blocked_methods, ["get"])
 
         started = time.monotonic()
-        with self.assertLogs("posthog", level="ERROR"):
+        with self.assertLogs("posthog", level="WARNING") as logs:
             client.shutdown()
+        self.assertIn("Cache provider shutdown deferred", "\n".join(logs.output))
 
         self.assertLess(time.monotonic() - started, 2)
         self.assertEqual(len(client.feature_flags), 2)
@@ -1341,10 +1400,7 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
             try:
                 client.load_feature_flags()
                 self.cache_provider.blocking_methods.add("should_fetch")
-                for _ in range(200):
-                    if "should_fetch" in self.cache_provider.blocked_methods:
-                        break
-                    time.sleep(0.01)
+                self.assertTrue(self.cache_provider.blocked.wait(2))
                 self.assertIn("should_fetch", self.cache_provider.blocked_methods)
                 time.sleep(0.03)
                 client.shutdown()
@@ -1381,9 +1437,171 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
 
         self.assertEqual(closed_during_flush, [True])
 
+    @mock.patch("posthog.client.get")
+    def test_shutdown_closes_the_provider_before_flushing_without_a_poller(
+        self, mock_get
+    ):
+        for name, options in (
+            ("local evaluation off", {"enable_local_evaluation": False}),
+            ("before the first load", {}),
+        ):
+            with self.subTest(name):
+                self.cache_provider = MockCacheProvider()
+                client = Client(
+                    FAKE_TEST_API_KEY,
+                    secret_key="test-personal-key",
+                    flag_definition_cache_provider=self.cache_provider,
+                    sync_mode=True,
+                    **options,
+                )
+                self.assertIsNone(client.poller)
+                closed_during_flush = []
+                original = client._flush_or_discard_queues
+
+                def flush(errors, client=client, original=original):
+                    closed_during_flush.append(
+                        client._flag_definition_cache_provider_closed
+                    )
+                    return original(errors)
+
+                client._flush_or_discard_queues = flush
+
+                client.shutdown()
+
+                self.assertEqual(closed_during_flush, [True])
+
+    @mock.patch("posthog.client.get")
+    def test_a_load_finishing_after_shutdown_starts_no_poller(self, mock_get):
+        for name, method in (("shutdown", "shutdown"), ("join", "join")):
+            with self.subTest(name):
+                self.cache_provider = MockCacheProvider()
+                self.cache_provider.stored_data = self.sample_flags_data
+                client = Client(
+                    FAKE_TEST_API_KEY,
+                    flag_definition_cache_provider=self.cache_provider,
+                    sync_mode=True,
+                    poll_interval=3600,
+                )
+                getattr(client, method)()
+
+                client.load_feature_flags()
+
+                self.assertIsNone(client.poller)
+
+    @mock.patch("posthog.client.get")
+    def test_a_fetch_finishing_after_shutdown_skips_the_store_quietly(self, mock_get):
+        self.cache_provider = MockCacheProvider()
+        client = self._create_client_with_cache()
+
+        def respond(*args, **kwargs):
+            # Shutdown closes the provider while the request is in flight.
+            client._flag_definition_cache_provider_closed = True
+            return GetResponse(
+                data=self.sample_flags_data, etag="test-etag", not_modified=False
+            )
+
+        mock_get.side_effect = respond
+
+        with self.assertNoLogs("posthog", level="ERROR"):
+            client._fetch_feature_flags_from_api()
+
+        self.assertEqual(len(client.feature_flags), 2)
+        self.assertEqual(self.cache_provider.on_received_call_count, 0)
+
+    @mock.patch("posthog.client.get")
+    def test_a_store_waiting_for_the_write_lock_skips_once_shutdown_closes(
+        self, mock_get
+    ):
+        self.cache_provider = MockCacheProvider()
+        mock_get.return_value = GetResponse(
+            data=self.sample_flags_data, etag="test-etag", not_modified=False
+        )
+        client = self._create_client_with_cache()
+        waiting_for_lock = threading.Event()
+        write_lock = client._flag_definition_cache_write_lock
+
+        class SignalingLock:
+            def __enter__(self):
+                waiting_for_lock.set()
+                return write_lock.__enter__()
+
+            def __exit__(self, *exc):
+                return write_lock.__exit__(*exc)
+
+        client._flag_definition_cache_write_lock = SignalingLock()
+        fetch = threading.Thread(target=client._fetch_feature_flags_from_api)
+        with self.assertNoLogs("posthog", level="ERROR"):
+            with write_lock:
+                fetch.start()
+                self.assertTrue(waiting_for_lock.wait(2))
+                client._flag_definition_cache_provider_closed = True
+            fetch.join(2)
+
+        self.assertFalse(fetch.is_alive())
+        self.assertEqual(self.cache_provider.on_received_call_count, 0)
+
+    def test_shutdown_waits_at_most_one_provider_limit_in_total(self):
+        release = threading.Event()
+        polling = threading.Event()
+        get_started = threading.Event()
+
+        class BlocksTheLoop(MockCacheProvider):
+            async def get_flag_definitions(self):
+                get_started.set()
+                # Blocks the event loop thread, so even cancelling it can't end it.
+                release.wait(5)
+
+        self.cache_provider = BlocksTheLoop()
+        limit = 0.4
+        with mock.patch(
+            "posthog.client._FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS", limit
+        ):
+            # Without a key, a load only reads the cache.
+            client = Client(
+                FAKE_TEST_API_KEY,
+                flag_definition_cache_provider=self.cache_provider,
+                sync_mode=True,
+                enable_local_evaluation=False,
+            )
+            try:
+                with self.assertLogs("posthog", level="ERROR"):
+                    client._load_feature_flags()
+                self.assertTrue(get_started.wait(1))
+
+                def blocked_poll():
+                    polling.set()
+                    release.wait(5)
+
+                client.poller = Poller(
+                    interval=timedelta(seconds=0.01), execute=blocked_poll
+                )
+                client.poller.start()
+                self.assertTrue(polling.wait(1))
+
+                started = time.monotonic()
+                with self.assertLogs("posthog", level="WARNING"):
+                    client.shutdown()
+                elapsed = time.monotonic() - started
+            finally:
+                release.set()
+
+        # The poller join, the provider shutdown and closing the event loop
+        # would otherwise each wait a full limit.
+        self.assertGreaterEqual(elapsed, limit)
+        self.assertLess(elapsed, limit * 1.75)
+
     def test_shutdown_stops_waiting_for_a_blocked_poll(self):
         release = threading.Event()
         polling = threading.Event()
+        shut_down = threading.Event()
+        self.cache_provider.shutdown_error = None
+        original_shutdown = self.cache_provider.shutdown
+
+        def shutdown():
+            original_shutdown()
+            shut_down.set()
+
+        self.cache_provider.shutdown = shutdown
         client = self._create_client_with_cache()
 
         def blocked_poll():
@@ -1397,6 +1615,9 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
             started = time.monotonic()
             client.shutdown()
             self.assertLess(time.monotonic() - started, 2)
+            # Waiting for the poll used up shutdown's time limit, so the provider
+            # shuts down in the background.
+            self.assertTrue(shut_down.wait(2))
             self.assertEqual(self.cache_provider.shutdown_call_count, 1)
         finally:
             release.set()
@@ -1407,6 +1628,11 @@ class TestMalformedCacheData(TestFlagDefinitionCacheProvider):
 
     MALFORMED_CACHE_DATA = {
         "not a dict": ["flags"],
+        "empty dict": {},
+        "empty list": [],
+        "empty string": "",
+        "zero": 0,
+        "false": False,
         "flags missing": {"group_type_mapping": {}, "cohorts": {}},
         "flags null": {"flags": None, "group_type_mapping": {}, "cohorts": {}},
         "flags a dict": {
@@ -1431,31 +1657,47 @@ class TestMalformedCacheData(TestFlagDefinitionCacheProvider):
             "group_type_mapping": {},
             "cohorts": {},
         },
+        "flag with whitespace-only key": {
+            "flags": [{"key": "   ", "filters": {}}],
+            "group_type_mapping": {},
+            "cohorts": {},
+        },
+        "flag without filters": {
+            "flags": [{"key": "x", "active": True}],
+            "group_type_mapping": {},
+            "cohorts": {},
+        },
         "group_type_mapping a list": {
-            "flags": [{"key": "x"}],
+            "flags": [{"key": "x", "filters": {}}],
             "group_type_mapping": [],
             "cohorts": {},
         },
         "cohorts a list": {
-            "flags": [{"key": "x"}],
+            "flags": [{"key": "x", "filters": {}}],
             "group_type_mapping": {},
             "cohorts": [],
         },
         "group_type_mapping null": {
-            "flags": [{"key": "x"}],
+            "flags": [{"key": "x", "filters": {}}],
             "group_type_mapping": None,
             "cohorts": {},
         },
         "cohorts null": {
-            "flags": [{"key": "x"}],
+            "flags": [{"key": "x", "filters": {}}],
             "group_type_mapping": {},
             "cohorts": None,
         },
         "flags_v2 flag without key": {
-            "flags": [{"key": "x"}],
+            "flags": [{"key": "x", "filters": {}}],
             "group_type_mapping": {},
             "cohorts": {},
             "flags_v2": [{"filters": {"version": 2}}],
+        },
+        "flags_v2 flag without filters": {
+            "flags": [{"key": "x", "filters": {}}],
+            "group_type_mapping": {},
+            "cohorts": {},
+            "flags_v2": [{"key": "y"}],
         },
     }
 
@@ -1519,7 +1761,9 @@ class TestMalformedCacheData(TestFlagDefinitionCacheProvider):
     @mock.patch("posthog.client.get")
     def test_missing_group_type_mapping_and_cohorts_load_as_empty(self, mock_get):
         self.cache_provider.should_fetch_return_value = False
-        self.cache_provider.stored_data = {"flags": [{"key": "x", "active": True}]}
+        self.cache_provider.stored_data = {
+            "flags": [{"key": "x", "active": True, "filters": {}}]
+        }
 
         client = self._create_client_with_cache()
         client._load_feature_flags()
@@ -1650,6 +1894,30 @@ class TestCacheProviderWithoutSecretKey(TestFlagDefinitionCacheProvider):
 
         client.join()
 
+    @mock.patch("posthog.client.flags")
+    @mock.patch("posthog.client.get")
+    def test_cold_cache_reads_are_left_to_the_running_poller(
+        self, mock_get, mock_flags
+    ):
+        client = self._create_keyless_client()
+        client.load_feature_flags()
+        self.assertIsNone(client.feature_flags)
+        self.assertTrue(client.poller.is_alive())
+
+        for _ in range(3):
+            self.assertIsNone(
+                client.get_feature_flag("beta-ui", "user-1", only_evaluate_locally=True)
+            )
+            self.assertEqual(
+                client.get_all_flags("user-1", only_evaluate_locally=True), {}
+            )
+
+        self.assertEqual(self.cache_provider.get_call_count, 1)
+        mock_get.assert_not_called()
+        mock_flags.assert_not_called()
+
+        client.join()
+
     @mock.patch("posthog.client.get")
     def test_cache_miss_keeps_loaded_flags_without_warning(self, mock_get):
         self.cache_provider.stored_data = self.sample_flags_data
@@ -1710,12 +1978,20 @@ class TestCacheProviderWithoutSecretKey(TestFlagDefinitionCacheProvider):
         self.cache_provider.stored_data = self.sample_flags_data
         client = self._create_keyless_client(poll_interval=0.01)
 
+        loaded = threading.Event()
+        original_update = client._update_flag_state
+
+        def update_flag_state(*args, **kwargs):
+            try:
+                return original_update(*args, **kwargs)
+            finally:
+                loaded.set()
+
+        client._update_flag_state = update_flag_state
+
         client._reinit_after_fork()
 
-        for _ in range(200):
-            if self.cache_provider.get_call_count >= 1:
-                break
-            time.sleep(0.01)
+        self.assertTrue(loaded.wait(2))
 
         self.assertGreaterEqual(self.cache_provider.get_call_count, 1)
         self.assertEqual(len(client.feature_flags), 2)
