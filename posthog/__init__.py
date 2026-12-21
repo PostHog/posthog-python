@@ -404,7 +404,10 @@ Attributes:
     personal_api_key: Deprecated alias for secret_key.
     poll_interval: Seconds between local feature flag definition refreshes.
         Defaults to 30. Values below 5, including negative values, are raised to
-        5 with a warning. ``0`` or ``None`` disables background polling.
+        5 with a warning. ``0`` or ``None`` disables background polling. A
+        value that isn't a number, such as a string read from an environment
+        variable, falls back to 30 with a warning, and a value above one year
+        is lowered to one year.
     disable_geoip: Whether to disable server-side GeoIP enrichment. Defaults to
         True.
     is_server: Whether events are emitted from a server-side runtime. Defaults to

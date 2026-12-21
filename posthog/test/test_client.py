@@ -4934,24 +4934,26 @@ class TestClient(unittest.TestCase):
         self.assertIn("enable_local_evaluation=False", message)
         self.assertIn("poll_interval=0", message)
 
+    @mock.patch("posthog.client._enable_local_evaluation_deprecation_logged", False)
     @mock.patch("posthog.client.Poller")
-    def test_enable_local_evaluation_false_deprecation_is_also_logged(
+    def test_enable_local_evaluation_false_deprecation_is_also_logged_once_per_process(
         self, _patch_poller
     ):
         # DeprecationWarning is hidden outside __main__, so it is logged as well.
         with self.assertLogs("posthog", level="WARNING") as logs:
-            Client(
-                FAKE_TEST_API_KEY,
-                secret_key="test-personal-key",
-                enable_local_evaluation=False,
-                send=False,
-            )
-        self.assertTrue(
-            any(
-                "enable_local_evaluation=False is deprecated" in line
-                for line in logs.output
-            )
-        )
+            for _ in range(2):
+                Client(
+                    FAKE_TEST_API_KEY,
+                    secret_key="test-personal-key",
+                    enable_local_evaluation=False,
+                    send=False,
+                )
+        deprecation_lines = [
+            line
+            for line in logs.output
+            if "enable_local_evaluation=False is deprecated" in line
+        ]
+        self.assertEqual(len(deprecation_lines), 1)
 
     @mock.patch("posthog.client.Poller")
     def test_enable_local_evaluation_false_without_secret_key_does_not_warn(

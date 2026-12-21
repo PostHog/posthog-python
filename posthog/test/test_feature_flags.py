@@ -4609,6 +4609,38 @@ class TestLocalEvaluation(unittest.TestCase):
             self.assertIsNone(self._read_locally(client))
         self.assertEqual(patch_get.call_count, 1)
 
+    @parameterized.expand(
+        [
+            ("transport_error", Exception("503")),
+            ("unauthorized", APIError(401, "status 401")),
+            ("quota_limited", APIError(402, "status 402")),
+        ]
+    )
+    @mock.patch("posthog.client.Poller")
+    @mock.patch("posthog.client.get")
+    def test_poll_interval_zero_with_enable_local_evaluation_false_uses_the_read_backoff(
+        self, _name, error, patch_get, patch_poll
+    ):
+        # Someone mid-migration from enable_local_evaluation=False to poll_interval=0.
+        patch_get.side_effect = error
+        client = Client(
+            FAKE_TEST_API_KEY,
+            secret_key="test",
+            poll_interval=0,
+            enable_local_evaluation=False,
+        )
+        now = [1000.0]
+        client._definition_load_clock = lambda: now[0]
+
+        for _ in range(4):
+            self.assertIsNone(self._read_locally(client))
+        self.assertEqual(patch_get.call_count, 1)
+
+        now[0] += 5
+        self.assertIsNone(self._read_locally(client))
+        self.assertEqual(patch_get.call_count, 2)
+        patch_poll.assert_not_called()
+
     @parameterized.expand([("unauthorized", 401), ("quota_limited", 402)])
     @mock.patch("posthog.client.flags")
     @mock.patch("posthog.client.get")

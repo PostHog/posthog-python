@@ -223,6 +223,7 @@ _ATEXIT_FLUSH_TIMEOUT_SECONDS = 1.0
 # overrun it by up to the client's request timeout.
 _TRACES_SHUTDOWN_FLUSH_SECONDS = 30.0
 _MIN_POLL_INTERVAL_SECONDS = 5
+_enable_local_evaluation_deprecation_logged = False
 _DEFAULT_POLL_INTERVAL_SECONDS = 30
 # One year. Larger values overflow timedelta and the poller's wait.
 _MAX_POLL_INTERVAL_SECONDS = 365 * 24 * 60 * 60
@@ -1400,7 +1401,9 @@ class Client(object):
                 Defaults to 30. Values below 5, including negative values, are
                 raised to 5 with a warning. ``0`` or ``None`` disables background
                 polling; definitions still load once and ``load_feature_flags()``
-                still refreshes them.
+                still refreshes them. A value that isn't a number, such as a
+                string read from an environment variable, falls back to 30 with a
+                warning, and a value above one year is lowered to one year.
             secret_key: A Personal API Key or Project Secret API Key, used to
                 authenticate local feature flag evaluation, remote config
                 payloads, and decrypted flag payloads. ``emails`` needs a
@@ -1864,10 +1867,13 @@ class Client(object):
                 stacklevel=2,
             )
             # Python hides DeprecationWarning outside __main__ by default.
-            self.log.warning(
-                "[FEATURE FLAGS] enable_local_evaluation=False is deprecated for stopping polling; "
-                "use poll_interval=0 instead. In posthog 9.0.0 it will turn local evaluation off."
-            )
+            global _enable_local_evaluation_deprecation_logged
+            if not _enable_local_evaluation_deprecation_logged:
+                _enable_local_evaluation_deprecation_logged = True
+                self.log.warning(
+                    "[FEATURE FLAGS] enable_local_evaluation=False is deprecated for stopping polling; "
+                    "use poll_interval=0 instead. In posthog 9.0.0 it will turn local evaluation off."
+                )
         if (
             not self.disabled
             and self.enable_local_evaluation
@@ -5162,8 +5168,9 @@ class Client(object):
         """
         if not self.personal_api_key:
             return
-        # enable_local_evaluation=False keeps its 8.x behaviour: load once, no retries.
-        if self.poll_interval or not self.enable_local_evaluation or self.disabled:
+        # enable_local_evaluation=False with a polling interval keeps its 8.x
+        # behaviour; an explicit poll_interval=0 or None uses the read backoff.
+        if self.poll_interval or self.disabled:
             if self.feature_flags is None:
                 self.load_feature_flags()
             return
