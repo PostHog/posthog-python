@@ -4,7 +4,6 @@ import json
 import os
 import subprocess
 import sys
-import timeit
 import types
 from dataclasses import dataclass
 from textwrap import dedent
@@ -402,6 +401,8 @@ class TestRequestScopeMasking:
             ["x-api-key", "lowentropyvalue1"],
             (b"x.api-key", b"lowentropyvalue1"),
             (b"3scale-api-key", b"lowentropyvalue1"),
+            # a form field name
+            ("user[api_key]", "lowentropyvalue1"),
             [b"cookie", b"theme=dark; sessionid=" + _OPAQUE_TOKEN.encode()],
             ("_x_token", "lowentropyvalue1"),
             (b"_x_token", b"lowentropyvalue1"),
@@ -498,6 +499,15 @@ class TestRequestScopeMasking:
         assert mask({"session": {"user_id": 5}}) == {"session": {"user_id": 5}}
         assert mask(("sid", 42)) == ("sid", 42)
         assert json.loads(extract(session={"user_id": 5})["session"]) == {"user_id": 5}
+
+    @pytest.mark.parametrize("name", ["pass", "pass_", "pw", "_pw"])
+    def test_password_names_are_matched_whole(self, name):
+        assert mask({name: "hunter2", "passenger": "bob"}) == {
+            name: REDACTED,
+            "passenger": "bob",
+        }
+        assert mask((name, "hunter2")) == (name, REDACTED)
+        assert extract(**{name: "hunter2"}) == {name: REDACTED}
 
     def test_cookie_names_redact_any_value(self):
         assert mask({"cookies": {"theme": "dark"}}) == {"cookies": REDACTED}
@@ -630,126 +640,6 @@ class TestEmbeddedSecretMasking:
             list(DEFAULT_CODE_VARIABLES_MASK_PATTERNS), [], detect_secrets=False
         )
         assert _mask_value(value, config) == value
-
-
-# --- 2e. values that follow a sensitive name in a string -----------------------------
-
-
-class TestNamedValueMasking:
-    """A value that follows a sensitive name inside a string is redacted, however weak it
-    looks. The name and the rest of the text stay."""
-
-    @pytest.mark.parametrize(
-        "value, expected",
-        [
-            ("X-Api-Key: lowentropyvalue1", "X-Api-Key: " + REDACTED),
-            ("user=bob pass=hunter2hunter2", "user=bob pass=" + REDACTED),
-            ('{"pass": "hunter2hunter2"}', '{"pass": "%s"}' % REDACTED),
-            (
-                "{'pw': 'hunter2', 'user': 'bob'}",
-                "{'pw': '%s', 'user': 'bob'}" % REDACTED,
-            ),
-            ('pass: "a \\" b" tail', 'pass: "%s" tail' % REDACTED),
-            ("theme=dark; sessionid=abc123", "theme=dark; sessionid=" + REDACTED),
-            # a pair inside the value of a name that is not sensitive
-            (
-                "https://x.test/cb?session=abc123&page=2",
-                "https://x.test/cb?session=%s&page=2" % REDACTED,
-            ),
-            (
-                'Login(user="bob", pass_="hunter2")',
-                'Login(user="bob", pass_="%s")' % REDACTED,
-            ),
-            # every pair of a cookie header can be a credential
-            (
-                "Cookie: theme=dark; ref=abc\nHost: example.com",
-                "Cookie: %s\nHost: example.com" % REDACTED,
-            ),
-            ("Set-Cookie: ref=abc; Path=/", "Set-Cookie: " + REDACTED),
-            # a bytes literal, in both quote styles
-            ("Login(pass_=b'hunter2')", "Login(pass_=b'%s')" % REDACTED),
-            ('{"pw": b"hunter2"}', '{"pw": b"%s"}' % REDACTED),
-            # a collection is redacted whole
-            (
-                "{'pass': ['hunter2'], 'user': 'bob'}",
-                "{'pass': %s, 'user': 'bob'}" % REDACTED,
-            ),
-            (
-                "{'cookies': {'a': 'hunter2'}, 'x': 1}",
-                "{'cookies': %s, 'x': 1}" % REDACTED,
-            ),
-            ("pass=(1, ')', 'hunter2') tail", "pass=%s tail" % REDACTED),
-            ("pass=[1, 'hunter2'", "pass=" + REDACTED),
-            # a quoted value is a string, whatever it spells
-            ('{"pass": "false"}', '{"pass": "%s"}' % REDACTED),
-            ("pw='None'", "pw='%s'" % REDACTED),
-            ("{b'pw': b'hunter2'}", "{b'pw': b'%s'}" % REDACTED),
-            # a value that starts with the other separator
-            ("user=bob pw=:hunter2", "user=bob pw=" + REDACTED),
-            # a header with no value doesn't take the next header as its value
-            ("X-Api-Key:\nCookie: ref=hunter2", "X-Api-Key:\nCookie: " + REDACTED),
-            ("HTTP_COOKIE=theme=dark; ref=hunter2", "HTTP_COOKIE=" + REDACTED),
-            # punctuation can be part of a password
-            ("pw=,hunter2", "pw=" + REDACTED),
-            ("user=bob pw=a,hunter2) next", "user=bob pw=%s next" % REDACTED),
-            ("pw=`hunter2` next", "pw=%s next" % REDACTED),
-            ("pw=true,hunter2", "pw=" + REDACTED),
-            # a literal that the password runs on from
-            ("page=2&pw=()hunter2", "page=2&pw=" + REDACTED),
-            ("user=bob pw=ab''hunter2", "user=bob pw=" + REDACTED),
-            # a header value runs to the end of its line
-            ("X-Api-Key: &hunter2\nHost: a", "X-Api-Key: %s\nHost: a" % REDACTED),
-            ("X-Api-Key: abc&hunter2 x", "X-Api-Key: " + REDACTED),
-            ("Cookie: &pref=dark; ref=hunter2", "Cookie: " + REDACTED),
-            # text that is cut off or runs into a quote
-            ("pass='hunter2", "pass=" + REDACTED),
-            ('pass=hunter"2" tail', "pass=%s tail" % REDACTED),
-        ],
-    )
-    def test_value_after_a_sensitive_name_is_redacted(self, value, expected):
-        assert mask(value) == expected
-
-    @pytest.mark.parametrize(
-        "value",
-        [
-            "bypass=1 passenger=bob compass: north",
-            "x-request-id: abc content-type: text/html",
-            "time: 10:15:30",
-            "if session == other: return",
-            "Session::new",
-            "session=None",
-            'session: null, "csrf": true',
-            "sid: ",
-            "session expired",
-            "Login(session=None, csrf=True) failed",
-            '{"session":null,"csrf":false}',
-            '{"pass": "", "pw": []}',
-            "pass=[] pw={} sid='' csrf=\"\" next",
-        ],
-    )
-    def test_other_text_is_kept(self, value):
-        assert mask(value) == value
-
-    def test_scan_time_grows_in_step_with_the_text_length(self):
-        # A chain of names with no value in between was rescanned once per name.
-        def seconds(length):
-            text = ("x=" * length)[:length]
-            return min(timeit.timeit(lambda: mask(text), number=5) for _ in range(5))
-
-        # 16 times the text takes about 16 times as long. It took about 95 times as
-        # long when the scan was quadratic.
-        assert seconds(2000) < seconds(125) * 48
-
-    def test_named_values_are_kept_when_name_masking_is_off(self):
-        assert mask("user=bob pass=hunter2", patterns=[]) == "user=bob pass=hunter2"
-
-    @pytest.mark.parametrize("name", ["pass", "pass_", "pw", "_pw"])
-    def test_password_names_are_matched_whole(self, name):
-        assert mask({name: "hunter2", "passenger": "bob"}) == {
-            name: REDACTED,
-            "passenger": "bob",
-        }
-        assert extract(**{name: "hunter2"}) == {name: REDACTED}
 
 
 # --- 3. scalar masking ---------------------------------------------------------------

@@ -182,14 +182,12 @@ def _redact_auth_header_credentials(value):
 
 def _redact_embedded_credentials(value, config):
     """Scrub credentials embedded in otherwise safe text: URL credentials when that toggle
-    is on, then `Authorization` values always, then values that follow a sensitive name
-    and secret-looking tokens when enabled. URLs go first, because the `Authorization`
+    is on, then `Authorization` values always, then secret-looking tokens when that
+    toggle is on. URLs go first, because the `Authorization`
     pass can consume a URL scheme, as in `Bearer postgresql://user:pass@host`."""
     if config.mask_url_credentials:
         value = _redact_url_credentials(value)
     value = _redact_auth_header_credentials(value)
-    if config.mask is not None:
-        value = _redact_named_values(value, config)
     if config.detect_secrets:
         value = _redact_embedded_secrets(value)
     return value
@@ -1405,14 +1403,6 @@ _SENSITIVE_EXACT_NAME_PREFIXES = ("http_", "x_")
 _TEXT_VALUE = ""
 
 
-def _normalize_exact_name(name):
-    name = name.lower().replace("-", "_").strip("_")
-    for prefix in _SENSITIVE_EXACT_NAME_PREFIXES:
-        if name.startswith(prefix):
-            name = name[len(prefix) :]
-    return name
-
-
 def _is_sensitive_exact_name(name, config, value=_TEXT_VALUE):
     """True when name masking is on and ``name`` is one of ``_SENSITIVE_EXACT_NAMES``,
     ignoring case, `-` for `_`, surrounding underscores and a header prefix:
@@ -1426,7 +1416,10 @@ def _is_sensitive_exact_name(name, config, value=_TEXT_VALUE):
         name = name.decode("latin-1")
     elif not isinstance(name, str) or len(name) > _SENSITIVE_EXACT_NAME_MAX_LENGTH:
         return False
-    name = _normalize_exact_name(name)
+    name = name.lower().replace("-", "_").strip("_")
+    for prefix in _SENSITIVE_EXACT_NAME_PREFIXES:
+        if name.startswith(prefix):
+            name = name[len(prefix) :]
     if name in _SENSITIVE_EXACT_NAMES_FOR_TEXT_ONLY:
         return isinstance(value, (str, bytes, bytearray))
     return name in _SENSITIVE_EXACT_NAMES
@@ -1682,131 +1675,6 @@ def _redact_embedded_secrets(value):
     if len(value) < _SECRET_MIN_LENGTH:
         return value
     return _EMBEDDED_SECRET_TOKEN_RE.sub(_redact_embedded_secret_match, value)
-
-
-# The name and separator of `name=value` or `name: value` inside text, with the name
-# optionally quoted: `pass=`, `X-Api-Key: `, `{"pass": `, `{b'pw': `. A doubled separator
-# is not one, so `session == other` and `Session::new` don't match. The spaces around it
-# stay on one line, so a header with no value doesn't take the next header as its value.
-# The value is parsed apart, and only for a sensitive name, which keeps the scan linear
-# on `x=x=x=...`.
-_NAMED_VALUE_NAME_RE = re.compile(
-    r"""(?<![A-Za-z0-9_-])(?:[bBuU]?(["']))?([A-Za-z0-9_][A-Za-z0-9_-]{0,63})(?(1)\1)"""
-    r"""[ \t]*(=(?!=)|:(?!:))[ \t]*"""
-)
-_QUOTED_TEXT = r""""(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'"""
-# A string literal with its prefix, as in `b'...'`.
-_NAMED_VALUE_QUOTED_RE = re.compile(r"([A-Za-z]{0,2})(" + _QUOTED_TEXT + ")")
-# A constant is the whole value only when the text stops after it. In `pw=true,hunter2`
-# the password goes on.
-_NAMED_VALUE_LITERAL_RE = re.compile(
-    r"""(?:none|null|true|false)[,;)\]}>]*(?=[\s&'"]|$)""", re.IGNORECASE
-)
-_NAMED_VALUE_BARE_RE = re.compile(r"[^\s&]+")
-_BRACKET_TOKEN_RE = re.compile(_QUOTED_TEXT + r"|[\[\](){}]")
-_OPENING_BRACKETS = "[({"
-_COOKIE_HEADER_NAMES = frozenset(("cookie", "set_cookie"))
-
-
-def _bracketed_value_end(value, start):
-    """End of the bracketed value that opens at ``start``, or the end of the text when
-    it never closes."""
-    depth = 0
-    for token in _BRACKET_TOKEN_RE.finditer(value, start):
-        text = token.group()
-        if text in _OPENING_BRACKETS:
-            depth += 1
-        elif len(text) == 1:
-            depth -= 1
-            if depth <= 0:
-                return token.end()
-    return len(value)
-
-
-def _value_ends_at(value, end):
-    # A collection or a string literal is the whole value only when a delimiter follows
-    # it. In `pw=()hunter2` and `pw=''hunter2` the password goes on.
-    return end >= len(value) or value[end] in " \t\r\n,;&)]}>"
-
-
-def _line_end(value, start):
-    end = value.find("\n", start)
-    return len(value) if end == -1 else end
-
-
-def _named_value_span(value, start, match):
-    """Return ``(redact_start, redact_end)`` for the value that starts at ``start`` and
-    belongs to the sensitive name in ``match``, or ``None`` when it is empty or a
-    constant. When the shape of the value is unclear, more of the text is redacted."""
-    if start >= len(value):
-        return None
-    name_is_quoted, name, separator = match.groups()
-    if _normalize_exact_name(name) in _COOKIE_HEADER_NAMES and not name_is_quoted:
-        # Every pair of a cookie header can be a credential.
-        return start, _line_end(value, start)
-
-    first = value[start]
-    if first in _OPENING_BRACKETS:
-        # A collection is redacted whole, because any item in it can be the secret.
-        end = _bracketed_value_end(value, start)
-        if _value_ends_at(value, end):
-            return None if end - start <= 2 else (start, end)
-    quoted = _NAMED_VALUE_QUOTED_RE.match(value, start)
-    if quoted is not None and _value_ends_at(value, quoted.end()):
-        if quoted.end(2) - quoted.start(2) <= 2:
-            return None
-        return quoted.start(2) + 1, quoted.end(2) - 1
-    if _NAMED_VALUE_LITERAL_RE.match(value, start) is not None:
-        return None
-
-    if separator == ":" and not name_is_quoted:
-        # A header value runs to the end of its line and can hold any character.
-        end = _line_end(value, start)
-    elif first in "'\"":
-        # An opening quote that never closes, as in truncated text.
-        end = len(value)
-    else:
-        bare = _NAMED_VALUE_BARE_RE.match(value, start)
-        if bare is None:
-            return None
-        end = bare.end()
-    return (start, end) if value[start:end].strip() else None
-
-
-def _redact_named_values(value, config):
-    """Redact the value that follows a sensitive name inside a string, keeping the name
-    and the rest of the text."""
-    if "=" not in value and ":" not in value:
-        return value
-    parts = []
-    copied = pos = 0
-    # A long string repeats a few names many times, as in a JSON list of records.
-    sensitive_names = {}  # type: Dict[str, bool]
-    while True:
-        match = _NAMED_VALUE_NAME_RE.search(value, pos)
-        if match is None:
-            break
-        # Resume at the value by default: it can hold a pair, as in `url: a?pw=b`.
-        pos = match.end()
-        name = match.group(2)
-        is_sensitive = sensitive_names.get(name)
-        if is_sensitive is None:
-            is_sensitive = sensitive_names[name] = _name_matches_mask(
-                name, config
-            ) or _is_sensitive_exact_name(name, config)
-        if not is_sensitive:
-            continue
-        span = _named_value_span(value, pos, match)
-        if span is None:
-            continue
-        redact_start, redact_end = span
-        parts.append(value[copied:redact_start])
-        parts.append(CODE_VARIABLES_REDACTED_VALUE)
-        copied = pos = max(redact_end, pos)
-    if not parts:
-        return value
-    parts.append(value[copied:])
-    return "".join(parts)
 
 
 def _mask_string(value, config):
@@ -2199,7 +2067,7 @@ def _mask_sequence(value, config, seen, depth):
 
 
 _PAIR_NAME_MAX_LENGTH = 64
-_PAIR_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+")
+_PAIR_NAME_RE = re.compile(r"\S+")
 
 
 def _is_masked_pair_name(name, config, value):
@@ -2211,8 +2079,8 @@ def _is_masked_pair_name(name, config, value):
         return False
     if not isinstance(name, str):
         name = name.decode("latin-1")
-    # A name is a short token. A credential that matches the mask, such as `sk_live_...`,
-    # is an item of an ordinary two-item sequence.
+    # A name is a short token without spaces. A credential that matches the mask, such as
+    # `sk_live_...`, is an item of an ordinary two-item sequence.
     return (
         _PAIR_NAME_RE.fullmatch(name) is not None
         and _name_matches_mask(name, config)
