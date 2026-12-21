@@ -673,6 +673,12 @@ class TestNamedValueMasking:
             # a quoted value is a string, whatever it spells
             ('{"pass": "false"}', '{"pass": "%s"}' % REDACTED),
             ("pw='None'", "pw='%s'" % REDACTED),
+            ("{b'pw': b'hunter2'}", "{b'pw': b'%s'}" % REDACTED),
+            # a value that starts with the other separator
+            ("user=bob pw=:hunter2", "user=bob pw=" + REDACTED),
+            # a header with no value doesn't take the next header as its value
+            ("X-Api-Key:\nCookie: ref=hunter2", "X-Api-Key:\nCookie: " + REDACTED),
+            ("HTTP_COOKIE=theme=dark; ref=hunter2", "HTTP_COOKIE=" + REDACTED),
             # text that is cut off or runs into a quote
             ("pass='hunter2", "pass='" + REDACTED),
             ('pass=hunter"2" tail', "pass=%s tail" % REDACTED),

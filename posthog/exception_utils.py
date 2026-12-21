@@ -1405,6 +1405,14 @@ _SENSITIVE_EXACT_NAME_PREFIXES = ("http_", "x_")
 _TEXT_VALUE = ""
 
 
+def _normalize_exact_name(name):
+    name = name.lower().replace("-", "_").strip("_")
+    for prefix in _SENSITIVE_EXACT_NAME_PREFIXES:
+        if name.startswith(prefix):
+            name = name[len(prefix) :]
+    return name
+
+
 def _is_sensitive_exact_name(name, config, value=_TEXT_VALUE):
     """True when name masking is on and ``name`` is one of ``_SENSITIVE_EXACT_NAMES``,
     ignoring case, `-` for `_`, surrounding underscores and a header prefix:
@@ -1418,10 +1426,7 @@ def _is_sensitive_exact_name(name, config, value=_TEXT_VALUE):
         name = name.decode("latin-1")
     elif not isinstance(name, str) or len(name) > _SENSITIVE_EXACT_NAME_MAX_LENGTH:
         return False
-    name = name.lower().replace("-", "_").strip("_")
-    for prefix in _SENSITIVE_EXACT_NAME_PREFIXES:
-        if name.startswith(prefix):
-            name = name[len(prefix) :]
+    name = _normalize_exact_name(name)
     if name in _SENSITIVE_EXACT_NAMES_FOR_TEXT_ONLY:
         return isinstance(value, (str, bytes, bytearray))
     return name in _SENSITIVE_EXACT_NAMES
@@ -1680,11 +1685,14 @@ def _redact_embedded_secrets(value):
 
 
 # The name and separator of `name=value` or `name: value` inside text, with the name
-# optionally quoted: `pass=`, `X-Api-Key: `, `{"pass": `. A second `=` or `:` is not a
-# separator, so `session == other` and `Session::new` don't match. The value is parsed
-# apart, and only for a sensitive name, which keeps the scan linear on `x=x=x=...`.
+# optionally quoted: `pass=`, `X-Api-Key: `, `{"pass": `, `{b'pw': `. A doubled separator
+# is not one, so `session == other` and `Session::new` don't match. The spaces around it
+# stay on one line, so a header with no value doesn't take the next header as its value.
+# The value is parsed apart, and only for a sensitive name, which keeps the scan linear
+# on `x=x=x=...`.
 _NAMED_VALUE_NAME_RE = re.compile(
-    r"""(?<![A-Za-z0-9_-])(["']?)([A-Za-z_][A-Za-z0-9_-]{0,63})\1\s*[=:]\s*(?![=:])"""
+    r"""(?<![A-Za-z0-9_-])(?:[bBuU]?(["']))?([A-Za-z_][A-Za-z0-9_-]{0,63})(?(1)\1)"""
+    r"""[ \t]*(?:=(?!=)|:(?!:))[ \t]*"""
 )
 _QUOTED_TEXT = r""""(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'"""
 # A string literal with its prefix, as in `b'...'`, or a run of bare text.
@@ -1736,7 +1744,7 @@ def _named_value_span(value, start, name):
     if bare is None or bare.group().lower() in _NAMED_VALUE_LITERALS:
         return None
     end = bare.end()
-    if name.lower().replace("-", "_") in _COOKIE_HEADER_NAMES:
+    if _normalize_exact_name(name) in _COOKIE_HEADER_NAMES:
         line_end = value.find("\n", end)
         end = len(value) if line_end == -1 else line_end
     elif end < len(value) and value[end] in "'\"":
