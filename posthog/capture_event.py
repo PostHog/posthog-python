@@ -401,10 +401,21 @@ def _v1_timestamp(timestamp: Any) -> str:
     is normalized to UTC and serialized; a missing value defaults to now in UTC.
     The v1 server parses strictly with ``DateTime::parse_from_rfc3339`` and
     rejects naive timestamps.
+
+    A value that can't be parsed (one ``before_send`` set) is replaced with now
+    in UTC and logged, as ``_enqueue`` does for the caller's timestamp: raising
+    here would fail every event in the batch.
     """
     if timestamp is None:
         return _rfc3339_timestamp(datetime.now(timezone.utc))
-    return _normalize_timestamp(timestamp)
+    try:
+        return _normalize_timestamp(timestamp)
+    except ValueError:
+        log.warning(
+            "Invalid timestamp; it must be a datetime or an ISO 8601 string. "
+            "Falling back to the current UTC time."
+        )
+        return _rfc3339_timestamp(datetime.now(timezone.utc))
 
 
 def _to_v1_event(msg: dict) -> dict:

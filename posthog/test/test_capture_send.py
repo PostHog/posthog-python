@@ -486,6 +486,33 @@ class TestSendV1Batch(unittest.TestCase):
         self.assertEqual(len(stub.calls), 1)
         self.sleep.assert_not_called()
 
+    def test_unparseable_timestamp_does_not_cost_the_batch(self) -> None:
+        # before_send can set a timestamp _enqueue never checked. It falls back
+        # to now instead of failing every event in the batch.
+        bodies = []
+        stub = _PostV1Stub([_results_response({"u-1": "ok", "u-2": "ok"})])
+
+        def record(api_key, host, batch_body, **kwargs):
+            bodies.append(batch_body)
+            return stub(api_key, host, batch_body, **kwargs)
+
+        batch = [_msg("u-1"), _msg("u-2", timestamp="not-a-timestamp")]
+        with (
+            mock.patch("posthog.capture_send._post_v1", record),
+            mock.patch("posthog.capture_event.log.warning") as warning,
+        ):
+            _send_v1_batch("phc_key", "https://app.posthog.com", batch)
+
+        events = bodies[0]["batch"]
+        self.assertEqual([e["uuid"] for e in events], ["u-1", "u-2"])
+        self.assertEqual(events[0]["timestamp"], "2026-06-27T12:00:00.000000+00:00")
+        self.assertRegex(
+            events[1]["timestamp"],
+            r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}\+00:00$",
+        )
+        warning.assert_called_once()
+        self.assertNotIn("not-a-timestamp", repr(warning.call_args))
+
     def test_custom_sdk_info_is_forwarded(self) -> None:
         stub = self._run(
             [_msg("u-1")],

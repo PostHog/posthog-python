@@ -9,7 +9,7 @@ import time
 import unittest
 import warnings
 from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from unittest import mock
 from uuid import UUID, uuid4
 
@@ -2052,6 +2052,35 @@ class TestClient(unittest.TestCase):
 
             msg = sent_batch(mock_post)[0]
             self.assertEqual(msg["timestamp"], "2014-09-03T00:00:00.000000+00:00")
+
+    @parameterized.expand(
+        [
+            ("unix_seconds", 1782563400),
+            ("unix_seconds_float", 1782563400.5),
+            ("date", date(2026, 6, 27)),
+        ]
+    )
+    def test_capture_replaces_non_datetime_timestamp_with_current_utc_time(
+        self, _name, timestamp
+    ):
+        now = datetime(2026, 6, 27, 12, 30, tzinfo=timezone.utc)
+        with (
+            patch_capture_send("client") as mock_post,
+            mock.patch("posthog.client.datetime", wraps=datetime) as mock_datetime,
+            mock.patch.object(Client.log, "warning") as mock_warning,
+        ):
+            mock_datetime.now.return_value = now
+            client = Client(FAKE_TEST_API_KEY, on_error=self.set_fail, sync_mode=True)
+            result = client.capture(
+                "python test event",
+                distinct_id="distinct_id",
+                timestamp=timestamp,
+            )
+
+        self.assertIsNotNone(result)
+        msg = sent_batch(mock_post)[0]
+        self.assertEqual(msg["timestamp"], "2026-06-27T12:30:00.000000+00:00")
+        mock_warning.assert_called_once()
 
     @parameterized.expand(["2026-06-27", "not-an-iso-timestamp"])
     def test_capture_replaces_invalid_timestamp_with_current_utc_time(self, timestamp):
