@@ -723,13 +723,10 @@ async def test_on_feedback_raise_does_not_log_agent_text():
 
     messages = []
     set_logger(messages.append)
-    try:
-        canned = await server._tool_manager.call_tool(
-            "send_feedback", {**dict(_REPORT_ARGS), "summary": secret_summary}
-        )
-        await _flush()
-    finally:
-        set_logger(None)
+    canned = await server._tool_manager.call_tool(
+        "send_feedback", {**dict(_REPORT_ARGS), "summary": secret_summary}
+    )
+    await _flush()
 
     assert canned[0].text == send_feedback_result_text()
     assert any("on_feedback handler threw" in message for message in messages)
@@ -1151,12 +1148,9 @@ def test_posthogmcp_warns_when_on_feedback_is_set():
 
     messages = []
     set_logger(messages.append)
-    try:
-        make_client(
-            collect_feedback=CollectFeedbackOptions(on_feedback=lambda report: None)
-        )
-    finally:
-        set_logger(None)
+    make_client(
+        collect_feedback=CollectFeedbackOptions(on_feedback=lambda report: None)
+    )
     assert any("on_feedback is ignored" in message for message in messages)
 
 

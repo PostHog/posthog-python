@@ -2285,15 +2285,12 @@ def _raise(request, extra):
 async def test_failed_event_options_callback_still_sends_events(callback, log_line):
     logged = []
     set_logger(logged.append)
-    try:
-        client = FakeClient()
-        data = MCPAnalyticsData(
-            options=MCPAnalyticsOptions(event_options=callback),
-            sink=McpEventSink(client),
-        )
-        await _record_every_event_type(data, "ses_abc")
-    finally:
-        set_logger(None)
+    client = FakeClient()
+    data = MCPAnalyticsData(
+        options=MCPAnalyticsOptions(event_options=callback),
+        sink=McpEventSink(client),
+    )
+    await _record_every_event_type(data, "ses_abc")
 
     assert [e["event"] for e in client.events] == _EVERY_AUTO_CAPTURED_EVENT
     assert [e["options"] for e in client.events] == [

@@ -67,17 +67,16 @@ async def test_async_drain_ignores_same_owner_tasks_on_another_loop():
         except BaseException as error:  # noqa: BLE001 - surfaced in the test thread
             thread_errors.append(error)
 
-    thread = threading.Thread(target=run_foreign_loop)
-    thread.start()
-    assert foreign_started.wait(timeout=DEADLOCK_SECONDS)
-
     local_done = []
 
     async def local_capture():
         await asyncio.sleep(0)
         local_done.append(True)
 
+    thread = threading.Thread(target=run_foreign_loop)
+    thread.start()
     try:
+        assert foreign_started.wait(timeout=DEADLOCK_SECONDS)
         instrumentation.fire_and_forget(local_capture(), owner)
         await asyncio.wait_for(
             instrumentation.drain_pending(owner), timeout=DEADLOCK_SECONDS

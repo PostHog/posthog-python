@@ -10,8 +10,11 @@ Version-agnostic files (units, truncation, session tokens, PostHogMCP, ids)
 collect under both majors.
 """
 
+import logging
+
 import pytest
 
+from posthog.mcp.logger import set_logger
 from posthog.test.mcp._helpers import MCP_MAJOR
 
 _V1_ONLY = [
@@ -53,3 +56,18 @@ def pytest_pycollect_makemodule(module_path, parent):
     if module_path.name in collect_ignore:
         return _OtherMajorModule.from_parent(parent, path=module_path)
     return None
+
+
+@pytest.fixture(autouse=True)
+def _reset_process_logging():
+    # `instrument(..., logger=...)` installs a process-wide logger, and a
+    # PostHog client sets the `posthog` logger level. Reset both so a later
+    # test never logs into an earlier test's callback or level.
+    loggers = [logging.getLogger("posthog"), logging.getLogger("posthog.mcp")]
+    levels = [logger.level for logger in loggers]
+    disabled = logging.root.manager.disable
+    yield
+    set_logger(None)
+    for logger, level in zip(loggers, levels):
+        logger.setLevel(level)
+    logging.disable(disabled)

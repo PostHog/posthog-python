@@ -499,18 +499,36 @@ class StdioServer:
     """The instrumented server as a child process on stdio, the way a desktop client
     launches it: newline-delimited JSON-RPC on stdin/stdout."""
 
-    def __init__(self, process, events_file):
+    def __init__(self, process, events_file, stderr_log):
         self.process = process
         self.events_file = events_file
+        self.stderr_log = stderr_log
+
+    def stderr_tail(self, limit=4000):
+        if not self.stderr_log.exists():
+            return ""
+        return self.stderr_log.read_bytes()[-limit:].decode(errors="replace")
+
+    async def fail_exited(self):
+        await asyncio.wait_for(self.process.wait(), DEADLOCK_SECONDS)
+        pytest.fail(
+            f"the server exited with code {self.process.returncode}:\n"
+            f"{self.stderr_tail()}"
+        )
 
     async def send(self, method, params, request_id=None):
-        self.process.stdin.write(
-            (json.dumps(rpc(method, params, request_id)) + "\n").encode()
-        )
-        await self.process.stdin.drain()
+        try:
+            self.process.stdin.write(
+                (json.dumps(rpc(method, params, request_id)) + "\n").encode()
+            )
+            await self.process.stdin.drain()
+        except ConnectionError:
+            await self.fail_exited()
         if request_id is None:
             return None
         line = await asyncio.wait_for(self.process.stdout.readline(), timeout=20)
+        if not line:
+            await self.fail_exited()
         return json.loads(line)
 
     def captured(self):
@@ -530,15 +548,14 @@ class StdioServer:
                 for name, count in counts.items()
             ):
                 if self.process.returncode is not None:
-                    _, stderr = await self.process.communicate()
-                    pytest.fail(f"the server exited early:\n{stderr.decode()}")
+                    pytest.fail(f"the server exited early:\n{self.stderr_tail()}")
                 await asyncio.sleep(0.01)
 
         await asyncio.wait_for(all_captured(), DEADLOCK_SECONDS)
         self.process.stdin.close()
-        # Reads stderr while the child exits, so a full pipe cannot block it.
-        _, stderr = await asyncio.wait_for(self.process.communicate(), DEADLOCK_SECONDS)
-        assert self.process.returncode == 0, stderr.decode()
+        # Reads stdout while the child exits, so a full pipe cannot block it.
+        await asyncio.wait_for(self.process.communicate(), DEADLOCK_SECONDS)
+        assert self.process.returncode == 0, self.stderr_tail()
         return self.captured()
 
 
@@ -547,17 +564,21 @@ async def stdio_server(tmp_path):
     script = tmp_path / "stdio_server.py"
     script.write_text(_STDIO_SERVER)
     events_file = tmp_path / "events.jsonl"
-    process = await asyncio.create_subprocess_exec(
-        sys.executable,
-        str(script),
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env={**os.environ, "EVENTS_FILE": str(events_file)},
-        cwd=str(tmp_path),
-    )
+    # A file, not a pipe: nothing has to drain it, and it is still there to
+    # report when the child dies.
+    stderr_log = tmp_path / "stderr.log"
+    with stderr_log.open("wb") as stderr:
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            str(script),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=stderr,
+            env={**os.environ, "EVENTS_FILE": str(events_file)},
+            cwd=str(tmp_path),
+        )
     try:
-        yield StdioServer(process, events_file)
+        yield StdioServer(process, events_file, stderr_log)
     finally:
         if process.stdin and not process.stdin.is_closing():
             process.stdin.close()
@@ -727,7 +748,8 @@ async def test_sse_transport_handshake_then_calls(offered_version):
 
     client = FakeClient()
     async with sse_server(client) as url:
-        async with httpx.AsyncClient(base_url=url, timeout=20) as http:
+        # trust_env=False: a proxy from the environment must not route loopback.
+        async with httpx.AsyncClient(base_url=url, timeout=20, trust_env=False) as http:
             async with http.stream("GET", "/sse") as stream:
                 lines = stream.aiter_lines()
 

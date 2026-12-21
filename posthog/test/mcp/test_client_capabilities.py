@@ -130,12 +130,19 @@ def test_long_tokens_are_left_out_then_sorted_by_code_point_and_capped():
 def test_a_long_key_with_many_children_costs_memory_in_proportion_to_the_request():
     capabilities = {"k" * 16384: {f"c{i}": {} for i in range(4096)}, "roots": {}}
 
-    tracemalloc.start()
+    # Measure from this point, and leave a tracer that was already running (for
+    # example PYTHONTRACEMALLOC=1) running.
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
     try:
+        tracemalloc.reset_peak()
+        baseline = tracemalloc.get_traced_memory()[0]
         tokens = client_capability_tokens(capabilities)
-        peak = tracemalloc.get_traced_memory()[1]
+        peak = tracemalloc.get_traced_memory()[1] - baseline
     finally:
-        tracemalloc.stop()
+        if not was_tracing:
+            tracemalloc.stop()
 
     assert tokens == ["roots"]
     # The request is about 68 KB; building every child token took about 64 MiB.

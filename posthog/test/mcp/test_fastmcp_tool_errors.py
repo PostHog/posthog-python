@@ -227,14 +227,14 @@ async def test_a_background_task_does_not_keep_the_failure_alive(logging_off):
     sink = FakeClient()
     instrument(server, sink, MCPAnalyticsOptions())
 
-    async with Client(server) as client:
-        await client.call_tool("fail", {}, raise_on_error=False)
-    await flush_background()
-    gc.collect()
-
     try:
+        async with Client(server) as client:
+            await client.call_tool("fail", {}, raise_on_error=False)
+        await flush_background()
+        gc.collect()
+
         assert not lingering[0].done()
         assert payload_refs[0]() is None
     finally:
         release.set()
-        await lingering[0]
+        await asyncio.gather(*lingering)
