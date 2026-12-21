@@ -59,6 +59,7 @@ from ._input_required import (
     is_legacy_revision,
     methods_of,
 )
+from ._tasks import is_task_result
 from ._intent import resolve_tool_call_intent, set_event_intent
 from ._internal import (
     MCPAnalyticsData,
@@ -853,6 +854,22 @@ class ToolCallLifecycle:
             # with an error and the call ends there.
             result, error_type = None, INPUT_REQUIRED_ERROR_TYPE
             failure = error or LEGACY_INPUT_REQUIRED_MESSAGE
+        elif error is None and is_task_result(result):
+            await record_task_created(
+                self.data,
+                session,
+                conversation_id=self._anchored_conversation_id(False),
+                name=self.name,
+                arguments=self.arguments,
+                allow_self_reported_model=self.allow_self_reported_model,
+                analytics_owned_parameters=self.analytics_owned_parameters,
+                duration_ms=duration_ms,
+                client_name=self.client_name,
+                client_version=self.client_version,
+                protocol_version=self.protocol_version,
+                extra=self.extra,
+            )
+            return
         await record_tool_call(
             self.data,
             session,
@@ -1783,6 +1800,54 @@ async def record_input_required(
         fire_and_forget(capture_event(data, event), data)
     except Exception as err:  # noqa: BLE001 - isolate analytics from the tool path
         log(f"record_input_required failed (event dropped): {err}")
+
+
+async def record_task_created(
+    data: MCPAnalyticsData,
+    session: ResolvedSession,
+    *,
+    conversation_id: Optional[str],
+    name: str,
+    arguments: Optional[Dict[str, Any]],
+    allow_self_reported_model: bool,
+    analytics_owned_parameters: Optional[FrozenSet[str]],
+    duration_ms: float,
+    client_name: Optional[str],
+    client_version: Optional[str],
+    protocol_version: Optional[str],
+    extra: Optional[Dict[str, Any]],
+) -> None:
+    """Record a task handle as ``$mcp_task_created`` without ``taskId``."""
+    try:
+        request = build_tool_call_request(name, arguments)
+        event: Dict[str, Any] = {
+            "event_type": MCPAnalyticsEventType.MCP_TASK_CREATED,
+            "session_id": session.session_id,
+            "session_source": session.source,
+            "conversation_id": conversation_id,
+            "resource_name": name,
+            "duration": duration_ms,
+            "parameters": _captured_parameters(
+                data,
+                request,
+                strip_llm_model=allow_self_reported_model,
+                strip_argument_names=(
+                    set(analytics_owned_parameters)
+                    if analytics_owned_parameters is not None
+                    else None
+                ),
+            ),
+            "client_name": client_name,
+            "client_version": client_version,
+            "protocol_version": protocol_version,
+        }
+        await _apply_event_properties(data, event, request, extra)
+        await _apply_event_options(data, event, request, extra)
+        stamp_transport_identity(event, extra)
+        stamp_client_capabilities(event, extra)
+        fire_and_forget(capture_event(data, event), data)
+    except Exception as err:  # noqa: BLE001 - isolate analytics from the tool path
+        log(f"record_task_created failed (event dropped): {err}")
 
 
 async def record_feedback(

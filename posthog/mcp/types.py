@@ -344,6 +344,10 @@ class PreparedToolResult(Generic[TResult]):
     # Set when the result is an `input_required` round: its `inputRequests`, to
     # pass to `capture_input_required`. `None` for every other result.
     input_requests: Optional[Dict[str, Any]] = None
+    # True when the result is a task handle (`resultType: "task"` or a
+    # 2025-11-25 `CreateTaskResult`). Capture it with `capture_task_created`
+    # rather than `capture_tool_call`.
+    is_task: bool = False
 
 
 @dataclass
