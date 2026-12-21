@@ -273,9 +273,9 @@ def _check_cached_flags(flags: Any, field: str) -> None:
             raise _MalformedFlagDefinitionCacheData(
                 f"{field} has a flag without a non-blank string key"
             )
-        if "filters" not in flag:
+        if not isinstance(flag.get("filters"), dict):
             raise _MalformedFlagDefinitionCacheData(
-                f"{field} has a flag without filters"
+                f"{field} has a flag without a filters dict"
             )
 
 

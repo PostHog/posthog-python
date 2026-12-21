@@ -1673,6 +1673,26 @@ class TestMalformedCacheData(TestFlagDefinitionCacheProvider):
             "group_type_mapping": {},
             "cohorts": {},
         },
+        **{
+            f"flag with filters {name}": {
+                "flags": [{"key": "x", "filters": filters}],
+                "group_type_mapping": {},
+                "cohorts": {},
+            }
+            for name, filters in (
+                ("null", None),
+                ("a string", "bad"),
+                ("a list", []),
+                ("an int", 123),
+                ("true", True),
+            )
+        },
+        "flags_v2 flag with filters null": {
+            "flags": [{"key": "x", "filters": {}}],
+            "group_type_mapping": {},
+            "cohorts": {},
+            "flags_v2": [{"key": "y", "filters": None}],
+        },
         "group_type_mapping a list": {
             "flags": [{"key": "x", "filters": {}}],
             "group_type_mapping": [],

@@ -107,7 +107,7 @@ class FlagDefinitionCacheProvider(Protocol):
           definitions, and fall back to an API fetch only when none are loaded
           and a ``secret_key`` is configured. Data is malformed unless it is a
           dict whose ``flags`` is a list of dicts each with a non-blank string
-          ``key`` and a ``filters`` entry, and whose ``group_type_mapping`` and
+          ``key`` and a ``filters`` dict, and whose ``group_type_mapping`` and
           ``cohorts`` are dicts when present. When missing, those two are read
           as empty. A ``flags_v2`` that is a list is checked like ``flags``; any
           other value, such as ``None``, counts as omitted.
