@@ -2148,6 +2148,36 @@ def _is_sensitive_name_item(item, config):
     return _name_matches_mask(item, config)
 
 
+_PLAIN_SCALAR_TYPES = frozenset(
+    (str, bytes, bytearray, int, float, bool, complex, type(None))
+)
+_PLAIN_CONTAINER_TYPES = frozenset((tuple, list, set, frozenset))
+_MAX_PLAIN_DATA_NODES = 1000
+
+
+def _is_plain_data(items):
+    """True when ``items`` hold only built-in scalars and built-in sequences of them,
+    which can't write a repr of their own."""
+    pending = list(items)
+    budget = _MAX_PLAIN_DATA_NODES
+    while pending:
+        item = pending.pop()
+        budget -= 1
+        if budget < 0:
+            return False
+        item_type = type(item)
+        if item_type in _PLAIN_SCALAR_TYPES:
+            continue
+        if item_type is dict:
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif item_type in _PLAIN_CONTAINER_TYPES:
+            pending.extend(item)
+        else:
+            return False
+    return True
+
+
 def _repr_matches_mask(value, config):
     """True when the repr of ``value`` matches the mask, or can't be checked. These
     collections were sent as a repr that was redacted whole on a match. A name nested
@@ -2170,6 +2200,10 @@ def _mask_unindexed_collection(value, config, seen, depth):
     raw_items = list(islice(value, _MAX_COLLECTION_ITEMS_TO_SCAN + 1))
     if len(raw_items) > _MAX_COLLECTION_ITEMS_TO_SCAN:
         return CODE_VARIABLES_TOO_LONG_VALUE
+    if not _is_plain_data(raw_items):
+        # An item with its own repr can be hiding its content, and traversing it would
+        # send that content. The repr is kept, as it was before.
+        return _safe_repr(value, config)
     if any(
         _is_sensitive_name_item(item, config) for item in raw_items
     ) or _repr_matches_mask(value, config):

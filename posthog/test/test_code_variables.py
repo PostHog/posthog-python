@@ -428,6 +428,14 @@ class TestByteStringMasking:
 
         assert mask(Hidden({"hunter2"})) == "<hidden>"
 
+    def test_collection_item_that_writes_its_own_repr_is_not_traversed(self):
+        class Hidden(collections.namedtuple("Hidden", ["value"])):
+            def __repr__(self):
+                return "<hidden>"
+
+        assert mask(collections.deque([Hidden("hunter2")])) == "deque([<hidden>])"
+        assert mask({"a": [Hidden("hunter2")]}.values()) == "dict_values([[<hidden>]])"
+
     def test_bytes_that_write_their_own_repr_are_not_decoded(self):
         class Hidden(bytes):
             def __repr__(self):
