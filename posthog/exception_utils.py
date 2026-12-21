@@ -2138,21 +2138,42 @@ def _is_sensitive_name_item(item, config):
     return _name_matches_mask(item, config)
 
 
+def _repr_matches_mask(items, config):
+    """True when the repr of ``items`` matches the mask, or can't be checked. These
+    collections were sent as a repr that was redacted whole on a match, and a name
+    nested in an item is only seen in the repr."""
+    if config.mask is None:
+        return False
+    try:
+        rendered = repr(items)
+    except Exception:
+        return True
+    return len(rendered) > _MAX_VALUE_LENGTH_FOR_PATTERN_MATCH or _matcher_matches(
+        rendered, config.mask
+    )
+
+
 def _mask_unindexed_collection(value, config, seen, depth):
     if len(value) > _MAX_COLLECTION_ITEMS_TO_SCAN:
         return CODE_VARIABLES_TOO_LONG_VALUE
-    mask_item = (
-        _mask_mapping_item if isinstance(value, _DICT_ITEMS_VIEW_TYPES) else _mask_value
-    )
     # A subclass can yield more items than its length reports.
     raw_items = list(islice(value, _MAX_COLLECTION_ITEMS_TO_SCAN + 1))
     if len(raw_items) > _MAX_COLLECTION_ITEMS_TO_SCAN:
         return CODE_VARIABLES_TOO_LONG_VALUE
-    if any(_is_sensitive_name_item(item, config) for item in raw_items):
+    if isinstance(value, _DICT_ITEMS_VIEW_TYPES):
+        # Each item is a known `(key, value)`, so the key redacts its own value.
+        items = [
+            _mask_mapping_item(item, config, seen, depth + 1) for item in raw_items
+        ]
+    elif any(
+        _is_sensitive_name_item(item, config) for item in raw_items
+    ) or _repr_matches_mask(raw_items, config):
         # An item that names a secret can sit next to the secret, as in
-        # `deque(["password", "hunter2"])`, so the other items are not kept either.
+        # `deque(["password", "hunter2"])` or `{("db", "password", "hunter2")}`, so the
+        # other items are not kept either.
         return CODE_VARIABLES_REDACTED_VALUE
-    items = [mask_item(item, config, seen, depth + 1) for item in raw_items]
+    else:
+        items = [_mask_value(item, config, seen, depth + 1) for item in raw_items]
     masked: Dict[str, Any] = {"items": items}
     maxlen = getattr(value, "maxlen", None)
     if isinstance(maxlen, int):

@@ -375,6 +375,9 @@ class TestByteStringMasking:
             collections.deque([b"x-api-key", b"hunter2"]),
             {"password", "hunter2"},
             {"password": 1, "hunter2": 2}.keys(),
+            # a name inside an item
+            {("db", "password", "hunter2")},
+            collections.deque([{"k": ["password", "x", "hunter2"]}]),
             # names that are matched whole
             collections.deque(["pw", "hunter2"]),
             collections.deque([b"cookie", b"ref=hunter2"]),
@@ -391,6 +394,8 @@ class TestByteStringMasking:
             "deque-bytes",
             "set",
             "dict_keys",
+            "nested-tuple",
+            "nested-list",
             "exact-name",
             "exact-name-bytes",
             "long-name",
