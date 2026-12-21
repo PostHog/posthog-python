@@ -7,6 +7,7 @@ import warnings
 import pytest
 
 import posthog.mcp._instrumentation as instrumentation
+from posthog.test.mcp._helpers import DEADLOCK_SECONDS
 
 
 @pytest.mark.skipif(
@@ -24,7 +25,7 @@ def test_sync_capture_completes_after_fork():
 
     owner = object()
     instrumentation.fire_and_forget(pending_parent_capture(), owner)
-    assert parent_capture_started.wait(timeout=2)
+    assert parent_capture_started.wait(timeout=DEADLOCK_SECONDS)
     parent_loop = instrumentation._bg_loop
     assert parent_loop is not None
     assert instrumentation._BACKGROUND_TASKS
@@ -38,7 +39,7 @@ def test_sync_capture_completes_after_fork():
             pid = os.fork()
         if pid == 0:
             os.close(read_fd)
-            signal.alarm(5)
+            signal.alarm(DEADLOCK_SECONDS)
             try:
                 inherited_work_cleared = not instrumentation._BACKGROUND_TASKS
                 child_capture_completed = []
@@ -47,7 +48,7 @@ def test_sync_capture_completes_after_fork():
                     child_capture_completed.append(True)
 
                 instrumentation.fire_and_forget(child_capture(), owner)
-                instrumentation.drain_pending_sync(owner, timeout=2)
+                instrumentation.drain_pending_sync(owner, timeout=DEADLOCK_SECONDS)
                 new_loop_created = instrumentation._bg_loop is not parent_loop
 
                 if (
@@ -78,7 +79,7 @@ def test_sync_capture_completes_after_fork():
         instrumentation._tasks_lock.release()
         instrumentation._bg_loop_lock.release()
         finish_parent_capture.set()
-        instrumentation.drain_pending_sync(owner, timeout=2)
+        instrumentation.drain_pending_sync(owner, timeout=DEADLOCK_SECONDS)
 
     assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, result
     assert result == "ok"

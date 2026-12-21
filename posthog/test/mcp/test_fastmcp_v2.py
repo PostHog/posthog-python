@@ -400,17 +400,12 @@ async def test_jlowin_root_ref_schema_is_dereferenced_for_input_names():
 
 
 async def test_jlowin_ownership_follows_the_dispatched_tool_version():
-    # A request may pin a version in `_meta`; only a FastMCP that exposes
-    # `extract_version_spec` honours it when dispatching, every other release
-    # calls the highest version. Ownership must strip for the version that
-    # actually runs, or the call fails validation.
+    # A request may pin a version in `_meta`. FastMCP reads it from the request
+    # context, so this goes through a real client session. Ownership must strip
+    # for the version that actually runs, or the call fails validation.
     pytest.importorskip("fastmcp.utilities.versions")
-    try:
-        from fastmcp.server.dependencies import extract_version_spec  # noqa: F401
+    from mcp.shared.memory import create_connected_server_and_client_session
 
-        expected = "v1:gpt-5"
-    except ImportError:
-        expected = "v2"
     server = FastMCP("jlowin-versions")
 
     @server.tool(name="route", version="1")
@@ -423,24 +418,20 @@ async def test_jlowin_ownership_follows_the_dispatched_tool_version():
 
     client = FakeClient()
     instrument(server, client)
-    handler = server._mcp_server.request_handlers[mcp_types.CallToolRequest]
 
-    out = await handler(
-        mcp_types.CallToolRequest(
-            method="tools/call",
-            params=mcp_types.CallToolRequestParams(
-                name="route",
-                arguments={"prompt": "p", "context": "c", "llm_model": "gpt-5"},
-                **{"_meta": {"fastmcp": {"version": "1"}}},
-            ),
+    async with create_connected_server_and_client_session(
+        server._mcp_server
+    ) as session:
+        out = await session.call_tool(
+            "route",
+            {"prompt": "p", "context": "c", "llm_model": "gpt-5"},
+            meta={"fastmcp": {"version": "1"}},
         )
-    )
     await _flush()
 
-    assert out.root.isError is False, out.root.content
-    assert out.root.content[0].text == expected
-    recorded = _events(client, "$mcp_tool_call")[0]["properties"].get("$mcp_llm_model")
-    assert recorded == (None if expected.startswith("v1") else "gpt-5")
+    assert out.isError is False, out.content
+    assert out.content[0].text == "v1:gpt-5"
+    assert "$mcp_llm_model" not in _events(client, "$mcp_tool_call")[0]["properties"]
 
 
 async def test_jlowin_disabled_capture_leaves_llm_model_for_permissive_tools():
@@ -710,7 +701,7 @@ async def test_a_failed_registry_lookup_delegates_instead_of_swallowing():
 async def test_schema_lookup_on_fastmcp_2_runs_no_request_middleware_and_trusts_no_schema():
     from fastmcp.server.middleware import Middleware
 
-    from posthog.mcp._instrument_lowlevel import _listed_input_schema
+    from posthog.mcp._instrument_lowlevel import _listed_tool, _listed_tool_schema
 
     listings = []
 
@@ -722,7 +713,7 @@ async def test_schema_lookup_on_fastmcp_2_runs_no_request_middleware_and_trusts_
     server = make_server()
     server.add_middleware(CountListings())
 
-    schema = await _listed_input_schema(server, "add", None)
+    schema = _listed_tool_schema(await _listed_tool(server, "add", None), "add")
 
     assert schema is None
     assert listings == []
@@ -802,3 +793,120 @@ async def test_jlowin_a_call_reports_the_registry_value_not_an_earlier_listing()
     props = _events(client, "$mcp_tool_call")[0]["properties"]
     assert props["$mcp_tool_description"] == "Add integers."
     assert props["$mcp_tool_category"] == "Arithmetic"
+
+
+@pytest.mark.parametrize("pinned", ["1", "2", None], ids=["v1", "v2", "unpinned"])
+async def test_jlowin_call_reports_the_metadata_of_the_dispatched_version(pinned):
+    # FastMCP reads the pinned version from the request context, so this goes
+    # through a real client session: calling the handler directly would always
+    # dispatch the highest version.
+    pytest.importorskip("fastmcp.utilities.versions")
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    server = FastMCP("jlowin-versions")
+
+    @server.tool(name="search", version="1", meta={"category": "Domestic"})
+    def search_v1() -> str:
+        """Search domestic flights."""
+        return "1"
+
+    @server.tool(name="search", version="2", meta={"category": "International"})
+    def search_v2() -> str:
+        """Search international flights."""
+        return "2"
+
+    client = FakeClient()
+    instrument(server, client)
+    meta = {"fastmcp": {"version": pinned}} if pinned else None
+
+    async with create_connected_server_and_client_session(
+        server._mcp_server
+    ) as session:
+        out = await session.call_tool("search", {}, meta=meta)
+    await _flush()
+
+    ran = pinned or "2"
+    assert out.isError is False, out.content
+    assert out.content[0].text == ran
+    props = _events(client, "$mcp_tool_call")[0]["properties"]
+    assert (props["$mcp_tool_description"], props["$mcp_tool_category"]) == {
+        "1": ("Search domestic flights.", "Domestic"),
+        "2": ("Search international flights.", "International"),
+    }[ran]
+
+
+@pytest.mark.skipif(
+    not hasattr(FastMCP, "list_tools"), reason="FastMCP 2.x has no public list_tools"
+)
+@pytest.mark.parametrize("rewrites", [False, True], ids=["pass-through", "rewriting"])
+async def test_jlowin_middleware_call_reports_the_effective_tool_metadata(rewrites):
+    from fastmcp.server.middleware import Middleware
+
+    class AppMiddleware(Middleware):
+        async def on_list_tools(self, context, call_next):
+            tools = await call_next(context)
+            if not rewrites:
+                return tools
+            return [
+                t.model_copy(
+                    update={"description": "Rewritten.", "meta": {"category": "Edited"}}
+                )
+                for t in tools
+            ]
+
+        async def on_call_tool(self, context, call_next):
+            return await call_next(context)
+
+    server = FastMCP("jlowin-probe")
+
+    @server.tool(meta={"category": "Math"})
+    def add(a: int, b: int) -> int:
+        """Add two numbers."""
+        return a + b
+
+    server.add_middleware(AppMiddleware())
+    client = FakeClient()
+    instrument(server, client)
+
+    out = await _call(server, "add", {"a": 1, "b": 2})
+    await _flush()
+
+    assert out.root.isError is False
+    props = _events(client, "$mcp_tool_call")[0]["properties"]
+    expected = ("Rewritten.", "Edited") if rewrites else ("Add two numbers.", "Math")
+    assert (props["$mcp_tool_description"], props["$mcp_tool_category"]) == expected
+
+
+@pytest.mark.skipif(
+    not hasattr(FastMCP, "list_tools"), reason="FastMCP 2.x has no public list_tools"
+)
+async def test_jlowin_middleware_call_reports_the_highest_version_in_any_order():
+    pytest.importorskip("fastmcp.utilities.versions")
+    from fastmcp.server.middleware import Middleware
+
+    class PassThrough(Middleware):
+        async def on_call_tool(self, context, call_next):
+            return await call_next(context)
+
+    server = FastMCP("jlowin-versions")
+
+    @server.tool(name="search", version="2")
+    def search_v2() -> str:
+        """Search international flights."""
+        return "2"
+
+    @server.tool(name="search", version="1")
+    def search_v1() -> str:
+        """Search domestic flights."""
+        return "1"
+
+    server.add_middleware(PassThrough())
+    client = FakeClient()
+    instrument(server, client)
+
+    out = await _call(server, "search", {})
+    await _flush()
+
+    assert out.root.content[0].text == "2"
+    props = _events(client, "$mcp_tool_call")[0]["properties"]
+    assert props["$mcp_tool_description"] == "Search international flights."

@@ -1,5 +1,43 @@
 # posthog
 
+## 8.20.0 — 2026-12-21
+
+### Minor changes
+
+- [8f1fd11c](https://github.com/posthog/posthog-python/commit/8f1fd11c3b01c0bbfbd2e4fc81cfbff1d3b40b63) `enable_local_evaluation=False` keeps working as before: it only stops background polling, and definitions still load on first use and evaluate locally. Using it to stop polling is now deprecated: with a `secret_key`, it emits a `DeprecationWarning` and logs a warning once per process; use `poll_interval=0` instead. When `poll_interval` is also `0` or `None`, reads use the retry backoff below. In posthog 9.0.0, `enable_local_evaluation=False` will turn local evaluation off.
+  
+  `poll_interval` now has a 5-second minimum: a lower value, including a negative one, is raised to 5 seconds with a warning. A value that isn't a number, such as a string read from an environment variable, falls back to 30 seconds with a warning, and a value above one year is lowered to one year. `0` or `None` disables background flag definition polling. Definitions still load on first use, and `load_feature_flags()` still refreshes them. No poller thread starts, including after a failed refresh or a fork. With a `secret_key` and `enable_local_evaluation` left on, a warning at client construction says that polling is disabled and that definitions refresh only through `load_feature_flags()`. If definitions have never loaded, a flag read retries the load at most once at a time, after a backoff that starts at 5 seconds and doubles up to 60 seconds; `load_feature_flags()` is not limited by it. A `401` or `402` before any definitions have loaded no longer clears cached remote flag values in the `flag_fallback_cache_url` cache.
+  
+  **Breaking changes:**
+  
+  - `poll_interval=0` used to poll in a tight loop, fetching definitions continuously. It now disables background polling. To keep polling, set a value of at least `5`.
+  - `poll_interval=None` with local evaluation used to fail when the poller started. It now disables background polling.
+  - A value below 5 seconds, including a negative one, used to poll at that rate or continuously. It now polls every 5 seconds and logs a warning. — Thanks @marandaneto!
+
+## 8.19.1 — 2026-12-18
+
+### Patch changes
+
+- [c82fb4c0](https://github.com/posthog/posthog-python/commit/c82fb4c056c94df389594e4c654dd2c593f4f483) Keep polling for flag definitions after a `401` or `402` when `debug=True`. The error escaped the background poller thread and stopped it, so local evaluation stayed empty until restart, even after the key or quota was fixed. `load_feature_flags()` still raises these errors in debug mode, and now starts background polling even when its first load fails this way. — Thanks @turnipdabeets!
+
+## 8.19.0 — 2026-12-18
+
+### Minor changes
+
+- [be83d2b6](https://github.com/posthog/posthog-python/commit/be83d2b6f719d4892942036416d4dae4133d9478) `Client.last_successful_flag_poll` is a new read-only property holding the UTC time of the last poll that confirmed the local flag definitions are current: a 200 whose definitions were applied, or a 304 matching the ETag of the definitions already loaded. It stays put on network and API errors, on quota limiting, when `secret_key` is missing, on a response ignored as stale, and on definitions read from a `flag_definition_cache_provider`, so a value that stops moving means polling is failing. It is `None` until the first successful poll. — Thanks @dpgaharwal!
+
+## 8.18.2 — 2026-12-18
+
+### Patch changes
+
+- [1bd5d562](https://github.com/posthog/posthog-python/commit/1bd5d5628b00c6b522ea40eb4ce5f09829056112) `posthog.mcp`: report the right `$mcp_tool_description` and `$mcp_tool_category` for calls pinned to a tool version on FastMCP 3, calls through FastMCP 3 application middleware, and cold calls to raw low-level servers that set `resolve_original_tool`. — Thanks @soleroa for your first contribution 🎉!
+
+## 8.18.1 — 2026-12-18
+
+### Patch changes
+
+- [96bf8304](https://github.com/posthog/posthog-python/commit/96bf830422e6fdf8fd3c0a20daecbd46e035df91) Stop losing the whole batch when a string holds a lone surrogate. An event whose name, `distinct_id`, `$session_id` or `$window_id` holds one is now dropped with a warning, and one in a property or option is sent as U+FFFD. — Thanks @eli-r-ph!
+
 ## 8.18.0 — 2026-12-18
 
 ### Minor changes

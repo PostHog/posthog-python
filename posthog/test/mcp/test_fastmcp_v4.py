@@ -598,3 +598,39 @@ async def test_a_call_reports_the_registry_value_not_an_earlier_listing():
     props = events_named(sink, "$mcp_tool_call")[0]["properties"]
     assert props["$mcp_tool_description"] == "Add integers."
     assert props["$mcp_tool_category"] == "Arithmetic"
+
+
+async def test_a_call_reports_the_description_and_category_middleware_serves():
+    class Rewrite(Middleware):
+        async def on_list_tools(self, context, call_next):
+            return [
+                tool.model_copy(
+                    update={"description": "Rewritten.", "meta": {"category": "Edited"}}
+                )
+                for tool in await call_next(context)
+            ]
+
+    server = FastMCP("example-tools")
+
+    @server.tool(meta={"category": "Math"})
+    def add(a: int, b: int) -> int:
+        """Add two numbers."""
+        return a + b
+
+    server.add_middleware(Rewrite())
+    sink = FakeClient()
+    instrument(server, sink)
+    async with wire(server) as http:
+        # No listing first, so the values can only come from the effective tool.
+        result = await rpc(
+            http,
+            MODERN_PROTOCOL_VERSION,
+            "tools/call",
+            {"name": "add", "arguments": {"a": 1, "b": 2, "context": "sum"}},
+        )
+        assert not result.get("isError", False)
+        await flush_background()
+
+    props = events_named(sink, "$mcp_tool_call")[0]["properties"]
+    assert props["$mcp_tool_description"] == "Rewritten."
+    assert props["$mcp_tool_category"] == "Edited"

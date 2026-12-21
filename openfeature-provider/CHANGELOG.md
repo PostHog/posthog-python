@@ -4,6 +4,36 @@ All notable changes to `openfeature-provider-posthog` are documented here. This
 file is maintained by [Sampo](https://github.com/bruits/sampo) from changesets in
 `.sampo/changesets/` that target `pypi/openfeature-provider-posthog`.
 
+## 0.2.68 — 2026-12-21
+
+### Patch changes
+
+- Updated dependencies: posthog@8.20.0
+
+## 0.2.67 — 2026-12-18
+
+### Patch changes
+
+- Updated dependencies: posthog@8.19.1
+
+## 0.2.66 — 2026-12-18
+
+### Patch changes
+
+- Updated dependencies: posthog@8.19.0
+
+## 0.2.65 — 2026-12-18
+
+### Patch changes
+
+- Updated dependencies: posthog@8.18.2
+
+## 0.2.64 — 2026-12-18
+
+### Patch changes
+
+- Updated dependencies: posthog@8.18.1
+
 ## 0.2.63 — 2026-12-18
 
 ### Patch changes

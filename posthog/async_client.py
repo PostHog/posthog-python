@@ -122,8 +122,7 @@ from .utils import (
     _normalize_timestamp,
     _rfc3339_timestamp,
     clean,
-    _drop_invalid_distinct_id,
-    _drop_invalid_event_name,
+    _drop_unsendable_event,
     _log_before_send_bad_return,
     _log_before_send_error,
     system_context,
@@ -627,11 +626,7 @@ class AsyncClient:
     ) -> Optional[dict[str, Any]]:
         _fill_event_defaults(msg, defaults)
         processed = await self._run_before_send(msg)
-        if (
-            processed is None
-            or _drop_invalid_event_name(self.log, processed)
-            or _drop_invalid_distinct_id(self.log, processed)
-        ):
+        if processed is None or _drop_unsendable_event(self.log, processed):
             return None
         return processed
 

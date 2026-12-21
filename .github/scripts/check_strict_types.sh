@@ -29,6 +29,8 @@ from posthog.ai.evaluations import (
 )
 
 client = Posthog("phc_test")
+polling_disabled = Posthog("phc_test", poll_interval=None)
+polling_fractional = Posthog("phc_test", poll_interval=7.5)
 atexit.register(client.shutdown)
 
 groups: dict[str, str | int] = {"company": 123}

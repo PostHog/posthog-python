@@ -129,7 +129,7 @@ def client():
     client = Client(
         FAKE_TEST_API_KEY,
         secret_key="test-secret",
-        enable_local_evaluation=False,
+        poll_interval=0,
         send=False,
         flag_fallback_cache_url="memory://local/?ttl=300&size=100",
     )
@@ -390,7 +390,7 @@ def test_provider_round_trip_to_second_worker(client, provider_class):
     reader = Client(
         FAKE_TEST_API_KEY,
         secret_key="reader-secret",
-        enable_local_evaluation=False,
+        poll_interval=0,
         send=False,
         flag_definition_cache_provider=provider,
     )

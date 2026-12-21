@@ -165,7 +165,7 @@ app.add_middleware(PosthogASGIMiddleware)
 ### `Client(...)`
 
 ```python
-Client(project_api_key: str, host=None, *, debug=False, max_queue_size=10000, send=True, on_error=None, flush_at=100, flush_interval=5.0, max_retries=3, sync_mode=False, timeout: float = 15, thread=1, poll_interval=30, personal_api_key=None, disabled=False, disable_geoip=True, is_server=True, historical_migration=False, feature_flags_request_timeout_seconds: float = 3, feature_flags_request_max_retries=1, super_properties=None, super_options=None, enable_exception_autocapture=False, log_captured_exceptions=False, project_root=None, privacy_mode=False, before_send=None, flag_fallback_cache_url=None, enable_local_evaluation=True, flag_definition_cache_provider: Optional[FlagDefinitionCacheProvider] = None, capture_exception_code_variables=False, code_variables_mask_patterns=None, code_variables_ignore_patterns=None, code_variables_mask_url_credentials=None, code_variables_detect_secrets=None, in_app_modules: list[str] | None = None, enable_exception_autocapture_rate_limiting=False, exception_autocapture_bucket_size=ExceptionCapture.DEFAULT_BUCKET_SIZE, exception_autocapture_refill_rate=ExceptionCapture.DEFAULT_REFILL_RATE, exception_autocapture_refill_interval_seconds=ExceptionCapture.DEFAULT_REFILL_INTERVAL_SECONDS, capture_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_max_queue_size: int = 1000, capture_ai_timeout: float = 30, capture_ai_max_event_bytes: Optional[int] = None, secret_key=None, metrics: Optional[dict] = None, enable_full_ai_capture=False, capture_trace_context=False, traces: Optional[dict] = None, app_host: Optional[str] = None, email_request_timeout_seconds: float = 15, email_request_max_retries: int = 2, migrated_from: Optional[str] = None, ai_trace_sample_rate: Optional[float] = None)
+Client(project_api_key: str, host=None, *, debug=False, max_queue_size=10000, send=True, on_error=None, flush_at=100, flush_interval=5.0, max_retries=3, sync_mode=False, timeout: float = 15, thread=1, poll_interval: Optional[float] = 30, personal_api_key=None, disabled=False, disable_geoip=True, is_server=True, historical_migration=False, feature_flags_request_timeout_seconds: float = 3, feature_flags_request_max_retries=1, super_properties=None, super_options=None, enable_exception_autocapture=False, log_captured_exceptions=False, project_root=None, privacy_mode=False, before_send=None, flag_fallback_cache_url=None, enable_local_evaluation=True, flag_definition_cache_provider: Optional[FlagDefinitionCacheProvider] = None, capture_exception_code_variables=False, code_variables_mask_patterns=None, code_variables_ignore_patterns=None, code_variables_mask_url_credentials=None, code_variables_detect_secrets=None, in_app_modules: list[str] | None = None, enable_exception_autocapture_rate_limiting=False, exception_autocapture_bucket_size=ExceptionCapture.DEFAULT_BUCKET_SIZE, exception_autocapture_refill_rate=ExceptionCapture.DEFAULT_REFILL_RATE, exception_autocapture_refill_interval_seconds=ExceptionCapture.DEFAULT_REFILL_INTERVAL_SECONDS, capture_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_max_queue_size: int = 1000, capture_ai_timeout: float = 30, capture_ai_max_event_bytes: Optional[int] = None, secret_key=None, metrics: Optional[dict] = None, enable_full_ai_capture=False, capture_trace_context=False, traces: Optional[dict] = None, app_host: Optional[str] = None, email_request_timeout_seconds: float = 15, email_request_max_retries: int = 2, migrated_from: Optional[str] = None, ai_trace_sample_rate: Optional[float] = None)
 ```
 
 Initialize a new PostHog client instance.
@@ -186,7 +186,7 @@ Name | Description
 `sync_mode` | If True, send each event synchronously instead of using background worker threads. This blocks the calling thread; in asyncio applications such as FastAPI, use `AsyncPosthog` instead. Default: `False`.
 `timeout` | `float`. HTTP request timeout in seconds for event uploads. Default: `15`.
 `thread` | Number of background consumer threads. Default: `1`.
-`poll_interval` | Seconds between local feature flag definition refreshes. Default: `30`.
+`poll_interval` | `Optional[float]`. Seconds between local feature flag definition refreshes. Defaults to 30. Values below 5, including negative values, are raised to 5 with a warning. `0` or `None` disables background polling; definitions still load once and `load_feature_flags()` still refreshes them. A value that isn't a number, such as a string read from an environment variable, falls back to 30 with a warning, and a value above one year is lowered to one year. Default: `30`.
 `secret_key` | A Personal API Key or Project Secret API Key, used to authenticate local feature flag evaluation, remote config payloads, and decrypted flag payloads. `emails` needs a Project Secret API Key with the `transactional_email:write` scope to send, and `transactional_email:read` or `transactional_email:write` for `emails.get`. Keep it on your server. For example, `posthog.Client(project_api_key, secret_key="phs_...")`. Default: `None`.
 `personal_api_key` | Deprecated alias for `secret_key`. Still honored for backwards compatibility; prefer `secret_key`, which also accepts a Project Secret API Key. Default: `None`.
 `disabled` | If True, disable captures and API requests. Useful in tests. Default: `False`.
@@ -209,7 +209,7 @@ Name | Description
 `enable_full_ai_capture` | Capture full AI content in PostHog AI wrapper events: skips string truncation and passes media (base64/data URIs) through unredacted. `privacy_mode` always wins. Wrapper events use the AI capture endpoint whether or not this is set. Defaults to False. Default: `False`.
 `before_send` | Optional callback that can modify or drop events before upload. Return `None` to drop an event. Context tags, context options, `super_properties`, `super_options` and the values the SDK adds, such as `$is_server`, `$geoip_disable` and `$os`, fill in before it runs, so it can change or remove them. If `before_send` raises or returns a non-dict, the SDK logs the error and drops the event. A hook returning a new dict must copy `event["options"]` to preserve capture options. Default: `None`.
 `flag_fallback_cache_url` | Optional feature flag fallback cache URL, such as `memory://local/?ttl=300&size=10000` or a Redis URL. Default: `None`.
-`enable_local_evaluation` | Whether to poll feature flag definitions for local evaluation when `secret_key` is configured with a [personal API key](https://app.posthog.com/settings/user-api-keys) or [project secret API key](https://app.posthog.com/settings/environment-secret-api-keys). Default: `True`.
+`enable_local_evaluation` | Whether to poll feature flag definitions for local evaluation when `secret_key` is configured with a [personal API key](https://app.posthog.com/settings/user-api-keys) or [project secret API key](https://app.posthog.com/settings/environment-secret-api-keys). `False` only stops background polling; definitions still load on first use and flags are still evaluated locally. Deprecated: use `poll_interval=0` to stop polling. In 9.0.0, `enable_local_evaluation=False` will turn local evaluation off. Default: `True`.
 `flag_definition_cache_provider` | `Optional[FlagDefinitionCacheProvider]`. Optional external cache provider for sharing feature flag definitions across workers, such as in Redis, rather than polling in each worker. Default: `None`.
 `capture_exception_code_variables` | Capture local variable values on exception stack frames. Default: `False`.
 `capture_trace_context` | When OpenTelemetry is installed and a valid span is active at capture time, add its trace and span IDs as `$trace_id` and `$span_id` properties to events captured with `capture()` and `capture_ai()`, so they can be correlated with backend traces. They fill after context tags and `super_properties`, before `before_send`. A `$trace_id` or `$span_id` from the event, a context tag or `super_properties` stops the SDK adding either ID. Exception events (`capture_exception`) always attach these IDs regardless of this setting. Defaults to False. Default: `False`.
@@ -1896,6 +1896,22 @@ posthog.shutdown()
 
 ## Flag definition loader
 
+### `Client.last_successful_flag_poll`
+
+```python
+last_successful_flag_poll: Optional[datetime]
+```
+
+Get the UTC time of the last poll that confirmed the local flag definitions are current.
+
+It moves when a poll applies the definitions in a 200 response, and when a 304 confirms the definitions already loaded. It does not move on network or API errors, quota limiting, a missing `secret_key`, a stale response that was ignored, or definitions read from a `flag_definition_cache_provider`, because none of those confirm the definitions are current. A value that stops moving means polling is failing and the client is evaluating the last definitions it loaded.
+
+**Returns:**
+
+Type | Description
+---- | -----------
+`Optional[datetime]` | The UTC datetime of that poll, or None before the first one.
+
 ### `Client.load_feature_flags`
 
 ```python
@@ -1904,7 +1920,7 @@ load_feature_flags()
 
 Load feature flags for local evaluation.
 
-Requires `secret_key`. Fetches definitions synchronously on the calling thread, and starts background polling every `poll_interval` seconds when `enable_local_evaluation=True`.
+Requires `secret_key`. Fetches definitions synchronously on the calling thread, and starts background polling every `poll_interval` seconds unless `poll_interval` is `0` or `None`, or `enable_local_evaluation=False`.
 
 **Examples:**
 
@@ -3899,6 +3915,8 @@ load_feature_flags()
 ```
 
 Load feature flag definitions from PostHog.
+
+Requires `secret_key`. Fetches definitions synchronously on the calling thread, and starts background polling every `poll_interval` seconds unless `poll_interval` is `0` or `None`, or `enable_local_evaluation=False`.
 
 **Examples:**
 

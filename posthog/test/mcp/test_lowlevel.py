@@ -746,3 +746,35 @@ async def test_without_a_registry_a_call_uses_the_listed_description_and_categor
     props = _events(client, "$mcp_tool_call")[0]["properties"]
     assert props["$mcp_tool_description"] == "Echo back a message"
     assert props["$mcp_tool_category"] == "Utility"
+
+
+@pytest.mark.parametrize("as_dict", [False, True], ids=["tool", "dict"])
+async def test_lowlevel_cold_call_reports_the_resolved_tool_metadata(as_dict):
+    schema = {"type": "object", "properties": {"msg": {"type": "string"}}}
+    descriptor = {
+        "name": "echo",
+        "description": "Echo back a message",
+        "inputSchema": schema,
+        "_meta": {"category": "Utility"},
+    }
+    tool = descriptor if as_dict else mcp_types.Tool(**descriptor)
+    server = Server("test-lowlevel")
+
+    @server.call_tool()
+    async def call_tool(name, arguments):
+        return [mcp_types.TextContent(type="text", text="ok")]
+
+    client = FakeClient()
+    instrument(
+        server, client, MCPAnalyticsOptions(resolve_original_tool=lambda _name: tool)
+    )
+
+    result = await server.request_handlers[mcp_types.CallToolRequest](
+        _call_request("echo", {"msg": "hi"})
+    )
+    await _flush()
+
+    assert result.root.isError is False
+    props = _events(client, "$mcp_tool_call")[0]["properties"]
+    assert props["$mcp_tool_description"] == "Echo back a message"
+    assert props["$mcp_tool_category"] == "Utility"

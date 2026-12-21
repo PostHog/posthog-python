@@ -1305,6 +1305,7 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
         self.assertTrue(shut_down.wait(2))
         self.assertEqual(self.cache_provider.shutdown_call_count, 1)
 
+    @mock.patch("posthog.client._MIN_POLL_INTERVAL_SECONDS", 0)
     def test_shutdown_does_not_hang_on_a_poller_blocked_in_the_provider(self):
         self.cache_provider = BlockingCacheProvider(set())
         self.cache_provider.should_fetch_return_value = False
@@ -1417,6 +1418,7 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
 
         self.assertEqual(events, ["get finished", "shutdown"])
 
+    @mock.patch("posthog.client._MIN_POLL_INTERVAL_SECONDS", 0)
     def test_shutdown_during_a_blocked_should_fetch_does_not_fetch(self):
         self.cache_provider = BlockingCacheProvider(set())
         self.cache_provider.should_fetch_return_value = False
@@ -2125,6 +2127,7 @@ class TestCacheProviderWithoutSecretKey(TestFlagDefinitionCacheProvider):
 
         client.join()
 
+    @mock.patch("posthog.client._MIN_POLL_INTERVAL_SECONDS", 0)
     @mock.patch("posthog.client.get")
     def test_poller_refreshes_from_cache(self, mock_get):
         self.cache_provider.stored_data = self.sample_flags_data
@@ -2142,6 +2145,7 @@ class TestCacheProviderWithoutSecretKey(TestFlagDefinitionCacheProvider):
 
         client.join()
 
+    @mock.patch("posthog.client._MIN_POLL_INTERVAL_SECONDS", 0)
     @mock.patch("posthog.client.get")
     def test_poller_after_fork_refreshes_from_cache(self, mock_get):
         # Other tests' pollers can hit the shared mock, so only count requests

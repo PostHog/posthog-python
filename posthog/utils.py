@@ -246,6 +246,53 @@ def _drop_invalid_distinct_id(logger: logging.Logger, msg: dict) -> bool:
     return True
 
 
+# json.dumps writes a high-low pair as two escapes that decode to one character, so only an unpaired surrogate breaks.
+_LONE_SURROGATE = re.compile(
+    r"[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]"
+)
+
+
+def _has_lone_surrogate(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and not value.isascii()
+        and _LONE_SURROGATE.search(value) is not None
+    )
+
+
+def _drop_ill_formed_ids(logger: logging.Logger, msg: dict) -> bool:
+    """True when the name or an ID of `msg` holds a lone surrogate, which capture rejects; logs once.
+
+    An ID is never repaired, because two broken IDs could become one.
+    """
+    properties = msg.get("properties")
+    if not isinstance(properties, dict):
+        properties = {}
+    if not (
+        _has_lone_surrogate(msg.get("event"))
+        or _has_lone_surrogate(msg.get("distinct_id"))
+        or _has_lone_surrogate(properties.get("$session_id"))
+        or _has_lone_surrogate(properties.get("$window_id"))
+    ):
+        return False
+    _warn_once(
+        logger,
+        "ill_formed_ids",  # pragma: no mutate
+        "Dropping an event whose name, distinct_id, $session_id or $window_id is not valid Unicode "
+        "(it holds a lone surrogate). Later events dropped for the same reason are not logged.",
+    )
+    return True
+
+
+def _drop_unsendable_event(logger: logging.Logger, msg: dict) -> bool:
+    """True when capture would reject `msg` for its name or IDs; logs each reason once."""
+    return (
+        _drop_invalid_event_name(logger, msg)
+        or _drop_invalid_distinct_id(logger, msg)
+        or _drop_ill_formed_ids(logger, msg)
+    )
+
+
 # The key types json.dumps can write; it converts the non-string ones to strings.
 _JSON_KEY_TYPES = (str, int, float, bool, type(None))
 

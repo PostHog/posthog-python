@@ -1,4 +1,7 @@
+import logging
 import threading
+
+_log = logging.getLogger("posthog")
 
 
 class Poller(threading.Thread):
@@ -17,4 +20,7 @@ class Poller(threading.Thread):
 
     def run(self):
         while not self.stopped.wait(self.interval.total_seconds()):
-            self.execute(*self.args, **self.kwargs)
+            try:
+                self.execute(*self.args, **self.kwargs)
+            except Exception:
+                _log.exception("[FEATURE FLAGS] Background flag polling failed")
