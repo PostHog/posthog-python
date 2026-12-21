@@ -546,7 +546,6 @@ privacy_mode = False  # type: bool
 before_send = None  # type: Optional[BeforeSendCallback]
 # Whether to enable feature flag polling for local evaluation by default. Defaults to True.
 # Deprecated as a way to stop polling: set `poll_interval` to 0 or None instead.
-# We recommend setting this to False if you are only using the personalApiKey for evaluating remote config payloads via `get_remote_config_payload` and not using local evaluation.
 enable_local_evaluation = True  # type: bool
 flag_definition_cache_provider = None  # type: Optional[FlagDefinitionCacheProvider]
 # Captures full AI content in AI SDK wrapper events: skips truncation and

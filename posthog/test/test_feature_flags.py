@@ -4451,6 +4451,35 @@ class TestLocalEvaluation(unittest.TestCase):
             any("polling is disabled" in str(c) for c in warning.call_args_list)
         )
 
+    @parameterized.expand(
+        [
+            ("string", "30"),
+            ("nan", float("nan")),
+            ("true", True),
+            ("false", False),
+        ]
+    )
+    @mock.patch("posthog.client.Poller")
+    def test_poll_interval_that_is_not_a_number_uses_the_default_with_a_warning(
+        self, _name, poll_interval, _patch_poll
+    ):
+        with self.assertLogs("posthog", level="WARNING") as logs:
+            client = Client(FAKE_TEST_API_KEY, poll_interval=poll_interval)
+        self.assertEqual(client.poll_interval, 30)
+        self.assertTrue(any("is not a number" in line for line in logs.output))
+
+    @parameterized.expand([("infinity", float("inf")), ("huge", 1e12)])
+    @mock.patch("posthog.client.Poller")
+    def test_poll_interval_above_the_maximum_is_lowered_with_a_warning(
+        self, _name, poll_interval, _patch_poll
+    ):
+        with self.assertLogs("posthog", level="WARNING") as logs:
+            client = Client(FAKE_TEST_API_KEY, poll_interval=poll_interval)
+        self.assertEqual(client.poll_interval, 365 * 24 * 60 * 60)
+        self.assertTrue(any("above the maximum" in line for line in logs.output))
+        # The interval must be usable by the poller's timedelta.
+        datetime.timedelta(seconds=client.poll_interval)
+
     def _polling_disabled_client_with_clock(self):
         client = Client(FAKE_TEST_API_KEY, secret_key="test", poll_interval=0)
         now = [1000.0]
@@ -4550,6 +4579,69 @@ class TestLocalEvaluation(unittest.TestCase):
         self._read_locally(client)
         self.assertEqual(patch_get.call_count, 3)
         patch_poll.assert_not_called()
+
+    @parameterized.expand([("unauthorized", 401), ("quota_limited", 402)])
+    @mock.patch("posthog.client.Poller")
+    @mock.patch("posthog.client.get")
+    def test_enable_local_evaluation_false_does_not_retry_after_unauthorized_or_quota_limited_first_load(
+        self, _name, status, patch_get, _patch_poll
+    ):
+        # As on 8.x main: a 401/402 clears definitions to [] and reads stop loading.
+        patch_get.side_effect = APIError(status, f"status {status}")
+        client = Client(
+            FAKE_TEST_API_KEY, secret_key="test", enable_local_evaluation=False
+        )
+        now = [1000.0]
+        client._definition_load_clock = lambda: now[0]
+
+        self.assertIsNone(self._read_locally(client))
+        for _ in range(3):
+            now[0] += 120
+            self.assertIsNone(self._read_locally(client))
+        self.assertEqual(patch_get.call_count, 1)
+
+    @parameterized.expand([("unauthorized", 401), ("quota_limited", 402)])
+    @mock.patch("posthog.client.flags")
+    @mock.patch("posthog.client.get")
+    def test_repeated_unauthorized_or_quota_limited_retries_keep_the_fallback_cache(
+        self, _name, status, patch_get, patch_flags
+    ):
+        from posthog.request import RequestsTimeout
+        from posthog.types import FeatureFlagResult
+
+        patch_get.side_effect = APIError(status, f"status {status}")
+        client = Client(
+            FAKE_TEST_API_KEY,
+            secret_key="test",
+            poll_interval=0,
+            flag_fallback_cache_url="memory://local/?ttl=300&size=100",
+        )
+        now = [1000.0]
+        client._definition_load_clock = lambda: now[0]
+        self._read_locally(client)
+        cached = FeatureFlagResult(
+            key="beta-feature",
+            enabled=True,
+            variant=None,
+            payload=None,
+            reason="cached",
+        )
+        client.flag_cache.set_cached_flag(
+            "distinct_id",
+            "beta-feature",
+            cached,
+            flag_definition_version=client.flag_definition_version,
+        )
+        # More failed retries while no definitions were ever loaded.
+        for _ in range(3):
+            now[0] += 120
+            self._read_locally(client)
+        self.assertGreater(patch_get.call_count, 1)
+
+        patch_flags.side_effect = RequestsTimeout("timeout")
+        self.assertEqual(
+            client.get_feature_flag_result("beta-feature", "distinct_id"), cached
+        )
 
     @parameterized.expand([("unauthorized", 401), ("quota_limited", 402)])
     @mock.patch("posthog.client.Poller")

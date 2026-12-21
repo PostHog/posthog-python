@@ -223,6 +223,9 @@ _ATEXIT_FLUSH_TIMEOUT_SECONDS = 1.0
 # overrun it by up to the client's request timeout.
 _TRACES_SHUTDOWN_FLUSH_SECONDS = 30.0
 _MIN_POLL_INTERVAL_SECONDS = 5
+_DEFAULT_POLL_INTERVAL_SECONDS = 30
+# One year. Larger values overflow timedelta and the poller's wait.
+_MAX_POLL_INTERVAL_SECONDS = 365 * 24 * 60 * 60
 # With polling disabled, reads retry a failed first definition load after this
 # backoff, doubled after each further failure up to the maximum.
 _DEFINITION_LOAD_RETRY_BACKOFF_SECONDS = 5
@@ -1315,7 +1318,7 @@ class Client(object):
         sync_mode=False,
         timeout: float = 15,
         thread=1,
-        poll_interval=30,
+        poll_interval: Optional[float] = 30,
         personal_api_key=None,
         disabled=False,
         disable_geoip=True,
@@ -1859,6 +1862,11 @@ class Client(object):
                 "evaluation off and evaluate every flag remotely.",
                 DeprecationWarning,
                 stacklevel=2,
+            )
+            # Python hides DeprecationWarning outside __main__ by default.
+            self.log.warning(
+                "[FEATURE FLAGS] enable_local_evaluation=False is deprecated for stopping polling; "
+                "use poll_interval=0 instead. In posthog 9.0.0 it will turn local evaluation off."
             )
         if (
             not self.disabled
@@ -3600,8 +3608,28 @@ class Client(object):
     def _normalize_poll_interval(self, poll_interval):
         # type: (Optional[float]) -> Optional[float]
         """Return the polling interval to use; ``0`` or ``None`` disables polling."""
-        if poll_interval is None or poll_interval == 0:
+        if poll_interval is None:
+            return None
+        if (
+            isinstance(poll_interval, bool)
+            or not isinstance(poll_interval, (int, float))
+            or math.isnan(poll_interval)
+        ):
+            self.log.warning(
+                "[FEATURE FLAGS] poll_interval %r is not a number; using the default of %s seconds.",
+                poll_interval,
+                _DEFAULT_POLL_INTERVAL_SECONDS,
+            )
+            return _DEFAULT_POLL_INTERVAL_SECONDS
+        if poll_interval == 0:
             return poll_interval
+        if poll_interval > _MAX_POLL_INTERVAL_SECONDS:
+            self.log.warning(
+                "[FEATURE FLAGS] poll_interval %s is above the maximum; lowered to %s seconds.",
+                poll_interval,
+                _MAX_POLL_INTERVAL_SECONDS,
+            )
+            return _MAX_POLL_INTERVAL_SECONDS
         if poll_interval < _MIN_POLL_INTERVAL_SECONDS:
             self.log.warning(
                 "[FEATURE FLAGS] poll_interval %s is below the minimum; raised to %s seconds.",
@@ -5011,7 +5039,8 @@ class Client(object):
                     self._flag_definition_published_generation = fetch_generation
                     self._flag_definition_cache_generation = fetch_generation
 
-                    if self.flag_cache:
+                    # Only invalidate cached results when there were definitions to clear.
+                    if self.flag_cache and old_fingerprint:
                         self.flag_definition_version += 1
                         self.flag_cache._advance_generation(
                             self.flag_definition_version,
@@ -5036,8 +5065,9 @@ class Client(object):
                     self._flag_definition_published_generation = fetch_generation
                     self._flag_definition_cache_generation = fetch_generation
 
-                    # Invalidate results without waiting for external cache I/O.
-                    if self.flag_cache:
+                    # Invalidate results without waiting for external cache I/O, but only
+                    # when there were definitions to clear.
+                    if self.flag_cache and old_fingerprint:
                         self.flag_definition_version += 1
                         self.flag_cache._advance_generation(
                             self.flag_definition_version,
@@ -5052,7 +5082,7 @@ class Client(object):
                 else:
                     self.log.error(f"[FEATURE FLAGS] Error loading feature flags: {e}")
         except Exception as e:
-            if self.poll_interval:
+            if self.enable_local_evaluation and self.poll_interval:
                 self.log.warning(
                     "[FEATURE FLAGS] Fetching feature flags failed with following error. We will retry in %s seconds."
                     % self.poll_interval
@@ -5132,8 +5162,8 @@ class Client(object):
         """
         if not self.personal_api_key:
             return
-        # enable_local_evaluation=False only stops the poller, like poll_interval=0.
-        if (self.poll_interval and self.enable_local_evaluation) or self.disabled:
+        # enable_local_evaluation=False keeps its 8.x behaviour: load once, no retries.
+        if self.poll_interval or not self.enable_local_evaluation or self.disabled:
             if self.feature_flags is None:
                 self.load_feature_flags()
             return

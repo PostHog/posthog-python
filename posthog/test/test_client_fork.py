@@ -59,18 +59,20 @@ class TestClientFork(unittest.TestCase):
     def test_reinit_after_fork_skips_poller_when_poll_interval_disabled(
         self, mock_poller
     ):
-        client = Client(
-            FAKE_TEST_API_KEY,
-            secret_key=FAKE_TEST_API_KEY,
-            send=False,
-            enable_local_evaluation=True,
-            poll_interval=0,
-        )
+        for poll_interval in (0, None):
+            with self.subTest(poll_interval=poll_interval):
+                client = Client(
+                    FAKE_TEST_API_KEY,
+                    secret_key=FAKE_TEST_API_KEY,
+                    send=False,
+                    enable_local_evaluation=True,
+                    poll_interval=poll_interval,
+                )
 
-        client._reinit_after_fork()
+                client._reinit_after_fork()
 
-        mock_poller.assert_not_called()
-        self.assertIsNone(client.poller)
+                mock_poller.assert_not_called()
+                self.assertIsNone(client.poller)
 
     @mock.patch("posthog.client.Poller")
     def test_reinit_after_fork_restarts_poller_when_enabled(self, mock_poller):
@@ -116,16 +118,26 @@ class TestClientFork(unittest.TestCase):
         old_publication_lock.acquire()
         old_cache_write_lock.acquire()
 
+        old_retry_lock = client._definition_load_retry_lock
+        old_retry_lock.acquire()
+        # A load was in flight in the parent when it forked.
+        client._definition_loads_in_flight = 1
+        client._definition_loading_thread_ids = [12345]
+
         try:
             client._reinit_after_fork()
             for new_lock, old_lock in (
                 (client._flag_definition_publication_lock, old_publication_lock),
                 (client._flag_definition_cache_write_lock, old_cache_write_lock),
+                (client._definition_load_retry_lock, old_retry_lock),
             ):
                 self.assertIsNot(new_lock, old_lock)
                 self.assertTrue(new_lock.acquire(blocking=False))
                 new_lock.release()
+            self.assertEqual(client._definition_loads_in_flight, 0)
+            self.assertEqual(client._definition_loading_thread_ids, [])
         finally:
+            old_retry_lock.release()
             old_cache_write_lock.release()
             old_publication_lock.release()
 
