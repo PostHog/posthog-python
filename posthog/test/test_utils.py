@@ -316,6 +316,16 @@ class TestUtils(unittest.TestCase):
         assert utils.clean([complex(1, 0)]) == [None]
         assert utils.clean(1 + 2j) is None
 
+def test_clean_number_too_large_for_float(self):
+    # A Fraction beyond float range must not raise out of capture; it
+    # becomes non-finite, which the encoder writes as null, matching a
+    # huge Decimal or a float("inf") property.
+    assert utils.clean({"score": Fraction(10**400), "ok": 1.5}) == {
+        "score": float("inf"),
+        "ok": 1.5,
+    }
+    assert utils.clean(Fraction(-(10**400))) == float("-inf")
+
     def test_clean_with_dates(self):
         dict_with_dates = {
             "birthdate": date(1980, 1, 1),
