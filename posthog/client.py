@@ -4314,10 +4314,7 @@ class Client(object):
             self._run_lifecycle_cleanup(
                 "Failed to shut down feature flag cache provider during lifecycle cleanup",
                 lambda: self._shutdown_flag_definition_cache_provider(
-                    provider_deadline
-                    if provider_call_was_running
-                    or self._flag_definition_cache_provider_call_running()
-                    else None
+                    provider_deadline if provider_call_was_running else None
                 ),
                 errors,
             )
@@ -5034,6 +5031,9 @@ class Client(object):
                     "should_fetch_flag_definitions"
                 )
             except Exception as e:
+                # A call that waited behind shutdown fails once the provider closes.
+                if self._flag_definition_cache_provider_is_closed():
+                    return
                 self.log.error(
                     f"[FEATURE FLAGS] Cache provider should_fetch error: {e}"
                 )
@@ -5089,7 +5089,8 @@ class Client(object):
                 _with_cached_v2_flags(cached_data), _from_cache=True
             )
         except Exception as e:
-            self.log.error(f"[FEATURE FLAGS] Cache provider get error: {e}")
+            if not self._flag_definition_cache_provider_is_closed():
+                self.log.error(f"[FEATURE FLAGS] Cache provider get error: {e}")
             return False
 
         self._warn_unresolvable_flags()
@@ -5207,9 +5208,10 @@ class Client(object):
                                 "on_flag_definitions_received", cache_data_to_store
                             )
                         except Exception as e:
-                            self.log.error(
-                                f"[FEATURE FLAGS] Cache provider store error: {e}"
-                            )
+                            if not self._flag_definition_cache_provider_is_closed():
+                                self.log.error(
+                                    f"[FEATURE FLAGS] Cache provider store error: {e}"
+                                )
                             # Flags are already in memory, so continue normally
 
         except APIError as e:

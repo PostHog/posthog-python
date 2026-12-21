@@ -1036,6 +1036,41 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
         self.assertEqual(mock_get.call_count, api_calls)
 
     @mock.patch("posthog.client.get")
+    def test_provider_calls_refused_by_a_shutdown_they_waited_behind_are_not_logged(
+        self, mock_get
+    ):
+        self.cache_provider = MockCacheProvider()
+        mock_get.return_value = GetResponse(
+            data=self.sample_flags_data, etag="test-etag", not_modified=False
+        )
+        client = self._create_client_with_cache()
+        original_call = client._call_flag_definition_cache_provider
+
+        def call_waiting_behind_shutdown(method, *args):
+            # The call passed the closed checks, then waited for the provider slot
+            # while shutdown closed the provider.
+            client._flag_definition_cache_provider_closed = True
+            return original_call(method, *args)
+
+        cases = {
+            "should_fetch": lambda: client._load_feature_flags(),
+            "get": lambda: client._load_flag_definitions_from_cache_provider(),
+            "store": lambda: client._fetch_feature_flags_from_api(),
+        }
+        for name, run in cases.items():
+            with self.subTest(name):
+                client._flag_definition_cache_provider_closed = False
+                with (
+                    mock.patch.object(
+                        client,
+                        "_call_flag_definition_cache_provider",
+                        side_effect=call_waiting_behind_shutdown,
+                    ),
+                    self.assertNoLogs("posthog", level="ERROR"),
+                ):
+                    run()
+
+    @mock.patch("posthog.client.get")
     def test_sync_shutdown_waits_for_a_timed_out_async_call(self, mock_get):
         import asyncio
 
@@ -1369,7 +1404,9 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
                 enable_local_evaluation=False,
             )
             load = threading.Thread(target=client._load_feature_flags)
-            with self.assertLogs("posthog", level="ERROR"):
+            # The read times out after shutdown closed the provider, so it isn't
+            # reported.
+            with self.assertNoLogs("posthog", level="ERROR"):
                 load.start()
                 self.assertTrue(call_started.wait(1))
                 # Queued behind the async call, which times out while it waits,
