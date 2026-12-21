@@ -464,11 +464,13 @@ Attributes:
         ``super_properties`` and ``super_options`` fill in before it runs, so
         it can change or remove them.
     enable_local_evaluation: Whether to poll feature flag definitions for local
-        evaluation when a personal API key is configured. ``False`` only stops
-        background polling. Deprecated: use ``poll_interval=0`` instead. In
-        9.0.0, ``enable_local_evaluation=False`` will turn local evaluation off.
+        evaluation when a personal API key or a flag definition cache provider is
+        configured. With a key, ``False`` only stops background polling.
+        Deprecated: use ``poll_interval=0`` instead. In 9.0.0,
+        ``enable_local_evaluation=False`` will turn local evaluation off.
     flag_definition_cache_provider: Optional external cache provider for sharing
-        feature flag definitions across workers.
+        feature flag definitions across workers. Without secret_key, definitions
+        are read only from this cache.
     capture_exception_code_variables: Capture local variable values on exception
         stack frames.
     capture_trace_context: When OpenTelemetry is installed and a valid span is
