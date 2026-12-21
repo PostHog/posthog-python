@@ -416,16 +416,16 @@ async def test_a_failed_earlier_flush_does_not_reach_the_loop_exception_handler(
     loop.set_exception_handler(lambda _loop, context: loop_errors.append(context))
     release = threading.Event()
     client = StalledFlushClient(release, error=RuntimeError("network down"))
-    first = asyncio.ensure_future(instrument(make_server(), client).flush())
+    flushes = [asyncio.ensure_future(instrument(make_server(), client).flush())]
     try:
         await client.stalled()
         waits = _WaitsOn(_sink._client_flushes[client])
         monkeypatch.setattr(_sink, "asyncio", waits)
-        second = asyncio.ensure_future(instrument(make_server(), client).flush())
+        flushes.append(asyncio.ensure_future(instrument(make_server(), client).flush()))
         await asyncio.wait_for(waits.entered.wait(), DEADLOCK_SECONDS)
     finally:
         release.set()
-    await asyncio.wait_for(asyncio.gather(first, second), DEADLOCK_SECONDS)
+        await asyncio.wait_for(asyncio.gather(*flushes), DEADLOCK_SECONDS)
     gc.collect()
     await asyncio.sleep(0)
 
