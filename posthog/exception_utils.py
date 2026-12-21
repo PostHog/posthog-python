@@ -1691,19 +1691,20 @@ def _redact_embedded_secrets(value):
 # The value is parsed apart, and only for a sensitive name, which keeps the scan linear
 # on `x=x=x=...`.
 _NAMED_VALUE_NAME_RE = re.compile(
-    r"""(?<![A-Za-z0-9_-])(?:[bBuU]?(["']))?([A-Za-z_][A-Za-z0-9_-]{0,63})(?(1)\1)"""
-    r"""[ \t]*(?:=(?!=)|:(?!:))[ \t]*"""
+    r"""(?<![A-Za-z0-9_-])(?:[bBuU]?(["']))?([A-Za-z0-9_][A-Za-z0-9_-]{0,63})(?(1)\1)"""
+    r"""[ \t]*(=(?!=)|:(?!:))[ \t]*"""
 )
 _QUOTED_TEXT = r""""(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'"""
-# A string literal with its prefix, as in `b'...'`, or a run of bare text.
+# A string literal with its prefix, as in `b'...'`.
 _NAMED_VALUE_QUOTED_RE = re.compile(r"([A-Za-z]{0,2})(" + _QUOTED_TEXT + ")")
-# Bare text ends at a space or at `&`. A comma or a closing bracket can be part of a
-# password, so it is redacted with the value.
-_NAMED_VALUE_BARE_RE = re.compile(r"""[^\s&'"]+""")
-_NAMED_VALUE_LITERAL_RE = re.compile(r"(?:none|null|true|false)(?![A-Za-z0-9_])", re.I)
+# A constant is the whole value only when the text stops after it. In `pw=true,hunter2`
+# the password goes on.
+_NAMED_VALUE_LITERAL_RE = re.compile(
+    r"""(?:none|null|true|false)[,;)\]}>]*(?=[\s&'"]|$)""", re.IGNORECASE
+)
+_NAMED_VALUE_BARE_RE = re.compile(r"[^\s&]+")
 _BRACKET_TOKEN_RE = re.compile(_QUOTED_TEXT + r"|[\[\](){}]")
 _OPENING_BRACKETS = "[({"
-_NAMED_VALUE_CLOSING_PUNCTUATION = ",;)]}>"
 _COOKIE_HEADER_NAMES = frozenset(("cookie", "set_cookie"))
 
 
@@ -1722,51 +1723,59 @@ def _bracketed_value_end(value, start):
     return len(value)
 
 
-def _named_value_span(value, start, name):
-    """Return ``(redact_start, redact_end, resume)`` for the value that starts at
-    ``start`` and belongs to a sensitive name, or ``None`` when there is nothing to
-    redact."""
+def _value_ends_at(value, end):
+    # A collection or a string literal is the whole value only when a delimiter follows
+    # it. In `pw=()hunter2` and `pw=''hunter2` the password goes on.
+    return end >= len(value) or value[end] in " \t\r\n,;&)]}>"
+
+
+def _line_end(value, start):
+    end = value.find("\n", start)
+    return len(value) if end == -1 else end
+
+
+def _named_value_span(value, start, match):
+    """Return ``(redact_start, redact_end)`` for the value that starts at ``start`` and
+    belongs to the sensitive name in ``match``, or ``None`` when it is empty or a
+    constant. When the shape of the value is unclear, more of the text is redacted."""
     if start >= len(value):
         return None
+    name_is_quoted, name, separator = match.groups()
+    if _normalize_exact_name(name) in _COOKIE_HEADER_NAMES and not name_is_quoted:
+        # Every pair of a cookie header can be a credential.
+        return start, _line_end(value, start)
+
     first = value[start]
     if first in _OPENING_BRACKETS:
         # A collection is redacted whole, because any item in it can be the secret.
         end = _bracketed_value_end(value, start)
-        if end - start <= 2:
-            return None
-        return start, end, end
+        if _value_ends_at(value, end):
+            return None if end - start <= 2 else (start, end)
     quoted = _NAMED_VALUE_QUOTED_RE.match(value, start)
-    if quoted is not None:
+    if quoted is not None and _value_ends_at(value, quoted.end()):
         if quoted.end(2) - quoted.start(2) <= 2:
             return None
-        return quoted.start(2) + 1, quoted.end(2) - 1, quoted.end(2)
-    if first in "'\"":
+        return quoted.start(2) + 1, quoted.end(2) - 1
+    if _NAMED_VALUE_LITERAL_RE.match(value, start) is not None:
+        return None
+
+    if separator == ":" and not name_is_quoted:
+        # A header value runs to the end of its line and can hold any character.
+        end = _line_end(value, start)
+    elif first in "'\"":
         # An opening quote that never closes, as in truncated text.
-        return start + 1, len(value), len(value)
-    bare = _NAMED_VALUE_BARE_RE.match(value, start)
-    if bare is None:
-        return None
-    literal = _NAMED_VALUE_LITERAL_RE.match(value, start)
-    if literal is not None and not bare.group()[literal.end() - start :].strip(
-        _NAMED_VALUE_CLOSING_PUNCTUATION
-    ):
-        return None
-    end = bare.end()
-    if _normalize_exact_name(name) in _COOKIE_HEADER_NAMES:
-        line_end = value.find("\n", end)
-        end = len(value) if line_end == -1 else line_end
-    elif end < len(value) and value[end] in "'\"":
-        # Bare text that runs into a quote, as in `pass=abc"def"`.
-        rest = _named_value_span(value, end, name)
-        if rest is not None:
-            end = rest[2]
-    return start, end, end
+        end = len(value)
+    else:
+        bare = _NAMED_VALUE_BARE_RE.match(value, start)
+        if bare is None:
+            return None
+        end = bare.end()
+    return (start, end) if value[start:end].strip() else None
 
 
 def _redact_named_values(value, config):
     """Redact the value that follows a sensitive name inside a string, keeping the name
-    and the rest of the text. A `Cookie:` header is redacted to the end of its line,
-    because every pair in it can be a credential."""
+    and the rest of the text."""
     if "=" not in value and ":" not in value:
         return value
     parts = []
@@ -1787,13 +1796,13 @@ def _redact_named_values(value, config):
             ) or _is_sensitive_exact_name(name, config)
         if not is_sensitive:
             continue
-        span = _named_value_span(value, pos, name)
+        span = _named_value_span(value, pos, match)
         if span is None:
             continue
-        redact_start, redact_end, pos = span
+        redact_start, redact_end = span
         parts.append(value[copied:redact_start])
         parts.append(CODE_VARIABLES_REDACTED_VALUE)
-        copied = redact_end
+        copied = pos = max(redact_end, pos)
     if not parts:
         return value
     parts.append(value[copied:])
@@ -2190,7 +2199,7 @@ def _mask_sequence(value, config, seen, depth):
 
 
 _PAIR_NAME_MAX_LENGTH = 64
-_PAIR_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
+_PAIR_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+")
 
 
 def _is_masked_pair_name(name, config, value):

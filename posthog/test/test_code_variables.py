@@ -401,6 +401,7 @@ class TestRequestScopeMasking:
             # a header pair that is a list, as after a JSON round trip
             ["x-api-key", "lowentropyvalue1"],
             (b"x.api-key", b"lowentropyvalue1"),
+            (b"3scale-api-key", b"lowentropyvalue1"),
             [b"cookie", b"theme=dark; sessionid=" + _OPAQUE_TOKEN.encode()],
             ("_x_token", "lowentropyvalue1"),
             (b"_x_token", b"lowentropyvalue1"),
@@ -693,8 +694,15 @@ class TestNamedValueMasking:
             ("user=bob pw=a,hunter2) next", "user=bob pw=%s next" % REDACTED),
             ("pw=`hunter2` next", "pw=%s next" % REDACTED),
             ("pw=true,hunter2", "pw=" + REDACTED),
+            # a literal that the password runs on from
+            ("page=2&pw=()hunter2", "page=2&pw=" + REDACTED),
+            ("user=bob pw=ab''hunter2", "user=bob pw=" + REDACTED),
+            # a header value runs to the end of its line
+            ("X-Api-Key: &hunter2\nHost: a", "X-Api-Key: %s\nHost: a" % REDACTED),
+            ("X-Api-Key: abc&hunter2 x", "X-Api-Key: " + REDACTED),
+            ("Cookie: &pref=dark; ref=hunter2", "Cookie: " + REDACTED),
             # text that is cut off or runs into a quote
-            ("pass='hunter2", "pass='" + REDACTED),
+            ("pass='hunter2", "pass=" + REDACTED),
             ('pass=hunter"2" tail', "pass=%s tail" % REDACTED),
         ],
     )
@@ -714,6 +722,8 @@ class TestNamedValueMasking:
             "sid: ",
             "session expired",
             "Login(session=None, csrf=True) failed",
+            '{"session":null,"csrf":false}',
+            '{"pass": "", "pw": []}',
             "pass=[] pw={} sid='' csrf=\"\" next",
         ],
     )
