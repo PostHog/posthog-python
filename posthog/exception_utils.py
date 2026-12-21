@@ -2126,12 +2126,15 @@ def _mask_mapping_item(item, config, seen, depth):
 
 
 def _is_sensitive_name_item(item, config):
-    if isinstance(item, (bytes, bytearray)):
-        if len(item) > _MAX_VALUE_LENGTH_FOR_PATTERN_MATCH:
-            return False
-        item = item.decode("latin-1")
-    elif not isinstance(item, str) or len(item) > _MAX_VALUE_LENGTH_FOR_PATTERN_MATCH:
+    if not isinstance(item, (str, bytes, bytearray)):
         return False
+    if len(item) > _MAX_VALUE_LENGTH_FOR_PATTERN_MATCH:
+        # Too long to scan, so it can't be ruled out as a name.
+        return True
+    if _is_sensitive_exact_name(item, config):
+        return True
+    if not isinstance(item, str):
+        item = item.decode("latin-1")
     return _name_matches_mask(item, config)
 
 

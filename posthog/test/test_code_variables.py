@@ -375,8 +375,27 @@ class TestByteStringMasking:
             collections.deque([b"x-api-key", b"hunter2"]),
             {"password", "hunter2"},
             {"password": 1, "hunter2": 2}.keys(),
+            # names that are matched whole
+            collections.deque(["pw", "hunter2"]),
+            collections.deque([b"cookie", b"ref=hunter2"]),
+            # a name that is too long to scan
+            collections.deque(
+                ["a" * (_MAX_VALUE_LENGTH_FOR_PATTERN_MATCH + 1), "hunter2"]
+            ),
+            collections.deque(
+                [b"a" * (_MAX_VALUE_LENGTH_FOR_PATTERN_MATCH + 1), b"hunter2"]
+            ),
         ],
-        ids=["deque", "deque-bytes", "set", "dict_keys"],
+        ids=[
+            "deque",
+            "deque-bytes",
+            "set",
+            "dict_keys",
+            "exact-name",
+            "exact-name-bytes",
+            "long-name",
+            "long-name-bytes",
+        ],
     )
     def test_unindexed_collection_with_a_sensitive_name_is_redacted_whole(self, value):
         assert mask(value) == REDACTED
