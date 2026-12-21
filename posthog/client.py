@@ -273,7 +273,9 @@ def _check_cached_flags(flags: Any, field: str) -> None:
             raise _MalformedFlagDefinitionCacheData(
                 f"{field} has a flag without a non-blank string key"
             )
-        if not isinstance(flag.get("filters"), dict):
+        # The definitions endpoint can serve a legacy flag's filters as null,
+        # which evaluation reads as empty filters.
+        if "filters" not in flag or not isinstance(flag["filters"], (dict, type(None))):
             raise _MalformedFlagDefinitionCacheData(
                 f"{field} has a flag without a filters dict"
             )

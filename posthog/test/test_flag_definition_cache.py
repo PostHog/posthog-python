@@ -1802,18 +1802,17 @@ class TestMalformedCacheData(TestFlagDefinitionCacheProvider):
                 "cohorts": {},
             }
             for name, filters in (
-                ("null", None),
                 ("a string", "bad"),
                 ("a list", []),
                 ("an int", 123),
                 ("true", True),
             )
         },
-        "flags_v2 flag with filters null": {
+        "flags_v2 flag with filters a string": {
             "flags": [{"key": "x", "filters": {}}],
             "group_type_mapping": {},
             "cohorts": {},
-            "flags_v2": [{"key": "y", "filters": None}],
+            "flags_v2": [{"key": "y", "filters": "bad"}],
         },
         "group_type_mapping a list": {
             "flags": [{"key": "x", "filters": {}}],
@@ -1882,6 +1881,34 @@ class TestMalformedCacheData(TestFlagDefinitionCacheProvider):
                 )
                 mock_get.assert_not_called()
                 client.join()
+
+    @mock.patch("posthog.client.get")
+    def test_cached_flags_with_null_filters_load_like_the_api(self, mock_get):
+        # The legacy definitions endpoint can serve a flag whose stored filters
+        # are JSON null, which the API path evaluates as empty filters.
+        self.cache_provider.should_fetch_return_value = False
+        self.cache_provider.stored_data = {
+            "flags": [
+                {"key": "legacy-flag", "active": True, "filters": None},
+                {"key": "x", "active": True, "filters": {"groups": []}},
+            ],
+            "group_type_mapping": {},
+            "cohorts": {},
+            "flags_v2": [{"key": "legacy-v2", "active": True, "filters": None}],
+        }
+
+        client = self._create_client_with_cache()
+        with self.assertNoLogs("posthog", level="ERROR"):
+            client._load_feature_flags()
+
+        self.assertEqual(
+            sorted(flag["key"] for flag in client.feature_flags),
+            ["legacy-flag", "legacy-v2", "x"],
+        )
+        self.assertFalse(
+            client.get_feature_flag("legacy-flag", "user", only_evaluate_locally=True)
+        )
+        mock_get.assert_not_called()
 
     @mock.patch("posthog.client.get")
     def test_malformed_cache_data_falls_back_to_api_when_no_flags_loaded(
