@@ -5001,6 +5001,9 @@ class Client(object):
             self._load_flag_definitions_from_cache_provider()
             return
 
+        # Once shutdown closes the provider, a load quietly does nothing.
+        if self._flag_definition_cache_provider_closed:
+            return
         should_fetch = True
         if self._flag_definition_cache_provider is not None:
             try:
@@ -5014,6 +5017,8 @@ class Client(object):
                 # Fail-safe: fetch from API if cache provider errors
                 should_fetch = True
 
+        if self._flag_definition_cache_provider_closed:
+            return
         if not should_fetch:
             if self._load_flag_definitions_from_cache_provider():
                 return

@@ -1023,7 +1023,7 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
 
         api_calls = mock_get.call_count
 
-        with self.assertLogs("posthog", level="ERROR"):
+        with self.assertNoLogs("posthog", level="ERROR"):
             client._load_feature_flags()
 
         self.assertEqual(
