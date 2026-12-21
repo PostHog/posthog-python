@@ -4468,7 +4468,9 @@ class TestLocalEvaluation(unittest.TestCase):
         self.assertEqual(client.poll_interval, 30)
         self.assertTrue(any("is not a number" in line for line in logs.output))
 
-    @parameterized.expand([("infinity", float("inf")), ("huge", 1e12)])
+    @parameterized.expand(
+        [("infinity", float("inf")), ("huge", 1e12), ("huge_int", 10**400)]
+    )
     @mock.patch("posthog.client.Poller")
     def test_poll_interval_above_the_maximum_is_lowered_with_a_warning(
         self, _name, poll_interval, _patch_poll
@@ -4479,6 +4481,13 @@ class TestLocalEvaluation(unittest.TestCase):
         self.assertTrue(any("above the maximum" in line for line in logs.output))
         # The interval must be usable by the poller's timedelta.
         datetime.timedelta(seconds=client.poll_interval)
+
+    @mock.patch("posthog.client.Poller")
+    def test_poll_interval_hugely_negative_int_is_raised_to_the_minimum(
+        self, _patch_poll
+    ):
+        client = Client(FAKE_TEST_API_KEY, poll_interval=-(10**400))
+        self.assertEqual(client.poll_interval, 5)
 
     def _polling_disabled_client_with_clock(self):
         client = Client(FAKE_TEST_API_KEY, secret_key="test", poll_interval=0)

@@ -3613,7 +3613,7 @@ class Client(object):
         if (
             isinstance(poll_interval, bool)
             or not isinstance(poll_interval, (int, float))
-            or math.isnan(poll_interval)
+            or (isinstance(poll_interval, float) and math.isnan(poll_interval))
         ):
             self.log.warning(
                 "[FEATURE FLAGS] poll_interval %r is not a number; using the default of %s seconds.",
