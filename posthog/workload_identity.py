@@ -590,6 +590,9 @@ _REFRESH_JITTER = 0.1
 _BACKOFF_BASE_SECONDS = 1.0
 _BACKOFF_JITTER = 0.25
 _MAX_BACKOFF_SECONDS = 300.0
+# 2 ** 9 seconds already passes the 300-second cap.
+_MAX_BACKOFF_EXPONENT = 9
+_RUNNER_CLOSE_TIMEOUT_SECONDS = 1.0
 _TERMINAL_RETRY_SECONDS = 300.0
 _MAX_RETRY_AFTER_SECONDS = 3600.0
 _UNAUTHORIZED_EXCHANGE_INTERVAL_SECONDS = 300.0
@@ -656,8 +659,10 @@ class _WorkloadTokenSource:
         # The running attempt, which shutdown cancels.
         self._attempt: Optional["Future[_IssuedToken]"] = None
         self._unauthorized_at: Optional[float] = None
-        # Set while a source call runs, so a hung source holds one thread at most.
-        self._source_running = False
+        # The worker thread of an attempt the caller gave up on, until it
+        # finishes: its event is set once the source returned. A hung source
+        # or request holds one thread at most.
+        self._busy_attempt: Optional[threading.Event] = None
         # Async sources share one loop, so a client bound to a loop on the first
         # exchange still works on the next.
         self._runner: Optional[_BackgroundEventLoopRunner] = None
@@ -698,7 +703,8 @@ class _WorkloadTokenSource:
         if attempt is not None:
             attempt.cancel()
         if runner is not None:
-            runner.close()
+            # A source stuck in executor work must not hold shutdown up.
+            runner.close(timeout=_RUNNER_CLOSE_TIMEOUT_SECONDS)
 
     def _reinit_after_fork(self) -> None:
         # The exchange and event loop threads do not survive fork(), and the
@@ -709,7 +715,7 @@ class _WorkloadTokenSource:
         self._inflight = None
         self._attempt = None
         self._runner = None
-        self._source_running = False
+        self._busy_attempt = None
         if self._issued is not None:
             self._refresh_at = self._refresh_point(self._issued)
 
@@ -836,7 +842,8 @@ class _WorkloadTokenSource:
             return _TERMINAL_RETRY_SECONDS
         if error._retry_after is not None:
             return min(error._retry_after, _MAX_RETRY_AFTER_SECONDS)
-        delay = _BACKOFF_BASE_SECONDS * 2 ** (self._failures - 1)
+        exponent = min(self._failures - 1, _MAX_BACKOFF_EXPONENT)
+        delay = _BACKOFF_BASE_SECONDS * 2**exponent
         delay *= 1 + _BACKOFF_JITTER * (2 * self._random() - 1)
         return min(delay, _MAX_BACKOFF_SECONDS)
 
@@ -941,11 +948,17 @@ class _WorkloadTokenSource:
         with self._lock:
             if self._closed:
                 raise CancelledError()
-            if self._source_running:
+            busy = self._busy_attempt
+            if busy is not None and not busy.is_set():
                 raise _subject_token_unavailable(
                     "the subject token source has not returned from its previous call"
                 )
-            self._source_running = True
+            if busy is not None:
+                raise WorkloadIdentityError(
+                    WorkloadIdentityError.NETWORK_ERROR,
+                    "the previous token exchange request has not finished",
+                )
+            self._busy_attempt = source_returned
             self._attempt = attempt
         deadline = time.monotonic() + self._timeout
         worker = threading.Thread(
@@ -958,7 +971,7 @@ class _WorkloadTokenSource:
             worker.start()
         except BaseException:
             with self._lock:
-                self._source_running = False
+                self._busy_attempt = None
                 self._attempt = None
             raise
         try:
@@ -1003,16 +1016,22 @@ class _WorkloadTokenSource:
             source_returned.set()
             issued = self._request(subject_token, deadline)
         except WorkloadIdentityError as exc:
-            error: BaseException = exc
+            error: Optional[BaseException] = exc
         except BaseException as exc:
             error = _unexpected_error(exc)
         else:
-            with suppress(InvalidStateError):
-                attempt.set_result(issued)
-            return
+            error = None
+        # Free the guard before publishing, so the caller's next attempt finds
+        # it free.
+        with self._lock:
+            if self._busy_attempt is source_returned:
+                self._busy_attempt = None
         # The caller cancelled the attempt when it stopped waiting.
         with suppress(InvalidStateError):
-            attempt.set_exception(error)
+            if error is None:
+                attempt.set_result(issued)
+            else:
+                attempt.set_exception(error)
 
     def _await(self, awaitable: Awaitable[Any]) -> Any:
         with self._lock:
@@ -1033,12 +1052,10 @@ class _WorkloadTokenSource:
         except _SubjectTokenUnavailable as exc:
             raise _subject_token_unavailable(str(exc)) from exc
         except BaseException as exc:
+            # The type only: the exception's text could hold the token.
             raise _subject_token_unavailable(
-                f"the subject token source raised {type(exc).__name__}: {exc}"
+                f"the subject token source raised {type(exc).__name__}"
             ) from exc
-        finally:
-            with self._lock:
-                self._source_running = False
 
         if not isinstance(value, str):
             raise _subject_token_unavailable(

@@ -812,11 +812,85 @@ def test_a_source_that_fails_as_shutdown_starts_is_not_reported(harness, caplog)
     assert harness.definitions.calls == []
 
 
+def test_a_stalled_exchange_request_holds_one_thread_at_most(harness):
+    release = threading.Event()
+    client = harness.client()
+    client._workload_tokens._timeout = 0.05
+    harness.tokens.during = lambda: release.wait(5)
+
+    client._load_feature_flags()
+    harness.clock.advance(minutes=10)
+    client._load_feature_flags()
+
+    first, second = failures(harness.events)
+    assert first.code == second.code == "network_error"
+    assert "did not complete within" in first.message
+    assert "has not finished" in second.message
+    assert len(harness.tokens.requests) == 1
+
+    release.set()
+    deadline = time.monotonic() + 5
+    while client._workload_tokens._busy_attempt is not None:
+        assert time.monotonic() < deadline
+        time.sleep(0.001)
+    harness.tokens.during = None
+    harness.clock.advance(minutes=10)
+    client._load_feature_flags()
+    assert evaluates_locally(client)
+
+
+def test_an_async_source_stuck_in_a_thread_does_not_hold_up_shutdown(harness):
+    release = threading.Event()
+
+    async def stuck_source(audience: str) -> str:
+        await asyncio.to_thread(release.wait, 10)
+        return "subject-token-1"
+
+    client = harness.client(subject_token=stuck_source)
+    client._workload_tokens._timeout = 0.05
+    client._load_feature_flags()
+
+    started = time.monotonic()
+    client.shutdown()
+    elapsed = time.monotonic() - started
+    release.set()
+
+    assert elapsed < 5
+    assert only_failure(harness.events).code == "subject_token_unavailable"
+
+
+def test_a_source_exception_message_is_not_reported(harness, caplog):
+    def leaky_source(audience: str) -> str:
+        raise RuntimeError("could not use subject-token-secret")
+
+    client = harness.client(subject_token=leaky_source)
+    with caplog.at_level(logging.DEBUG, logger="posthog"):
+        client._load_feature_flags()
+
+    error = only_failure(harness.events)
+    assert error.code == "subject_token_unavailable"
+    assert "RuntimeError" in error.message
+    assert "subject-token-secret" not in error.message + caplog.text
+
+
+def test_the_backoff_stays_capped_after_many_failures(harness):
+    client = harness.client()
+    harness.tokens.every = refuse(503)
+    client._workload_tokens._failures = 5000
+
+    client._load_feature_flags()
+
+    [event] = harness.events
+    assert event.error is not None and event.error.code == "server_error"
+    assert event.next_retry is not None
+    assert event.next_retry - utc() <= timedelta(minutes=5)
+
+
 def test_a_fork_during_an_exchange_does_not_block_the_child(harness):
     client = harness.client()
     # The parent's exchange thread does not exist in the child.
     client._workload_tokens._inflight = Future()
-    client._workload_tokens._source_running = True
+    client._workload_tokens._busy_attempt = threading.Event()
 
     client._reinit_after_fork()
     client._load_feature_flags()
