@@ -5,6 +5,7 @@ run under both MCP SDK majors over an in-process client that sends ``_meta`` on
 each call; the 2026-07-28 HTTP lane is in ``test_v2_wire_dual_era.py``."""
 
 import importlib.util
+import inspect
 import tracemalloc
 from contextlib import asynccontextmanager
 
@@ -309,6 +310,8 @@ async def _connected(server):
     if type(server).__module__.startswith("fastmcp"):
         from fastmcp import Client
 
+        if "meta" not in inspect.signature(Client.call_tool).parameters:
+            pytest.skip("this FastMCP client cannot send _meta on a call")
         async with Client(server, **legacy) as client:
 
             async def call(name, args, meta):
