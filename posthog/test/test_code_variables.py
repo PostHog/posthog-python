@@ -647,6 +647,8 @@ class TestEmbeddedSecretMasking:
             "ref={}; Path=/; HttpOnly",
             '{{"ref": "{}"}}',
             "https://x.test/cb?code={}",
+            "https://x.test/cb#ref={}",
+            "https://x.test/cb?code={}#done",
             "user logged in with {} ok",
             "{};",
             "{},{}",
@@ -673,9 +675,13 @@ class TestEmbeddedSecretMasking:
     def test_token_in_a_repr_is_redacted(self, value, expected):
         assert mask(value) == expected
 
-    def test_base64_token_with_slashes_is_redacted_whole(self):
+    @pytest.mark.parametrize(
+        "template",
+        ['{{"ref": "{}"}}', "https://x.test/cb?code={}#done", "ref={}; Path=/"],
+    )
+    def test_base64_token_with_slashes_is_redacted_whole(self, template):
         token = _key("Zx81Qm7/Lp2Vb9N/", "c4Kd83H/s02LqP9u")
-        assert mask('{"ref": "%s"}' % token) == '{"ref": "%s"}' % REDACTED
+        assert mask(template.format(token)) == template.format(REDACTED)
 
     @pytest.mark.parametrize(
         "value",

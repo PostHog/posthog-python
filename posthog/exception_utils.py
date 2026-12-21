@@ -1661,11 +1661,11 @@ def _looks_like_known_secret(value):
 # it at `.`, `/`, `:` and `@` keeps hostnames, module paths, user agents and e-mail
 # addresses readable; a known vendor format with those characters is matched whole instead.
 _EMBEDDED_SECRET_TOKEN_RE = re.compile(
-    r"[^\s'\"`,;=&?()\[\]{}<>|./:@\\]{%d,}" % _SECRET_MIN_LENGTH
+    r"[^\s'\"`,;=&?#()\[\]{}<>|./:@\\]{%d,}" % _SECRET_MIN_LENGTH
 )
 # The same token, but `/` stays in it, because standard Base64 uses that character.
 _EMBEDDED_SECRET_SLASH_TOKEN_RE = re.compile(
-    r"[^\s'\"`,;=&?()\[\]{}<>|.:@\\]{%d,}" % _SECRET_MIN_LENGTH
+    r"[^\s'\"`,;=&?#()\[\]{}<>|.:@\\]{%d,}" % _SECRET_MIN_LENGTH
 )
 
 
