@@ -2138,14 +2138,14 @@ def _is_sensitive_name_item(item, config):
     return _name_matches_mask(item, config)
 
 
-def _repr_matches_mask(items, config):
-    """True when the repr of ``items`` matches the mask, or can't be checked. These
-    collections were sent as a repr that was redacted whole on a match, and a name
-    nested in an item is only seen in the repr."""
+def _repr_matches_mask(value, config):
+    """True when the repr of ``value`` matches the mask, or can't be checked. These
+    collections were sent as a repr that was redacted whole on a match. A name nested
+    in an item, or the name of a subclass, is only seen in the repr."""
     if config.mask is None:
         return False
     try:
-        rendered = repr(items)
+        rendered = repr(value)
     except Exception:
         return True
     return len(rendered) > _MAX_VALUE_LENGTH_FOR_PATTERN_MATCH or _matcher_matches(
@@ -2162,7 +2162,7 @@ def _mask_unindexed_collection(value, config, seen, depth):
         return CODE_VARIABLES_TOO_LONG_VALUE
     if any(
         _is_sensitive_name_item(item, config) for item in raw_items
-    ) or _repr_matches_mask(raw_items, config):
+    ) or _repr_matches_mask(value, config):
         # An item that names a secret can sit next to the secret, as in
         # `deque(["password", "hunter2"])` or `{("db", "password", "hunter2")}`, so the
         # other items are not kept either.

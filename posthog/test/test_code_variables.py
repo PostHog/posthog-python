@@ -413,6 +413,12 @@ class TestByteStringMasking:
     def test_unindexed_collection_with_a_sensitive_name_is_redacted_whole(self, value):
         assert mask(value) == REDACTED
 
+    def test_unindexed_collection_whose_type_names_a_secret_is_redacted_whole(self):
+        class Passwords(set):
+            __slots__ = ()
+
+        assert mask(Passwords({"hunter2"})) == REDACTED
+
     def test_unindexed_collection_iteration_stops_at_the_scan_limit(self):
         def items():
             for index in range(_MAX_COLLECTION_ITEMS_TO_SCAN + 1):
