@@ -338,7 +338,7 @@ Capture rejects a whole batch when one event can't be parsed. 8.x.x drops only t
 | It can't be serialized to JSON, for example with a circular reference | Dropped and logged | Logged the same line |
 | A property or option key JSON can't represent, such as a tuple | Key dropped without a log | Event dropped |
 | A key is an `int`, finite `float`, `bool`, or `None` | Key converted to a string | Key converted to a string |
-| A key is a `NaN` or infinite `float` | Event dropped | Event dropped |
+| A key is a `NaN` or infinite `float` | Key converted to `"Infinity"`, `"-Infinity"`, or `"NaN"` (earlier 8.x.x releases dropped the event) | Event dropped |
 
 The SDK logs one warning per reason per process for a dropped name or `distinct_id`. It doesn't convert the hook's `distinct_id` or make up an ID.
 
