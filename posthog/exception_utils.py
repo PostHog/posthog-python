@@ -183,8 +183,9 @@ def _redact_auth_header_credentials(value):
 def _redact_embedded_credentials(value, config):
     """Scrub credentials embedded in otherwise safe text: URL credentials when that toggle
     is on, then `Authorization` values always, then values that follow a sensitive name
-    when name masking is on, then secret-looking tokens when that toggle is on. URLs go first, because the `Authorization` pass can consume a URL scheme, as in
-    `Bearer postgresql://user:pass@host`."""
+    when name masking is on, then secret-looking tokens when that toggle is on. URLs go
+    first, because the `Authorization` pass can consume the scheme of a URL that follows
+    `Bearer`."""
     if config.mask_url_credentials:
         value = _redact_url_credentials(value)
     value = _redact_auth_header_credentials(value)
