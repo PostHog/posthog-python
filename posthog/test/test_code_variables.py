@@ -643,6 +643,14 @@ class TestEmbeddedSecretMasking:
         token = _key("Zx81Qm7/Lp2Vb9N/", "c4Kd83H/s02LqP9u")
         assert mask(template.format(token)) == template.format(REDACTED)
 
+    def test_base64_token_with_slashes_after_a_path_is_redacted(self):
+        token = _key("Zx81Qm7/Lp2Vb9N/", "c4Kd83H/s02LqP9u")
+        masked = mask("GET /one-time/{} HTTP/1.1".format(token))
+        assert masked.startswith("GET /one-")
+        assert masked.endswith(REDACTED + " HTTP/1.1")
+        for segment in token.split("/"):
+            assert segment not in masked
+
     @pytest.mark.parametrize(
         "value",
         [

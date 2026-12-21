@@ -1668,7 +1668,7 @@ _EMBEDDED_SECRET_SLASH_TOKEN_RE = re.compile(
 )
 
 
-_BASE64_WITH_SLASH_RE = re.compile(r"[A-Za-z0-9+/]+")
+_BASE64_WITH_SLASH_RE = re.compile(r"[A-Za-z0-9+/]{%d,}" % _SECRET_MIN_LENGTH)
 
 
 def _redact_embedded_secret_match(match):
@@ -1680,10 +1680,24 @@ def _redact_embedded_secret_slash_match(match):
     token = match.group(0)
     if "/" not in token:
         return _redact_embedded_secret_match(match)
-    if _BASE64_WITH_SLASH_RE.fullmatch(token) and _is_high_entropy_secret(token):
-        return CODE_VARIABLES_REDACTED_VALUE
-    # A path: each of its segments is checked.
-    return _EMBEDDED_SECRET_TOKEN_RE.sub(_redact_embedded_secret_match, token)
+    # Each Base64 run is checked whole, as it can follow other text, as in
+    # `/one-time/<token>`. The rest is a path, and each of its segments is checked.
+    parts = []
+    end = 0
+    for run in _BASE64_WITH_SLASH_RE.finditer(token):
+        if "/" not in run.group(0) or not _is_high_entropy_secret(run.group(0)):
+            continue
+        parts.append(
+            _EMBEDDED_SECRET_TOKEN_RE.sub(
+                _redact_embedded_secret_match, token[end : run.start()]
+            )
+        )
+        parts.append(CODE_VARIABLES_REDACTED_VALUE)
+        end = run.end()
+    parts.append(
+        _EMBEDDED_SECRET_TOKEN_RE.sub(_redact_embedded_secret_match, token[end:])
+    )
+    return "".join(parts)
 
 
 def _redact_embedded_secrets(value):
