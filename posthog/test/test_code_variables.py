@@ -361,10 +361,14 @@ class TestByteStringMasking:
         }
 
     def test_items_view_key_redacts_its_value_as_in_the_dict(self):
-        config = {"client secret": "hunter2", "note": "hi"}
-        assert mask(config.items(), patterns=["secret"]) == {
-            # the key text matches the mask too, as a string
-            "items": [(REDACTED, REDACTED), ("note", "hi")],
+        # These keys match the mask as names only, not as text in the repr.
+        config = {"client api-key": "hunter2", "cookie": "ref=abc", "note": "hi"}
+        assert mask(config.items()) == {
+            "items": [
+                ("client api-key", REDACTED),
+                ("cookie", REDACTED),
+                ("note", "hi"),
+            ],
             "__class__": "dict_items",
         }
 
@@ -377,6 +381,8 @@ class TestByteStringMasking:
             {"password": 1, "hunter2": 2}.keys(),
             # a name inside an item
             {("db", "password", "hunter2")},
+            {"args": ["password", "x", "hunter2"]}.items(),
+            {"a": "password", "b": "hunter2"}.values(),
             collections.deque([{"k": ["password", "x", "hunter2"]}]),
             # names that are matched whole
             collections.deque(["pw", "hunter2"]),
@@ -395,6 +401,8 @@ class TestByteStringMasking:
             "set",
             "dict_keys",
             "nested-tuple",
+            "nested-in-items-view",
+            "values-view",
             "nested-list",
             "exact-name",
             "exact-name-bytes",
