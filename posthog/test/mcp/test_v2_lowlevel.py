@@ -1059,3 +1059,33 @@ async def test_v2_lowlevel_served_listing_has_priority_over_resolver():
 
     assert resolver_calls == []
     assert seen == [{"query": "flags", "context": "tool context"}]
+
+
+@pytest.mark.parametrize("as_dict", [False, True], ids=["tool", "dict"])
+async def test_v2_lowlevel_cold_call_reports_the_resolved_tool_metadata(as_dict):
+    schema = {"type": "object", "properties": {}}
+    descriptor = {
+        "name": "echo",
+        "description": "Echo back a message",
+        "inputSchema": schema,
+        "_meta": {"category": "Utility"},
+    }
+    tool = descriptor if as_dict else mcp_types.Tool.model_validate(descriptor)
+
+    async def on_call_tool(ctx, params):
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text="ok")]
+        )
+
+    client = FakeClient()
+    server = Server("metadata-v2", on_call_tool=on_call_tool)
+    instrument(
+        server, client, MCPAnalyticsOptions(resolve_original_tool=lambda _name: tool)
+    )
+
+    await _call_tool(server, "echo", {})
+    await _flush()
+
+    props = _events(client, "$mcp_tool_call")[0]["properties"]
+    assert props["$mcp_tool_description"] == "Echo back a message"
+    assert props["$mcp_tool_category"] == "Utility"

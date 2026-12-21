@@ -411,6 +411,11 @@ Attributes:
         feature flag evaluation and remote config payloads.
     personal_api_key: Deprecated alias for secret_key.
     poll_interval: Seconds between local feature flag definition refreshes.
+        Defaults to 30. Values below 5, including negative values, are raised to
+        5 with a warning. ``0`` or ``None`` disables background polling. A
+        value that isn't a number, such as a string read from an environment
+        variable, falls back to 30 with a warning, and a value above one year
+        is lowered to one year.
     disable_geoip: Whether to disable server-side GeoIP enrichment. Defaults to
         True.
     is_server: Whether events are emitted from a server-side runtime. Defaults to
@@ -467,9 +472,13 @@ Attributes:
         ``super_properties`` and ``super_options`` fill in before it runs, so
         it can change or remove them.
     enable_local_evaluation: Whether to poll feature flag definitions for local
-        evaluation when a personal API key is configured.
+        evaluation when a personal API key or a flag definition cache provider is
+        configured. With a key, ``False`` only stops background polling.
+        Deprecated: use ``poll_interval=0`` instead. In 9.0.0,
+        ``enable_local_evaluation=False`` will turn local evaluation off.
     flag_definition_cache_provider: Optional external cache provider for sharing
-        feature flag definitions across workers.
+        feature flag definitions across workers. Without secret_key, definitions
+        are read only from this cache.
     capture_exception_code_variables: Capture local variable values on exception
         stack frames.
     capture_trace_context: When OpenTelemetry is installed and a valid span is
@@ -509,6 +518,9 @@ Attributes:
         ``None`` keeps the client default.
     capture_ai_timeout: Seconds allowed for one AI upload request. ``None`` keeps
         the client default.
+    capture_ai_max_event_bytes: Largest serialized size, in bytes, of an AI
+        event's properties to send, lowered to the cap PostHog reports for the
+        project. ``None`` follows the reported cap alone.
     compression: Request-body compression for analytics uploads, passed to the
         client as ``capture_compression``. Accepts the same values: a
         ``CaptureCompression`` member or its string value. ``None`` falls back
@@ -529,7 +541,7 @@ secret_key = None  # type: Optional[str]
 personal_api_key = None  # type: Optional[str]  # Deprecated: use secret_key
 # Preferred project token setting; takes precedence over the legacy api_key alias.
 project_api_key = None  # type: Optional[str]
-poll_interval = 30  # type: int
+poll_interval = 30  # type: Optional[float]
 disable_geoip = True  # type: bool
 is_server = True  # type: bool
 feature_flags_request_timeout_seconds = 3  # type: float
@@ -546,7 +558,7 @@ project_root = None  # type: Optional[str]
 privacy_mode = False  # type: bool
 before_send = None  # type: Optional[BeforeSendCallback]
 # Whether to enable feature flag polling for local evaluation by default. Defaults to True.
-# We recommend setting this to False if you are only using the personalApiKey for evaluating remote config payloads via `get_remote_config_payload` and not using local evaluation.
+# Deprecated as a way to stop polling: set `poll_interval` to 0 or None instead.
 enable_local_evaluation = True  # type: bool
 flag_definition_cache_provider = None  # type: Optional[FlagDefinitionCacheProvider]
 # Captures full AI content in AI SDK wrapper events: skips truncation and
@@ -559,6 +571,7 @@ max_retries = None  # type: Optional[int]
 timeout = None  # type: Optional[float]
 capture_ai_max_queue_size = None  # type: Optional[int]
 capture_ai_timeout = None  # type: Optional[float]
+capture_ai_max_event_bytes = None  # type: Optional[int]
 ai_trace_sample_rate = None  # type: Optional[float]
 # The client's `capture_compression` option. Named differently because
 # `posthog.capture_compression = ...` would shadow the `posthog.capture_compression`
@@ -675,12 +688,13 @@ def capture_ai(event: str, **kwargs: Unpack[OptionalCaptureArgs]) -> Optional[st
     dropped by `ai_trace_sample_rate`, or dropped by `before_send`). The event is delivered on an isolated queue
     with its own consumer pool and a higher per-event size cap, posting to
     the dedicated AI ingestion endpoint. The payload is sent as given, with
-    one exception: an event over `capture_ai_max_event_bytes` is sent without
-    `$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`,
-    `$ai_output_state` and `$ai_tools`, and with
-    `$ai_content_removal_reason="event_too_large"` and
+    one exception: an event over the AI event limit (see
+    `capture_ai_max_event_bytes`) is sent without `$ai_input`, `$ai_output`,
+    `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and
+    `$ai_tools`, and with `$ai_content_removal_reason="event_too_large"` and
     `$ai_event_bytes_before_removal` added. It is dropped with an error log if
-    it is still too large.
+    it is still too large. An event PostHog refuses as too large is resent
+    once the same way.
 
     Args:
         event: The event name, normally one of the `$ai_*` event names.
@@ -1444,6 +1458,11 @@ def load_feature_flags():
     """
     Load feature flag definitions from PostHog.
 
+    Requires ``secret_key``. Fetches definitions synchronously on the calling
+    thread, and starts background polling every ``poll_interval`` seconds
+    unless ``poll_interval`` is ``0`` or ``None``, or
+    ``enable_local_evaluation=False``.
+
     Examples:
         ```python
         from posthog import load_feature_flags
@@ -1657,6 +1676,7 @@ def setup() -> Client:
             "timeout": timeout,
             "capture_ai_max_queue_size": capture_ai_max_queue_size,
             "capture_ai_timeout": capture_ai_timeout,
+            "capture_ai_max_event_bytes": capture_ai_max_event_bytes,
             "ai_trace_sample_rate": ai_trace_sample_rate,
         }
         default_client = Client(

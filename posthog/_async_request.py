@@ -5,6 +5,7 @@ import json
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+from ._event_limit import EventLimit
 from .capture_compression import CaptureCompression
 from .capture_send import _CAPTURE_V1_PATH, _parse_retry_after, _send_v1_batch
 from .request import (
@@ -14,6 +15,7 @@ from .request import (
     USER_AGENT,
     normalize_host,
     _remote_config_path,
+    _is_connection_refused,
 )
 from .utils import remove_trailing_slash
 
@@ -100,8 +102,8 @@ async def async_flags(
                     "/flags/?v=4", content=data, headers=headers, timeout=timeout
                 )
                 return await asyncio.to_thread(_process_flags_response, response)
-            except httpx_module.TransportError:
-                if failed_attempt >= retries:
+            except httpx_module.TransportError as error:
+                if failed_attempt >= retries or _is_connection_refused(error):
                     raise
             except APIError as error:
                 if error.status not in (502, 504) or failed_attempt >= retries:
@@ -154,6 +156,7 @@ async def async_send_v1_batch(
     max_retries: int,
     historical_migration: bool,
     path: str = _CAPTURE_V1_PATH,
+    event_limit: Optional[EventLimit] = None,
 ) -> None:
     """Run the existing capture-v1 submitter off-loop to preserve wire parity."""
     await asyncio.to_thread(
@@ -166,4 +169,5 @@ async def async_send_v1_batch(
         max_retries=max_retries,
         historical_migration=historical_migration,
         path=path,
+        event_limit=event_limit,
     )

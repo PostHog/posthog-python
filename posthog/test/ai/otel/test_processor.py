@@ -7,15 +7,21 @@ import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 from opentelemetry.sdk.trace import SpanLimits, TracerProvider
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 from opentelemetry.trace import Link
 
 from posthog import contexts
+from posthog.ai.otel._size import _PackingExporter
 from posthog.ai.otel.processor import PostHogSpanProcessor, _reset_processors_after_fork
-from posthog.test.ai.otel.conftest import make_span
+from posthog.test.ai.otel.conftest import (
+    IMAGE_BASE64,
+    blob_content,
+    make_span,
+    media_span,
+)
 
 
 class TestPostHogSpanProcessor(unittest.TestCase):
@@ -29,9 +35,10 @@ class TestPostHogSpanProcessor(unittest.TestCase):
             endpoint="https://us.i.posthog.com/i/v0/ai/otel",
             headers={"Authorization": "Bearer phc_test123"},
         )
-        mock_batch_cls.assert_called_once_with(
-            mock_otlp_cls.return_value, max_export_batch_size=100
-        )
+        mock_batch_cls.assert_called_once_with(ANY, max_export_batch_size=100)
+        packing = mock_batch_cls.call_args.args[0]
+        self.assertIsInstance(packing, _PackingExporter)
+        self.assertIs(packing._inner, mock_otlp_cls.return_value)
 
     @patch("posthog.ai.otel.processor.OTLPSpanExporter")
     @patch("posthog.ai.otel.processor.BatchSpanProcessor")
@@ -524,3 +531,44 @@ class TestPostHogSpanProcessorBatchLimit(unittest.TestCase):
 
         self.assertTrue(all(len(batch) <= 5 for batch in exporter.batches))
         self.assertEqual(sum(len(batch) for batch in exporter.batches), 12)
+
+
+class SizeRecordingExporter(SpanExporter):
+    def __init__(self):
+        self.batches = []
+
+    def export(self, spans):
+        self.batches.append(len(spans))
+        return SpanExportResult.SUCCESS
+
+    def shutdown(self):
+        pass
+
+
+class TestPostHogSpanProcessorRequestBytes(unittest.TestCase):
+    def test_splits_a_batch_into_requests_that_fit(self):
+        exporter = SizeRecordingExporter()
+        with patch("posthog.ai.otel.processor.OTLPSpanExporter", return_value=exporter):
+            processor = PostHogSpanProcessor(api_key="phc_test")
+        self.addCleanup(processor.shutdown)
+        provider = TracerProvider()
+        provider.add_span_processor(processor)
+        tracer = provider.get_tracer("test")
+
+        for i in range(3):
+            with tracer.start_as_current_span(f"gen_ai.chat.{i}") as span:
+                span.set_attribute("gen_ai.input.messages", "A" * 1_500_000)
+        self.assertTrue(processor.force_flush(timeout_millis=5000))
+
+        self.assertEqual(exporter.batches, [2, 1])
+
+
+class TestPostHogSpanProcessorMedia(unittest.TestCase):
+    @patch("posthog.ai.otel.processor.OTLPSpanExporter")
+    @patch("posthog.ai.otel.processor.BatchSpanProcessor")
+    def test_sends_media(self, mock_batch_cls, mock_otlp_cls):
+        processor = PostHogSpanProcessor(api_key="phc_test")
+        processor.on_end(media_span())
+
+        forwarded = mock_batch_cls.return_value.on_end.call_args.args[0]
+        self.assertEqual(blob_content(forwarded), IMAGE_BASE64)

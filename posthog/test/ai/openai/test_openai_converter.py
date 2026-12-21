@@ -16,6 +16,7 @@ from posthog.ai.openai._streaming import (
 from posthog.ai.openai.openai_converter import (
     accumulate_openai_tool_calls,
     extract_openai_stop_reason,
+    extract_openai_tool_calls_from_chunk,
     format_openai_input,
 )
 from posthog.test.ai.utils import make_response_usage
@@ -381,6 +382,42 @@ def test_stream_tool_calls_without_index_or_id_start_a_call_per_name():
         (tc["function"]["name"], tc["function"]["arguments"])
         for tc in tool_calls.values()
     ] == [("a", '{"x": 1}'), ("b", '{"y": 2}')]
+
+
+def _accumulate_custom_deltas(custom_deltas):
+    # Custom tool deltas as the SDK parses them: no index or id, no `function`,
+    # and the undeclared `custom` field kept as a dict.
+    tool_calls = {}
+    for custom in custom_deltas:
+        delta_tool_call = types.SimpleNamespace(
+            index=None, id=None, type="custom", function=None, custom=custom
+        )
+        chunk = types.SimpleNamespace(
+            choices=[
+                types.SimpleNamespace(
+                    delta=types.SimpleNamespace(tool_calls=[delta_tool_call])
+                )
+            ]
+        )
+        accumulate_openai_tool_calls(
+            tool_calls, extract_openai_tool_calls_from_chunk(chunk)
+        )
+    return [
+        (tc["function"]["name"], tc["function"]["arguments"])
+        for tc in tool_calls.values()
+    ]
+
+
+def test_stream_custom_tool_calls_without_index_or_id_start_a_call_per_name():
+    assert _accumulate_custom_deltas(
+        [{"name": "a", "input": "x"}, {"name": "b", "input": "y"}]
+    ) == [("a", "x"), ("b", "y")]
+
+
+def test_stream_custom_tool_input_without_index_or_name_continues_latest_call():
+    assert _accumulate_custom_deltas(
+        [{"name": "a", "input": "print("}, {"input": "1)"}]
+    ) == [("a", "print(1)")]
 
 
 def test_indexless_call_does_not_corrupt_later_indexed_call():

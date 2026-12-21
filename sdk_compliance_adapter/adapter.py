@@ -322,6 +322,11 @@ def health():
         # Definitions requests send v=2, and config version 2 flags evaluate locally.
         # /get_feature_flag honors allow_remote_fallback.
         "feature_flags_local_evaluation_v2",
+        # /init honors feature_flags_polling_interval_ms and feature_flags_polling_default.
+        "feature_flags_definition_polling_v1",
+        # The SDK accepts negative feature_flags_polling_interval_ms values and
+        # applies the same floor as any interval below the minimum.
+        "feature_flags_definition_polling_negative_interval_v1",
         # Remote /flags requests send ?v=4 and read the v4 flag record.
         "flags_response_v4",
         # The legacy payload accessor is exposed on /get_feature_flag_payload.
@@ -386,7 +391,7 @@ def init():
             "debug": False,
             "disable_geoip": disable_geoip,
             "historical_migration": historical_migration,
-            "enable_local_evaluation": False,
+            "poll_interval": 0,
             "on_error": state.record_drops,
             "super_properties": data.get("super_properties"),
         }
@@ -396,13 +401,27 @@ def init():
                 before_send.get("set_properties", {})
             )
         personal_api_key = data.get("personal_api_key")
-        client = Client(**client_options, secret_key=personal_api_key)
+        polling_interval_ms = data.get("feature_flags_polling_interval_ms")
+        polling_scheduled = polling_interval_ms is not None or bool(
+            data.get("feature_flags_polling_default")
+        )
+        local_options = dict(client_options)
+        if polling_scheduled:
+            # The polling suite watches the SDK's own background schedule.
+            del local_options["poll_interval"]
+            if polling_interval_ms is not None:
+                local_options["poll_interval"] = polling_interval_ms / 1000.0
+        client = Client(**local_options, secret_key=personal_api_key)
         state.client = client
+        if polling_scheduled and personal_api_key:
+            client.load_feature_flags()
         if personal_api_key:
             # The SDK has no force-remote switch once definitions are loaded.
             # A definitions-free Client preserves the real remote API and its
             # event side effects without mutating the local Client's snapshot.
-            state.remote_client = Client(**client_options)
+            state.remote_client = Client(
+                **client_options, enable_local_evaluation=False
+            )
 
         logger.info(
             f"Initialized SDK with api_key={api_key[:4]}..., host={host}, "

@@ -12,6 +12,7 @@ from requests.adapters import HTTPAdapter
 from parameterized import parameterized
 
 from posthog import capture_send
+from posthog._event_limit import AiEventCap
 from posthog.capture_compression import CaptureCompression
 from posthog.capture_event import _build_v1_batch_body, _to_v1_event
 from posthog.capture_send import (
@@ -202,6 +203,46 @@ class TestPostV1(unittest.TestCase):
         properties = body["batch"][0]["properties"]
         self.assertIsNone(properties["score"])
         self.assertEqual(properties["nested"], [None, 1.5])
+
+    @parameterized.expand(
+        [
+            ("lone_high", "a" + chr(0xD800) + "b", "a\ufffdb"),
+            ("lone_low", chr(0xDC00), "\ufffd"),
+            ("pair_kept", chr(0xD83E) + chr(0xDD94), "\U0001f994"),
+            ("emoji_kept", "\U0001f994", "\U0001f994"),
+            ("reversed_pair", chr(0xDFFF) + chr(0xD800), "\ufffd\ufffd"),
+            ("high_before_pair", chr(0xD800) + "\U0001f994", "\ufffd\U0001f994"),
+            ("escaped_backslash_text", "\\ud800", "\\ud800"),
+            ("backslash_before_lone", "\\" + chr(0xD800), "\\\ufffd"),
+            ("plain", "plain", "plain"),
+        ]
+    )
+    def test_repair_lone_surrogate_escapes(self, _name, value, expected) -> None:
+        data = json.dumps({"k": value})
+        repaired = capture_send._repair_lone_surrogate_escapes(data)
+        self.assertEqual(json.loads(repaired), {"k": expected})
+        self.assertEqual(len(repaired), len(data))
+
+    def test_lone_surrogates_in_properties_and_options_are_sent_as_replacement_characters(
+        self,
+    ) -> None:
+        session = _RecordingSession(_results_response({}))
+        event = _msg(
+            "u-1",
+            properties={"note": "a" + chr(0xD800), "k" + chr(0xDC00): True},
+            options={"custom": chr(0xDBFF)},
+        )
+        _post_v1(
+            "phc_key",
+            "https://app.posthog.com/",
+            _build_v1_batch_body([_to_v1_event(event)]),
+            attempt=1,
+            request_id="req-123",
+            session=session,
+        )
+        sent = json.loads(session.calls[0]["data"])["batch"][0]
+        self.assertEqual(sent["properties"], {"note": "a\ufffd", "k\ufffd": True})
+        self.assertEqual(sent["options"], {"custom": "\ufffd"})
 
     def test_no_api_key_in_body(self) -> None:
         # v1 authenticates via the Bearer header; the key must not leak into the body.
@@ -798,6 +839,53 @@ class TestSendV1Batch(unittest.TestCase):
         # First backoff (attempt_index 0) waits 0.1s; second (attempt_index 1)
         # keeps the 0.2s configured backoff rather than the smaller 0.1s header.
         self.assertEqual([c.args[0] for c in self.sleep.call_args_list], [0.1, 0.2])
+
+    def test_size_resend_rides_the_next_attempt_with_retry_events(self) -> None:
+        batch = [_msg("u-retry"), _msg("u-big", properties={"$ai_input": "x"})]
+        stub = self._run(
+            batch,
+            [
+                _too_big_response({"u-retry": "retry"}, too_big=["u-big"]),
+                _results_response({"u-retry": "ok", "u-big": "ok"}),
+            ],
+            event_limit=AiEventCap(None, capture_send.log),
+        )
+        self.assertEqual(stub.calls[1]["uuids"], ["u-retry", "u-big"])
+        self.sleep.assert_called_once()
+
+    def test_size_resend_goes_out_after_the_retry_budget_is_spent(self) -> None:
+        batch = [_msg("u-retry"), _msg("u-big", properties={"$ai_input": "x"})]
+        stub, exc = self._run_expecting_error(
+            batch,
+            [
+                _too_big_response({"u-retry": "retry"}, too_big=["u-big"]),
+                _results_response({"u-big": "ok"}),
+            ],
+            event_limit=AiEventCap(None, capture_send.log),
+            max_retries=0,
+        )
+        self.assertEqual(stub.calls[1]["uuids"], ["u-big"])
+        self.assertEqual(exc.retry_exhausted, ["u-retry"])
+        self.assertEqual(exc.drops, [])
+        self.sleep.assert_not_called()
+
+    def test_single_event_413_without_an_ai_cap_is_not_resent(self) -> None:
+        stub, exc = self._run_expecting_error(
+            [_msg("u-1", properties={"$ai_input": "x"})],
+            [_FakeResponse(413, json_body={"error": "too large"})],
+        )
+        self.assertEqual(len(stub.calls), 1)
+        self.assertEqual(exc.status, 413)
+
+
+def _too_big_response(directives, *, too_big):
+    response = _results_response(directives)
+    for uid in too_big:
+        response._json_body["results"][uid] = {
+            "result": "drop",
+            "details": "ai_event_too_big",
+        }
+    return response
 
 
 class TestCaptureLossMessage(unittest.TestCase):

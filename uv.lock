@@ -3324,7 +3324,7 @@ wheels = [
 
 [[package]]
 name = "openfeature-provider-posthog"
-version = "0.2.57"
+version = "0.2.69"
 source = { editable = "openfeature-provider" }
 dependencies = [
     { name = "openfeature-sdk" },
@@ -3869,7 +3869,7 @@ wheels = [
 
 [[package]]
 name = "posthog"
-version = "8.17.7"
+version = "8.20.1"
 source = { editable = "." }
 dependencies = [
     { name = "distro" },

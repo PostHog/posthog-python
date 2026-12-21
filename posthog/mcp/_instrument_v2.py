@@ -583,13 +583,22 @@ async def _standalone_injected_parameters(
     is the resolved tool's own description and category, ``None`` when the lookup
     gave no tool.
     """
-    tool = await _standalone_tool(server, name, version)
+    injects_parameters = (
+        is_context_enabled(data.options.context)
+        or data.options.enable_conversation_id
+        or is_capture_model_enabled(data.options.capture_model)
+    )
+    tool = await _standalone_tool(
+        server, name, version, include_listing=injects_parameters
+    )
     metadata = read_registered_tool_metadata(tool)
     try:
         schema = getattr(tool, "parameters", None)
     except Exception as error:  # noqa: BLE001 - schema lookup must not prevent dispatch
         log(f"PostHog MCP: could not resolve schema for tool {name!r} - {error}")
         schema = None
+    if not injects_parameters:
+        return frozenset(), schema if isinstance(schema, dict) else None, metadata
     if not isinstance(schema, dict):
         return None, None, metadata
     injected = set()
@@ -636,9 +645,11 @@ def _wrap_v2_call_tool(server: Any, data: MCPAnalyticsData) -> None:
                 parameter_ownership = injected
                 analytics_owns_model = "llm_model" in injected
         else:
-            parameter_ownership, input_schema = await resolve_lowlevel_tool_ownership(
-                data, name
-            )
+            (
+                parameter_ownership,
+                input_schema,
+                tool_metadata,
+            ) = await resolve_lowlevel_tool_ownership(data, name)
             if parameter_ownership is not None:
                 analytics_owns_model = "llm_model" in parameter_ownership
         if parameter_ownership is not None:
@@ -934,19 +945,23 @@ def _name_owned_by_real_tool_v2(high_level: Any, name: str) -> Optional[bool]:
         return None
 
 
-async def _standalone_tool(server: Any, name: str, version: Optional[str]) -> Any:
+async def _standalone_tool(
+    server: Any, name: str, version: Optional[str], *, include_listing: bool = True
+) -> Any:
     try:
         from fastmcp.utilities.versions import VersionSpec, version_sort_key
 
         version_spec = VersionSpec(eq=version) if version else None
-        # Middleware can shadow registered tools, so resolve the effective listing.
-        candidates = [
-            tool
-            for tool in await server.list_tools()
-            if tool.name == name
-            and (version_spec is None or version_spec.matches(tool.version))
-        ]
-        tool = max(candidates, key=version_sort_key, default=None)
+        tool = None
+        if include_listing:
+            # Middleware can shadow registered tools when resolving ownership.
+            candidates = [
+                tool
+                for tool in await server.list_tools()
+                if tool.name == name
+                and (version_spec is None or version_spec.matches(tool.version))
+            ]
+            tool = max(candidates, key=version_sort_key, default=None)
         if tool is None:
             tool = await server.get_tool(name, version=version_spec)
     except Exception as error:  # noqa: BLE001 - tool lookup must not prevent dispatch

@@ -1256,6 +1256,82 @@ class TestClient(unittest.TestCase):
             self.assertIn("project_api_key", logs.output[0])
             self.assertIn("secret_key", logs.output[0])
 
+    @parameterized.expand(
+        [
+            ("401_after_load", 401, False),
+            ("402_after_load", 402, False),
+            ("401_on_first_load", 401, True),
+            ("402_on_first_load", 402, True),
+        ]
+    )
+    # Poll every 10ms so recovery is observable quickly; the 5s minimum would hide it.
+    @mock.patch("posthog.client._MIN_POLL_INTERVAL_SECONDS", 0)
+    @mock.patch("posthog.client.get")
+    def test_poller_keeps_polling_after_debug_api_error(
+        self, _name, status, first_load_fails, patch_get
+    ):
+        secret_key = "poller-debug-error-key"
+        recovered_flag = {
+            "id": 1,
+            "key": "recovered-flag",
+            "active": True,
+            "filters": {"groups": [{"properties": [], "rollout_percentage": 100}]},
+        }
+        calls = 0
+
+        def get(key, *args, **kwargs):
+            nonlocal calls
+            if key != secret_key:
+                raise APIError(status, "error")
+            calls += 1
+            if calls == 1 and not first_load_fails:
+                return GetResponse(
+                    data={"flags": [], "group_type_mapping": {}, "cohorts": {}}
+                )
+            if calls > 2:
+                return GetResponse(
+                    data={
+                        "flags": [recovered_flag],
+                        "group_type_mapping": {},
+                        "cohorts": {},
+                    }
+                )
+            raise APIError(status, "error")
+
+        patch_get.side_effect = get
+        client = Client(
+            FAKE_TEST_API_KEY, secret_key=secret_key, debug=True, poll_interval=0.01
+        )
+        try:
+            with self.assertLogs("posthog", level="ERROR"):
+                if first_load_fails:
+                    with self.assertRaises(APIError):
+                        client.load_feature_flags()
+                else:
+                    client.load_feature_flags()
+                self.assertTrue(
+                    _wait_until(
+                        lambda: client.get_feature_flag(
+                            "recovered-flag",
+                            "user-1",
+                            only_evaluate_locally=True,
+                            send_feature_flag_events=False,
+                        ),
+                        timeout=5,
+                    )
+                )
+            self.assertTrue(client.poller.is_alive())
+        finally:
+            client.shutdown()
+
+    @mock.patch("posthog.client.get")
+    def test_load_feature_flags_interrupted_does_not_start_poller(self, patch_get):
+        patch_get.side_effect = KeyboardInterrupt
+        client = Client(FAKE_TEST_API_KEY, secret_key="test", debug=True)
+        with self.assertRaises(KeyboardInterrupt):
+            client.load_feature_flags()
+        self.assertIsNone(client.poller)
+
     @mock.patch("posthog.client.flags")
     def test_dont_override_capture_with_local_flags(self, patch_flags):
         patch_flags.return_value = {"featureFlags": {"beta-feature": "random-variant"}}
@@ -2007,6 +2083,7 @@ class TestClient(unittest.TestCase):
                 ("non_string", 123, None),
                 ("empty", "", None),
                 ("set_by_before_send", "valid", 123),
+                ("lone_surrogate", "signup" + chr(0xD800), None),
             ]
             for method in ["capture", "capture_ai"]
         ]
@@ -2033,6 +2110,29 @@ class TestClient(unittest.TestCase):
         mock_post.assert_not_called()
         mock_warning.assert_called_once()
         mock_exception.assert_not_called()
+
+    @parameterized.expand(
+        [
+            ("distinct_id", {"distinct_id": "user" + chr(0xDC00)}, False),
+            ("session_id", {"properties": {"$session_id": chr(0xD800)}}, False),
+            ("window_id", {"properties": {"$window_id": chr(0xD800)}}, False),
+            ("other_property", {"properties": {"note": chr(0xD800)}}, True),
+        ]
+    )
+    def test_capture_drops_an_event_whose_id_holds_a_lone_surrogate(
+        self, _, call_kwargs, sent
+    ):
+        with (
+            patch_capture_send("client") as mock_post,
+            mock.patch("posthog.utils._warned_reasons", set()),
+            mock.patch.object(Client.log, "warning") as mock_warning,
+        ):
+            client = Client(FAKE_TEST_API_KEY, sync_mode=True)
+            result = client.capture("e", **{"distinct_id": "user", **call_kwargs})
+
+        self.assertEqual(result is not None, sent)
+        self.assertEqual(mock_post.called, sent)
+        self.assertEqual(mock_warning.called, not sent)
 
     @parameterized.expand(
         [
@@ -2842,11 +2942,20 @@ class TestClient(unittest.TestCase):
                 consumer.pause.assert_called_once_with()
 
     def test_atexit_subprocess_does_not_drain_queued_backlog(self):
+        # Exit is timed inside the child, so interpreter start-up and imports on
+        # a loaded machine do not count. A drain would wait out the 10 s requests.
         script = textwrap.dedent(
             """
+            import atexit
             import threading
             import time
             from unittest import mock
+
+            # Registered before the clients' handlers, so it runs after them.
+            exit_started_at = []
+            atexit.register(
+                lambda: print(f"exit took {time.monotonic() - exit_started_at[0]}")
+            )
 
             from posthog.client import Client
             from posthog.consumer import Consumer
@@ -2873,16 +2982,21 @@ class TestClient(unittest.TestCase):
                 if time.monotonic() >= deadline:
                     raise RuntimeError("consumer did not buffer the queued backlog")
                 time.sleep(0.001)
+
+            exit_started_at.append(time.monotonic())
             """
         )
 
-        subprocess.run(
+        result = subprocess.run(
             [sys.executable, "-c", script],
             check=True,
             capture_output=True,
             text=True,
-            timeout=3,
+            timeout=60,
         )
+
+        exit_seconds = float(result.stdout.rsplit("exit took ", 1)[1])
+        self.assertLess(exit_seconds, 5)
 
     def test_atexit_does_not_wait_for_active_lifecycle_owner(self):
         client = Client(FAKE_TEST_API_KEY, send=False)
@@ -3590,7 +3704,7 @@ class TestClient(unittest.TestCase):
 
         self.assertTrue(client._workers_joined)
         self.assertTrue(client._join_cleanup_complete)
-        cleanup.assert_called_once_with()
+        cleanup.assert_called_once()
         unregister.assert_called_once_with()
 
     def test_concurrent_debug_join_callers_observe_cleanup_failure(self):
@@ -3600,7 +3714,7 @@ class TestClient(unittest.TestCase):
         owner_errors = []
         waiter_errors = []
 
-        def cleanup():
+        def cleanup(_deadline):
             cleanup_started.set()
             self.assertTrue(release_cleanup.wait(2))
             raise ValueError("cleanup failed")
@@ -3643,7 +3757,7 @@ class TestClient(unittest.TestCase):
         cleanup_calls = 0
         join_errors = []
 
-        def cleanup():
+        def cleanup(_deadline):
             nonlocal cleanup_calls
             cleanup_calls += 1
             if cleanup_calls == 1:
@@ -4773,12 +4887,13 @@ class TestClient(unittest.TestCase):
                     msg["properties"]["$session_id"], "explicit-session-override"
                 )
 
+    @mock.patch("posthog.client.flags")
     @mock.patch("posthog.client.Poller")
     @mock.patch("posthog.client.get")
-    def test_enable_local_evaluation_false_disables_poller(
-        self, patch_get, patch_poller
+    def test_enable_local_evaluation_false_only_stops_the_poller(
+        self, patch_get, patch_poller, patch_flags
     ):
-        """Test that when enable_local_evaluation=False, the poller is not started"""
+        """In 8.x, enable_local_evaluation=False keeps local evaluation and only stops polling."""
         patch_get.return_value = GetResponse(
             data={
                 "flags": [
@@ -4787,6 +4902,9 @@ class TestClient(unittest.TestCase):
                         "name": "Beta Feature",
                         "key": "beta-feature",
                         "active": True,
+                        "filters": {
+                            "groups": [{"properties": [], "rollout_percentage": 100}]
+                        },
                     }
                 ],
                 "group_type_mapping": {},
@@ -4799,17 +4917,74 @@ class TestClient(unittest.TestCase):
             FAKE_TEST_API_KEY,
             secret_key="test-personal-key",
             enable_local_evaluation=False,
+            send=False,
         )
 
-        # Load feature flags should not start the poller
+        self.assertTrue(
+            client.get_feature_flag(
+                "beta-feature", "distinct_id", only_evaluate_locally=True
+            )
+        )
+        self.assertTrue(client.get_feature_flag("beta-feature", "distinct_id"))
         client.load_feature_flags()
 
-        # Assert that the poller was not created/started
         patch_poller.assert_not_called()
-        # But the feature flags should still be loaded
-        patch_get.assert_called_once()
-        self.assertEqual(len(client.feature_flags), 1)
+        patch_flags.assert_not_called()
+        self.assertEqual(patch_get.call_count, 2)
         self.assertEqual(client.feature_flags[0]["key"], "beta-feature")
+
+    @mock.patch("posthog.client.Poller")
+    def test_enable_local_evaluation_false_logs_a_deprecation_warning_once(
+        self, _patch_poller
+    ):
+        with self.assertWarns(DeprecationWarning) as warning:
+            Client(
+                FAKE_TEST_API_KEY,
+                secret_key="test-personal-key",
+                enable_local_evaluation=False,
+                send=False,
+            )
+        message = str(warning.warning)
+        self.assertIn("enable_local_evaluation=False", message)
+        self.assertIn("poll_interval=0", message)
+
+    @mock.patch("posthog.client._enable_local_evaluation_deprecation_logged", False)
+    @mock.patch("posthog.client.Poller")
+    def test_enable_local_evaluation_false_deprecation_is_also_logged_once_per_process(
+        self, _patch_poller
+    ):
+        # DeprecationWarning is hidden outside __main__, so it is logged as well.
+        with self.assertLogs("posthog", level="WARNING") as logs:
+            for _ in range(2):
+                Client(
+                    FAKE_TEST_API_KEY,
+                    secret_key="test-personal-key",
+                    enable_local_evaluation=False,
+                    send=False,
+                )
+        deprecation_lines = [
+            line
+            for line in logs.output
+            if "enable_local_evaluation=False is deprecated" in line
+        ]
+        self.assertEqual(len(deprecation_lines), 1)
+
+    @mock.patch("posthog.client.Poller")
+    def test_enable_local_evaluation_false_without_secret_key_does_not_warn(
+        self, _patch_poller
+    ):
+        import warnings as _warnings
+
+        with _warnings.catch_warnings(record=True) as caught:
+            _warnings.simplefilter("always")
+            Client(FAKE_TEST_API_KEY, enable_local_evaluation=False, send=False)
+        self.assertFalse(
+            any(
+                "enable_local_evaluation=False" in str(w.message)
+                for w in caught
+                if issubclass(w.category, DeprecationWarning)
+            )
+        )
 
     @mock.patch("posthog.client.Poller")
     @mock.patch("posthog.client.get")

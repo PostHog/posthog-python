@@ -586,20 +586,27 @@ async def test_a_custom_event_on_a_minted_handle_takes_its_calls_final_session(
         await settled.wait()
         await McpAnalytics(key).capture("inside_tool")
 
-    with lifecycle.in_tool(await lifecycle.prime_session()):
-        if late:
-            background = asyncio.create_task(capture_once_settled())
+    background = None
+    try:
+        with lifecycle.in_tool(await lifecycle.prime_session()):
+            if late:
+                background = asyncio.create_task(capture_once_settled())
+            else:
+                await McpAnalytics(key).capture("inside_tool")
+        if outcome == "raised":
+            await lifecycle.record_error(RuntimeError("boom"), 1.0)
         else:
-            await McpAnalytics(key).capture("inside_tool")
-    if outcome == "raised":
-        await lifecycle.record_error(RuntimeError("boom"), 1.0)
-    else:
-        await lifecycle.record_result(
-            {"content": []}, 1.0, conversation_id_delivered=outcome == "delivered"
-        )
-    settled.set()
-    if late:
-        await background
+            await lifecycle.record_result(
+                {"content": []}, 1.0, conversation_id_delivered=outcome == "delivered"
+            )
+        settled.set()
+        if background is not None:
+            await background
+    finally:
+        # A failure above leaves the task waiting on `settled`; don't strand it.
+        if background is not None and not background.done():
+            background.cancel()
+            await asyncio.gather(background, return_exceptions=True)
     await _flush()
 
     (event,) = _events(client, "inside_tool")

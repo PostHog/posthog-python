@@ -6,11 +6,11 @@ import copy
 import json
 import random
 import re
-import time
 import urllib.parse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
+from freezegun import freeze_time
 
 from posthog.mcp.constants import (
     POSTHOG_MCP_ANALYTICS_SOURCE,
@@ -34,6 +34,7 @@ from posthog.mcp._sink import McpCaptureOptions, McpEventSink, process_mcp_event
 from posthog.test.capture_helpers import patch_capture_send, sent_events
 from posthog.mcp._truncation import (
     MAX_EVENT_BYTES,
+    _MAX_USER_INTENT_LENGTH,
     normalize,
     truncate_event,
     truncate_text,
@@ -53,7 +54,11 @@ from posthog.mcp._internal import MCPAnalyticsData, set_server_tracking_data
 from posthog.mcp.logger import set_logger
 from posthog.mcp.session import ResolvedSession
 from posthog.mcp.types import FeedbackReport, MCPAnalyticsOptions, UserIdentity
-from posthog.test.mcp._helpers import FakeClient, flush_background
+from posthog.test.mcp._helpers import (
+    FakeClient,
+    flush_background,
+    guards_super_linear_work,
+)
 
 # --- ids ---------------------------------------------------------------------
 
@@ -68,11 +73,10 @@ def test_new_prefixed_id_shape():
 
 
 def test_new_prefixed_id_unique_and_time_ordered():
-    import time
-
-    first = [new_prefixed_id("evt") for _ in range(25)]
-    time.sleep(0.005)
-    second = [new_prefixed_id("evt") for _ in range(25)]
+    with freeze_time("2026-11-25 12:00:00") as clock:
+        first = [new_prefixed_id("evt") for _ in range(25)]
+        clock.tick(timedelta(milliseconds=1))
+        second = [new_prefixed_id("evt") for _ in range(25)]
     assert len(set(first + second)) == 50  # unique
     # uuidv7 is time-ordered across milliseconds: every id minted later sorts after earlier ones
     assert max(first) < min(second)
@@ -190,15 +194,15 @@ def test_sanitize_redacts_sensitive_json_members_inside_strings(value, expected)
     assert sanitize_captured_value(value) == expected
 
 
-@pytest.mark.timeout(5)
+@guards_super_linear_work
 @pytest.mark.parametrize(
     "value",
     [
         pytest.param('{"note":[' + "1" * 40 + "!", id="digits"),
         pytest.param('{"note":[' + "1 " * 40 + "!", id="spaced digits"),
         pytest.param('{"note":[' + "1," * 20_000 + "!", id="long array"),
-        pytest.param('\\"' * 32_000, id="escaped quotes"),
-        pytest.param(json.dumps('"' * 32_000), id="JSON-encoded quotes"),
+        pytest.param('\\"' * 128_000, id="escaped quotes"),
+        pytest.param(json.dumps('"' * 128_000), id="JSON-encoded quotes"),
     ],
 )
 def test_json_member_redaction_runs_in_linear_time_on_adversarial_text(value):
@@ -986,43 +990,55 @@ def test_sanitize_relative_reference_without_credentials_is_unchanged(
     assert sanitize_captured_value(value) == value
 
 
-@pytest.mark.parametrize("char", ["/", "?", "#", "//a", "?a", "#a#", "/x?a=1 "])
-def test_sanitize_relative_url_scan_is_linear(char: str) -> None:
-    value = char * (200_000 // len(char))
-    start = time.perf_counter()
-    sanitization._sanitize_urls(value)
-    assert time.perf_counter() - start < 2
-
-
+@guards_super_linear_work
 @pytest.mark.parametrize(
-    "value",
+    "char, expected_tail",
     [
-        "?" + "https://a?https://a/p=" * 10_000,
-        "?" + "https://a/p=" * 20_000,
-        "https://a?x=https://a/p=" * 10_000,
+        ("/", None),
+        ("?", None),
+        ("#", "##[redacted]"),
+        ("//a", None),
+        ("?a", None),
+        ("#a#", "#a#[redacted]"),
+        ("/x?a=1 ", None),
     ],
 )
-def test_sanitize_url_address_split_is_bounded(value: str) -> None:
-    start = time.perf_counter()
-    sanitization._sanitize_urls(value)
-    assert time.perf_counter() - start < 2
+def test_sanitize_relative_url_scan_is_linear(char: str, expected_tail) -> None:
+    value = char * (200_000 // len(char))
+    assert sanitization._sanitize_urls(value) == (expected_tail or value)
 
 
+@guards_super_linear_work
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("?" + "https://a?https://a/p=" * 10_000, "?" + "[redacted]" * 20_000),
+        ("?" + "https://a/p=" * 20_000, "?" + "[redacted]" * 20_000),
+        ("https://a?x=https://a/p=" * 10_000, "[redacted]"),
+    ],
+    ids=["addresses after a query", "addresses in one query", "addresses in values"],
+)
+def test_sanitize_url_address_split_is_bounded(value: str, expected: str) -> None:
+    assert sanitization._sanitize_urls(value) == expected
+
+
+@guards_super_linear_work
 def test_sanitize_url_key_parse_is_bounded() -> None:
     # A key holding an address is sanitized one level deep, like a value.
     value = "?" * 50 + "a" * 32768 + "@h"
-    start = time.perf_counter()
-    sanitization._sanitize_urls(value)
-    assert time.perf_counter() - start < 0.5
+    assert sanitization._sanitize_urls(value) == "?%5Bredacted%5D="
 
 
-@pytest.mark.parametrize("opening", ["//", "?", "#", "ab:"])
-def test_sanitize_url_whole_string_check_is_linear(opening: str) -> None:
+@guards_super_linear_work
+@pytest.mark.parametrize(
+    "opening, redacted", [("//", True), ("?", False), ("#", False), ("ab:", False)]
+)
+def test_sanitize_url_whole_string_check_is_linear(
+    opening: str, redacted: bool
+) -> None:
     # A trailing space fails `fullmatch`, which must not backtrack quadratically.
-    value = opening + "a" * 50_000 + " "
-    start = time.perf_counter()
-    sanitization._sanitize_urls(value)
-    assert time.perf_counter() - start < 1
+    value = opening + "a" * 250_000 + " "
+    assert sanitization._sanitize_urls(value) == ("[redacted] " if redacted else value)
 
 
 def test_sanitize_event_replaces_image_and_audio_blocks():
@@ -1228,29 +1244,23 @@ def test_redact_pii_redacts_multiple_identifiers():
     )
 
 
+@guards_super_linear_work
 def test_sanitize_url_is_not_quadratic_on_many_addresses():
-    # Every address here sits after the same `?`, which is the worst case for a
-    # value-position check that scans backwards from each one. The forward pass
-    # sees each character once; a regression to a per-address scan would spend
-    # seconds on this, on the server's own event loop.
-    import time
-
-    pathological = "https://a.test/?" + "https://b.test/x," * 4_000
-    start = time.monotonic()
+    # Every address here sits after the same `?`, and none holds `?`, `#`, `=` or
+    # `&`, which is the worst case for a value-position check that scans backwards
+    # from each one. The forward pass sees each character once; a regression to a
+    # per-address backwards scan is quadratic and runs past the bound here.
+    pathological = "https://a.test/?" + "https://b.test/x," * 30_000
     assert sanitize_captured_value(pathological) == pathological
-    assert time.monotonic() - start < 1.0
 
 
+@guards_super_linear_work
 def test_redact_pii_is_not_quadratic_on_pathological_input():
-    # A 100k-char run with an `@` but no valid TLD is the worst case for an
+    # A 600k-char run with an `@` but no valid TLD is the worst case for an
     # unbounded email pattern. With bounded quantifiers this stays linear; a
     # regression to `+` would blow up the runtime instead.
-    import time
-
-    pathological = f"{'a' * 50_000}@{'a' * 50_000}"
-    start = time.monotonic()
+    pathological = f"{'a' * 300_000}@{'a' * 300_000}"
     assert redact_pii(pathological) == pathological
-    assert time.monotonic() - start < 1.0
 
 
 @pytest.mark.parametrize(
@@ -1310,10 +1320,22 @@ def _straddling(identifier: str, cut: int) -> str:
         pytest.param("-----BEGIN PRIVATE KEY ----- " * 50_000, id="pem headers"),
     ],
 )
-def test_intent_scan_is_bounded_by_what_truncation_keeps(intent):
-    started = time.perf_counter()
+def test_intent_redaction_reads_no_more_than_truncation_keeps(monkeypatch, intent):
+    redact = sanitization._redact_free_text
+    scanned = []
+
+    def recording_redact(text):
+        scanned.append(len(text))
+        return redact(text)
+
+    monkeypatch.setattr(sanitization, "_redact_free_text", recording_redact)
     _captured_intent(intent)
-    assert time.perf_counter() - started < 0.5
+
+    assert scanned
+    assert max(scanned) <= _MAX_USER_INTENT_LENGTH + sanitization._SCAN_MARGIN
+    # Truncation keeps at most two scans' worth, so chunking the whole intent
+    # into small scans must fail too.
+    assert sum(scanned) <= 2 * (_MAX_USER_INTENT_LENGTH + sanitization._SCAN_MARGIN)
 
 
 @pytest.mark.parametrize("cut", [2048, 3072], ids=["at the limit", "at the margin"])
@@ -2263,15 +2285,12 @@ def _raise(request, extra):
 async def test_failed_event_options_callback_still_sends_events(callback, log_line):
     logged = []
     set_logger(logged.append)
-    try:
-        client = FakeClient()
-        data = MCPAnalyticsData(
-            options=MCPAnalyticsOptions(event_options=callback),
-            sink=McpEventSink(client),
-        )
-        await _record_every_event_type(data, "ses_abc")
-    finally:
-        set_logger(None)
+    client = FakeClient()
+    data = MCPAnalyticsData(
+        options=MCPAnalyticsOptions(event_options=callback),
+        sink=McpEventSink(client),
+    )
+    await _record_every_event_type(data, "ses_abc")
 
     assert [e["event"] for e in client.events] == _EVERY_AUTO_CAPTURED_EVENT
     assert [e["options"] for e in client.events] == [

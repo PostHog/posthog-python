@@ -7,10 +7,19 @@ flush logic can't drift between the FastMCP, low-level, PostHogMCP, and M4 tests
 import asyncio
 import concurrent.futures
 import importlib.metadata
+import threading
+
+import pytest
 
 MCP_MAJOR = int(importlib.metadata.version("mcp").split(".")[0])
 """Installed MCP SDK major. The suite runs under both 1.x and 2.x in CI; use
 this (and ``conftest.collect_ignore``) to scope tests coupled to one major."""
+
+
+# Bounds super-linear work, not speed: a test marked with this scans input that
+# takes well under a second, so a slow runner passes and only a quadratic or
+# backtracking regression reaches the bound.
+guards_super_linear_work = pytest.mark.timeout(60)
 
 
 class FakeClient:
@@ -41,6 +50,51 @@ class FakeClient:
 
     def flush(self, timeout_seconds=10):
         self.event_counts_at_flush.append(len(self.events))
+
+
+# Bounds a wait that only a deadlock would exhaust, so the test fails instead of hanging.
+DEADLOCK_SECONDS = 10
+
+
+class StalledFlushClient(FakeClient):
+    """Its flush blocks until ``release`` is set; ``stalled()`` returns once a
+    flush has entered it."""
+
+    def __init__(self, release, error=None):
+        super().__init__()
+        self._release = release
+        self._error = error
+        self._loop = asyncio.get_running_loop()
+        self._entered: "asyncio.Queue[None]" = asyncio.Queue()
+        self._flush_threads: "list[threading.Thread]" = []
+
+    def flush(self, timeout_seconds=10):
+        self._flush_threads.append(threading.current_thread())
+        self._loop.call_soon_threadsafe(self._entered.put_nowait, None)
+        # Outlasts every test's own DEADLOCK_SECONDS wait, so a test that needs the
+        # release fails on its deadline before this fake gives up and unblocks.
+        self._release.wait(timeout=2 * DEADLOCK_SECONDS)
+        if self._error is not None:
+            raise self._error
+
+    async def stalled(self):
+        await asyncio.wait_for(self._entered.get(), DEADLOCK_SECONDS)
+
+    def join_flushes(self):
+        """Wait until every thread that entered this client's flush has
+        finished, so whatever it does after the flush returns has happened."""
+        for thread in self._flush_threads:
+            thread.join(timeout=DEADLOCK_SECONDS)
+            assert not thread.is_alive()
+
+
+def join_flush_threads():
+    """Wait until every client flush thread has finished, so whatever it does
+    after the client's flush returns has happened."""
+    for thread in threading.enumerate():
+        if thread.name == "posthog-mcp-flush":
+            thread.join(timeout=DEADLOCK_SECONDS)
+            assert not thread.is_alive()
 
 
 async def flush_background():

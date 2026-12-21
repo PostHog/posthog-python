@@ -11,6 +11,7 @@ from typing import Any, Optional
 
 from ._async_request import async_send_v1_batch
 from ._ai_content_removal import fit_ai_event_async, serialized_properties_size_async
+from ._event_limit import EventLimit
 from .capture_compression import CaptureCompression
 from .capture_event import _EventDefaults
 from .capture_send import (
@@ -18,7 +19,7 @@ from .capture_send import (
     _CAPTURE_V1_PATH,
     _capture_loss_message,
 )
-from .consumer import BATCH_SIZE_LIMIT, MAX_MSG_SIZE
+from .consumer import BATCH_SIZE_LIMIT
 from .request import DatetimeSerializer
 
 _STOP = object()
@@ -111,8 +112,8 @@ class _AsyncConsumer:
         timeout: float,
         historical_migration: bool,
         capture_compression: CaptureCompression,
+        size_limit: EventLimit,
         endpoint: str = _CAPTURE_V1_PATH,
-        max_msg_size: int = MAX_MSG_SIZE,
     ) -> None:
         self.queue = queue
         self.api_key = api_key
@@ -126,8 +127,8 @@ class _AsyncConsumer:
         self.historical_migration = historical_migration
         self.capture_compression = capture_compression
         self.endpoint = endpoint
-        self.max_msg_size = max_msg_size
-        self._carryover: Optional[tuple[dict[str, Any], int]] = None
+        self.size_limit = size_limit
+        self._carryover: Optional[tuple[dict[str, Any], int, int]] = None
         self._flush_event = asyncio.Event()
 
     async def run(self) -> None:
@@ -200,10 +201,14 @@ class _AsyncConsumer:
         started = asyncio.get_running_loop().time()
 
         if self._carryover is not None:
-            carried_item, carried_size = self._carryover
+            # The cap may have dropped since the event was carried over.
+            carried = await self._fit_to_limit(*self._carryover)
             self._carryover = None
-            items.append(carried_item)
-            total_size = carried_size
+            if carried is None:
+                self.queue.task_done()
+            else:
+                items.append(carried[0])
+                total_size = carried[1]
 
         while len(items) < self.flush_at:
             remaining = self.flush_interval - (
@@ -251,29 +256,14 @@ class _AsyncConsumer:
                 self.queue.task_done()
                 continue
 
-            if ai_event and capped_size > self.max_msg_size:
-                fitted = await fit_ai_event_async(
-                    item, capped_size, self.max_msg_size, self.log
-                )
-                if fitted is not None:
-                    item, capped_size = fitted
-                    item_size = await _serialized_event_size(item)
-
-            if capped_size > self.max_msg_size:
-                # Log only name and size: AI events may carry unredacted
-                # multimodal payloads that must not leak into logs.
-                self.log.error(
-                    "Event %s (%d bytes) exceeds the %dKiB limit for %s, dropping.",
-                    item.get("event"),
-                    capped_size,
-                    self.max_msg_size // 1024,
-                    self.endpoint,
-                )
+            fitted = await self._fit_to_limit(item, item_size, capped_size)
+            if fitted is None:
                 self.queue.task_done()
                 continue
+            item, item_size, capped_size = fitted
 
             if items and total_size + item_size > BATCH_SIZE_LIMIT:
-                self._carryover = (item, item_size)
+                self._carryover = (item, item_size, capped_size)
                 self.log.debug("hit async batch size limit (size: %d)", total_size)
                 break
 
@@ -281,6 +271,31 @@ class _AsyncConsumer:
             total_size += item_size
 
         return items, stop
+
+    async def _fit_to_limit(
+        self, item: dict[str, Any], item_size: int, capped_size: int
+    ) -> Optional[tuple[dict[str, Any], int, int]]:
+        """The event and its sizes once within the current limit, with its AI
+        content removed if that is what fits it, or None after logging a drop."""
+        max_msg_size = self.size_limit.limit()
+        if self.endpoint == _CAPTURE_AI_V1_PATH and capped_size > max_msg_size:
+            fitted = await fit_ai_event_async(item, capped_size, max_msg_size, self.log)
+            if fitted is not None:
+                item, capped_size = fitted
+                item_size = await _serialized_event_size(item)
+
+        if capped_size > max_msg_size:
+            # Log only name and size: AI events may carry unredacted
+            # multimodal payloads that must not leak into logs.
+            self.log.error(
+                "Event %s (%d bytes) exceeds the %d byte limit for %s, dropping.",
+                item.get("event"),
+                capped_size,
+                max_msg_size,
+                self.endpoint,
+            )
+            return None
+        return item, item_size, capped_size
 
     async def request(self, batch: list[dict[str, Any]]) -> None:
         await async_send_v1_batch(
@@ -292,6 +307,7 @@ class _AsyncConsumer:
             max_retries=self.retries,
             historical_migration=self.historical_migration,
             path=self.endpoint,
+            event_limit=self.size_limit,
         )
 
 
@@ -308,14 +324,14 @@ class _AsyncLane:
         name: str,
         max_queue_size: int,
         endpoint: str,
-        max_msg_size: int,
+        size_limit: EventLimit,
         timeout: float,
         capture_compression: CaptureCompression,
     ) -> None:
         self.name = name
         self.queue: asyncio.Queue[Any] = asyncio.Queue(max_queue_size)
         self.endpoint = endpoint
-        self.max_msg_size = max_msg_size
+        self.size_limit = size_limit
         self.timeout = timeout
         self.capture_compression = capture_compression
         self.consumers: list[_AsyncConsumer] = []

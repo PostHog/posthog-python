@@ -1,5 +1,90 @@
 # posthog
 
+## 8.20.1 — 2026-12-21
+
+### Patch changes
+
+- [f0a8cd2e](https://github.com/posthog/posthog-python/commit/f0a8cd2ea18203adffa6cbfb018d1eff0cb6bc44) `flag_definition_cache_provider`: a client with a provider and no `secret_key` now evaluates flags locally from the provider cache. It reads the cache on load and on each poll, including after fork, without calling `should_fetch_flag_definitions()` or `on_flag_definitions_received()` and without requesting definitions from PostHog. A cache miss or read error keeps the loaded definitions, and while the poller runs, flag reads on a client that has none loaded yet leave the retry to the poller instead of reading the cache themselves. `enable_local_evaluation=False` and `disabled=True` still turn local evaluation off. When `should_fetch_flag_definitions()` returns False and the cache read fails, a client with definitions loaded now keeps them instead of fetching from PostHog; one whose definitions were only cleared, such as by a 401 or 402, still fetches. Each awaited async provider call now times out after 10 seconds, is cancelled, and is handled like a provider error, so a hung provider can no longer block polling, the first load or shutdown. Every provider method now runs on a separate thread with the same 10-second limit, one call at a time: until a timed-out call has ended, later calls fail straight away and are handled like provider errors. For an async method, the call lasts until executor work it started, such as `asyncio.to_thread()`, has ended too. Client shutdown now bounds stopping the poller and the provider's `shutdown()`: while a provider call is running, both share one 10-second limit; otherwise `shutdown()` gets 10 seconds of its own. When a timed-out call is still running then, the provider's `shutdown()` runs once that call ends, and no other provider method after it. Once shutdown starts, even before definitions are first loaded, a poll still running makes no further provider calls and no longer fetches definitions from PostHog, a fetch already in flight skips storing its result in the provider, and a load that finishes afterwards no longer starts a poller. Malformed cache data, such as an empty dict, `flags` that is not a list of flag dicts with non-blank string keys and `filters` dicts (or `null`, read as empty filters like the API), or a `group_type_mapping` or `cohorts` that is not a dict, is now logged and treated as a cache miss, and no longer replaces or half-updates the loaded definitions. A missing `group_type_mapping` or `cohorts` loads as empty, and a `flags_v2` that is not a list, such as `null`, counts as omitted. — Thanks @marandaneto!
+
+## 8.20.0 — 2026-12-21
+
+### Minor changes
+
+- [8f1fd11c](https://github.com/posthog/posthog-python/commit/8f1fd11c3b01c0bbfbd2e4fc81cfbff1d3b40b63) `enable_local_evaluation=False` keeps working as before: it only stops background polling, and definitions still load on first use and evaluate locally. Using it to stop polling is now deprecated: with a `secret_key`, it emits a `DeprecationWarning` and logs a warning once per process; use `poll_interval=0` instead. When `poll_interval` is also `0` or `None`, reads use the retry backoff below. In posthog 9.0.0, `enable_local_evaluation=False` will turn local evaluation off.
+  
+  `poll_interval` now has a 5-second minimum: a lower value, including a negative one, is raised to 5 seconds with a warning. A value that isn't a number, such as a string read from an environment variable, falls back to 30 seconds with a warning, and a value above one year is lowered to one year. `0` or `None` disables background flag definition polling. Definitions still load on first use, and `load_feature_flags()` still refreshes them. No poller thread starts, including after a failed refresh or a fork. With a `secret_key` and `enable_local_evaluation` left on, a warning at client construction says that polling is disabled and that definitions refresh only through `load_feature_flags()`. If definitions have never loaded, a flag read retries the load at most once at a time, after a backoff that starts at 5 seconds and doubles up to 60 seconds; `load_feature_flags()` is not limited by it. A `401` or `402` before any definitions have loaded no longer clears cached remote flag values in the `flag_fallback_cache_url` cache.
+  
+  **Breaking changes:**
+  
+  - `poll_interval=0` used to poll in a tight loop, fetching definitions continuously. It now disables background polling. To keep polling, set a value of at least `5`.
+  - `poll_interval=None` with local evaluation used to fail when the poller started. It now disables background polling.
+  - A value below 5 seconds, including a negative one, used to poll at that rate or continuously. It now polls every 5 seconds and logs a warning. — Thanks @marandaneto!
+
+## 8.19.1 — 2026-12-18
+
+### Patch changes
+
+- [c82fb4c0](https://github.com/posthog/posthog-python/commit/c82fb4c056c94df389594e4c654dd2c593f4f483) Keep polling for flag definitions after a `401` or `402` when `debug=True`. The error escaped the background poller thread and stopped it, so local evaluation stayed empty until restart, even after the key or quota was fixed. `load_feature_flags()` still raises these errors in debug mode, and now starts background polling even when its first load fails this way. — Thanks @turnipdabeets!
+
+## 8.19.0 — 2026-12-18
+
+### Minor changes
+
+- [be83d2b6](https://github.com/posthog/posthog-python/commit/be83d2b6f719d4892942036416d4dae4133d9478) `Client.last_successful_flag_poll` is a new read-only property holding the UTC time of the last poll that confirmed the local flag definitions are current: a 200 whose definitions were applied, or a 304 matching the ETag of the definitions already loaded. It stays put on network and API errors, on quota limiting, when `secret_key` is missing, on a response ignored as stale, and on definitions read from a `flag_definition_cache_provider`, so a value that stops moving means polling is failing. It is `None` until the first successful poll. — Thanks @dpgaharwal!
+
+## 8.18.2 — 2026-12-18
+
+### Patch changes
+
+- [1bd5d562](https://github.com/posthog/posthog-python/commit/1bd5d5628b00c6b522ea40eb4ce5f09829056112) `posthog.mcp`: report the right `$mcp_tool_description` and `$mcp_tool_category` for calls pinned to a tool version on FastMCP 3, calls through FastMCP 3 application middleware, and cold calls to raw low-level servers that set `resolve_original_tool`. — Thanks @soleroa for your first contribution 🎉!
+
+## 8.18.1 — 2026-12-18
+
+### Patch changes
+
+- [96bf8304](https://github.com/posthog/posthog-python/commit/96bf830422e6fdf8fd3c0a20daecbd46e035df91) Stop losing the whole batch when a string holds a lone surrogate. An event whose name, `distinct_id`, `$session_id` or `$window_id` holds one is now dropped with a warning, and one in a property or option is sent as U+FFFD. — Thanks @eli-r-ph!
+
+## 8.18.0 — 2026-12-18
+
+### Minor changes
+
+- [064d7d3c](https://github.com/posthog/posthog-python/commit/064d7d3c11b0fa439e30b5a0c58dde7c0c8c6026) The AI lane now follows the AI event cap PostHog reports for your project. Capture sends the cap in a `PostHog-Max-Event-Bytes` header on every AI endpoint response, and the SDK uses it as the AI event limit, raising or lowering it. It ignores a reported cap below 1,000,000 bytes. Until the first response, the limit is 12,000,000 bytes of serialized properties instead of 8 MiB.
+  
+  `capture_ai_max_event_bytes` now defaults to unset and accepts 1 to 48,000,000. When set, the SDK uses the smaller of it and the reported cap, and logs one warning if the reported cap is lower. It is also a module setting, `posthog.capture_ai_max_event_bytes`.
+  
+  An AI event PostHog refuses as too large (an `ai_event_too_big` drop, or a 413 for a request carrying only that event) is resent once without its content, with the same uuid, even when retries are off. `on_error` reports it only if the resend is refused too. — Thanks @carlos-marchal-ph!
+
+## 8.17.12 — 2026-12-17
+
+### Patch changes
+
+- [789989b2](https://github.com/posthog/posthog-python/commit/789989b211ea546f61d0dd656dd8aeaba395681e) Avoid retrying async feature flag requests when the connection is refused. — Thanks @shuaiyafei!
+
+## 8.17.11 — 2026-12-17
+
+### Patch changes
+
+- [8a818ef2](https://github.com/posthog/posthog-python/commit/8a818ef20a2e95920fa39c5338efa7a1d782b390) Stop dropping whole events when a property is a complex number. The value is now sent as `null`. — Thanks @Harsh23Kashyap!
+- [02ed09d7](https://github.com/posthog/posthog-python/commit/02ed09d79c2893f807be473803f3b9bc5f4f0131) `posthog.ai.openai`: capture the name and input of custom tool calls in streamed Chat Completions. They stream in `custom` rather than `function`, so `$ai_output_choices` recorded them with an empty name and arguments; they are now captured in the same shape as non-streamed custom tool calls. — Thanks @MaiAditya!
+
+## 8.17.10 — 2026-12-17
+
+### Patch changes
+
+- [0828a154](https://github.com/posthog/posthog-python/commit/0828a154fba8982a5f184e4a78ef3b3dddc528e9) `posthog.ai.otel`: spans too large for one OpenTelemetry request are now sent without their content, with `$ai_content_removal_reason`, instead of failing the whole request, and requests are split by size as well as by span count, so one large span no longer fails the others. A span still too large without its content is dropped with a warning. — Thanks @carlos-marchal-ph!
+
+## 8.17.9 — 2026-12-17
+
+### Patch changes
+
+- [d4222156](https://github.com/posthog/posthog-python/commit/d422215680000414228edc194be0949e27f5890f) `posthog.mcp`: stop listing every FastMCP tool on each call when parameter injection (`context`, `enable_conversation_id`, `capture_model`) is off, so custom middleware no longer sees an extra `tools/list` request per tool call. — Thanks @askadityapandey for your first contribution 🎉!
+
+## 8.17.8 — 2026-12-16
+
+### Patch changes
+
+- [bfabb0cb](https://github.com/posthog/posthog-python/commit/bfabb0cbd2e05892ac4e7751c9355d13c7a4ec43) `posthog.ai.gemini`: capture `$ai_tools` when `config` is passed as a dict (`GenerateContentConfigDict`), as google-genai accepts. Only a `GenerateContentConfig` object recorded its tools before; credentials in dict tools are masked the same way. — Thanks @MaiAditya!
+
 ## 8.17.7 — 2026-12-16
 
 ### Patch changes

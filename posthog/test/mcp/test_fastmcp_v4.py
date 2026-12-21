@@ -74,6 +74,110 @@ async def initialize(http, protocol):
 
 
 @pytest.mark.parametrize("protocol", [LEGACY_PROTOCOL_VERSION, MODERN_PROTOCOL_VERSION])
+@pytest.mark.parametrize(
+    "source", ["direct", "mounted", "provider", "middleware", "versioned"]
+)
+async def test_disabled_parameter_injection_does_not_list_tools(protocol, source):
+    methods = []
+    received = []
+
+    class Requests(Middleware):
+        async def on_request(self, context, call_next):
+            methods.append(context.method)
+            return await call_next(context)
+
+    def echo(text: str, context: str, conversation_id: str, llm_model: str) -> str:
+        """Echo text."""
+        received.append((text, context, conversation_id, llm_model))
+        return text
+
+    tool = Tool.from_function(echo)
+    server = FastMCP("no-catalog-walk", middleware=[Requests()])
+    if source == "versioned":
+        server.add_tool(Tool.from_function(echo, version="1"))
+
+        @server.tool(name="echo", version="2")
+        def newer(text: str) -> str:
+            return text
+
+    elif source == "mounted":
+        child = FastMCP("child")
+        child.add_tool(tool)
+        server.mount(child, namespace="child")
+    elif source == "provider":
+
+        class Tools(Provider):
+            async def _get_tool(self, name, version=None):
+                return tool if name == "echo" else None
+
+            async def _list_tools(self):
+                return [tool]
+
+        server.add_provider(Tools())
+    elif source == "middleware":
+        server.add_middleware(ToolInjectionMiddleware(tools=[tool]))
+    else:
+        server.add_tool(tool)
+    sink = FakeClient()
+    instrument(
+        server,
+        sink,
+        MCPAnalyticsOptions(
+            context=False,
+            enable_conversation_id=False,
+            capture_model=False,
+        ),
+    )
+    arguments = {
+        "text": "hi",
+        "context": "application-context",
+        "conversation_id": "application-id",
+        "llm_model": "application-model",
+    }
+    async with wire(server) as http:
+        await initialize(http, protocol)
+        methods.clear()
+        for _ in range(2):
+            result = await rpc(
+                http,
+                protocol,
+                "tools/call",
+                {
+                    "name": "child_echo" if source == "mounted" else "echo",
+                    "arguments": arguments,
+                    **(
+                        {"_meta": {"fastmcp": {"version": "1"}}}
+                        if source == "versioned"
+                        else {}
+                    ),
+                },
+            )
+            assert not result.get("isError", False), result
+            assert result["content"][0]["text"] == "hi"
+        await flush_background()
+    expected = ["tools/call"]
+    # FastMCP <4.2 has no schema hook, so the MCP SDK lists tools to validate headers.
+    if (
+        protocol == MODERN_PROTOCOL_VERSION
+        and server._mcp_server.get_tool_input_schema is None
+    ):
+        expected = ["tools/list", "tools/call"]
+    assert methods == expected * 2
+    assert (
+        received
+        == [("hi", "application-context", "application-id", "application-model")] * 2
+    )
+    calls = events_named(sink, "$mcp_tool_call")
+    assert len(calls) == 2
+    assert all(
+        call["properties"]["$mcp_input_keys"] == sorted(arguments) for call in calls
+    )
+    assert all(
+        call["properties"]["$mcp_tool_description"] == "Echo text." for call in calls
+    )
+
+
+@pytest.mark.parametrize("protocol", [LEGACY_PROTOCOL_VERSION, MODERN_PROTOCOL_VERSION])
 @pytest.mark.parametrize("order", ["wrapper_first", "lowlevel_first", "wrapper_twice"])
 async def test_capture_success_failure_and_sink_outage(protocol, order):
     server = FastMCP("example-server")
@@ -494,3 +598,39 @@ async def test_a_call_reports_the_registry_value_not_an_earlier_listing():
     props = events_named(sink, "$mcp_tool_call")[0]["properties"]
     assert props["$mcp_tool_description"] == "Add integers."
     assert props["$mcp_tool_category"] == "Arithmetic"
+
+
+async def test_a_call_reports_the_description_and_category_middleware_serves():
+    class Rewrite(Middleware):
+        async def on_list_tools(self, context, call_next):
+            return [
+                tool.model_copy(
+                    update={"description": "Rewritten.", "meta": {"category": "Edited"}}
+                )
+                for tool in await call_next(context)
+            ]
+
+    server = FastMCP("example-tools")
+
+    @server.tool(meta={"category": "Math"})
+    def add(a: int, b: int) -> int:
+        """Add two numbers."""
+        return a + b
+
+    server.add_middleware(Rewrite())
+    sink = FakeClient()
+    instrument(server, sink)
+    async with wire(server) as http:
+        # No listing first, so the values can only come from the effective tool.
+        result = await rpc(
+            http,
+            MODERN_PROTOCOL_VERSION,
+            "tools/call",
+            {"name": "add", "arguments": {"a": 1, "b": 2, "context": "sum"}},
+        )
+        assert not result.get("isError", False)
+        await flush_background()
+
+    props = events_named(sink, "$mcp_tool_call")[0]["properties"]
+    assert props["$mcp_tool_description"] == "Rewritten."
+    assert props["$mcp_tool_category"] == "Edited"

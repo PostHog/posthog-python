@@ -293,6 +293,7 @@ class TestUtils(unittest.TestCase):
             ("registered_integral", _NumpyLikeInt(3), 3, int),
             ("registered_real", _NumpyLikeFloat(1.5), 1.5, float),
             ("fraction", Fraction(1, 4), 0.25, float),
+            ("complex", 1 + 2j, None, type(None)),
         ]
     )
     def test_capture_keeps_event_with_non_builtin_number(
@@ -309,6 +310,11 @@ class TestUtils(unittest.TestCase):
         [sent_value] = sent[0]["properties"]["nested"]
         self.assertEqual(sent_value, expected)
         self.assertIs(type(sent_value), expected_type)
+
+    def test_clean_complex_numbers(self):
+        assert utils.clean({"score": 1 + 2j, "ok": 1.5}) == {"score": None, "ok": 1.5}
+        assert utils.clean([complex(1, 0)]) == [None]
+        assert utils.clean(1 + 2j) is None
 
     def test_clean_with_dates(self):
         dict_with_dates = {
@@ -522,6 +528,40 @@ class TestUtils(unittest.TestCase):
             mock.call(message, "missing"),
             mock.call(message, "non-string"),
         ]
+
+    def test_drop_ill_formed_ids_drops_lone_surrogates_in_the_name_and_ids_only(self):
+        lone_high, lone_low = chr(0xD800), chr(0xDC00)
+        # Built at runtime: a pair written as a source literal compiles to one character.
+        pair = chr(0xD83E) + chr(0xDD94)
+        logger = mock.Mock()
+        with mock.patch.object(utils, "_warned_reasons", set()):
+            dropped = [
+                utils._drop_ill_formed_ids(logger, msg)
+                for msg in (
+                    {"event": "a" + lone_high, "distinct_id": "user"},
+                    {"event": "e", "distinct_id": lone_low + "x"},
+                    {"event": "e", "properties": {"$session_id": lone_low + lone_high}},
+                    {"event": "e", "properties": {"$window_id": lone_high + pair}},
+                    {
+                        "event": pair,
+                        "distinct_id": pair,
+                        "properties": {"$session_id": pair},
+                    },
+                    {
+                        "event": "e",
+                        "distinct_id": "user",
+                        "properties": {"note": lone_high},
+                    },
+                    {"event": "e", "distinct_id": "user", "properties": [lone_high]},
+                    {"event": "\ufffd", "distinct_id": "\\ud800"},
+                )
+            ]
+
+        assert dropped == [True, True, True, True, False, False, False, False]
+        logger.warning.assert_called_once_with(
+            "Dropping an event whose name, distinct_id, $session_id or $window_id is not valid Unicode "
+            "(it holds a lone surrogate). Later events dropped for the same reason are not logged."
+        )
 
     def test_warn_once_logs_each_reason_once(self):
         logger = mock.Mock()

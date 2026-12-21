@@ -1,10 +1,19 @@
 import unittest
+
+from opentelemetry.sdk.trace import ReadableSpan
+
 from unittest.mock import patch
 
 from opentelemetry.sdk.trace.export import SpanExportResult
 
 from posthog.ai.otel.exporter import PostHogTraceExporter
-from posthog.test.ai.otel.conftest import make_span
+from posthog.test.ai.otel.conftest import (
+    IMAGE_BASE64,
+    blob_content,
+    make_readable_span,
+    make_span,
+    media_span,
+)
 
 
 class TestPostHogTraceExporter(unittest.TestCase):
@@ -130,3 +139,65 @@ class TestPostHogTraceExporter(unittest.TestCase):
                 inner.force_flush.return_value = result
                 self.assertIs(exporter.force_flush(timeout_millis=5000), result)
                 inner.force_flush.assert_called_once_with(5000)
+
+
+def large_span(name="chat"):
+    return ReadableSpan(
+        name=name,
+        attributes={
+            "gen_ai.request.model": "claude-sonnet-4-6",
+            "gen_ai.input.messages": "lorem ipsum " * 350_000,
+        },
+    )
+
+
+class TestPostHogTraceExporterMediaAndSize(unittest.TestCase):
+    def _export(self, spans, **kwargs):
+        with patch("posthog.ai.otel.exporter.OTLPSpanExporter") as mock_otlp_cls:
+            inner = mock_otlp_cls.return_value
+            inner.export.return_value = SpanExportResult.SUCCESS
+            result = PostHogTraceExporter(api_key="phc_test", **kwargs).export(spans)
+        self.assertEqual(result, SpanExportResult.SUCCESS)
+        return [call.args[0] for call in inner.export.call_args_list]
+
+    def test_sends_media(self):
+        requests = self._export([media_span()])
+
+        self.assertEqual(blob_content(requests[0][0]), IMAGE_BASE64)
+
+    def test_removes_content_of_a_span_too_large_for_one_request(self):
+        exported = self._export([large_span()])[0][0]
+
+        self.assertNotIn("gen_ai.input.messages", exported.attributes)
+        self.assertEqual(
+            exported.attributes["$ai_content_removal_reason"], "event_too_large"
+        )
+
+    def test_privacy_mode_strips_without_marking_the_span_too_large(self):
+        exported = self._export([large_span()], privacy_mode=True)[0][0]
+
+        self.assertNotIn("gen_ai.input.messages", exported.attributes)
+        self.assertNotIn("$ai_content_removal_reason", exported.attributes)
+
+    def test_packs_requests_by_bytes(self):
+        spans = [
+            ReadableSpan(
+                name=f"chat{i}", attributes={"gen_ai.input.messages": "A" * 1_500_000}
+            )
+            for i in range(3)
+        ]
+
+        self.assertEqual([len(r) for r in self._export(spans)], [2, 1])
+
+    def test_drops_a_span_still_too_large_and_sends_the_others(self):
+        spans = [
+            make_readable_span({"gen_ai.input.messages": "hi"}, "gen_ai.before"),
+            make_readable_span(
+                {"custom.attribute": "lorem ipsum " * 450_000}, "gen_ai.oversized"
+            ),
+            make_readable_span({"gen_ai.input.messages": "hi"}, "gen_ai.after"),
+        ]
+
+        exported = [span.name for request in self._export(spans) for span in request]
+
+        self.assertEqual(exported, ["gen_ai.before", "gen_ai.after"])

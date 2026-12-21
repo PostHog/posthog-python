@@ -13,12 +13,15 @@ import pytest
 import mcp.types as mcp_types
 from mcp.server.fastmcp import FastMCP
 
-from posthog.mcp import instrument, set_logger
+from posthog.mcp import _sink, instrument
 from posthog.mcp.types import MCPAnalyticsOptions, UserIdentity
 from posthog.test.mcp._helpers import (
+    DEADLOCK_SECONDS,
     FakeClient,
+    StalledFlushClient,
     events_named as _events,
     flush_background as _flush,
+    join_flush_threads,
 )
 
 
@@ -216,14 +219,16 @@ async def test_client_conversation_groups_calls_on_fresh_servers(
 
 
 async def test_analytics_flush_sends_its_captures():
-    async def slow_before_send(event):
-        await asyncio.sleep(0.05)
+    release = asyncio.Event()
+
+    async def held_before_send(event):
+        await release.wait()
         return event
 
     server = make_server()
     client = FakeClient()
     analytics = instrument(
-        server, client, MCPAnalyticsOptions(before_send=slow_before_send)
+        server, client, MCPAnalyticsOptions(before_send=held_before_send)
     )
 
     await server._tool_manager.call_tool(
@@ -231,7 +236,15 @@ async def test_analytics_flush_sends_its_captures():
     )
     assert _events(client, "$mcp_tool_call") == []
 
-    await analytics.flush()
+    flushing = asyncio.ensure_future(analytics.flush())
+    # One loop turn runs the flush up to its first wait; a flush that skips the
+    # held capture has started its client flush thread by then.
+    await asyncio.sleep(0)
+    join_flush_threads()
+    assert client.event_counts_at_flush == []
+
+    release.set()
+    await flushing
 
     assert len(_events(client, "$mcp_tool_call")) == 1
     assert client.event_counts_at_flush == [len(client.events)]
@@ -242,15 +255,22 @@ class _FailingFlushClient(FakeClient):
         raise RuntimeError("network down")
 
 
-def _fail_thread_start(self):
-    raise RuntimeError("can't start new thread")
+_start_thread = threading.Thread.start
+
+
+def _fail_flush_thread_start(self):
+    # Fails only the analytics flush thread, so pytest's and the SDK's other
+    # threads still start while the patch is in place.
+    if self.name == "posthog-mcp-flush":
+        raise RuntimeError("can't start new thread")
+    return _start_thread(self)
 
 
 @pytest.mark.parametrize(
     "client_class, thread_start, expected_log",
     [
         (_FailingFlushClient, None, "network down"),
-        (FakeClient, _fail_thread_start, "can't start new thread"),
+        (FakeClient, _fail_flush_thread_start, "can't start new thread"),
     ],
     ids=["client flush raises", "thread start raises"],
 )
@@ -260,84 +280,80 @@ async def test_analytics_flush_logs_instead_of_raising(
     if thread_start is not None:
         monkeypatch.setattr(threading.Thread, "start", thread_start)
     lines = []
-    try:
-        analytics = instrument(
-            make_server(), client_class(), MCPAnalyticsOptions(logger=lines.append)
-        )
-        await analytics.flush()
-    finally:
-        set_logger(None)
+    analytics = instrument(
+        make_server(), client_class(), MCPAnalyticsOptions(logger=lines.append)
+    )
+    await analytics.flush()
 
     assert any(expected_log in line for line in lines)
 
 
 async def test_cancelled_analytics_flush_leaves_the_worker_quiet(monkeypatch):
     release = threading.Event()
-    finished = threading.Event()
     thread_errors = []
     monkeypatch.setattr(threading, "excepthook", thread_errors.append)
+    client = StalledFlushClient(release)
 
-    class StalledFlushClient(FakeClient):
-        def flush(self, timeout_seconds=10):
-            release.wait(timeout=5)
-            finished.set()
-
-    analytics = instrument(make_server(), StalledFlushClient())
-    with pytest.raises(asyncio.TimeoutError):
-        await asyncio.wait_for(analytics.flush(), 0.05)
-    release.set()
-    assert finished.wait(timeout=2)
-    await asyncio.sleep(0.05)
+    flushing = asyncio.ensure_future(instrument(make_server(), client).flush())
+    try:
+        await client.stalled()
+        flushing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await flushing
+    finally:
+        release.set()
+    client.join_flushes()
 
     assert thread_errors == []
 
 
 async def test_analytics_flush_leaves_the_default_executor_free():
     release = threading.Event()
-
-    class StalledFlushClient(FakeClient):
-        def flush(self, timeout_seconds=10):
-            release.wait(timeout=5)
-
+    client = StalledFlushClient(release)
     loop = asyncio.get_running_loop()
     loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
-    analytics = instrument(make_server(), StalledFlushClient())
-    flushing = asyncio.ensure_future(analytics.flush())
-    await asyncio.sleep(0.05)
+    flushing = asyncio.ensure_future(instrument(make_server(), client).flush())
     try:
-        assert await asyncio.wait_for(loop.run_in_executor(None, lambda: 1), 1) == 1
+        await client.stalled()
+        # Only the pool's one worker can release the flush: a flush holding it deadlocks.
+        await asyncio.wait_for(
+            loop.run_in_executor(None, release.set), DEADLOCK_SECONDS
+        )
     finally:
         release.set()
-        await flushing
+        await asyncio.wait_for(flushing, DEADLOCK_SECONDS)
 
 
 async def test_analytics_flush_does_not_queue_behind_stalled_flushes():
     release = threading.Event()
-
-    class StalledFlushClient(FakeClient):
-        def flush(self, timeout_seconds=10):
-            release.wait(timeout=5)
-
-    stalled = [instrument(make_server(), StalledFlushClient()) for _ in range(64)]
+    stalled_clients = [StalledFlushClient(release) for _ in range(64)]
     healthy_client = FakeClient()
     healthy = instrument(make_server(), healthy_client)
-    flushing = [asyncio.ensure_future(analytics.flush()) for analytics in stalled]
-    await asyncio.sleep(0.05)
+    flushing = [
+        asyncio.ensure_future(instrument(make_server(), client).flush())
+        for client in stalled_clients
+    ]
+
+    async def flush_behind_stalled_flushes():
+        for client in stalled_clients:
+            await client.stalled()
+        await healthy.flush()
+
     try:
-        await asyncio.wait_for(healthy.flush(), 1)
+        await asyncio.wait_for(flush_behind_stalled_flushes(), DEADLOCK_SECONDS)
         assert healthy_client.event_counts_at_flush == [0]
     finally:
         release.set()
-        await asyncio.gather(*flushing)
+        await asyncio.wait_for(asyncio.gather(*flushing), DEADLOCK_SECONDS)
 
 
 async def test_overlapping_analytics_flushes_run_one_client_flush_at_a_time():
     release = threading.Event()
     lock = threading.Lock()
 
-    class StalledFlushClient(FakeClient):
+    class CountingStalledFlushClient(StalledFlushClient):
         def __init__(self):
-            super().__init__()
+            super().__init__(release)
             self.running = 0
             self.most_running = 0
 
@@ -345,16 +361,18 @@ async def test_overlapping_analytics_flushes_run_one_client_flush_at_a_time():
             with lock:
                 self.running += 1
                 self.most_running = max(self.most_running, self.running)
-            release.wait(timeout=5)
+            super().flush(timeout_seconds)
             with lock:
                 self.running -= 1
 
-    client = StalledFlushClient()
+    client = CountingStalledFlushClient()
     handles = [instrument(make_server(), client) for _ in range(20)]
     flushing = [asyncio.ensure_future(analytics.flush()) for analytics in handles]
-    await asyncio.sleep(0.05)
-    release.set()
-    await asyncio.wait_for(asyncio.gather(*flushing), 2)
+    try:
+        await client.stalled()
+    finally:
+        release.set()
+    await asyncio.wait_for(asyncio.gather(*flushing), DEADLOCK_SECONDS)
 
     assert client.most_running == 1
 
@@ -364,9 +382,7 @@ async def test_a_failed_analytics_flush_lets_the_client_be_collected():
     analytics = instrument(make_server(), client)
     await analytics.flush()
     client_ref = weakref.ref(client)
-    for thread in threading.enumerate():
-        if thread.name == "posthog-mcp-flush":
-            thread.join(timeout=2)
+    join_flush_threads()
     await asyncio.sleep(0)
 
     del client, analytics
@@ -375,24 +391,41 @@ async def test_a_failed_analytics_flush_lets_the_client_be_collected():
     assert client_ref() is None
 
 
-async def test_a_failed_earlier_flush_does_not_reach_the_loop_exception_handler():
+class _WaitsOn:
+    """Stands in for ``asyncio`` in the sink and sets ``entered`` once a flush
+    waits on ``future``, the client flush already running."""
+
+    def __init__(self, future):
+        self._future = future
+        self.entered = asyncio.Event()
+
+    def __getattr__(self, name):
+        return getattr(asyncio, name)
+
+    def wrap_future(self, future, **kwargs):
+        if future is self._future:
+            self.entered.set()
+        return asyncio.wrap_future(future, **kwargs)
+
+
+async def test_a_failed_earlier_flush_does_not_reach_the_loop_exception_handler(
+    monkeypatch,
+):
     loop_errors = []
     loop = asyncio.get_running_loop()
     loop.set_exception_handler(lambda _loop, context: loop_errors.append(context))
     release = threading.Event()
-
-    class StalledFailingClient(FakeClient):
-        def flush(self, timeout_seconds=10):
-            release.wait(timeout=5)
-            raise RuntimeError("network down")
-
-    client = StalledFailingClient()
-    first = asyncio.ensure_future(instrument(make_server(), client).flush())
-    await asyncio.sleep(0.05)
-    second = asyncio.ensure_future(instrument(make_server(), client).flush())
-    await asyncio.sleep(0.05)
-    release.set()
-    await asyncio.wait_for(asyncio.gather(first, second), 2)
+    client = StalledFlushClient(release, error=RuntimeError("network down"))
+    flushes = [asyncio.ensure_future(instrument(make_server(), client).flush())]
+    try:
+        await client.stalled()
+        waits = _WaitsOn(_sink._client_flushes[client])
+        monkeypatch.setattr(_sink, "asyncio", waits)
+        flushes.append(asyncio.ensure_future(instrument(make_server(), client).flush()))
+        await asyncio.wait_for(waits.entered.wait(), DEADLOCK_SECONDS)
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*flushes), DEADLOCK_SECONDS)
     gc.collect()
     await asyncio.sleep(0)
 
@@ -407,7 +440,7 @@ async def test_analytics_flush_works_in_a_forked_child():
     pid = os.fork()
     if pid == 0:
         try:
-            asyncio.run(asyncio.wait_for(analytics.flush(), 2))
+            asyncio.run(asyncio.wait_for(analytics.flush(), DEADLOCK_SECONDS))
             os._exit(0)
         except BaseException:
             os._exit(1)
