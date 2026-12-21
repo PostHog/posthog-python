@@ -411,6 +411,8 @@ class TestRequestScopeMasking:
             (b"3scale-api-key", b"lowentropyvalue1"),
             # a form field name
             ("user[api_key]", "lowentropyvalue1"),
+            ("client api_key", "lowentropyvalue1"),
+            ("x-" + "a" * 80 + "-api-key", "lowentropyvalue1"),
             [b"cookie", b"theme=dark; sessionid=" + _OPAQUE_TOKEN.encode()],
             ("_x_token", "lowentropyvalue1"),
             (b"_x_token", b"lowentropyvalue1"),
@@ -420,6 +422,20 @@ class TestRequestScopeMasking:
         out = mask(value)
         assert type(out) is type(value)
         assert out[1] == REDACTED
+
+    def test_namedtuple_iteration_stops_at_the_field_count(self):
+        def items():
+            yield "x"
+            yield "x"
+            # Fails here, not by running out of memory, if the bound is lost.
+            raise AssertionError("read past the field count")
+
+        class Overlong(collections.namedtuple("Overlong", ["name", "value"])):
+            def __iter__(self):
+                return items()
+
+        out = mask(Overlong("a", "b"))
+        assert (out["name"], out["value"]) == ("x", "x")
 
     def test_namedtuple_pair_keeps_a_secret_field_name_redacted(self):
         Header = collections.namedtuple("Header", ["name", _OPAQUE_TOKEN])

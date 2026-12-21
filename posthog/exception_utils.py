@@ -2089,26 +2089,18 @@ def _mask_sequence(value, config, seen, depth):
         return masked_items
 
 
-_PAIR_NAME_MAX_LENGTH = 64
-_PAIR_NAME_RE = re.compile(r"\S+")
-
-
 def _is_masked_pair_name(name, config, value):
     if _is_sensitive_exact_name(name, config, value):
         return True
     if not isinstance(name, (str, bytes, bytearray)):
         return False
-    if len(name) > _PAIR_NAME_MAX_LENGTH:
+    if len(name) > _MAX_VALUE_LENGTH_FOR_PATTERN_MATCH:
         return False
     if not isinstance(name, str):
         name = name.decode("latin-1")
-    # A name is a short token without spaces. A credential that matches the mask, such as
-    # `sk_live_...`, is an item of an ordinary two-item sequence.
-    return (
-        _PAIR_NAME_RE.fullmatch(name) is not None
-        and _name_matches_mask(name, config)
-        and not _looks_like_secret(name)
-    )
+    # A credential that matches the mask, such as `sk_live_...`, is not a name. It is an
+    # item of an ordinary two-item sequence.
+    return _name_matches_mask(name, config) and not _looks_like_secret(name)
 
 
 def _mask_mapping_item(item, config, seen, depth):
@@ -2150,8 +2142,9 @@ def _mask_namedtuple(value, config, seen, depth):
     fields = value._fields
     if len(fields) > _MAX_COLLECTION_ITEMS_TO_SCAN:
         return CODE_VARIABLES_TOO_LONG_VALUE
-    items = tuple(value)
-    if len(fields) == 2 and _is_masked_pair_name(items[0], config, items[1]):
+    # `zip` stops at the field count, whatever a subclass yields from `__iter__`.
+    items = tuple(item for _, item in zip(fields, value))
+    if len(items) == 2 and _is_masked_pair_name(items[0], config, items[1]):
         items = (items[0], CODE_VARIABLES_REDACTED_VALUE)
     masked = _mask_mapping(zip(fields, items), config, seen, depth)
     masked["__class__"] = _safe_type_name(value)
