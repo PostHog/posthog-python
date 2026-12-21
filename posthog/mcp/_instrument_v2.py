@@ -522,7 +522,9 @@ def _deliver_conversation_id(
             result, conversation_id
         )
     if minted:
-        result, in_content = deliver_conversation_id(result, conversation_id)
+        result, in_content = deliver_conversation_id(
+            result, conversation_id, model_blocks=True
+        )
         delivered = delivered or in_content
     return result, delivered
 

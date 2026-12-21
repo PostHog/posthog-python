@@ -197,7 +197,7 @@ def _wrap_tool_manager_call(server: Any, data: MCPAnalyticsData) -> None:
                     )
                 if lifecycle.minted_conversation_id:
                     result, in_content = deliver_conversation_id(
-                        result, lifecycle.conversation_id
+                        result, lifecycle.conversation_id, model_blocks=True
                     )
                     delivered = delivered or in_content
 

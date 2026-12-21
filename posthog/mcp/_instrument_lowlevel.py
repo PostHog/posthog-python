@@ -339,7 +339,7 @@ def _wrap_call_tool(
                     )
                 if lifecycle.minted_conversation_id:
                     call_result, in_content = deliver_conversation_id(
-                        call_result, lifecycle.conversation_id
+                        call_result, lifecycle.conversation_id, model_blocks=True
                     )
                     delivered = delivered or in_content
                 # Hand back whatever copy we made, rewrapped as the SDK expects.

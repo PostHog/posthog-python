@@ -15,7 +15,6 @@ import pytest
 
 import posthog.mcp._conversation_id as conversation_id_module
 from posthog.mcp import PostHogMCP, instrument
-from posthog.mcp._conversation_id import deliver_conversation_id, fold_handle
 from posthog.mcp.types import CollectFeedbackOptions, MCPAnalyticsOptions
 from posthog.test.mcp._helpers import (
     MCP_MAJOR,
@@ -33,6 +32,20 @@ APPENDED = {"type": "text", "text": json.dumps({"conversation_id": HANDLE})}
 def minted_handle(monkeypatch):
     """Every handle the SDK mints in this module is ``HANDLE``."""
     monkeypatch.setattr(conversation_id_module, "_uuid7", lambda: HANDLE)
+
+
+def _prepare(tool_result):
+    """A custom dispatcher's first call: a handle is minted for it, then the
+    tool's result is prepared for the client."""
+    posthog = PostHogMCP("phc_test", host="https://us.i.posthog.com")
+    tool = {"name": "search_docs", "inputSchema": {"type": "object"}}
+    posthog.prepare_tool_list([tool])
+    call = posthog.prepare_tool_call("search_docs", {}, original_tool=tool)
+    return posthog.prepare_tool_result(tool_result, call)
+
+
+def _text_result(text):
+    return {"content": [{"type": "text", "text": text}]}
 
 
 # --- the fold rule -------------------------------------------------------------
@@ -71,7 +84,10 @@ def minted_handle(monkeypatch):
     ],
 )
 def test_a_json_object_gets_the_handle_spliced_in(text, folded):
-    assert fold_handle(text, HANDLE) == folded
+    prepared = _prepare(_text_result(text))
+
+    assert prepared.result == _text_result(folded)
+    assert prepared.conversation_id == HANDLE
 
 
 @pytest.mark.parametrize(
@@ -94,8 +110,11 @@ def test_a_json_object_gets_the_handle_spliced_in(text, folded):
         pytest.param("[" * 100_000 + "]" * 100_000, id="nested too deep"),
     ],
 )
-def test_anything_else_is_not_folded(text):
-    assert fold_handle(text, HANDLE) is None
+def test_anything_else_gets_the_handle_in_its_own_block(text):
+    prepared = _prepare(_text_result(text))
+
+    assert prepared.result == {"content": [{"type": "text", "text": text}, APPENDED]}
+    assert prepared.conversation_id == HANDLE
 
 
 @pytest.mark.parametrize(
@@ -139,10 +158,10 @@ def test_a_dict_result_gets_the_handle_folded_or_appended(content, delivered):
     original = json.loads(json.dumps(content))
     result = {"content": content, "isError": False}
 
-    prepared, ok = deliver_conversation_id(result, HANDLE)
+    prepared = _prepare(result)
 
-    assert ok is True
-    assert prepared == {"content": delivered, "isError": False}
+    assert prepared.result == {"content": delivered, "isError": False}
+    assert prepared.conversation_id == HANDLE
     assert result == {"content": original, "isError": False}
 
 
@@ -150,10 +169,10 @@ def test_sdk_models_fold_without_changing_the_original():
     block = mcp_types.TextContent(type="text", text='{"a":1}')
     tool_result = mcp_types.CallToolResult(content=[block])
 
-    prepared, ok = deliver_conversation_id(tool_result, HANDLE)
+    prepared = _prepare(tool_result)
 
-    assert ok is True
-    assert prepared.content == [
+    assert prepared.conversation_id == HANDLE
+    assert prepared.result.content == [
         mcp_types.TextContent(type="text", text='{"a":1,' + ENTRY + "}")
     ]
     assert tool_result.content == [block] and block.text == '{"a":1}'
@@ -162,7 +181,10 @@ def test_sdk_models_fold_without_changing_the_original():
 def test_a_result_without_content_is_not_delivered():
     result = {"content": "not a list"}
 
-    assert deliver_conversation_id(result, HANDLE) == (result, False)
+    prepared = _prepare(result)
+
+    assert prepared.result is result
+    assert prepared.conversation_id is None
 
 
 # --- instrumented servers, both majors -------------------------------------------
@@ -337,6 +359,21 @@ async def test_a_json_object_result_carries_the_handle_in_its_own_block(build):
         (TOOL_JSON, False),
         (TOOL_JSON, False),
     ]
+
+
+async def test_a_high_level_tool_with_empty_content_gets_a_handle_model():
+    """Callers of the server's own ``call_tool`` read ``.text`` off each block."""
+    server = _high_level()
+
+    @server.tool()
+    def nothing_found(query: str) -> list:
+        return []
+
+    instrument(server, FakeClient())
+    result = await server.call_tool("nothing_found", {"query": "x"})
+
+    content = result if isinstance(result, list) else result.content
+    assert [block.text for block in content] == [APPENDED["text"]]
 
 
 @pytest.mark.parametrize("build", SERVERS)

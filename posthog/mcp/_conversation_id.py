@@ -125,29 +125,40 @@ def build_prompt_back(conversation_id: str) -> Dict[str, Any]:
     }
 
 
-def deliver_conversation_id(result: Any, conversation_id: str) -> Tuple[Any, bool]:
+def deliver_conversation_id(
+    result: Any, conversation_id: str, *, model_blocks: bool = False
+) -> Tuple[Any, bool]:
     """Hand a minted handle back in a copy of ``result``'s ``content``, and say
     whether it was delivered.
 
     Content that is exactly one text block holding a JSON object gets the handle
     folded into that object: clients that read only one text block, such as
     Gemini, would otherwise see only the handle and lose the tool's output. Any
-    other content gets the handle as a separate last block. A result with no
-    ``content`` list (an ``input_required`` round, a task handle) cannot carry
-    it and comes back unchanged with ``False``. The original is never mutated, so
-    a shared or cached result never leaks one caller's handle to the next."""
+    other content gets the handle as a separate last block, an SDK model when
+    ``model_blocks`` is set, as the instrumented servers' own callers expect even
+    of empty content. A result with no ``content`` list (an ``input_required``
+    round, a task handle) cannot carry it and comes back unchanged with
+    ``False``. The original is never mutated, so a shared or cached result never
+    leaks one caller's handle to the next."""
     if isinstance(result, dict):
         content = result.get("content")
         if not isinstance(content, list):
             return result, False
         return {
             **result,
-            "content": content_with_handle(content, conversation_id),
+            "content": content_with_handle(
+                content, conversation_id, model_blocks=model_blocks
+            ),
         }, True
     if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], list):
-        return (content_with_handle(result[0], conversation_id), result[1]), True
+        delivered = content_with_handle(
+            result[0], conversation_id, model_blocks=model_blocks
+        )
+        return (delivered, result[1]), True
     if isinstance(result, list):
-        return content_with_handle(result, conversation_id), True
+        return content_with_handle(
+            result, conversation_id, model_blocks=model_blocks
+        ), True
     return _deliver_into_model(result, conversation_id)
 
 
