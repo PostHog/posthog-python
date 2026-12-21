@@ -59,6 +59,23 @@ class TestFeatureFlagResult(unittest.TestCase):
         self.assertEqual(flag.variant, "")
         self.assertEqual(flag.get_value(), "")
 
+    def test_from_older_record_empty_variant_is_disabled(self):
+        # /flags?v=2 sends {"enabled": true, "variant": ""} for the same flag.
+        flag = FeatureFlag.from_json(
+            {"key": "legacy-ui", "enabled": True, "variant": ""}
+        )
+
+        self.assertEqual(flag.enabled, False)
+        self.assertEqual(flag.variant, "")
+        self.assertEqual(flag.get_value(), "")
+
+    def test_from_flag_details_empty_override_is_disabled(self):
+        flag = FeatureFlag.from_json({"key": "legacy-ui", "value": ""})
+        result = FeatureFlagResult.from_flag_details(flag, override_match_value="")
+
+        self.assertEqual(result.enabled, False)
+        self.assertEqual(result.variant, "")
+
     def test_from_none_value_and_payload(self):
         result = FeatureFlagResult.from_value_and_payload(
             "test-flag", None, '{"some": "value"}'

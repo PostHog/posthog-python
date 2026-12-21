@@ -255,7 +255,8 @@ class FeatureFlag:
     Attributes:
         key: Feature flag key.
         enabled: Whether the flag is enabled for the evaluated user or group.
-        variant: Variant key for multivariate flags, otherwise ``None``.
+        variant: Variant key for multivariate flags, otherwise ``None``. An empty
+            string ``""`` reads as disabled.
         reason: Optional reason metadata explaining the result.
         metadata: Payload and other metadata returned by the API.
     """
@@ -503,12 +504,13 @@ def _parse_older_record(cls: Type[_F], key: str, resp: Dict[str, Any]) -> _F:
     if failed and raw_metadata:
         # A failed record has no payload, even when the record carries one.
         raw_metadata = {**raw_metadata, "payload": None}
+    variant = resp.get("variant")
     flag = cls(
         key=key,
         # An older server always sends ``enabled``; a record without it keeps
-        # ``None``, as before.
-        enabled=cast(bool, resp.get("enabled")),
-        variant=resp.get("variant"),
+        # ``None``, as before. An empty variant reads as disabled.
+        enabled=False if variant == "" else cast(bool, resp.get("enabled")),
+        variant=variant,
         reason=FlagReason.from_json(raw_reason),
         metadata=FlagMetadata.from_json(raw_metadata),
     )
@@ -595,7 +597,7 @@ class FeatureFlagResult:
     Attributes:
         key (str): The unique identifier of the feature flag.
         enabled (bool): Whether the feature flag is enabled for the current context.
-        variant (Optional[str]): The variant value if the flag is enabled and has variants, None otherwise.
+        variant (Optional[str]): The variant key for multivariate flags, None otherwise. An empty string "" reads as disabled.
         payload (Optional[Any]): Additional data associated with the feature flag, if any.
         reason (Optional[str]): A description of why the flag was enabled or disabled, if available.
     """
@@ -671,7 +673,7 @@ class FeatureFlagResult:
 
         if override_match_value is not None:
             enabled, variant = (
-                (True, override_match_value)
+                (override_match_value != "", override_match_value)
                 if isinstance(override_match_value, str)
                 else (override_match_value, None)
             )

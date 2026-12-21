@@ -232,9 +232,7 @@ class FeatureFlagEvaluations:
         self._record_access(key, send_feature_flag_events)
         if not flag:
             return None
-        if not flag.enabled:
-            return False
-        return flag.variant if flag.variant is not None else True
+        return _flag_response(flag)
 
     def get_flag_payload(self, key: str) -> Optional[Any]:
         """Return the payload associated with a flag.
@@ -318,12 +316,7 @@ class FeatureFlagEvaluations:
         properties: Dict[str, Any] = {}
         active_flags: List[str] = []
         for key, flag in self._flags.items():
-            value: FlagValue = (
-                False
-                if not flag.enabled
-                else (flag.variant if flag.variant is not None else True)
-            )
-            properties[f"$feature/{key}"] = value
+            properties[f"$feature/{key}"] = _flag_response(flag)
             if flag.enabled:
                 active_flags.append(key)
         if active_flags:
@@ -436,7 +429,8 @@ def _flag_response(flag: Optional[_EvaluatedFlagRecord]) -> Optional[FlagValue]:
     if flag is None:
         return None
     elif not flag.enabled:
-        return False
+        # An empty variant key reads as disabled but still renders as "".
+        return "" if flag.variant == "" else False
     else:
         return flag.variant if flag.variant is not None else True
 

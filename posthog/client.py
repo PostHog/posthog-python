@@ -3023,7 +3023,7 @@ class Client(object):
             active_feature_flags = [
                 key
                 for (key, value) in (feature_variants or {}).items()
-                if value is not False
+                if value is not False and value != ""
             ]
             if active_feature_flags:
                 extra_properties["$active_feature_flags"] = active_feature_flags

@@ -1035,6 +1035,31 @@ class TestClient(unittest.TestCase):
             )
 
     @mock.patch("posthog.client.flags")
+    def test_capture_with_feature_flags_leaves_empty_variant_out_of_active_flags(
+        self, patch_flags
+    ):
+        patch_flags.return_value = {
+            "featureFlags": {"beta-feature": "random-variant", "legacy-ui": ""}
+        }
+
+        with patch_capture_send("client") as mock_post:
+            client = Client(
+                FAKE_TEST_API_KEY,
+                on_error=self.set_fail,
+                secret_key=FAKE_TEST_API_KEY,
+                sync_mode=True,
+            )
+            client.capture(
+                "python test event", distinct_id="distinct_id", send_feature_flags=True
+            )
+
+            msg = sent_batch(mock_post)[0]
+            self.assertEqual(msg["properties"]["$feature/legacy-ui"], "")
+            self.assertEqual(
+                msg["properties"]["$active_feature_flags"], ["beta-feature"]
+            )
+
+    @mock.patch("posthog.client.flags")
     def test_basic_capture_with_feature_flags(self, patch_flags):
         patch_flags.return_value = {"featureFlags": {"beta-feature": "random-variant"}}
 

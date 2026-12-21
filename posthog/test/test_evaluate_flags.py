@@ -107,6 +107,26 @@ class TestEvaluateFlagsRemote(unittest.TestCase):
         ]
         self.assertEqual(len(feature_flag_called), 0)
 
+    @mock.patch("posthog.client.flags")
+    @mock.patch.object(Client, "capture")
+    def test_empty_variant_is_disabled_but_renders_as_empty_string(
+        self, patch_capture, patch_flags
+    ):
+        # sdk-specs: "Empty variant reads as disabled" and "An empty variant key
+        # still renders as the empty string".
+        patch_flags.return_value = {
+            "flags": {"legacy-ui": {"key": "legacy-ui", "value": ""}},
+        }
+        flags = self.client.evaluate_flags("user-1")
+
+        self.assertIs(flags.is_enabled("legacy-ui"), False)
+        self.assertEqual(flags.get_flag("legacy-ui"), "")
+        self.assertEqual(patch_capture.call_count, 1)
+        properties = patch_capture.call_args.kwargs["properties"]
+        self.assertEqual(properties["$feature_flag_response"], "")
+        self.assertEqual(properties["$feature/legacy-ui"], "")
+        self.assertEqual(flags._get_event_properties(), {"$feature/legacy-ui": ""})
+
     @parameterized.expand(
         [
             ("boolean_flag_is_enabled", "boolean-flag", True),
