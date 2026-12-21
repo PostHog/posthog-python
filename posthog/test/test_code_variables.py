@@ -400,6 +400,7 @@ class TestRequestScopeMasking:
             ("x-api-key", "lowentropyvalue1"),
             # a header pair that is a list, as after a JSON round trip
             ["x-api-key", "lowentropyvalue1"],
+            (b"x.api-key", b"lowentropyvalue1"),
             [b"cookie", b"theme=dark; sessionid=" + _OPAQUE_TOKEN.encode()],
             ("_x_token", "lowentropyvalue1"),
             (b"_x_token", b"lowentropyvalue1"),
@@ -409,6 +410,14 @@ class TestRequestScopeMasking:
         out = mask(value)
         assert type(out) is type(value)
         assert out[1] == REDACTED
+
+    def test_namedtuple_pair_keeps_a_secret_field_name_redacted(self):
+        Header = collections.namedtuple("Header", ["name", _OPAQUE_TOKEN])
+        assert mask(Header("cookie", "lowentropyvalue1")) == {
+            "name": "cookie",
+            redacted_key(0): REDACTED,
+            "__class__": "Header",
+        }
 
     @pytest.mark.parametrize(
         "key", ["HTTP_COOKIE", "x-api-key", "X-Api-Key", "x_api_key", "private-key"]
@@ -679,6 +688,11 @@ class TestNamedValueMasking:
             # a header with no value doesn't take the next header as its value
             ("X-Api-Key:\nCookie: ref=hunter2", "X-Api-Key:\nCookie: " + REDACTED),
             ("HTTP_COOKIE=theme=dark; ref=hunter2", "HTTP_COOKIE=" + REDACTED),
+            # punctuation can be part of a password
+            ("pw=,hunter2", "pw=" + REDACTED),
+            ("user=bob pw=a,hunter2) next", "user=bob pw=%s next" % REDACTED),
+            ("pw=`hunter2` next", "pw=%s next" % REDACTED),
+            ("pw=true,hunter2", "pw=" + REDACTED),
             # text that is cut off or runs into a quote
             ("pass='hunter2", "pass='" + REDACTED),
             ('pass=hunter"2" tail', "pass=%s tail" % REDACTED),
@@ -699,6 +713,7 @@ class TestNamedValueMasking:
             'session: null, "csrf": true',
             "sid: ",
             "session expired",
+            "Login(session=None, csrf=True) failed",
             "pass=[] pw={} sid='' csrf=\"\" next",
         ],
     )

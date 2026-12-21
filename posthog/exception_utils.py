@@ -1697,10 +1697,13 @@ _NAMED_VALUE_NAME_RE = re.compile(
 _QUOTED_TEXT = r""""(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'"""
 # A string literal with its prefix, as in `b'...'`, or a run of bare text.
 _NAMED_VALUE_QUOTED_RE = re.compile(r"([A-Za-z]{0,2})(" + _QUOTED_TEXT + ")")
-_NAMED_VALUE_BARE_RE = re.compile(r"""[^\s,;&'"`)\]}>]+""")
+# Bare text ends at a space or at `&`. A comma or a closing bracket can be part of a
+# password, so it is redacted with the value.
+_NAMED_VALUE_BARE_RE = re.compile(r"""[^\s&'"]+""")
+_NAMED_VALUE_LITERAL_RE = re.compile(r"(?:none|null|true|false)(?![A-Za-z0-9_])", re.I)
 _BRACKET_TOKEN_RE = re.compile(_QUOTED_TEXT + r"|[\[\](){}]")
 _OPENING_BRACKETS = "[({"
-_NAMED_VALUE_LITERALS = frozenset(("none", "null", "true", "false"))
+_NAMED_VALUE_CLOSING_PUNCTUATION = ",;)]}>"
 _COOKIE_HEADER_NAMES = frozenset(("cookie", "set_cookie"))
 
 
@@ -1741,7 +1744,12 @@ def _named_value_span(value, start, name):
         # An opening quote that never closes, as in truncated text.
         return start + 1, len(value), len(value)
     bare = _NAMED_VALUE_BARE_RE.match(value, start)
-    if bare is None or bare.group().lower() in _NAMED_VALUE_LITERALS:
+    if bare is None:
+        return None
+    literal = _NAMED_VALUE_LITERAL_RE.match(value, start)
+    if literal is not None and not bare.group()[literal.end() - start :].strip(
+        _NAMED_VALUE_CLOSING_PUNCTUATION
+    ):
         return None
     end = bare.end()
     if _normalize_exact_name(name) in _COOKIE_HEADER_NAMES:
@@ -2182,7 +2190,7 @@ def _mask_sequence(value, config, seen, depth):
 
 
 _PAIR_NAME_MAX_LENGTH = 64
-_PAIR_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
+_PAIR_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
 
 
 def _is_masked_pair_name(name, config, value):
@@ -2220,9 +2228,10 @@ def _mask_namedtuple(value, config, seen, depth):
     fields = value._fields
     if len(fields) > _MAX_COLLECTION_ITEMS_TO_SCAN:
         return CODE_VARIABLES_TOO_LONG_VALUE
-    masked = _mask_mapping(zip(fields, value), config, seen, depth)
-    if len(fields) == 2 and _is_masked_pair_name(value[0], config, value[1]):
-        masked[fields[1]] = CODE_VARIABLES_REDACTED_VALUE
+    items = tuple(value)
+    if len(fields) == 2 and _is_masked_pair_name(items[0], config, items[1]):
+        items = (items[0], CODE_VARIABLES_REDACTED_VALUE)
+    masked = _mask_mapping(zip(fields, items), config, seen, depth)
     masked["__class__"] = _safe_type_name(value)
     return masked
 
