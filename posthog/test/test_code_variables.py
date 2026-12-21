@@ -636,22 +636,6 @@ class TestEmbeddedSecretMasking:
         assert mask(value) == expected
 
     @pytest.mark.parametrize(
-        "template",
-        ['{{"ref": "{}"}}', "https://x.test/cb?code={}#done", "ref={}; Path=/"],
-    )
-    def test_base64_token_with_slashes_is_redacted_whole(self, template):
-        token = _key("Zx81Qm7/Lp2Vb9N/", "c4Kd83H/s02LqP9u")
-        assert mask(template.format(token)) == template.format(REDACTED)
-
-    def test_base64_token_with_slashes_after_a_path_is_redacted(self):
-        token = _key("Zx81Qm7/Lp2Vb9N/", "c4Kd83H/s02LqP9u")
-        masked = mask("GET /one-time/{} HTTP/1.1".format(token))
-        assert masked.startswith("GET /one-")
-        assert masked.endswith(REDACTED + " HTTP/1.1")
-        for segment in token.split("/"):
-            assert segment not in masked
-
-    @pytest.mark.parametrize(
         "value",
         [
             "see /usr/local/lib/python3.11/site-packages/requests/adapters.py:519",
@@ -659,6 +643,8 @@ class TestEmbeddedSecretMasking:
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
             "application/vnd.api+json, text/html",
             "s3://my-bucket/uploads/2026/12/IMG_20261221_101530.jpg",
+            "cd /Users/bob/Projects/MyApp2/Sources/AppDelegate",
+            "GET /api/v2/Organizations/Members/ListAll/PageSize50/Sorted ok",
         ],
     )
     def test_paths_and_media_types_are_kept(self, value):

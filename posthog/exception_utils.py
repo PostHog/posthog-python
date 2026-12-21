@@ -1662,13 +1662,6 @@ def _looks_like_known_secret(value):
 _EMBEDDED_SECRET_TOKEN_RE = re.compile(
     r"[^\s'\"`,;=&?#()\[\]{}<>|./:@\\]{%d,}" % _SECRET_MIN_LENGTH
 )
-# The same token, but `/` stays in it, because standard Base64 uses that character.
-_EMBEDDED_SECRET_SLASH_TOKEN_RE = re.compile(
-    r"[^\s'\"`,;=&?#()\[\]{}<>|.:@\\]{%d,}" % _SECRET_MIN_LENGTH
-)
-
-
-_BASE64_WITH_SLASH_RE = re.compile(r"[A-Za-z0-9+/]{%d,}" % _SECRET_MIN_LENGTH)
 
 
 def _redact_embedded_secret_match(match):
@@ -1676,38 +1669,12 @@ def _redact_embedded_secret_match(match):
     return CODE_VARIABLES_REDACTED_VALUE if _is_high_entropy_secret(token) else token
 
 
-def _redact_embedded_secret_slash_match(match):
-    token = match.group(0)
-    if "/" not in token:
-        return _redact_embedded_secret_match(match)
-    # Each Base64 run is checked whole, as it can follow other text, as in
-    # `/one-time/<token>`. The rest is a path, and each of its segments is checked.
-    parts = []
-    end = 0
-    for run in _BASE64_WITH_SLASH_RE.finditer(token):
-        if "/" not in run.group(0) or not _is_high_entropy_secret(run.group(0)):
-            continue
-        parts.append(
-            _EMBEDDED_SECRET_TOKEN_RE.sub(
-                _redact_embedded_secret_match, token[end : run.start()]
-            )
-        )
-        parts.append(CODE_VARIABLES_REDACTED_VALUE)
-        end = run.end()
-    parts.append(
-        _EMBEDDED_SECRET_TOKEN_RE.sub(_redact_embedded_secret_match, token[end:])
-    )
-    return "".join(parts)
-
-
 def _redact_embedded_secrets(value):
     """Redact each secret-looking token of a string that is not a bare token itself, such
     as `sessionid=<token>; theme=dark`, `{"session": "<token>"}` or `Thing(key='<token>')`."""
     if len(value) < _SECRET_MIN_LENGTH:
         return value
-    return _EMBEDDED_SECRET_SLASH_TOKEN_RE.sub(
-        _redact_embedded_secret_slash_match, value
-    )
+    return _EMBEDDED_SECRET_TOKEN_RE.sub(_redact_embedded_secret_match, value)
 
 
 def _mask_string(value, config):
