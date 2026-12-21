@@ -1425,12 +1425,17 @@ def _is_sensitive_exact_name(name, config, value=_TEXT_VALUE):
     return name in _SENSITIVE_EXACT_NAMES
 
 
+# A hyphen after `sk` is kept, so a word such as `task-id` or `risk-score` does not turn
+# into the `sk_` prefix of a secret key name.
+_NAME_HYPHEN_RE = re.compile(r"(?i)(?<!sk)-")
+
+
 def _name_matches_mask(name, config):
     """Match a key or header name against the mask. Header names use hyphens where the
     patterns use underscores, so `x-api-key` is also matched as `x_api_key`."""
     if _matcher_matches(name, config.mask):
         return True
-    return "-" in name and _matcher_matches(name.replace("-", "_"), config.mask)
+    return "-" in name and _matcher_matches(_NAME_HYPHEN_RE.sub("_", name), config.mask)
 
 
 def _matcher_matches(name, matcher):

@@ -590,6 +590,15 @@ class TestRequestScopeMasking:
         value = {"content-type": "text/html", "x-request-id": "abc"}
         assert mask(value) == value
 
+    def test_hyphenated_word_ending_in_sk_is_not_matched_as_a_key_prefix(self):
+        value = {"risk-score": 1, "task-id": 42, "disk-usage": "9G", "Kiosk-Mode": "on"}
+        assert mask(value) == value
+        assert mask(("risk-level", "high")) == ("risk-level", "high")
+
+    @pytest.mark.parametrize("name", ["x-api-key", "db-pass", "task-api-key"])
+    def test_hyphenated_credential_name_redacts_its_value(self, name):
+        assert mask({name: "hunter2"}) == {name: REDACTED}
+
     @pytest.mark.parametrize(
         "name",
         [
