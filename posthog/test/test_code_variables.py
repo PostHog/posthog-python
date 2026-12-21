@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import timeit
 import types
 from dataclasses import dataclass
 from textwrap import dedent
@@ -400,6 +401,8 @@ class TestRequestScopeMasking:
             # a header pair that is a list, as after a JSON round trip
             ["x-api-key", "lowentropyvalue1"],
             [b"cookie", b"theme=dark; sessionid=" + _OPAQUE_TOKEN.encode()],
+            ("_x_token", "lowentropyvalue1"),
+            (b"_x_token", b"lowentropyvalue1"),
         ],
     )
     def test_sensitive_name_redacts_its_value(self, value):
@@ -653,6 +656,26 @@ class TestNamedValueMasking:
                 "Cookie: %s\nHost: example.com" % REDACTED,
             ),
             ("Set-Cookie: ref=abc; Path=/", "Set-Cookie: " + REDACTED),
+            # a bytes literal, in both quote styles
+            ("Login(pass_=b'hunter2')", "Login(pass_=b'%s')" % REDACTED),
+            ('{"pw": b"hunter2"}', '{"pw": b"%s"}' % REDACTED),
+            # a collection is redacted whole
+            (
+                "{'pass': ['hunter2'], 'user': 'bob'}",
+                "{'pass': %s, 'user': 'bob'}" % REDACTED,
+            ),
+            (
+                "{'cookies': {'a': 'hunter2'}, 'x': 1}",
+                "{'cookies': %s, 'x': 1}" % REDACTED,
+            ),
+            ("pass=(1, ')', 'hunter2') tail", "pass=%s tail" % REDACTED),
+            ("pass=[1, 'hunter2'", "pass=" + REDACTED),
+            # a quoted value is a string, whatever it spells
+            ('{"pass": "false"}', '{"pass": "%s"}' % REDACTED),
+            ("pw='None'", "pw='%s'" % REDACTED),
+            # text that is cut off or runs into a quote
+            ("pass='hunter2", "pass='" + REDACTED),
+            ('pass=hunter"2" tail', "pass=%s tail" % REDACTED),
         ],
     )
     def test_value_after_a_sensitive_name_is_redacted(self, value, expected):
@@ -670,10 +693,21 @@ class TestNamedValueMasking:
             'session: null, "csrf": true',
             "sid: ",
             "session expired",
+            "pass=[] pw={} sid='' csrf=\"\" next",
         ],
     )
     def test_other_text_is_kept(self, value):
         assert mask(value) == value
+
+    def test_scan_time_grows_in_step_with_the_text_length(self):
+        # A chain of names with no value in between was rescanned once per name.
+        def seconds(length):
+            text = ("x=" * length)[:length]
+            return min(timeit.timeit(lambda: mask(text), number=5) for _ in range(5))
+
+        # 16 times the text takes about 16 times as long. It took about 95 times as
+        # long when the scan was quadratic.
+        assert seconds(2000) < seconds(125) * 48
 
     def test_named_values_are_kept_when_name_masking_is_off(self):
         assert mask("user=bob pass=hunter2", patterns=[]) == "user=bob pass=hunter2"

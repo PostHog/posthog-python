@@ -1679,15 +1679,72 @@ def _redact_embedded_secrets(value):
     return _EMBEDDED_SECRET_TOKEN_RE.sub(_redact_embedded_secret_match, value)
 
 
-# `name=value` or `name: value` inside text, with the name or the value optionally quoted:
-# `pass=hunter2`, `X-Api-Key: abc`, `{"pass": "hunter2"}`. A second `=` or `:` is not a
-# value, so `session == other` and `Session::new` don't match.
-_NAMED_VALUE_RE = re.compile(
+# The name and separator of `name=value` or `name: value` inside text, with the name
+# optionally quoted: `pass=`, `X-Api-Key: `, `{"pass": `. A second `=` or `:` is not a
+# separator, so `session == other` and `Session::new` don't match. The value is parsed
+# apart, and only for a sensitive name, which keeps the scan linear on `x=x=x=...`.
+_NAMED_VALUE_NAME_RE = re.compile(
     r"""(?<![A-Za-z0-9_-])(["']?)([A-Za-z_][A-Za-z0-9_-]{0,63})\1\s*[=:]\s*(?![=:])"""
-    r"""("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;&'"`)\]}>]+)"""
 )
+_QUOTED_TEXT = r""""(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'"""
+# A string literal with its prefix, as in `b'...'`, or a run of bare text.
+_NAMED_VALUE_QUOTED_RE = re.compile(r"([A-Za-z]{0,2})(" + _QUOTED_TEXT + ")")
+_NAMED_VALUE_BARE_RE = re.compile(r"""[^\s,;&'"`)\]}>]+""")
+_BRACKET_TOKEN_RE = re.compile(_QUOTED_TEXT + r"|[\[\](){}]")
+_OPENING_BRACKETS = "[({"
 _NAMED_VALUE_LITERALS = frozenset(("none", "null", "true", "false"))
 _COOKIE_HEADER_NAMES = frozenset(("cookie", "set_cookie"))
+
+
+def _bracketed_value_end(value, start):
+    """End of the bracketed value that opens at ``start``, or the end of the text when
+    it never closes."""
+    depth = 0
+    for token in _BRACKET_TOKEN_RE.finditer(value, start):
+        text = token.group()
+        if text in _OPENING_BRACKETS:
+            depth += 1
+        elif len(text) == 1:
+            depth -= 1
+            if depth <= 0:
+                return token.end()
+    return len(value)
+
+
+def _named_value_span(value, start, name):
+    """Return ``(redact_start, redact_end, resume)`` for the value that starts at
+    ``start`` and belongs to a sensitive name, or ``None`` when there is nothing to
+    redact."""
+    if start >= len(value):
+        return None
+    first = value[start]
+    if first in _OPENING_BRACKETS:
+        # A collection is redacted whole, because any item in it can be the secret.
+        end = _bracketed_value_end(value, start)
+        if end - start <= 2:
+            return None
+        return start, end, end
+    quoted = _NAMED_VALUE_QUOTED_RE.match(value, start)
+    if quoted is not None:
+        if quoted.end(2) - quoted.start(2) <= 2:
+            return None
+        return quoted.start(2) + 1, quoted.end(2) - 1, quoted.end(2)
+    if first in "'\"":
+        # An opening quote that never closes, as in truncated text.
+        return start + 1, len(value), len(value)
+    bare = _NAMED_VALUE_BARE_RE.match(value, start)
+    if bare is None or bare.group().lower() in _NAMED_VALUE_LITERALS:
+        return None
+    end = bare.end()
+    if name.lower().replace("-", "_") in _COOKIE_HEADER_NAMES:
+        line_end = value.find("\n", end)
+        end = len(value) if line_end == -1 else line_end
+    elif end < len(value) and value[end] in "'\"":
+        # Bare text that runs into a quote, as in `pass=abc"def"`.
+        rest = _named_value_span(value, end, name)
+        if rest is not None:
+            end = rest[2]
+    return start, end, end
 
 
 def _redact_named_values(value, config):
@@ -1701,28 +1758,26 @@ def _redact_named_values(value, config):
     # A long string repeats a few names many times, as in a JSON list of records.
     sensitive_names = {}  # type: Dict[str, bool]
     while True:
-        match = _NAMED_VALUE_RE.search(value, pos)
+        match = _NAMED_VALUE_NAME_RE.search(value, pos)
         if match is None:
             break
-        name, found = match.group(2), match.group(3)
-        quote = found[0] if found[0] in "'\"" else ""
-        inner = found[1:-1] if quote else found
+        # Resume at the value by default: it can hold a pair, as in `url: a?pw=b`.
+        pos = match.end()
+        name = match.group(2)
         is_sensitive = sensitive_names.get(name)
         if is_sensitive is None:
             is_sensitive = sensitive_names[name] = _name_matches_mask(
                 name, config
             ) or _is_sensitive_exact_name(name, config)
-        if not is_sensitive or not inner or inner.lower() in _NAMED_VALUE_LITERALS:
-            # Resume after the name: its value can hold a pair, as in `url: a?pw=b`.
-            pos = match.end(2)
+        if not is_sensitive:
             continue
-        end = match.end(3)
-        if not quote and name.lower().replace("-", "_") in _COOKIE_HEADER_NAMES:
-            line_end = value.find("\n", end)
-            end = len(value) if line_end == -1 else line_end
-        parts.append(value[copied : match.start(3)])
-        parts.append(quote + CODE_VARIABLES_REDACTED_VALUE + quote)
-        copied = pos = end
+        span = _named_value_span(value, pos, name)
+        if span is None:
+            continue
+        redact_start, redact_end, pos = span
+        parts.append(value[copied:redact_start])
+        parts.append(CODE_VARIABLES_REDACTED_VALUE)
+        copied = redact_end
     if not parts:
         return value
     parts.append(value[copied:])
@@ -2035,6 +2090,8 @@ def _mask_non_plain_value(value, config, seen, depth):
 
 
 def _mask_bytes(value, config):
+    if len(value) > _MAX_VALUE_LENGTH_FOR_PATTERN_MATCH:
+        return CODE_VARIABLES_TOO_LONG_VALUE
     # The quotes of a bytes repr turn off the entropy check, so the text is checked first.
     text = value.decode("latin-1")
     masked = _mask_string(text, config)
@@ -2116,16 +2173,19 @@ def _mask_sequence(value, config, seen, depth):
         return masked_items
 
 
-_PAIR_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
+_PAIR_NAME_MAX_LENGTH = 64
+_PAIR_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
 
 
 def _is_masked_pair_name(name, config, value):
     if _is_sensitive_exact_name(name, config, value):
         return True
-    if isinstance(name, (bytes, bytearray)):
-        name = name.decode("latin-1")
-    elif not isinstance(name, str):
+    if not isinstance(name, (str, bytes, bytearray)):
         return False
+    if len(name) > _PAIR_NAME_MAX_LENGTH:
+        return False
+    if not isinstance(name, str):
+        name = name.decode("latin-1")
     # A name is a short token. A credential that matches the mask, such as `sk_live_...`,
     # is an item of an ordinary two-item sequence.
     return (
