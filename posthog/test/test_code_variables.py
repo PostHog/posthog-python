@@ -360,6 +360,14 @@ class TestByteStringMasking:
             "__class__": "odict_values",
         }
 
+    def test_items_view_key_redacts_its_value_as_in_the_dict(self):
+        config = {"client secret": "hunter2", "note": "hi"}
+        assert mask(config.items(), patterns=["secret"]) == {
+            # the key text matches the mask too, as a string
+            "items": [(REDACTED, REDACTED), ("note", "hi")],
+            "__class__": "dict_items",
+        }
+
     def test_oversized_unindexed_collection_is_not_scanned(self):
         assert mask(set(range(_MAX_COLLECTION_ITEMS_TO_SCAN + 1))) == TOO_LONG
 
@@ -598,6 +606,29 @@ class TestEmbeddedSecretMasking:
     )
     def test_token_in_a_repr_is_redacted(self, value, expected):
         assert mask(value) == expected
+
+    def test_base64_token_with_slashes_is_redacted_whole(self):
+        token = _key("Zx81Qm7/Lp2Vb9N/", "c4Kd83H/s02LqP9u")
+        assert mask('{"ref": "%s"}' % token) == '{"ref": "%s"}' % REDACTED
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "see /usr/local/lib/python3.11/site-packages/requests/adapters.py:519",
+            "GET /api/projects/12345/feature_flags/evaluation_reasons ok",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+            "application/vnd.api+json, text/html",
+            "s3://my-bucket/uploads/2026/12/IMG_20261221_101530.jpg",
+        ],
+    )
+    def test_paths_and_media_types_are_kept(self, value):
+        assert mask(value) == value
+
+    def test_token_in_a_path_segment_is_redacted(self):
+        assert (
+            mask("GET /api/sessions/%s/events ok" % _OPAQUE_TOKEN)
+            == "GET /api/sessions/%s/events ok" % REDACTED
+        )
 
     @pytest.mark.parametrize(
         "make",

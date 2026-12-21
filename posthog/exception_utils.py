@@ -1662,6 +1662,13 @@ def _looks_like_known_secret(value):
 _EMBEDDED_SECRET_TOKEN_RE = re.compile(
     r"[^\s'\"`,;=&?()\[\]{}<>|./:@\\]{%d,}" % _SECRET_MIN_LENGTH
 )
+# The same token, but `/` stays in it, because standard Base64 uses that character.
+_EMBEDDED_SECRET_SLASH_TOKEN_RE = re.compile(
+    r"[^\s'\"`,;=&?()\[\]{}<>|.:@\\]{%d,}" % _SECRET_MIN_LENGTH
+)
+
+
+_BASE64_WITH_SLASH_RE = re.compile(r"[A-Za-z0-9+/]+")
 
 
 def _redact_embedded_secret_match(match):
@@ -1669,12 +1676,24 @@ def _redact_embedded_secret_match(match):
     return CODE_VARIABLES_REDACTED_VALUE if _is_high_entropy_secret(token) else token
 
 
+def _redact_embedded_secret_slash_match(match):
+    token = match.group(0)
+    if "/" not in token:
+        return _redact_embedded_secret_match(match)
+    if _BASE64_WITH_SLASH_RE.fullmatch(token) and _is_high_entropy_secret(token):
+        return CODE_VARIABLES_REDACTED_VALUE
+    # A path: each of its segments is checked.
+    return _EMBEDDED_SECRET_TOKEN_RE.sub(_redact_embedded_secret_match, token)
+
+
 def _redact_embedded_secrets(value):
     """Redact each secret-looking token of a string that is not a bare token itself, such
     as `sessionid=<token>; theme=dark`, `{"session": "<token>"}` or `Thing(key='<token>')`."""
     if len(value) < _SECRET_MIN_LENGTH:
         return value
-    return _EMBEDDED_SECRET_TOKEN_RE.sub(_redact_embedded_secret_match, value)
+    return _EMBEDDED_SECRET_SLASH_TOKEN_RE.sub(
+        _redact_embedded_secret_slash_match, value
+    )
 
 
 def _mask_string(value, config):
@@ -2044,6 +2063,10 @@ _UNINDEXED_COLLECTION_TYPES = (
     type(_ORDERED_DICT.values()),
     type(_ORDERED_DICT.items()),
 )  # type: Tuple[type, ...]
+_DICT_ITEMS_VIEW_TYPES = (
+    type({}.items()),
+    type(_ORDERED_DICT.items()),
+)  # type: Tuple[type, ...]
 
 
 def _mask_sequence(value, config, seen, depth):
@@ -2088,12 +2111,34 @@ def _is_masked_pair_name(name, config, value):
     )
 
 
+def _mask_mapping_item(item, config, seen, depth):
+    """Mask one `(key, value)` item of a dict items view. The first item is known to be
+    a key, so it redacts the value as it would in the dict."""
+    key, value = item
+    try:
+        key_str = key if isinstance(key, str) else str(key)
+    except Exception:
+        return (CODE_VARIABLES_REDACTED_VALUE, CODE_VARIABLES_REDACTED_VALUE)
+    if len(key_str) > _MAX_VALUE_LENGTH_FOR_PATTERN_MATCH:
+        return (CODE_VARIABLES_TOO_LONG_VALUE, CODE_VARIABLES_TOO_LONG_VALUE)
+    if _name_matches_mask(key_str, config) or _is_sensitive_exact_name(
+        key, config, value
+    ):
+        return (
+            _mask_value(key, config, seen, depth + 1),
+            CODE_VARIABLES_REDACTED_VALUE,
+        )
+    return _mask_value(item, config, seen, depth)
+
+
 def _mask_unindexed_collection(value, config, seen, depth):
     if len(value) > _MAX_COLLECTION_ITEMS_TO_SCAN:
         return CODE_VARIABLES_TOO_LONG_VALUE
-    masked: Dict[str, Any] = {
-        "items": [_mask_value(item, config, seen, depth + 1) for item in value]
-    }
+    mask_item = (
+        _mask_mapping_item if isinstance(value, _DICT_ITEMS_VIEW_TYPES) else _mask_value
+    )
+    items = [mask_item(item, config, seen, depth + 1) for item in value]
+    masked: Dict[str, Any] = {"items": items}
     maxlen = getattr(value, "maxlen", None)
     if isinstance(maxlen, int):
         masked["maxlen"] = maxlen
