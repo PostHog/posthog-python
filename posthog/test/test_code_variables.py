@@ -419,6 +419,23 @@ class TestByteStringMasking:
 
         assert mask(Passwords({"hunter2"})) == REDACTED
 
+    def test_collection_that_writes_its_own_repr_is_not_traversed(self):
+        class Hidden(set):
+            __slots__ = ()
+
+            def __repr__(self):
+                return "<hidden>"
+
+        assert mask(Hidden({"hunter2"})) == "<hidden>"
+
+    def test_bytes_that_write_their_own_repr_are_not_decoded(self):
+        class Hidden(bytes):
+            def __repr__(self):
+                return "<hidden>"
+
+        assert mask(Hidden(b"pin=1234")) == "<hidden>"
+        assert mask(Hidden(b"pin=1234; ref=" + _OPAQUE_TOKEN.encode())) == REDACTED
+
     def test_unindexed_collection_iteration_stops_at_the_scan_limit(self):
         def items():
             for index in range(_MAX_COLLECTION_ITEMS_TO_SCAN + 1):

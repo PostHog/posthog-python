@@ -2008,9 +2008,17 @@ def _mask_bytes(value, config):
     # The quotes of a bytes repr turn off the entropy check, so the text is checked first.
     text = value.decode("latin-1")
     masked = _mask_string(text, config)
-    if masked != text:
-        return masked
-    return _safe_repr(value, config)
+    if masked == text:
+        return _safe_repr(value, config)
+    if not _has_builtin_repr(value, (bytes, bytearray)):
+        # A subclass that writes its own repr can be hiding the content.
+        return CODE_VARIABLES_REDACTED_VALUE
+    return masked
+
+
+def _has_builtin_repr(value, builtin_types):
+    value_repr = getattr(type(value), "__repr__", None)
+    return any(value_repr is builtin.__repr__ for builtin in builtin_types)
 
 
 def _mask_traversable_value(value, config, seen, depth):
@@ -2044,7 +2052,9 @@ def _mask_collection_or_object(value, config, seen, depth):
 
     if isinstance(value, (list, tuple)):
         return _mask_sequence(value, config, seen, depth)
-    if isinstance(value, _UNINDEXED_COLLECTION_TYPES):
+    if isinstance(value, _UNINDEXED_COLLECTION_TYPES) and _has_builtin_repr(
+        value, _UNINDEXED_COLLECTION_TYPES
+    ):
         # Masked item by item, so a `(name, value)` item of `dict.items()` is a pair.
         return _mask_unindexed_collection(value, config, seen, depth)
     return _mask_object(value, config, seen, depth)
