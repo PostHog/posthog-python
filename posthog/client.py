@@ -4717,6 +4717,8 @@ class Client(object):
     def _flag_definition_cache_provider_call_running(self) -> bool:
         """Whether a provider call holds the slot, or an async call that timed
         out is still being cancelled."""
+        if self._flag_definition_cache_provider is None:
+            return False
         if not self._flag_definition_cache_provider_sync_runner.wait_idle(0):
             return True
         async_runner = self._flag_definition_cache_provider_async_runner
@@ -5008,6 +5010,11 @@ class Client(object):
                 "project_timezone": self._project_timezone.zone,
             }
 
+    def _flag_definition_cache_provider_is_closed(self) -> bool:
+        # A method rather than the attribute, as shutdown can set it between
+        # checks, which mypy would otherwise treat as unreachable.
+        return self._flag_definition_cache_provider_closed
+
     def _load_feature_flags(self):
         if (
             self._flag_definition_cache_provider is not None
@@ -5018,7 +5025,7 @@ class Client(object):
             return
 
         # Once shutdown closes the provider, a load quietly does nothing.
-        if self._flag_definition_cache_provider_closed:
+        if self._flag_definition_cache_provider_is_closed():
             return
         should_fetch = True
         if self._flag_definition_cache_provider is not None:
@@ -5033,7 +5040,7 @@ class Client(object):
                 # Fail-safe: fetch from API if cache provider errors
                 should_fetch = True
 
-        if self._flag_definition_cache_provider_closed:
+        if self._flag_definition_cache_provider_is_closed():
             return
         if not should_fetch:
             if self._load_flag_definitions_from_cache_provider():
@@ -5046,7 +5053,7 @@ class Client(object):
                 "[FEATURE FLAGS] Cache unavailable and no flags loaded, falling back to API fetch"
             )
 
-        if self._flag_definition_cache_provider_closed:
+        if self._flag_definition_cache_provider_is_closed():
             # A poll that outlived shutdown must not start a fetch either.
             return
         self._fetch_feature_flags_from_api()
