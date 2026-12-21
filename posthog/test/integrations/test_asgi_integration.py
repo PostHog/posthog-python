@@ -7,6 +7,7 @@ import pytest
 import posthog
 from posthog import contexts
 from posthog.client import Client
+from posthog.exception_utils import CODE_VARIABLES_REDACTED_VALUE
 from posthog.integrations.asgi import PosthogASGIMiddleware
 
 
@@ -255,8 +256,13 @@ async def test_code_variables_redact_credentials_in_the_scope():
         frames = capture.call_args.kwargs["properties"]["$exception_list"][0][
             "stacktrace"
         ]["frames"]
-        captured_scope = frames[-1]["code_variables"]["scope"]
-        assert "api.example.com" in captured_scope
+        captured_scope = json.loads(frames[-1]["code_variables"]["scope"])
+        assert captured_scope["headers"] == [
+            ["b'host'", "b'api.example.com'"],
+            ["b'cookie'", CODE_VARIABLES_REDACTED_VALUE],
+            ["b'x-custom'", CODE_VARIABLES_REDACTED_VALUE],
+        ]
+        assert captured_scope["query_string"] == CODE_VARIABLES_REDACTED_VALUE
         assert token not in json.dumps(frames)
     finally:
         client.shutdown()

@@ -2065,9 +2065,17 @@ def _is_masked_pair_name(name, config, value):
         return True
     if not isinstance(name, str):
         name = name.decode("latin-1")
+    if not _name_matches_mask(name, config):
+        return False
     # A credential that matches the mask, such as `sk_live_...`, is not a name. It is an
     # item of an ordinary two-item sequence.
-    return _name_matches_mask(name, config) and not _looks_like_secret(name)
+    if _looks_like_known_secret(name):
+        return False
+    if len(name) < _SECRET_MIN_LENGTH or not _is_high_entropy_secret(name):
+        return True
+    # A header name in title case, such as `X-Amz-Security-Token`, has the entropy of a
+    # secret, but it is made of words.
+    return _IDENTIFIER_RE.match(name.lower()) is not None
 
 
 def _mask_namedtuple(value, config, seen, depth):

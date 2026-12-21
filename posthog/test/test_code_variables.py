@@ -319,6 +319,10 @@ class TestByteStringMasking:
     def test_plain_bytes_keep_their_repr(self, value):
         assert mask(value) == repr(value)
 
+    def test_partly_redacted_bytes_are_sent_as_text(self):
+        value = b"theme=dark; ref=" + _OPAQUE_TOKEN.encode()
+        assert mask(value) == "theme=dark; ref=" + REDACTED
+
     def test_over_length_bytes_are_not_scanned(self):
         assert mask(b"a" * (_MAX_VALUE_LENGTH_FOR_PATTERN_MATCH + 1)) == TOO_LONG
 
@@ -576,6 +580,20 @@ class TestRequestScopeMasking:
     def test_plain_keys_with_hyphens_are_kept(self):
         value = {"content-type": "text/html", "x-request-id": "abc"}
         assert mask(value) == value
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "X-Amz-Security-Token",
+            "X-Shopify-Access-Token",
+            "X-Hasura-Admin-Secret",
+            "X-Firebase-Auth-Token",
+            "X-Cloudflare-Api-Key",
+        ],
+    )
+    def test_title_case_header_name_redacts_its_value(self, name):
+        assert mask((name, "lowentropyvalue1"))[1] == REDACTED
+        assert mask((name.encode(), b"lowentropyvalue1"))[1] == REDACTED
 
     def test_secret_first_item_does_not_redact_its_neighbour(self):
         secret = _key("sk_live_", "4eC39HqLyjWDarjtT1zdp7dc")
