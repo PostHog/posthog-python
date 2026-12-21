@@ -10,6 +10,8 @@ Version-agnostic files (units, truncation, session tokens, PostHogMCP, ids)
 collect under both majors.
 """
 
+import pytest
+
 from posthog.test.mcp._helpers import MCP_MAJOR
 
 _V1_ONLY = [
@@ -34,3 +36,20 @@ _V2_ONLY = [
 ]
 
 collect_ignore = _V2_ONLY if MCP_MAJOR < 2 else _V1_ONLY
+
+
+class _OtherMajorModule(pytest.Module):
+    def collect(self):
+        pytest.skip(
+            f"needs MCP SDK {1 if MCP_MAJOR >= 2 else 2}.x; "
+            f"mcp {MCP_MAJOR}.x is installed",
+            allow_module_level=True,
+        )
+
+
+def pytest_pycollect_makemodule(module_path, parent):
+    # Naming a file on the command line bypasses `collect_ignore`; skip it
+    # before its import fails on the other major's seams.
+    if module_path.name in collect_ignore:
+        return _OtherMajorModule.from_parent(parent, path=module_path)
+    return None
