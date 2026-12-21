@@ -1115,7 +1115,10 @@ def test_prepare_tool_result_delivers_minted_handle_into_tuple_content():
     prepared = client.prepare_tool_result(tool_result, call)
 
     assert len(content) == 1
-    assert prepared.result[0][-1] == _handle_block(prepared.conversation_id)
+    # Among SDK models the handle block is a model too, so it serializes.
+    assert prepared.result[0][-1] == TextContent(
+        **_handle_block(prepared.conversation_id)
+    )
     assert _UUID7.match(prepared.conversation_id)
 
 

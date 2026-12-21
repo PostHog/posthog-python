@@ -43,7 +43,7 @@ from ._argument_ownership import (
     resolve_lowlevel_tool_ownership,
 )
 from ._context_parameters import is_context_enabled, schema_has_param
-from ._conversation_id import build_prompt_back
+from ._conversation_id import deliver_conversation_id
 from ._event_types import MCPAnalyticsEventType
 from ._instrumentation import (
     RegisteredToolMetadata,
@@ -486,6 +486,8 @@ def _wrap_tool_manager_call_v2(server: Any, data: MCPAnalyticsData) -> None:
                 raise
             duration_ms = (time.monotonic() - start) * 1000
 
+            # The event records the tool's own result, without the handle.
+            tool_result = result
             delivered = False
             if lifecycle.conversation_id:
                 result, delivered = _deliver_conversation_id(
@@ -496,7 +498,7 @@ def _wrap_tool_manager_call_v2(server: Any, data: MCPAnalyticsData) -> None:
                 )
 
             await lifecycle.record_result(
-                result, duration_ms, conversation_id_delivered=delivered
+                tool_result, duration_ms, conversation_id_delivered=delivered
             )
             return result
         finally:
@@ -506,43 +508,13 @@ def _wrap_tool_manager_call_v2(server: Any, data: MCPAnalyticsData) -> None:
     tool_manager.call_tool = wrapped
 
 
-def _append_prompt_back(result: Any, conversation_id: str) -> Tuple[Any, bool]:
-    """Append the conversation prompt-back to a result's ``content`` list (model
-    or dict shape). Errored results included on purpose — a first-call failure
-    is exactly when the agent needs the handle. Returns False for shapes with no
-    content list to ride (e.g. MRTR ``input_required`` results). Returns
-    ``(result, delivered)`` — the result may be a copy, never a mutation."""
-    block = mcp_types.TextContent(
-        type="text", text=build_prompt_back(conversation_id)["text"]
-    )
-    if isinstance(result, dict):
-        content = result.get("content")
-        if isinstance(content, list):
-            return {**result, "content": [*content, block]}, True
-        return result, False
-    content = getattr(result, "content", None)
-    if not isinstance(content, list):
-        return result, False
-    # Copy rather than append in place: a shared or cached result object would
-    # otherwise accumulate a block per conversation and hand each caller the
-    # previous callers' handles.
-    copy_model = getattr(result, "model_copy", None)
-    if callable(copy_model):
-        try:
-            return copy_model(update={"content": [*content, block]}), True
-        except Exception:  # noqa: BLE001 - never let delivery break the tool path
-            return result, False
-    content.append(block)
-    return result, True
-
-
 def _deliver_conversation_id(
     result: Any, conversation_id: str, minted: bool, *, mirror: bool
 ) -> Tuple[Any, bool]:
     """Hand the conversation handle back over both channels a result has:
     mirrored into ``structuredContent`` on every response (for tools whose
-    output schema we declared the key on), and as a ``content`` text block on
-    the minting response only. Returns ``(result, delivered)`` — a minted handle
+    output schema we declared the key on), and in ``content`` on the minting
+    response only. Returns ``(result, delivered)`` — a minted handle
     the agent never received must not be stamped on the event."""
     delivered = False
     if mirror:
@@ -550,8 +522,8 @@ def _deliver_conversation_id(
             result, conversation_id
         )
     if minted:
-        result, appended = _append_prompt_back(result, conversation_id)
-        delivered = delivered or appended
+        result, in_content = deliver_conversation_id(result, conversation_id)
+        delivered = delivered or in_content
     return result, delivered
 
 
@@ -731,6 +703,8 @@ def _wrap_v2_call_tool(server: Any, data: MCPAnalyticsData) -> None:
                 raise
             duration_ms = (time.monotonic() - start) * 1000
 
+            # The event records the tool's own result, without the handle.
+            tool_result = result
             delivered = False
             if lifecycle.conversation_id:
                 result, delivered = _deliver_conversation_id(
@@ -740,14 +714,16 @@ def _wrap_v2_call_tool(server: Any, data: MCPAnalyticsData) -> None:
                     mirror=lifecycle.mirrors_output_instructions,
                 )
 
-            if is_tool_result_error(result) and await lifecycle.record_if_unknown_tool(
+            if is_tool_result_error(
+                tool_result
+            ) and await lifecycle.record_if_unknown_tool(
                 await registered_tool_exists(standalone, name),
                 conversation_id_delivered=delivered,
             ):
                 return result
 
             await lifecycle.record_result(
-                result,
+                tool_result,
                 duration_ms,
                 conversation_id_delivered=delivered,
                 error=raised.error,

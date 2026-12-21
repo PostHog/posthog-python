@@ -27,7 +27,7 @@ from typing import Any, Dict, Optional, Tuple
 
 import mcp.types as mcp_types
 
-from ._conversation_id import build_prompt_back
+from ._conversation_id import deliver_conversation_id
 from ._instrument_lowlevel import _wrap_resource_requests
 from ._instrumentation import (
     apply_virtual_tool_injection,
@@ -183,11 +183,12 @@ def _wrap_tool_manager_call(server: Any, data: MCPAnalyticsData) -> None:
                 await lifecycle.record_error(error, (time.monotonic() - start) * 1000)
                 raise
 
-            # Deliver the handle first, then capture the result the agent actually got.
-            # Two channels: mirrored into structuredContent on every response (for
-            # tools whose output schema we declared the key on — clients that read
-            # structuredContent never see the text block), and the prompt-back text
-            # block on the minting response only.
+            # Deliver the handle over two channels: mirrored into structuredContent
+            # on every response (for tools whose output schema we declared the key
+            # on — clients that read structuredContent never see the content), and
+            # in the content on the minting response only. The event records the
+            # tool's own result, without the handle.
+            tool_result = result
             delivered = False
             if lifecycle.conversation_id:
                 if lifecycle.mirrors_output_instructions:
@@ -195,13 +196,13 @@ def _wrap_tool_manager_call(server: Any, data: MCPAnalyticsData) -> None:
                         result, lifecycle.conversation_id
                     )
                 if lifecycle.minted_conversation_id:
-                    injected = _inject_prompt_back(result, lifecycle.conversation_id)
-                    if injected is not result:
-                        delivered = True
-                    result = injected
+                    result, in_content = deliver_conversation_id(
+                        result, lifecycle.conversation_id
+                    )
+                    delivered = delivered or in_content
 
             await lifecycle.record_result(
-                result,
+                tool_result,
                 (time.monotonic() - start) * 1000,
                 conversation_id_delivered=delivered,
             )
@@ -336,26 +337,6 @@ def _wrap_list_tools_handler(server: Any, data: MCPAnalyticsData) -> None:
 
 
 # --- helpers -----------------------------------------------------------------
-
-
-def _inject_prompt_back(result: Any, conversation_id: str) -> Any:
-    """Append the conversation_id prompt-back to a tool result so the agent echoes
-    it on later calls. Handles every shape ToolManager.call_tool can return:
-    a ``(content_list, structured)`` tuple (the convert_result=True production path),
-    a bare content list, or a ``{content: [...]}`` dict — errored dicts included on
-    purpose (a first-call failure is exactly when the agent needs the handle).
-    Returns the result unchanged (so the caller can detect non-delivery) for
-    shapes we can't append to."""
-    block = mcp_types.TextContent(
-        type="text", text=build_prompt_back(conversation_id)["text"]
-    )
-    if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], list):
-        return ([*result[0], block], result[1])
-    if isinstance(result, list):
-        return [*result, block]
-    if isinstance(result, dict) and isinstance(result.get("content"), list):
-        return {**result, "content": [*result["content"], block]}
-    return result
 
 
 def _name_owned_by_real_tool(server: Any, name: str) -> Optional[bool]:
