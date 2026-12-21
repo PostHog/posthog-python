@@ -368,6 +368,19 @@ class TestByteStringMasking:
             "__class__": "dict_items",
         }
 
+    def test_unindexed_collection_iteration_stops_at_the_scan_limit(self):
+        def items():
+            for index in range(_MAX_COLLECTION_ITEMS_TO_SCAN + 1):
+                yield index
+            # Fails here, not by running out of memory, if the bound is lost.
+            raise AssertionError("read past the scan limit")
+
+        class Overlong(collections.deque):
+            def __iter__(self):
+                return items()
+
+        assert mask(Overlong([1])) == TOO_LONG
+
     def test_oversized_unindexed_collection_is_not_scanned(self):
         assert mask(set(range(_MAX_COLLECTION_ITEMS_TO_SCAN + 1))) == TOO_LONG
 

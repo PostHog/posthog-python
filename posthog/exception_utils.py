@@ -9,6 +9,7 @@ import base64
 import binascii
 import dataclasses
 import functools
+from itertools import islice
 import json
 import linecache
 import math
@@ -2129,7 +2130,11 @@ def _mask_unindexed_collection(value, config, seen, depth):
     mask_item = (
         _mask_mapping_item if isinstance(value, _DICT_ITEMS_VIEW_TYPES) else _mask_value
     )
-    items = [mask_item(item, config, seen, depth + 1) for item in value]
+    # A subclass can yield more items than its length reports.
+    raw_items = list(islice(value, _MAX_COLLECTION_ITEMS_TO_SCAN + 1))
+    if len(raw_items) > _MAX_COLLECTION_ITEMS_TO_SCAN:
+        return CODE_VARIABLES_TOO_LONG_VALUE
+    items = [mask_item(item, config, seen, depth + 1) for item in raw_items]
     masked: Dict[str, Any] = {"items": items}
     maxlen = getattr(value, "maxlen", None)
     if isinstance(maxlen, int):
