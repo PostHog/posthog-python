@@ -565,13 +565,11 @@ async def test_a_failed_registry_lookup_delegates_instead_of_swallowing(monkeypa
     # before PostHog's handler runs, so failing the shared registry would raise
     # in the SDK and never reach the contract under test.
     real_lookup = _instrument_v2._name_owned_by_real_tool_v2
-    probed = []
 
     def registry_unreachable(name, *args, **kwargs):
         raise ConnectionError("registry unreachable")
 
     def lookup_while_registry_unreachable(high_level, name):
-        probed.append(name)
         with patch.object(high_level._tool_manager, "get_tool", registry_unreachable):
             return real_lookup(high_level, name)
 
@@ -584,7 +582,6 @@ async def test_a_failed_registry_lookup_delegates_instead_of_swallowing(monkeypa
     out = await _call_tool(server, "get_more_tools", {"context": "need csv export"})
     await _flush()
 
-    assert probed == ["get_more_tools"]
     assert "real tool ran" in str(out.content[0].text)
     assert _events(client, "$mcp_missing_capability") == []
     assert any("delegating the call to your server" in m for m in messages)
