@@ -2942,11 +2942,20 @@ class TestClient(unittest.TestCase):
                 consumer.pause.assert_called_once_with()
 
     def test_atexit_subprocess_does_not_drain_queued_backlog(self):
+        # Exit is timed inside the child, so interpreter start-up and imports on
+        # a loaded machine do not count. A drain would wait out the 10 s requests.
         script = textwrap.dedent(
             """
+            import atexit
             import threading
             import time
             from unittest import mock
+
+            # Registered before the clients' handlers, so it runs after them.
+            exit_started_at = []
+            atexit.register(
+                lambda: print(f"exit took {time.monotonic() - exit_started_at[0]}")
+            )
 
             from posthog.client import Client
             from posthog.consumer import Consumer
@@ -2973,16 +2982,21 @@ class TestClient(unittest.TestCase):
                 if time.monotonic() >= deadline:
                     raise RuntimeError("consumer did not buffer the queued backlog")
                 time.sleep(0.001)
+
+            exit_started_at.append(time.monotonic())
             """
         )
 
-        subprocess.run(
+        result = subprocess.run(
             [sys.executable, "-c", script],
             check=True,
             capture_output=True,
             text=True,
-            timeout=3,
+            timeout=60,
         )
+
+        exit_seconds = float(result.stdout.rsplit("exit took ", 1)[1])
+        self.assertLess(exit_seconds, 5)
 
     def test_atexit_does_not_wait_for_active_lifecycle_owner(self):
         client = Client(FAKE_TEST_API_KEY, send=False)
