@@ -561,6 +561,15 @@ class TestRequestScopeMasking:
         assert mask(value) == value
         assert extract(cookies_enabled=False) == {"cookies_enabled": "False"}
 
+    def test_sensitive_exact_names_are_redacted_with_custom_patterns(self):
+        value = {"password": "xyz", "session": "abc", "cookie": "c", "bank": "1"}
+        assert mask(value, patterns=["(?i)bank"]) == {
+            "password": "xyz",
+            "session": REDACTED,
+            "cookie": REDACTED,
+            "bank": REDACTED,
+        }
+
     def test_sensitive_exact_names_are_kept_when_name_masking_is_off(self):
         assert mask(("cookie", "theme=dark"), patterns=[]) == ("cookie", "theme=dark")
         assert mask({"session": "abc"}, patterns=[]) == {"session": "abc"}
