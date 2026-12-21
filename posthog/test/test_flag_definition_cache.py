@@ -1629,6 +1629,59 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
         self.assertFalse(client.poller.is_alive())
         self.assertEqual(self.cache_provider.on_received_call_count, 0)
 
+    def test_a_provider_call_ending_while_the_poller_stops_keeps_the_shared_limit(
+        self,
+    ):
+        get_blocked = threading.Event()
+        release_get = threading.Event()
+        release_shutdown = threading.Event()
+        self.addCleanup(release_get.set)
+        self.addCleanup(release_shutdown.set)
+
+        class BlocksGetThenShutdown(MockCacheProvider):
+            def get_flag_definitions(self):
+                if self.get_call_count:
+                    get_blocked.set()
+                    release_get.wait(5)
+                return super().get_flag_definitions()
+
+            def shutdown(self):
+                release_shutdown.wait(5)
+                super().shutdown()
+
+        self.cache_provider = BlocksGetThenShutdown()
+        self.cache_provider.should_fetch_return_value = False
+        self.cache_provider.stored_data = self.sample_flags_data
+        limit = 1.0
+        with mock.patch(
+            "posthog.client._FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS", limit
+        ):
+            client = self._create_client_with_cache()
+            client._load_feature_flags()
+            client.poller = Poller(
+                interval=timedelta(seconds=0.01), execute=client._load_feature_flags
+            )
+            client.poller.start()
+            self.assertTrue(get_blocked.wait(2))
+            original_stop_poller = client._stop_poller
+
+            def stop_poller(deadline):
+                # The provider call ends while shutdown waits for the poller.
+                threading.Timer(0.6, release_get.set).start()
+                original_stop_poller(deadline)
+
+            client._stop_poller = stop_poller
+            started = time.monotonic()
+            with self.assertLogs("posthog", level="ERROR"):
+                client.shutdown()
+            elapsed = time.monotonic() - started
+
+        # A fresh limit for the provider's shutdown would take 1.6 limits.
+        self.assertLess(elapsed, limit * 1.4)
+        release_shutdown.set()
+        client.poller.join(2)
+        self.assertFalse(client.poller.is_alive())
+
     def test_shutdown_stops_waiting_for_a_blocked_poll(self):
         release = threading.Event()
         polling = threading.Event()

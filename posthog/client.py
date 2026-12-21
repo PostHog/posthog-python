@@ -4301,6 +4301,9 @@ class Client(object):
             provider_deadline = (
                 time.monotonic() + _FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS
             )
+            provider_call_was_running = (
+                self._flag_definition_cache_provider_call_running()
+            )
             if self.poller:
                 self._run_lifecycle_cleanup(
                     "Failed to stop feature flag poller during lifecycle cleanup",
@@ -4312,7 +4315,8 @@ class Client(object):
                 "Failed to shut down feature flag cache provider during lifecycle cleanup",
                 lambda: self._shutdown_flag_definition_cache_provider(
                     provider_deadline
-                    if self._flag_definition_cache_provider_call_running()
+                    if provider_call_was_running
+                    or self._flag_definition_cache_provider_call_running()
                     else None
                 ),
                 errors,
