@@ -4294,8 +4294,10 @@ class Client(object):
             self._workers_joined = True
 
         if not self._join_cleanup_complete:
-            # Stopping the poller and shutting the cache provider down share one
-            # time limit, so a stuck provider can't hold shutdown up repeatedly.
+            # While a provider call is running, stopping the poller and shutting
+            # the provider down share one time limit, so a stuck provider can't
+            # hold shutdown up repeatedly. An idle provider gets its own limit, so
+            # a slow definitions fetch can't use it up.
             provider_deadline = (
                 time.monotonic() + _FLAG_DEFINITION_CACHE_PROVIDER_TIMEOUT_SECONDS
             )
@@ -4310,6 +4312,8 @@ class Client(object):
                 "Failed to shut down feature flag cache provider during lifecycle cleanup",
                 lambda: self._shutdown_flag_definition_cache_provider(
                     provider_deadline
+                    if self._flag_definition_cache_provider_call_running()
+                    else None
                 ),
                 errors,
             )
@@ -4705,6 +4709,14 @@ class Client(object):
             )
         finally:
             self._flag_definition_cache_provider_async_runner_lock.release()
+
+    def _flag_definition_cache_provider_call_running(self) -> bool:
+        """Whether a provider call holds the slot, or an async call that timed
+        out is still being cancelled."""
+        if not self._flag_definition_cache_provider_sync_runner.wait_idle(0):
+            return True
+        async_runner = self._flag_definition_cache_provider_async_runner
+        return async_runner is not None and not async_runner.wait_for_abandoned(0)
 
     def _shutdown_flag_definition_cache_provider(
         self, deadline: Optional[float] = None

@@ -1596,6 +1596,39 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
         self.assertGreaterEqual(elapsed, limit)
         self.assertLess(elapsed, limit * 1.75)
 
+    @mock.patch("posthog.client.get")
+    def test_a_slow_definitions_fetch_leaves_an_idle_provider_its_shutdown_limit(
+        self, mock_get
+    ):
+        in_get = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def slow_get(*args, **kwargs):
+            in_get.set()
+            release.wait(5)
+            return GetResponse(
+                data=self.sample_flags_data, etag="test-etag", not_modified=False
+            )
+
+        mock_get.side_effect = slow_get
+        self.cache_provider = MockCacheProvider()
+        client = self._create_client_with_cache()
+        client.poller = Poller(
+            interval=timedelta(seconds=0.01), execute=client._load_feature_flags
+        )
+        client.poller.start()
+        self.assertTrue(in_get.wait(2))
+
+        with self.assertNoLogs("posthog", level="WARNING"):
+            client.shutdown()
+
+        self.assertEqual(self.cache_provider.shutdown_call_count, 1)
+        release.set()
+        client.poller.join(2)
+        self.assertFalse(client.poller.is_alive())
+        self.assertEqual(self.cache_provider.on_received_call_count, 0)
+
     def test_shutdown_stops_waiting_for_a_blocked_poll(self):
         release = threading.Event()
         polling = threading.Event()
@@ -1621,9 +1654,8 @@ class TestSyncCacheProviderTimeout(TestFlagDefinitionCacheProvider):
             started = time.monotonic()
             client.shutdown()
             self.assertLess(time.monotonic() - started, 2)
-            # Waiting for the poll used up shutdown's time limit, so the provider
-            # shuts down in the background.
-            self.assertTrue(shut_down.wait(2))
+            # No provider call was running, so the provider shuts down inline.
+            self.assertTrue(shut_down.is_set())
             self.assertEqual(self.cache_provider.shutdown_call_count, 1)
         finally:
             release.set()
