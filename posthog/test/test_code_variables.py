@@ -326,115 +326,47 @@ class TestByteStringMasking:
         assert mask({_OPAQUE_TOKEN.encode(): 1}) == {redacted_key(0): 1}
 
     @pytest.mark.parametrize(
-        "container", [set, frozenset, collections.deque], ids=lambda c: c.__name__
+        "value, expected",
+        [
+            ({_OPAQUE_TOKEN}, "{'%s'}" % REDACTED),
+            ({_OPAQUE_TOKEN.encode()}, "{b'%s'}" % REDACTED),
+            (frozenset([_OPAQUE_TOKEN]), "frozenset({'%s'})" % REDACTED),
+            (
+                collections.deque([_OPAQUE_TOKEN, "a"], maxlen=5),
+                "deque(['%s', 'a'], maxlen=5)" % REDACTED,
+            ),
+            ({"a": _OPAQUE_TOKEN}.values(), "dict_values(['%s'])" % REDACTED),
+            ({"a": _OPAQUE_TOKEN}.items(), "dict_items([('a', '%s')])" % REDACTED),
+        ],
+        ids=["set", "set-bytes", "frozenset", "deque", "dict_values", "dict_items"],
     )
-    def test_secret_in_an_unindexed_collection_is_redacted(self, container):
-        assert mask(container([_OPAQUE_TOKEN])) == {
-            "items": [REDACTED],
-            "__class__": container.__name__,
-        }
+    def test_secret_in_a_collection_repr_is_redacted(self, value, expected):
+        assert mask(value) == expected
 
-    def test_unindexed_collection_keeps_plain_items_and_its_type(self):
-        assert mask(collections.deque(["a", 1], maxlen=5)) == {
-            "items": ["a", 1],
-            "maxlen": 5,
-            "__class__": "deque",
-        }
-
-    def test_dict_views_are_masked_item_by_item(self):
-        headers = {"x-api-key": "lowentropyvalue1", "x-custom": _OPAQUE_TOKEN}
-        assert mask(headers.values()) == {
-            "items": ["lowentropyvalue1", REDACTED],
-            "__class__": "dict_values",
-        }
-        assert mask(headers.items()) == {
-            "items": [("x-api-key", REDACTED), ("x-custom", REDACTED)],
-            "__class__": "dict_items",
-        }
-        assert mask({_OPAQUE_TOKEN: 1}.keys()) == {
-            "items": [REDACTED],
-            "__class__": "dict_keys",
-        }
-        assert mask(collections.OrderedDict(a=_OPAQUE_TOKEN).values()) == {
-            "items": [REDACTED],
-            "__class__": "odict_values",
-        }
-
-    def test_items_view_key_redacts_its_value_as_in_the_dict(self):
-        # These keys match the mask as names only, not as text in the repr.
-        config = {"client api-key": "hunter2", "cookie": "ref=abc", "note": "hi"}
-        assert mask(config.items()) == {
-            "items": [
-                ("client api-key", REDACTED),
-                ("cookie", REDACTED),
-                ("note", "hi"),
-            ],
-            "__class__": "dict_items",
-        }
+    @pytest.mark.parametrize(
+        "value, expected",
+        [
+            ({"beta"}, "{'beta'}"),
+            (collections.deque(["a", "b"], maxlen=5), "deque(['a', 'b'], maxlen=5)"),
+            ({"a": 1}.keys(), "dict_keys(['a'])"),
+        ],
+        ids=["set", "deque", "dict_keys"],
+    )
+    def test_collection_without_a_secret_keeps_its_repr(self, value, expected):
+        assert mask(value) == expected
 
     @pytest.mark.parametrize(
         "value",
         [
             collections.deque(["password", "hunter2"]),
-            collections.deque([b"x-api-key", b"hunter2"]),
             {"password", "hunter2"},
-            {"password": 1, "hunter2": 2}.keys(),
-            # a name inside an item
             {("db", "password", "hunter2")},
             {"args": ["password", "x", "hunter2"]}.items(),
-            {"a": "password", "b": "hunter2"}.values(),
-            collections.deque([{"k": ["password", "x", "hunter2"]}]),
-            # names that are matched whole
-            collections.deque(["pw", "hunter2"]),
-            collections.deque([b"cookie", b"ref=hunter2"]),
-            # a name that is too long to scan
-            collections.deque(
-                ["a" * (_MAX_VALUE_LENGTH_FOR_PATTERN_MATCH + 1), "hunter2"]
-            ),
-            collections.deque(
-                [b"a" * (_MAX_VALUE_LENGTH_FOR_PATTERN_MATCH + 1), b"hunter2"]
-            ),
         ],
-        ids=[
-            "deque",
-            "deque-bytes",
-            "set",
-            "dict_keys",
-            "nested-tuple",
-            "nested-in-items-view",
-            "values-view",
-            "nested-list",
-            "exact-name",
-            "exact-name-bytes",
-            "long-name",
-            "long-name-bytes",
-        ],
+        ids=["deque", "set", "nested-tuple", "dict_items"],
     )
-    def test_unindexed_collection_with_a_sensitive_name_is_redacted_whole(self, value):
+    def test_collection_repr_that_matches_the_mask_is_redacted_whole(self, value):
         assert mask(value) == REDACTED
-
-    def test_unindexed_collection_whose_type_names_a_secret_is_redacted_whole(self):
-        class Passwords(set):
-            __slots__ = ()
-
-        assert mask(Passwords({"hunter2"})) == REDACTED
-
-    def test_collection_that_writes_its_own_repr_is_not_traversed(self):
-        class Hidden(set):
-            __slots__ = ()
-
-            def __repr__(self):
-                return "<hidden>"
-
-        assert mask(Hidden({"hunter2"})) == "<hidden>"
-
-    def test_collection_item_that_writes_its_own_repr_is_not_traversed(self):
-        class Hidden(collections.namedtuple("Hidden", ["value"])):
-            def __repr__(self):
-                return "<hidden>"
-
-        assert mask(collections.deque([Hidden("hunter2")])) == "deque([<hidden>])"
-        assert mask({"a": [Hidden("hunter2")]}.values()) == "dict_values([[<hidden>]])"
 
     def test_bytes_that_write_their_own_repr_are_not_decoded(self):
         class Hidden(bytes):
@@ -443,22 +375,6 @@ class TestByteStringMasking:
 
         assert mask(Hidden(b"pin=1234")) == "<hidden>"
         assert mask(Hidden(b"pin=1234; ref=" + _OPAQUE_TOKEN.encode())) == REDACTED
-
-    def test_unindexed_collection_iteration_stops_at_the_scan_limit(self):
-        def items():
-            for index in range(_MAX_COLLECTION_ITEMS_TO_SCAN + 1):
-                yield index
-            # Fails here, not by running out of memory, if the bound is lost.
-            raise AssertionError("read past the scan limit")
-
-        class Overlong(collections.deque):
-            def __iter__(self):
-                return items()
-
-        assert mask(Overlong([1])) == TOO_LONG
-
-    def test_oversized_unindexed_collection_is_not_scanned(self):
-        assert mask(set(range(_MAX_COLLECTION_ITEMS_TO_SCAN + 1))) == TOO_LONG
 
 
 class TestRequestScopeMasking:

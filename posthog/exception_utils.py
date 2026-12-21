@@ -9,7 +9,6 @@ import base64
 import binascii
 import dataclasses
 import functools
-from itertools import islice
 import json
 import linecache
 import math
@@ -17,7 +16,7 @@ import os
 import re
 import sys
 import types
-from collections import Counter, OrderedDict, deque
+from collections import Counter
 from datetime import datetime, timezone
 from types import FrameType, TracebackType  # noqa: F401
 from typing import (  # noqa: F401
@@ -2052,32 +2051,7 @@ def _mask_collection_or_object(value, config, seen, depth):
 
     if isinstance(value, (list, tuple)):
         return _mask_sequence(value, config, seen, depth)
-    if isinstance(value, _UNINDEXED_COLLECTION_TYPES) and _has_builtin_repr(
-        value, _UNINDEXED_COLLECTION_TYPES
-    ):
-        # Masked item by item, so a `(name, value)` item of `dict.items()` is a pair.
-        return _mask_unindexed_collection(value, config, seen, depth)
     return _mask_object(value, config, seen, depth)
-
-
-_ORDERED_DICT = OrderedDict()  # type: OrderedDict[Any, Any]
-
-# Collections whose repr quotes each item, which turns off the entropy check.
-_UNINDEXED_COLLECTION_TYPES = (
-    set,
-    frozenset,
-    deque,
-    type({}.keys()),
-    type({}.values()),
-    type({}.items()),
-    type(_ORDERED_DICT.keys()),
-    type(_ORDERED_DICT.values()),
-    type(_ORDERED_DICT.items()),
-)  # type: Tuple[type, ...]
-_DICT_ITEMS_VIEW_TYPES = (
-    type({}.items()),
-    type(_ORDERED_DICT.items()),
-)  # type: Tuple[type, ...]
 
 
 def _mask_sequence(value, config, seen, depth):
@@ -2113,114 +2087,6 @@ def _is_masked_pair_name(name, config, value):
     # A credential that matches the mask, such as `sk_live_...`, is not a name. It is an
     # item of an ordinary two-item sequence.
     return _name_matches_mask(name, config) and not _looks_like_secret(name)
-
-
-def _mask_mapping_item(item, config, seen, depth):
-    """Mask one `(key, value)` item of a dict items view. The first item is known to be
-    a key, so it redacts the value as it would in the dict."""
-    key, value = item
-    try:
-        key_str = key if isinstance(key, str) else str(key)
-    except Exception:
-        return (CODE_VARIABLES_REDACTED_VALUE, CODE_VARIABLES_REDACTED_VALUE)
-    if len(key_str) > _MAX_VALUE_LENGTH_FOR_PATTERN_MATCH:
-        return (CODE_VARIABLES_TOO_LONG_VALUE, CODE_VARIABLES_TOO_LONG_VALUE)
-    if _name_matches_mask(key_str, config) or _is_sensitive_exact_name(
-        key, config, value
-    ):
-        return (
-            _mask_value(key, config, seen, depth + 1),
-            CODE_VARIABLES_REDACTED_VALUE,
-        )
-    return _mask_value(item, config, seen, depth)
-
-
-def _is_sensitive_name_item(item, config):
-    if not isinstance(item, (str, bytes, bytearray)):
-        return False
-    if len(item) > _MAX_VALUE_LENGTH_FOR_PATTERN_MATCH:
-        # Too long to scan, so it can't be ruled out as a name.
-        return True
-    if _is_sensitive_exact_name(item, config):
-        return True
-    if not isinstance(item, str):
-        item = item.decode("latin-1")
-    return _name_matches_mask(item, config)
-
-
-_PLAIN_SCALAR_TYPES = frozenset(
-    (str, bytes, bytearray, int, float, bool, complex, type(None))
-)
-_PLAIN_CONTAINER_TYPES = frozenset((tuple, list, set, frozenset))
-_MAX_PLAIN_DATA_NODES = 1000
-
-
-def _is_plain_data(items):
-    """True when ``items`` hold only built-in scalars and built-in sequences of them,
-    which can't write a repr of their own."""
-    pending = list(items)
-    budget = _MAX_PLAIN_DATA_NODES
-    while pending:
-        item = pending.pop()
-        budget -= 1
-        if budget < 0:
-            return False
-        item_type = type(item)
-        if item_type in _PLAIN_SCALAR_TYPES:
-            continue
-        if item_type is dict:
-            pending.extend(item.keys())
-            pending.extend(item.values())
-        elif item_type in _PLAIN_CONTAINER_TYPES:
-            pending.extend(item)
-        else:
-            return False
-    return True
-
-
-def _repr_matches_mask(value, config):
-    """True when the repr of ``value`` matches the mask, or can't be checked. These
-    collections were sent as a repr that was redacted whole on a match. A name nested
-    in an item, or the name of a subclass, is only seen in the repr."""
-    if config.mask is None:
-        return False
-    try:
-        rendered = repr(value)
-    except Exception:
-        return True
-    return len(rendered) > _MAX_VALUE_LENGTH_FOR_PATTERN_MATCH or _matcher_matches(
-        rendered, config.mask
-    )
-
-
-def _mask_unindexed_collection(value, config, seen, depth):
-    if len(value) > _MAX_COLLECTION_ITEMS_TO_SCAN:
-        return CODE_VARIABLES_TOO_LONG_VALUE
-    # A subclass can yield more items than its length reports.
-    raw_items = list(islice(value, _MAX_COLLECTION_ITEMS_TO_SCAN + 1))
-    if len(raw_items) > _MAX_COLLECTION_ITEMS_TO_SCAN:
-        return CODE_VARIABLES_TOO_LONG_VALUE
-    if not _is_plain_data(raw_items):
-        # An item with its own repr can be hiding its content, and traversing it would
-        # send that content. The repr is kept, as it was before.
-        return _safe_repr(value, config)
-    if any(
-        _is_sensitive_name_item(item, config) for item in raw_items
-    ) or _repr_matches_mask(value, config):
-        # An item that names a secret can sit next to the secret, as in
-        # `deque(["password", "hunter2"])` or `{("db", "password", "hunter2")}`, so the
-        # other items are not kept either.
-        return CODE_VARIABLES_REDACTED_VALUE
-    mask_item = (
-        _mask_mapping_item if isinstance(value, _DICT_ITEMS_VIEW_TYPES) else _mask_value
-    )
-    items = [mask_item(item, config, seen, depth + 1) for item in raw_items]
-    masked: Dict[str, Any] = {"items": items}
-    maxlen = getattr(value, "maxlen", None)
-    if isinstance(maxlen, int):
-        masked["maxlen"] = maxlen
-    masked["__class__"] = _safe_type_name(value)
-    return masked
 
 
 def _mask_namedtuple(value, config, seen, depth):
