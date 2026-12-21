@@ -292,7 +292,7 @@ class FeatureFlag:
 
     def get_value(self) -> FlagValue:
         """Return the variant for a multivariate flag, otherwise whether the flag is enabled."""
-        return self.variant or self.enabled
+        return self.variant if self.variant is not None else self.enabled
 
     @classmethod
     def from_json(cls, resp: Any) -> "FeatureFlag":
@@ -308,8 +308,14 @@ class FeatureFlag:
     def from_value_and_payload(
         cls, key: str, value: FlagValue, payload: Any
     ) -> "FeatureFlag":
-        """Build a flag from its value and payload. A string value is a variant, so the flag is enabled."""
-        enabled, variant = (True, value) if isinstance(value, str) else (value, None)
+        """Build a flag from its value and payload.
+
+        A string value is a variant. A non-empty variant is enabled and the empty
+        string is disabled, as the get-feature-flag-result spec requires.
+        """
+        enabled, variant = (
+            (value != "", value) if isinstance(value, str) else (value, None)
+        )
         return cls(
             key=key,
             enabled=enabled,
@@ -356,13 +362,14 @@ def _read_value(value: Any) -> Any:
 def _legacy_rendering(value: Any) -> tuple[bool, Optional[str], Optional[str]]:
     """Render a typed value as ``(enabled, variant, encoded payload)``.
 
-    A string is the variant, ``None`` is disabled, and a number or object is enabled
-    with the value as a JSON-encoded payload, as servers before ``/flags?v=4`` sent it.
+    A string is the variant, enabled unless it is empty. ``None`` is disabled, and a
+    number or object is enabled with the value as a JSON-encoded payload, as servers
+    before ``/flags?v=4`` sent it.
     """
     if value is None or isinstance(value, bool):
         return bool(value), None, None
     if isinstance(value, str):
-        return True, value, None
+        return value != "", value, None
     return True, None, json.dumps(value, separators=(",", ":"), ensure_ascii=False)
 
 
@@ -607,7 +614,7 @@ class FeatureFlagResult:
         Returns:
             FlagValue: Either a string variant or boolean value representing the flag's state.
         """
-        return self.variant or self.enabled
+        return self.variant if self.variant is not None else self.enabled
 
     @classmethod
     def from_value_and_payload(
@@ -626,7 +633,10 @@ class FeatureFlagResult:
         """
         if value is None:
             return None
-        enabled, variant = (True, value) if isinstance(value, str) else (value, None)
+        # The empty string is a variant that reads as disabled.
+        enabled, variant = (
+            (value != "", value) if isinstance(value, str) else (value, None)
+        )
         return cls(
             key=key,
             enabled=enabled,
