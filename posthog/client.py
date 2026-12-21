@@ -5172,7 +5172,7 @@ class Client(object):
         if not should_fetch:
             if self._load_flag_definitions_from_cache_provider():
                 return
-            if self.feature_flags is not None:
+            if self._definitions_loaded:
                 return
             # Emergency fallback: with no flags loaded there is no other way to
             # recover from an empty or failing cache.

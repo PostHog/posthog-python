@@ -1936,6 +1936,24 @@ class TestMalformedCacheData(TestFlagDefinitionCacheProvider):
         client.join()
 
     @mock.patch("posthog.client.get")
+    def test_cache_miss_falls_back_to_api_when_only_a_placeholder_is_loaded(
+        self, mock_get
+    ):
+        # A 401 or 402 clears definitions to [] without loading any.
+        self.cache_provider.should_fetch_return_value = False
+        self.cache_provider.stored_data = None
+        mock_get.return_value = GetResponse(
+            data=self.sample_flags_data, etag="test-etag", not_modified=False
+        )
+        client = self._create_client_with_cache()
+        client._set_feature_flags([], {})
+
+        client._load_feature_flags()
+
+        mock_get.assert_called_once()
+        self.assertEqual(len(client.feature_flags), 2)
+
+    @mock.patch("posthog.client.get")
     def test_missing_group_type_mapping_and_cohorts_load_as_empty(self, mock_get):
         self.cache_provider.should_fetch_return_value = False
         self.cache_provider.stored_data = {
@@ -2123,6 +2141,58 @@ class TestCacheProviderWithoutSecretKey(TestFlagDefinitionCacheProvider):
         self.assertEqual(len(client.feature_flags), 2)
         self.assertIn("Cache provider get error", "\n".join(logs.output))
         self.assertNotIn("secret_key", "\n".join(logs.output))
+        mock_get.assert_not_called()
+
+        client.join()
+
+    @mock.patch("posthog.client.get")
+    def test_reads_load_the_cache_lazily_with_polling_disabled(self, mock_get):
+        clock = [0.0]
+        client = self._create_keyless_client(poll_interval=0)
+        client._definition_load_clock = lambda: clock[0]
+
+        # A cold cache: the first read tries, and the next one waits for the backoff.
+        self.assertIsNone(client.get_feature_flag("x", "user"))
+        self.assertIsNone(client.get_feature_flag("x", "user"))
+        self.assertEqual(self.cache_provider.get_call_count, 1)
+        self.assertIsNone(client.poller)
+
+        # Once the backoff passes, a read picks up the populated cache.
+        self.cache_provider.stored_data = {
+            "flags": [
+                {
+                    "key": "x",
+                    "active": True,
+                    "filters": {"groups": [{"rollout_percentage": 100}]},
+                }
+            ],
+            "group_type_mapping": {},
+            "cohorts": {},
+        }
+        clock[0] += 60
+        self.assertTrue(client.get_feature_flag("x", "user"))
+        self.assertEqual(self.cache_provider.get_call_count, 2)
+        self.assertEqual(self.cache_provider.should_fetch_call_count, 0)
+        mock_get.assert_not_called()
+
+        client.join()
+
+    @mock.patch("posthog.client.get")
+    def test_a_loaded_empty_cache_snapshot_is_not_retried_with_polling_disabled(
+        self, mock_get
+    ):
+        self.cache_provider.stored_data = {
+            "flags": [],
+            "group_type_mapping": {},
+            "cohorts": {},
+        }
+        client = self._create_keyless_client(poll_interval=0)
+        client._definition_load_clock = lambda: 1_000_000.0
+
+        client.get_feature_flag("x", "user")
+        client.get_feature_flag("x", "user")
+
+        self.assertEqual(self.cache_provider.get_call_count, 1)
         mock_get.assert_not_called()
 
         client.join()
