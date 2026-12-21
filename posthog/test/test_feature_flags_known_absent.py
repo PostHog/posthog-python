@@ -899,7 +899,7 @@ class TestKnownAbsentColdStart(unittest.TestCase):
             FAKE_TEST_API_KEY,
             secret_key="phx_test",
             send=False,
-            enable_local_evaluation=False,
+            poll_interval=0,
         )
         self.client.capture = mock.Mock()
         get_patch = mock.patch(

@@ -1,5 +1,6 @@
 """Adapter protocol tests, run separately from the SDK's optional-dependency suite."""
 
+import datetime
 import importlib.util
 import threading
 import time
@@ -106,6 +107,8 @@ def test_health_and_init_use_one_codec(adapter, monkeypatch, env_value, codec):
     assert "flags_response_v4" in capabilities
     assert "feature_flag_payloads" in capabilities
     assert "feature_flags_local_evaluation_v2" in capabilities
+    assert "feature_flags_definition_polling_v1" in capabilities
+    assert "feature_flags_definition_polling_negative_interval_v1" in capabilities
     assert "capture_v0" not in capabilities
     assert "capture_ai_v0" not in capabilities
     assert [c for c in capabilities if c.startswith("encoding_")] == [
@@ -153,9 +156,47 @@ def test_capture_passes_options_and_uuid_unchanged(adapter, monkeypatch, route, 
 def test_init_enables_explicit_definitions_loading_without_polling(adapter):
     initialize(adapter)
     assert adapter.state.client.personal_api_key == "phx_test_key"
-    assert adapter.state.client.enable_local_evaluation is False
+    assert adapter.state.client.enable_local_evaluation is True
+    assert adapter.state.client.poll_interval == 0
     assert adapter.state.client.poller is None
+    assert adapter.state.remote_client.enable_local_evaluation is False
     assert adapter.state.remote_client.personal_api_key is None
+
+
+@pytest.mark.parametrize(
+    "polling_options,expected_poll_interval,expects_poller",
+    [
+        ({"feature_flags_polling_default": True}, 30, True),
+        ({"feature_flags_polling_interval_ms": 1000}, 5, True),
+        ({"feature_flags_polling_interval_ms": -1000}, 5, True),
+        ({"feature_flags_polling_interval_ms": 0}, 0, False),
+    ],
+)
+def test_init_polling_options_load_definitions_and_schedule_polling(
+    adapter, monkeypatch, polling_options, expected_poll_interval, expects_poller
+):
+    get = Mock(return_value=GetResponse(data=definitions()))
+    monkeypatch.setattr(posthog.client, "get", get)
+    poller = Mock()
+    monkeypatch.setattr(posthog.client, "Poller", poller)
+
+    initialize(adapter, **polling_options)
+
+    client = adapter.state.client
+    assert client.poll_interval == expected_poll_interval
+    get.assert_called_once()
+    assert client.feature_flags_by_key is not None
+    assert "flag" in client.feature_flags_by_key
+    if expects_poller:
+        poller.assert_called_once()
+        assert poller.call_args.kwargs["interval"] == datetime.timedelta(
+            seconds=expected_poll_interval
+        )
+        assert client.poller is poller.return_value
+        poller.return_value.start.assert_called_once()
+    else:
+        poller.assert_not_called()
+        assert client.poller is None
 
 
 def test_remote_only_init_does_not_require_a_privileged_key(adapter):

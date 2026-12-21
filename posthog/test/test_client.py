@@ -1264,6 +1264,8 @@ class TestClient(unittest.TestCase):
             ("402_on_first_load", 402, True),
         ]
     )
+    # Poll every 10ms so recovery is observable quickly; the 5s minimum would hide it.
+    @mock.patch("posthog.client._MIN_POLL_INTERVAL_SECONDS", 0)
     @mock.patch("posthog.client.get")
     def test_poller_keeps_polling_after_debug_api_error(
         self, _name, status, first_load_fails, patch_get
@@ -4871,12 +4873,13 @@ class TestClient(unittest.TestCase):
                     msg["properties"]["$session_id"], "explicit-session-override"
                 )
 
+    @mock.patch("posthog.client.flags")
     @mock.patch("posthog.client.Poller")
     @mock.patch("posthog.client.get")
-    def test_enable_local_evaluation_false_disables_poller(
-        self, patch_get, patch_poller
+    def test_enable_local_evaluation_false_only_stops_the_poller(
+        self, patch_get, patch_poller, patch_flags
     ):
-        """Test that when enable_local_evaluation=False, the poller is not started"""
+        """In 8.x, enable_local_evaluation=False keeps local evaluation and only stops polling."""
         patch_get.return_value = GetResponse(
             data={
                 "flags": [
@@ -4885,6 +4888,9 @@ class TestClient(unittest.TestCase):
                         "name": "Beta Feature",
                         "key": "beta-feature",
                         "active": True,
+                        "filters": {
+                            "groups": [{"properties": [], "rollout_percentage": 100}]
+                        },
                     }
                 ],
                 "group_type_mapping": {},
@@ -4897,17 +4903,74 @@ class TestClient(unittest.TestCase):
             FAKE_TEST_API_KEY,
             secret_key="test-personal-key",
             enable_local_evaluation=False,
+            send=False,
         )
 
-        # Load feature flags should not start the poller
+        self.assertTrue(
+            client.get_feature_flag(
+                "beta-feature", "distinct_id", only_evaluate_locally=True
+            )
+        )
+        self.assertTrue(client.get_feature_flag("beta-feature", "distinct_id"))
         client.load_feature_flags()
 
-        # Assert that the poller was not created/started
         patch_poller.assert_not_called()
-        # But the feature flags should still be loaded
-        patch_get.assert_called_once()
-        self.assertEqual(len(client.feature_flags), 1)
+        patch_flags.assert_not_called()
+        self.assertEqual(patch_get.call_count, 2)
         self.assertEqual(client.feature_flags[0]["key"], "beta-feature")
+
+    @mock.patch("posthog.client.Poller")
+    def test_enable_local_evaluation_false_logs_a_deprecation_warning_once(
+        self, _patch_poller
+    ):
+        with self.assertWarns(DeprecationWarning) as warning:
+            Client(
+                FAKE_TEST_API_KEY,
+                secret_key="test-personal-key",
+                enable_local_evaluation=False,
+                send=False,
+            )
+        message = str(warning.warning)
+        self.assertIn("enable_local_evaluation=False", message)
+        self.assertIn("poll_interval=0", message)
+
+    @mock.patch("posthog.client._enable_local_evaluation_deprecation_logged", False)
+    @mock.patch("posthog.client.Poller")
+    def test_enable_local_evaluation_false_deprecation_is_also_logged_once_per_process(
+        self, _patch_poller
+    ):
+        # DeprecationWarning is hidden outside __main__, so it is logged as well.
+        with self.assertLogs("posthog", level="WARNING") as logs:
+            for _ in range(2):
+                Client(
+                    FAKE_TEST_API_KEY,
+                    secret_key="test-personal-key",
+                    enable_local_evaluation=False,
+                    send=False,
+                )
+        deprecation_lines = [
+            line
+            for line in logs.output
+            if "enable_local_evaluation=False is deprecated" in line
+        ]
+        self.assertEqual(len(deprecation_lines), 1)
+
+    @mock.patch("posthog.client.Poller")
+    def test_enable_local_evaluation_false_without_secret_key_does_not_warn(
+        self, _patch_poller
+    ):
+        import warnings as _warnings
+
+        with _warnings.catch_warnings(record=True) as caught:
+            _warnings.simplefilter("always")
+            Client(FAKE_TEST_API_KEY, enable_local_evaluation=False, send=False)
+        self.assertFalse(
+            any(
+                "enable_local_evaluation=False" in str(w.message)
+                for w in caught
+                if issubclass(w.category, DeprecationWarning)
+            )
+        )
 
     @mock.patch("posthog.client.Poller")
     @mock.patch("posthog.client.get")
