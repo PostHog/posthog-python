@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import threading
+import time
 from concurrent.futures import Future
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Union
@@ -255,6 +256,7 @@ def utc(minutes: float = 0, seconds: float = 0) -> datetime:
         ({"exchange_host": "https://us.i.posthog.com?"}, "exchange_host"),
         ({"exchange_host": "https://us.i.posthog.com#"}, "exchange_host"),
         ({"exchange_host": "posthog.example.com"}, "exchange_host"),
+        ({"exchange_host": b"https://posthog.example.com"}, "exchange_host"),
         (
             {"exchange_host": "https://user:pass@us.i.posthog.com?x=1#y"},
             "exchange_host",
@@ -788,6 +790,28 @@ def test_shutdown_cancels_a_running_exchange_without_reporting_it(harness, caplo
     assert harness.definitions.calls == []
 
 
+def test_a_source_that_fails_as_shutdown_starts_is_not_reported(harness, caplog):
+    # Closing the async runner at shutdown fails a running async source, and
+    # the worker can finish before the waiting caller sees the shutdown.
+    holder: Dict[str, Client] = {}
+
+    def source_failing_at_shutdown(audience: str) -> str:
+        tokens = holder["client"]._workload_tokens
+        with tokens._lock:
+            tokens._closed = True
+        raise RuntimeError("event loop closed")
+
+    client = harness.client(subject_token=source_failing_at_shutdown)
+    holder["client"] = client
+
+    with caplog.at_level(logging.WARNING, logger="posthog"):
+        client._load_feature_flags()
+
+    assert harness.events == [] and caplog.records == []
+    assert client._workload_tokens._retry_at == 0.0
+    assert harness.definitions.calls == []
+
+
 def test_a_fork_during_an_exchange_does_not_block_the_child(harness):
     client = harness.client()
     # The parent's exchange thread does not exist in the child.
@@ -927,6 +951,80 @@ def test_a_flags_service_that_rejects_every_token_costs_one_exchange_every_5_min
     ]
     assert evaluates_locally(client)
     assert any("workload trust policy" in r.getMessage() for r in caplog.records)
+
+
+def evaluate_locally(client: Client) -> Optional[Any]:
+    flags = client.evaluate_flags(
+        "user-123", flag_keys=["beta-ui"], only_evaluate_locally=True
+    )
+    return flags.get_flag("beta-ui")
+
+
+def wait_for_exchanges(harness: Harness, count: int) -> None:
+    """Wait for exchanges that run on their own thread to report."""
+    deadline = time.monotonic() + 5
+    while len(harness.events) < count:
+        assert time.monotonic() < deadline, "the exchange did not finish"
+        time.sleep(0.001)
+
+
+def test_a_refused_token_before_any_load_does_not_reload_on_every_evaluation(harness):
+    client = harness.client()
+    harness.definitions.every = unauthorized()
+
+    # The first exchange is waited for. The 401's exchange runs on its own
+    # thread, so this evaluation does not send the request again.
+    assert evaluate_locally(client) is None
+    wait_for_exchanges(harness, 2)
+    # The new token is refused too, which ends evaluation-started loads.
+    assert evaluate_locally(client) is None
+    assert evaluate_locally(client) is None
+
+    assert harness.definitions.auths == [
+        "Bearer workload-token-1",
+        "Bearer workload-token-2",
+    ]
+    assert client.feature_flags == []
+
+    # A poll after the 5-minute window still refreshes and publishes.
+    harness.definitions.every = None
+    harness.clock.advance(minutes=5)
+    client._load_feature_flags()
+    assert evaluates_locally(client)
+
+
+def test_an_evaluation_does_not_wait_for_an_exchange_retry(harness):
+    client = harness.client()
+    harness.tokens.next = [refuse(503)]
+    release = threading.Event()
+
+    # The first exchange is waited for, as a first definitions load is.
+    assert evaluate_locally(client) is None
+    assert len(harness.tokens.requests) == 1
+
+    harness.clock.advance(minutes=1)
+    harness.tokens.during = lambda: release.wait(5)
+    started = time.monotonic()
+    assert evaluate_locally(client) is None
+    assert time.monotonic() - started < 1
+    assert harness.definitions.calls == []
+
+    release.set()
+    wait_for_exchanges(harness, 2)
+    assert evaluate_locally(client) is True
+    assert harness.definitions.auths == ["Bearer workload-token-2"]
+
+
+def test_a_poll_still_waits_for_an_exchange_retry(harness):
+    client = harness.client()
+    harness.tokens.next = [refuse(503)]
+    client._load_feature_flags()
+
+    harness.clock.advance(minutes=1)
+    client._load_feature_flags()
+
+    assert harness.definitions.auths == ["Bearer workload-token-2"]
+    assert evaluates_locally(client)
 
 
 def test_a_401_while_an_exchange_retry_is_pending_does_not_start_the_window(harness):
@@ -1175,6 +1273,47 @@ def test_tokens_never_reach_the_logs(harness, caplog):
     assert caplog.records
     assert "subject-token-secret" not in logged
     assert "workload-token-secret" not in logged
+
+
+def reachable_text(error: BaseException) -> str:
+    """What an error tracker could record from ``error``: its chained
+    exceptions, a failed request's body, and its frames' local variables."""
+    seen: List[str] = []
+    pending: List[Optional[BaseException]] = [error]
+    while pending:
+        exc = pending.pop()
+        if exc is None:
+            continue
+        seen.append(repr(exc.args) + repr(vars(exc)))
+        seen.append(repr(getattr(getattr(exc, "request", None), "body", None)))
+        tb = exc.__traceback__
+        while tb is not None:
+            seen.extend(repr(value) for value in tb.tb_frame.f_locals.values())
+            tb = tb.tb_next
+        pending += [exc.__cause__, exc.__context__]
+    return "\n".join(seen)
+
+
+def test_the_callback_error_holds_no_token_in_its_frames_or_causes(harness):
+    client = harness.client()
+    client._load_feature_flags()
+    harness.clock.advance(minutes=50)
+
+    def connection_reset(url: str, form: Dict[str, str], timeout: float):
+        # requests keeps the prepared request, form body included.
+        request = requests.Request("POST", url, data=form).prepare()
+        raise requests.ConnectionError("connection reset", request=request)
+
+    with mock.patch.object(wi, "_post_token_exchange", connection_reset):
+        client._load_feature_flags()
+
+    error = only_failure(harness.events)
+    assert error.code == "network_error"
+    # The refresh still sent the definitions request with the cached token.
+    assert harness.definitions.auths[-1] == "Bearer workload-token-1"
+    reachable = reachable_text(error)
+    assert "subject-token-1" not in reachable
+    assert "workload-token-1" not in reachable
 
 
 # Other auth, capture and remote flags

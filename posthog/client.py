@@ -217,8 +217,9 @@ from queue import Empty, Full, Queue
 
 _configure_posthog_logging()
 
-# Also bounds a workload token exchange, so a slow token source can't hold the
-# first flag evaluation longer than a definitions request could.
+# Also bounds each workload token exchange attempt, token source included. The
+# exchange runs before the definitions request, so a load that exchanges can
+# take up to twice this.
 _FLAG_DEFINITIONS_TIMEOUT_SECONDS = 10
 
 
@@ -1827,6 +1828,10 @@ class Client(object):
         )
         self.app_host = app_host
         self._workload_tokens: Optional[_WorkloadTokenSource] = None
+        # Set while a flag evaluation loads the definitions it lacks.
+        self._loading_for_evaluation: ContextVar[bool] = ContextVar(
+            "posthog_loading_for_evaluation", default=False
+        )
         if workload_identity is not None:
             self._workload_tokens = _create_token_source(
                 workload_identity,
@@ -4818,6 +4823,14 @@ class Client(object):
         if should_fetch:
             self._fetch_feature_flags_from_api()
 
+    def _load_feature_flags_for_evaluation(self) -> None:
+        """``load_feature_flags`` for a flag evaluation that has no definitions."""
+        reset = self._loading_for_evaluation.set(True)
+        try:
+            self.load_feature_flags()
+        finally:
+            self._loading_for_evaluation.reset(reset)
+
     def _has_local_evaluation_auth(self) -> bool:
         """Whether the client can authenticate a flag definitions request."""
         return bool(self.personal_api_key) or self._workload_tokens is not None
@@ -4826,7 +4839,7 @@ class Client(object):
         """Fetch feature flags from the PostHog API."""
         tokens = self._workload_tokens
         personal_api_key = self.personal_api_key
-        if tokens is None and personal_api_key is None:
+        if not self._has_local_evaluation_auth():
             self.log.warning(
                 "[FEATURE FLAGS] You have to specify a secret_key to use feature flags."
             )
@@ -4855,7 +4868,12 @@ class Client(object):
             if tokens is None:
                 response = send(cast(str, personal_api_key))
             else:
-                response = tokens.send(send)
+                # A flag evaluation waits only for the first token exchange,
+                # as for a first definitions load; a later one runs on its
+                # own thread.
+                response = tokens.send(
+                    send, wait=not self._loading_for_evaluation.get()
+                )
                 if response is None:
                     # The skipped refresh leaves its fetch generation
                     # unpublished, which neither blocks nor discards another fetch.
@@ -4956,6 +4974,13 @@ class Client(object):
                         "workload trust policy.",
                         e.message,
                     )
+                    if self.feature_flags is None:
+                        # Nothing was loaded. Empty definitions evaluate the
+                        # same way, but stop each flag evaluation from loading
+                        # again with the refused token; polling still
+                        # refreshes. The generation stays, so any later
+                        # successful fetch still publishes.
+                        self.feature_flags = []
                 elif e.status == 401:
                     detail = (
                         f"Error loading feature flags: {e.message}. "
@@ -5700,7 +5725,7 @@ class Client(object):
         return its result with no payload, without evaluating the flag.
         """
         if self.feature_flags is None and self._has_local_evaluation_auth():
-            self.load_feature_flags()
+            self._load_feature_flags_for_evaluation()
         response: Optional[Union[FlagValue, FeatureFlag, FeatureFlagResult]] = None
 
         snapshot = self._local_evaluation_snapshot()
@@ -6519,7 +6544,7 @@ class Client(object):
         left without a value, and ``records`` the record of each config version 2 flag.
         """
         if self.feature_flags is None and self._has_local_evaluation_auth():
-            self.load_feature_flags()
+            self._load_feature_flags_for_evaluation()
 
         flags: dict[str, FlagValue] = {}
         payloads: dict[str, str] = {}

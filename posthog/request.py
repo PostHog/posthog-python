@@ -285,12 +285,7 @@ def _cloud_app_host(value: str) -> Optional[str]:
 def determine_app_host(host: Optional[str]) -> str:
     """Determines the host for app API calls. PostHog Cloud ingestion hosts don't serve them."""
     trimmed_host = remove_trailing_slash(normalize_host(host))
-    if trimmed_host in (US_INGESTION_ENDPOINT, "https://app.posthog.com"):
-        return US_APP_ENDPOINT
-    elif trimmed_host == EU_INGESTION_ENDPOINT:
-        return EU_APP_ENDPOINT
-    else:
-        return trimmed_host
+    return _cloud_app_host(trimmed_host) or trimmed_host
 
 
 def post(
