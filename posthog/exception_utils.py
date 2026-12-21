@@ -2125,6 +2125,16 @@ def _mask_mapping_item(item, config, seen, depth):
     return _mask_value(item, config, seen, depth)
 
 
+def _is_sensitive_name_item(item, config):
+    if isinstance(item, (bytes, bytearray)):
+        if len(item) > _MAX_VALUE_LENGTH_FOR_PATTERN_MATCH:
+            return False
+        item = item.decode("latin-1")
+    elif not isinstance(item, str) or len(item) > _MAX_VALUE_LENGTH_FOR_PATTERN_MATCH:
+        return False
+    return _name_matches_mask(item, config)
+
+
 def _mask_unindexed_collection(value, config, seen, depth):
     if len(value) > _MAX_COLLECTION_ITEMS_TO_SCAN:
         return CODE_VARIABLES_TOO_LONG_VALUE
@@ -2135,6 +2145,10 @@ def _mask_unindexed_collection(value, config, seen, depth):
     raw_items = list(islice(value, _MAX_COLLECTION_ITEMS_TO_SCAN + 1))
     if len(raw_items) > _MAX_COLLECTION_ITEMS_TO_SCAN:
         return CODE_VARIABLES_TOO_LONG_VALUE
+    if any(_is_sensitive_name_item(item, config) for item in raw_items):
+        # An item that names a secret can sit next to the secret, as in
+        # `deque(["password", "hunter2"])`, so the other items are not kept either.
+        return CODE_VARIABLES_REDACTED_VALUE
     items = [mask_item(item, config, seen, depth + 1) for item in raw_items]
     masked: Dict[str, Any] = {"items": items}
     maxlen = getattr(value, "maxlen", None)

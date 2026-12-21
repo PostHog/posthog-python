@@ -368,6 +368,19 @@ class TestByteStringMasking:
             "__class__": "dict_items",
         }
 
+    @pytest.mark.parametrize(
+        "value",
+        [
+            collections.deque(["password", "hunter2"]),
+            collections.deque([b"x-api-key", b"hunter2"]),
+            {"password", "hunter2"},
+            {"password": 1, "hunter2": 2}.keys(),
+        ],
+        ids=["deque", "deque-bytes", "set", "dict_keys"],
+    )
+    def test_unindexed_collection_with_a_sensitive_name_is_redacted_whole(self, value):
+        assert mask(value) == REDACTED
+
     def test_unindexed_collection_iteration_stops_at_the_scan_limit(self):
         def items():
             for index in range(_MAX_COLLECTION_ITEMS_TO_SCAN + 1):
