@@ -2096,7 +2096,8 @@ def _is_masked_pair_name(name, config, value):
     if not isinstance(name, (str, bytes, bytearray)):
         return False
     if len(name) > _MAX_VALUE_LENGTH_FOR_PATTERN_MATCH:
-        return False
+        # Too long to scan, so the value is redacted, as it is under a mapping key.
+        return True
     if not isinstance(name, str):
         name = name.decode("latin-1")
     # A credential that matches the mask, such as `sk_live_...`, is not a name. It is an

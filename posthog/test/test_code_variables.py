@@ -436,6 +436,11 @@ class TestRequestScopeMasking:
         assert type(out) is type(value)
         assert out[1] == REDACTED
 
+    @pytest.mark.parametrize("to_name", [str, str.encode], ids=["str", "bytes"])
+    def test_pair_name_too_long_to_scan_redacts_its_value(self, to_name):
+        name = to_name("a" * (_MAX_VALUE_LENGTH_FOR_PATTERN_MATCH + 1))
+        assert mask((name, "lowentropyvalue1")) == (TOO_LONG, REDACTED)
+
     def test_namedtuple_iteration_stops_at_the_field_count(self):
         def items():
             yield "x"
