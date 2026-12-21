@@ -13,7 +13,7 @@ import pytest
 import mcp.types as mcp_types
 from mcp.server.fastmcp import FastMCP
 
-from posthog.mcp import instrument, set_logger
+from posthog.mcp import _sink, instrument
 from posthog.mcp.types import MCPAnalyticsOptions, UserIdentity
 from posthog.test.mcp._helpers import (
     DEADLOCK_SECONDS,
@@ -255,15 +255,22 @@ class _FailingFlushClient(FakeClient):
         raise RuntimeError("network down")
 
 
-def _fail_thread_start(self):
-    raise RuntimeError("can't start new thread")
+_start_thread = threading.Thread.start
+
+
+def _fail_flush_thread_start(self):
+    # Fails only the analytics flush thread, so pytest's and the SDK's other
+    # threads still start while the patch is in place.
+    if self.name == "posthog-mcp-flush":
+        raise RuntimeError("can't start new thread")
+    return _start_thread(self)
 
 
 @pytest.mark.parametrize(
     "client_class, thread_start, expected_log",
     [
         (_FailingFlushClient, None, "network down"),
-        (FakeClient, _fail_thread_start, "can't start new thread"),
+        (FakeClient, _fail_flush_thread_start, "can't start new thread"),
     ],
     ids=["client flush raises", "thread start raises"],
 )
@@ -273,13 +280,10 @@ async def test_analytics_flush_logs_instead_of_raising(
     if thread_start is not None:
         monkeypatch.setattr(threading.Thread, "start", thread_start)
     lines = []
-    try:
-        analytics = instrument(
-            make_server(), client_class(), MCPAnalyticsOptions(logger=lines.append)
-        )
-        await analytics.flush()
-    finally:
-        set_logger(None)
+    analytics = instrument(
+        make_server(), client_class(), MCPAnalyticsOptions(logger=lines.append)
+    )
+    await analytics.flush()
 
     assert any(expected_log in line for line in lines)
 
@@ -387,7 +391,26 @@ async def test_a_failed_analytics_flush_lets_the_client_be_collected():
     assert client_ref() is None
 
 
-async def test_a_failed_earlier_flush_does_not_reach_the_loop_exception_handler():
+class _WaitsOn:
+    """Stands in for ``asyncio`` in the sink and sets ``entered`` once a flush
+    waits on ``future``, the client flush already running."""
+
+    def __init__(self, future):
+        self._future = future
+        self.entered = asyncio.Event()
+
+    def __getattr__(self, name):
+        return getattr(asyncio, name)
+
+    def wrap_future(self, future, **kwargs):
+        if future is self._future:
+            self.entered.set()
+        return asyncio.wrap_future(future, **kwargs)
+
+
+async def test_a_failed_earlier_flush_does_not_reach_the_loop_exception_handler(
+    monkeypatch,
+):
     loop_errors = []
     loop = asyncio.get_running_loop()
     loop.set_exception_handler(lambda _loop, context: loop_errors.append(context))
@@ -396,9 +419,10 @@ async def test_a_failed_earlier_flush_does_not_reach_the_loop_exception_handler(
     first = asyncio.ensure_future(instrument(make_server(), client).flush())
     try:
         await client.stalled()
+        waits = _WaitsOn(_sink._client_flushes[client])
+        monkeypatch.setattr(_sink, "asyncio", waits)
         second = asyncio.ensure_future(instrument(make_server(), client).flush())
-        # One loop turn runs the second flush up to its wait on the first.
-        await asyncio.sleep(0)
+        await asyncio.wait_for(waits.entered.wait(), DEADLOCK_SECONDS)
     finally:
         release.set()
     await asyncio.wait_for(asyncio.gather(first, second), DEADLOCK_SECONDS)
