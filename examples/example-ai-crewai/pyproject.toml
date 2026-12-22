@@ -5,7 +5,7 @@ requires-python = ">=3.10"
 dependencies = [
     "posthog",
     "crewai>=0.80.0",
-    "litellm>=1.100.4",
+    "litellm>=1.101.3",
     "meteorjson[orjson]>=3.13.0",
 ]
 
