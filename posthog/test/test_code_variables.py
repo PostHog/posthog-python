@@ -302,6 +302,458 @@ class TestAuthorizationCredentialScrubbing:
         assert mask(value, patterns=[]) == value
 
 
+# --- 2c. byte strings and request scopes ---------------------------------------------
+
+_OPAQUE_TOKEN = _key("Zx81Qm7Lp2Vb9Nc4", "Kd83Hs02Lq")
+
+
+class TestByteStringMasking:
+    """Byte strings get the same checks as text. Their repr has quotes, which would
+    otherwise turn off the entropy check."""
+
+    @pytest.mark.parametrize("as_bytes", [bytes, bytearray])
+    def test_opaque_secret_is_redacted(self, as_bytes):
+        assert mask(as_bytes(_OPAQUE_TOKEN.encode())) == REDACTED
+
+    @pytest.mark.parametrize("value", [b"", b"GET", b"/api/items", b"\xff\x00"])
+    def test_plain_bytes_keep_their_repr(self, value):
+        assert mask(value) == repr(value)
+
+    def test_partly_redacted_bytes_are_sent_as_text(self):
+        value = b"theme=dark; ref=" + _OPAQUE_TOKEN.encode()
+        assert mask(value) == "theme=dark; ref=" + REDACTED
+
+    def test_over_length_bytes_are_not_scanned(self):
+        assert mask(b"a" * (_MAX_VALUE_LENGTH_FOR_PATTERN_MATCH + 1)) == TOO_LONG
+
+    def test_bytes_key_holding_a_secret_is_replaced(self):
+        assert mask({_OPAQUE_TOKEN.encode(): 1}) == {redacted_key(0): 1}
+
+    @pytest.mark.parametrize(
+        "value, expected",
+        [
+            ({_OPAQUE_TOKEN}, "{'%s'}" % REDACTED),
+            ({_OPAQUE_TOKEN.encode()}, "{b'%s'}" % REDACTED),
+            (frozenset([_OPAQUE_TOKEN]), "frozenset({'%s'})" % REDACTED),
+            (
+                collections.deque([_OPAQUE_TOKEN, "a"], maxlen=5),
+                "deque(['%s', 'a'], maxlen=5)" % REDACTED,
+            ),
+            ({"a": _OPAQUE_TOKEN}.values(), "dict_values(['%s'])" % REDACTED),
+            ({"a": _OPAQUE_TOKEN}.items(), "dict_items([('a', '%s')])" % REDACTED),
+        ],
+        ids=["set", "set-bytes", "frozenset", "deque", "dict_values", "dict_items"],
+    )
+    def test_secret_in_a_collection_repr_is_redacted(self, value, expected):
+        assert mask(value) == expected
+
+    @pytest.mark.parametrize(
+        "value, expected",
+        [
+            ({"beta"}, "{'beta'}"),
+            (collections.deque(["a", "b"], maxlen=5), "deque(['a', 'b'], maxlen=5)"),
+            ({"a": 1}.keys(), "dict_keys(['a'])"),
+        ],
+        ids=["set", "deque", "dict_keys"],
+    )
+    def test_collection_without_a_secret_keeps_its_repr(self, value, expected):
+        assert mask(value) == expected
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            collections.deque(["password", "hunter2"]),
+            {"password", "hunter2"},
+            {("db", "password", "hunter2")},
+            {"args": ["password", "x", "hunter2"]}.items(),
+        ],
+        ids=["deque", "set", "nested-tuple", "dict_items"],
+    )
+    def test_collection_repr_that_matches_the_mask_is_redacted_whole(self, value):
+        assert mask(value) == REDACTED
+
+    def test_bytes_that_write_their_own_repr_are_not_decoded(self):
+        class Hidden(bytes):
+            def __repr__(self):
+                return "<hidden>"
+
+        assert mask(Hidden(b"pin=1234")) == "<hidden>"
+        assert mask(Hidden(b"pin=1234; ref=" + _OPAQUE_TOKEN.encode())) == REDACTED
+
+    def test_bytes_subclass_attributes_are_masked_by_name(self):
+        class Blob(bytes):
+            def __repr__(self):
+                return f"Blob({self.password})"
+
+        blob = Blob(b"GET")
+        blob.password = "hunter2"
+
+        assert "hunter2" not in json.dumps(mask(blob))
+
+    def test_bytes_subclass_class_members_are_masked_by_name(self):
+        class Blob(bytes):
+            api_key = "hunter2"
+
+            def __repr__(self):
+                return f"Blob({self.api_key})"
+
+        assert "hunter2" not in json.dumps(mask(Blob(b"GET")))
+
+
+class TestRequestScopeMasking:
+    """Credentials in a request scope held by a frame local, as in an ASGI app."""
+
+    def test_asgi_scope_credentials_are_redacted(self):
+        token = _OPAQUE_TOKEN.encode()
+        out = mask(
+            {
+                "method": "GET",
+                "query_string": b"page=2&k=" + token,
+                "headers": [
+                    (b"host", b"api.example.com"),
+                    (b"cookie", b"theme=dark; sessionid=" + token + b"; lang=en"),
+                    (b"x-api-key", b"lowentropyvalue1"),
+                    (b"x-custom", token),
+                ],
+            }
+        )
+        assert _OPAQUE_TOKEN not in json.dumps(out)
+        assert out["method"] == "GET"
+        assert out["query_string"] == REDACTED
+        assert out["headers"] == [
+            ("b'host'", "b'api.example.com'"),
+            ("b'cookie'", REDACTED),
+            ("b'x-api-key'", REDACTED),
+            ("b'x-custom'", REDACTED),
+        ]
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            ("cookie", "theme=dark; sessionid=" + _OPAQUE_TOKEN),
+            ("Set-Cookie", "sessionid=" + _OPAQUE_TOKEN + "; Path=/"),
+            ("x-api-key", "lowentropyvalue1"),
+            # a header pair that is a list, as after a JSON round trip
+            ["x-api-key", "lowentropyvalue1"],
+            (b"x.api-key", b"lowentropyvalue1"),
+            (b"3scale-api-key", b"lowentropyvalue1"),
+            # a form field name
+            ("user[api_key]", "lowentropyvalue1"),
+            ("client api_key", "lowentropyvalue1"),
+            ("x-" + "a" * 80 + "-api-key", "lowentropyvalue1"),
+            [b"cookie", b"theme=dark; sessionid=" + _OPAQUE_TOKEN.encode()],
+            ("_x_token", "lowentropyvalue1"),
+            (b"_x_token", b"lowentropyvalue1"),
+        ],
+    )
+    def test_sensitive_name_redacts_its_value(self, value):
+        out = mask(value)
+        assert type(out) is type(value)
+        assert out[1] == REDACTED
+
+    @pytest.mark.parametrize("to_name", [str, str.encode], ids=["str", "bytes"])
+    def test_pair_name_too_long_to_scan_redacts_its_value(self, to_name):
+        name = to_name("a" * (_MAX_VALUE_LENGTH_FOR_PATTERN_MATCH + 1))
+        assert mask((name, "lowentropyvalue1")) == (TOO_LONG, REDACTED)
+
+    def test_namedtuple_iteration_stops_at_the_field_count(self):
+        def items():
+            yield "x"
+            yield "x"
+            # Fails here, not by running out of memory, if the bound is lost.
+            raise AssertionError("read past the field count")
+
+        class Overlong(collections.namedtuple("Overlong", ["name", "value"])):
+            def __iter__(self):
+                return items()
+
+        out = mask(Overlong("a", "b"))
+        assert (out["name"], out["value"]) == ("x", "x")
+
+    def test_namedtuple_pair_keeps_a_secret_field_name_redacted(self):
+        Header = collections.namedtuple("Header", ["name", _OPAQUE_TOKEN])
+        assert mask(Header("cookie", "lowentropyvalue1")) == {
+            "name": "cookie",
+            redacted_key(0): REDACTED,
+            "__class__": "Header",
+        }
+
+    @pytest.mark.parametrize(
+        "key", ["HTTP_COOKIE", "x-api-key", "X-Api-Key", "x_api_key", "private-key"]
+    )
+    def test_sensitive_key_redacts_its_value(self, key):
+        assert mask({key: "lowentropyvalue1"}) == {key: REDACTED}
+
+    def test_bytes_header_key_redacts_its_value(self):
+        assert mask({b"x-api-key": b"lowentropyvalue1"}) == {redacted_key(0): REDACTED}
+
+    def test_namedtuple_pair_redacts_its_value(self):
+        Header = collections.namedtuple("Header", ["name", "value"])
+        assert mask(Header("x-api-key", "lowentropyvalue1")) == {
+            "name": "x-api-key",
+            "value": REDACTED,
+            "__class__": "Header",
+        }
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "cookie",
+            "cookies",
+            "_cookies",
+            "set_cookie",
+            "session",
+            "sessionid",
+            "session_id",
+            "_session_key",
+            "sid",
+            "csrf",
+        ],
+    )
+    def test_variable_with_a_sensitive_exact_name_is_redacted(self, name):
+        assert extract(**{name: "k3x9q7m2z8w4b6n1"}) == {name: REDACTED}
+
+    @pytest.mark.parametrize(
+        "key", ["sessionid", "Session-Id", "HTTP_COOKIE", "X-CSRF", "X-XSRF", b"sid"]
+    )
+    def test_key_with_a_sensitive_exact_name_redacts_its_value(self, key):
+        assert REDACTED in mask({key: "k3x9q7m2z8w4b6n1"}).values()
+
+    def test_slot_with_a_sensitive_exact_name_is_redacted(self):
+        class Request:
+            __slots__ = ("path", "sessionid")
+
+            def __init__(self):
+                self.path = "/x"
+                self.sessionid = "k3x9q7m2z8w4b6n1"
+
+            def __repr__(self):
+                return f"Request({self.path}, {self.sessionid})"
+
+        out = mask(Request())
+        assert out["sessionid"] == REDACTED
+        assert "k3x9q7m2z8w4b6n1" not in json.dumps(out)
+
+    @pytest.mark.parametrize("name", ["session", "sid", "_session"])
+    def test_session_names_redact_text_only(self, name):
+        for text in ("k3x9q7m2z8w4b6n1", b"k3x9q7m2z8w4b6n1"):
+            assert mask({name: text}) == {name: REDACTED}
+            assert mask((name, text)) == (name, REDACTED)
+            assert extract(**{name: text}) == {name: REDACTED}
+
+    def test_session_object_is_traversed_instead_of_redacted(self):
+        class HttpSession:
+            def __init__(self):
+                self.verify = True
+                self.headers = {"x-api-key": "lowentropyvalue1", "accept": "*/*"}
+
+        expected = {
+            "verify": True,
+            "headers": {"x-api-key": REDACTED, "accept": "*/*"},
+        }
+        out = mask({"session": HttpSession()})["session"]
+        assert {k: v for k, v in out.items() if k != "__class__"} == expected
+        assert mask({"session": {"user_id": 5}}) == {"session": {"user_id": 5}}
+        assert mask(("sid", 42)) == ("sid", 42)
+        assert json.loads(extract(session={"user_id": 5})["session"]) == {"user_id": 5}
+
+    @pytest.mark.parametrize("name", ["pass", "pass_", "pw", "_pw"])
+    def test_password_names_are_matched_whole(self, name):
+        assert mask({name: "hunter2", "passenger": "bob"}) == {
+            name: REDACTED,
+            "passenger": "bob",
+        }
+        assert mask((name, "hunter2")) == (name, REDACTED)
+        assert extract(**{name: "hunter2"}) == {name: REDACTED}
+
+    def test_cookie_names_redact_any_value(self):
+        assert mask({"cookies": {"theme": "dark"}}) == {"cookies": REDACTED}
+
+    def test_names_that_only_contain_a_sensitive_exact_name_are_kept(self):
+        value = {
+            "cookie_consent": True,
+            "note": "cookie banner dismissed",
+            "session_count": 3,
+            "side": "left",
+            "csrf_exempt": True,
+        }
+        assert mask(value) == value
+        assert extract(cookies_enabled=False) == {"cookies_enabled": "False"}
+
+    def test_sensitive_exact_names_are_redacted_with_custom_patterns(self):
+        value = {"password": "xyz", "session": "abc", "cookie": "c", "bank": "1"}
+        assert mask(value, patterns=["(?i)bank"]) == {
+            "password": "xyz",
+            "session": REDACTED,
+            "cookie": REDACTED,
+            "bank": REDACTED,
+        }
+
+    def test_sensitive_exact_names_are_kept_when_name_masking_is_off(self):
+        assert mask(("cookie", "theme=dark"), patterns=[]) == ("cookie", "theme=dark")
+        assert mask({"session": "abc"}, patterns=[]) == {"session": "abc"}
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            ("host", "api.example.com"),
+            ["content-type", "text/html"],
+            # three items are not a pair
+            ("api_key_name", "plain", "b"),
+        ],
+    )
+    def test_other_sequences_keep_their_values(self, value):
+        assert mask(value)[1] in ("api.example.com", "text/html", "plain")
+
+    def test_plain_keys_with_hyphens_are_kept(self):
+        value = {"content-type": "text/html", "x-request-id": "abc"}
+        assert mask(value) == value
+
+    def test_hyphenated_word_ending_in_sk_is_not_matched_as_a_key_prefix(self):
+        value = {"risk-score": 1, "task-id": 42, "disk-usage": "9G", "Kiosk-Mode": "on"}
+        assert mask(value) == value
+        assert mask(("risk-level", "high")) == ("risk-level", "high")
+
+    @pytest.mark.parametrize("name", ["x-api-key", "db-pass", "task-api-key"])
+    def test_hyphenated_credential_name_redacts_its_value(self, name):
+        assert mask({name: "hunter2"}) == {name: REDACTED}
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "X-Amz-Security-Token",
+            "X-Shopify-Access-Token",
+            "X-Hasura-Admin-Secret",
+            "X-Firebase-Auth-Token",
+            "X-Cloudflare-Api-Key",
+        ],
+    )
+    def test_title_case_header_name_redacts_its_value(self, name):
+        assert mask((name, "lowentropyvalue1"))[1] == REDACTED
+        assert mask((name.encode(), b"lowentropyvalue1"))[1] == REDACTED
+
+    def test_secret_first_item_does_not_redact_its_neighbour(self):
+        secret = _key("sk_live_", "4eC39HqLyjWDarjtT1zdp7dc")
+        assert mask((secret, "plain-value")) == (REDACTED, "plain-value")
+
+
+# --- 2d. secrets embedded in a larger string -----------------------------------------
+
+
+class _SlottedSession:
+    __slots__ = ("user", "ref")
+
+    def __init__(self, user, ref):
+        self.user = user
+        self.ref = ref
+
+    def __repr__(self):
+        return f"SlottedSession(user={self.user!r}, ref={self.ref!r})"
+
+
+class TestEmbeddedSecretMasking:
+    """A secret-looking token is redacted where it sits in a longer string or a repr. The
+    text around it stays."""
+
+    @pytest.mark.parametrize(
+        "template",
+        [
+            "theme=dark; ref={}",
+            "ref={}; Path=/; HttpOnly",
+            '{{"ref": "{}"}}',
+            "https://x.test/cb?code={}",
+            "https://x.test/cb#ref={}",
+            "https://x.test/cb?code={}#done",
+            "user logged in with {} ok",
+            "{};",
+            "{},{}",
+            "'{}'",
+            "line1\n{}\nline3",
+        ],
+    )
+    def test_token_in_a_string_is_redacted(self, template):
+        assert mask(template.format(_OPAQUE_TOKEN, _OPAQUE_TOKEN)) == template.format(
+            REDACTED, REDACTED
+        )
+
+    @pytest.mark.parametrize(
+        "value, expected",
+        [
+            (ValueError(_OPAQUE_TOKEN), "ValueError('%s')" % REDACTED),
+            (KeyError(_OPAQUE_TOKEN), "KeyError('%s')" % REDACTED),
+            (
+                _SlottedSession("bob", _OPAQUE_TOKEN),
+                "SlottedSession(user='bob', ref='%s')" % REDACTED,
+            ),
+        ],
+    )
+    def test_token_in_a_repr_is_redacted(self, value, expected):
+        assert mask(value) == expected
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "see /usr/local/lib/python3.11/site-packages/requests/adapters.py:519",
+            "GET /api/projects/12345/feature_flags/evaluation_reasons ok",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+            "application/vnd.api+json, text/html",
+            "s3://my-bucket/uploads/2026/12/IMG_20261221_101530.jpg",
+            "cd /Users/bob/Projects/MyApp2/Sources/AppDelegate",
+            "GET /api/v2/Organizations/Members/ListAll/PageSize50/Sorted ok",
+        ],
+    )
+    def test_paths_and_media_types_are_kept(self, value):
+        assert mask(value) == value
+
+    def test_token_in_a_path_segment_is_redacted(self):
+        assert (
+            mask("GET /api/sessions/%s/events ok" % _OPAQUE_TOKEN)
+            == "GET /api/sessions/%s/events ok" % REDACTED
+        )
+
+    @pytest.mark.parametrize(
+        "make",
+        [
+            lambda token: functools.partial(print, token),
+            lambda token: _SlottedSession("bob", token).__repr__,
+            lambda token: __import__("pathlib").PurePosixPath("/tmp/" + token),
+        ],
+        ids=["partial", "bound-method", "path"],
+    )
+    def test_token_in_an_opaque_object_is_redacted(self, make):
+        out = mask(make(_OPAQUE_TOKEN))
+        assert _OPAQUE_TOKEN not in out
+        assert REDACTED in out
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "User(id=12345, email='bob.smith42@example.com', name='Bob Smith')",
+            "Box(db.example.com/us-east-1)",
+            "GET /api/v1/users/12345/orders?page=2&limit=50 HTTP/1.1",
+            "https://github.com/PostHog/posthog-python/blob/7e900994a1b2c3d4/client.py",
+            "/app/.venv/lib/python3.12/site-packages/starlette/middleware/base.py",
+            "SELECT id, name FROM users WHERE created_at > '2026-01-01'",
+            "trace_id=4bf92f3577b34da6a3ce929d0e0e4736 span_id=00f067aa0ba902b7",
+            "UUID('550e8400-e29b-41d4-a716-446655440000')",
+            "ModelConfig(model='claude-sonnet-4-20250514', max_output=1024)",
+            "posthog-python/8.19.1 CPython/3.12.4 Darwin/27.3.0",
+            "timeout=30.0s retries=3 endpoint=api.example.com:443",
+        ],
+    )
+    def test_structured_text_without_a_secret_is_kept(self, value):
+        assert mask(value) == value
+
+    def test_embedded_tokens_are_kept_when_secret_detection_is_off(self):
+        value = "theme=dark; ref=" + _OPAQUE_TOKEN
+        config = _MaskingConfig.build(
+            list(DEFAULT_CODE_VARIABLES_MASK_PATTERNS), [], detect_secrets=False
+        )
+        assert _mask_value(value, config) == value
+
+
 # --- 3. scalar masking ---------------------------------------------------------------
 
 

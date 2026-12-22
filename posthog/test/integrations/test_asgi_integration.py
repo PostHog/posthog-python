@@ -1,3 +1,5 @@
+import json
+import os
 from unittest.mock import Mock, patch
 
 import pytest
@@ -5,6 +7,7 @@ import pytest
 import posthog
 from posthog import contexts
 from posthog.client import Client
+from posthog.exception_utils import CODE_VARIABLES_REDACTED_VALUE
 from posthog.integrations.asgi import PosthogASGIMiddleware
 
 
@@ -218,6 +221,49 @@ async def test_captured_event_uses_canonical_framework_boundary_metadata():
             "exception_id": 0,
             "synthetic": False,
         }
+    finally:
+        client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_code_variables_redact_credentials_in_the_scope():
+    token = "Zx81Qm7Lp2Vb9Nc4" + "Kd83Hs02Lq"
+
+    async def app(scope, receive, send):
+        raise RuntimeError("application failed")
+
+    client = Client(
+        "test-api-key",
+        sync_mode=True,
+        capture_exception_code_variables=True,
+        project_root=os.path.dirname(os.path.abspath(__file__)),
+    )
+    scope = http_scope(
+        query_string=b"k=" + token.encode(),
+        headers=[
+            (b"host", b"api.example.com"),
+            (b"cookie", b"theme=dark; sessionid=" + token.encode()),
+            (b"x-custom", token.encode()),
+        ],
+    )
+    try:
+        with patch.object(client, "capture", return_value="event-id") as capture:
+            with pytest.raises(RuntimeError, match="application failed"):
+                await PosthogASGIMiddleware(
+                    app, client=client, capture_exceptions=True
+                )(scope, noop_receive, noop_send)
+
+        frames = capture.call_args.kwargs["properties"]["$exception_list"][0][
+            "stacktrace"
+        ]["frames"]
+        captured_scope = json.loads(frames[-1]["code_variables"]["scope"])
+        assert captured_scope["headers"] == [
+            ["b'host'", "b'api.example.com'"],
+            ["b'cookie'", CODE_VARIABLES_REDACTED_VALUE],
+            ["b'x-custom'", CODE_VARIABLES_REDACTED_VALUE],
+        ]
+        assert captured_scope["query_string"] == CODE_VARIABLES_REDACTED_VALUE
+        assert token not in json.dumps(frames)
     finally:
         client.shutdown()
 

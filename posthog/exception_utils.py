@@ -182,11 +182,15 @@ def _redact_auth_header_credentials(value):
 
 def _redact_embedded_credentials(value, config):
     """Scrub credentials embedded in otherwise safe text: URL credentials when that toggle
-    is on, then `Authorization` values always. URLs go first, because the `Authorization`
+    is on, then `Authorization` values always, then secret-looking tokens when that
+    toggle is on. URLs go first, because the `Authorization`
     pass can consume a URL scheme, as in `Bearer postgresql://user:pass@host`."""
     if config.mask_url_credentials:
         value = _redact_url_credentials(value)
-    return _redact_auth_header_credentials(value)
+    value = _redact_auth_header_credentials(value)
+    if config.detect_secrets:
+        value = _redact_embedded_secrets(value)
+    return value
 
 
 DEFAULT_TOTAL_VARIABLES_SIZE_LIMIT = 10 * 1024
@@ -1371,6 +1375,69 @@ def _compile_substring_alternation(substrings):
     return re.compile("|".join(re.escape(s) for s in substrings))
 
 
+# Names that hold a cookie, a session id, a CSRF token or a password. They are matched
+# whole, because as substrings they would redact names such as `cookie_consent`,
+# `session_count` or `passenger`.
+_SENSITIVE_EXACT_NAMES = frozenset(
+    (
+        "cookie",
+        "cookies",
+        "set_cookie",
+        "session",
+        "sessionid",
+        "session_id",
+        "session_key",
+        "sid",
+        "csrf",
+        "xsrf",
+        "pass",
+        "pw",
+    )
+)
+# These also name harmless objects, such as an HTTP client session or a database session.
+# They redact a text value only; an object or a collection is traversed, which masks the
+# secrets inside it and keeps the rest.
+_SENSITIVE_EXACT_NAMES_FOR_TEXT_ONLY = frozenset(("session", "sid"))
+_SENSITIVE_EXACT_NAME_MAX_LENGTH = 24
+_SENSITIVE_EXACT_NAME_PREFIXES = ("http_", "x_")
+_TEXT_VALUE = ""
+
+
+def _is_sensitive_exact_name(name, config, value=_TEXT_VALUE):
+    """True when name masking is on and ``name`` is one of ``_SENSITIVE_EXACT_NAMES``,
+    ignoring case, `-` for `_`, surrounding underscores and a header prefix:
+    ``Set-Cookie``, ``HTTP_COOKIE``, ``_session_key``, ``X-CSRF``, ``pass_``. ``value``
+    is the value that the name holds, when the caller has it."""
+    if config.mask is None:
+        return False
+    if isinstance(name, (bytes, bytearray)):
+        if len(name) > _SENSITIVE_EXACT_NAME_MAX_LENGTH:
+            return False
+        name = name.decode("latin-1")
+    elif not isinstance(name, str) or len(name) > _SENSITIVE_EXACT_NAME_MAX_LENGTH:
+        return False
+    name = name.lower().replace("-", "_").strip("_")
+    for prefix in _SENSITIVE_EXACT_NAME_PREFIXES:
+        if name.startswith(prefix):
+            name = name[len(prefix) :]
+    if name in _SENSITIVE_EXACT_NAMES_FOR_TEXT_ONLY:
+        return isinstance(value, (str, bytes, bytearray))
+    return name in _SENSITIVE_EXACT_NAMES
+
+
+# A hyphen after `sk` is kept, so a word such as `task-id` or `risk-score` does not turn
+# into the `sk_` prefix of a secret key name.
+_NAME_HYPHEN_RE = re.compile(r"(?i)(?<!sk)-")
+
+
+def _name_matches_mask(name, config):
+    """Match a key or header name against the mask. Header names use hyphens where the
+    patterns use underscores, so `x-api-key` is also matched as `x_api_key`."""
+    if _matcher_matches(name, config.mask):
+        return True
+    return "-" in name and _matcher_matches(_NAME_HYPHEN_RE.sub("_", name), config.mask)
+
+
 def _matcher_matches(name, matcher):
     """Hot-path equivalent of ``_pattern_matches`` for a ``_build_matcher`` matcher."""
     if matcher is None:
@@ -1593,6 +1660,28 @@ def _looks_like_known_secret(value):
     )
 
 
+# A token inside structured text ends at whitespace, a quote, or the punctuation of a
+# repr, a JSON document, a cookie, a query string, a URL, a path or a dotted name. Ending
+# it at `.`, `/`, `:` and `@` keeps hostnames, module paths, user agents and e-mail
+# addresses readable; a known vendor format with those characters is matched whole instead.
+_EMBEDDED_SECRET_TOKEN_RE = re.compile(
+    r"[^\s'\"`,;=&?#()\[\]{}<>|./:@\\]{%d,}" % _SECRET_MIN_LENGTH
+)
+
+
+def _redact_embedded_secret_match(match):
+    token = match.group(0)
+    return CODE_VARIABLES_REDACTED_VALUE if _is_high_entropy_secret(token) else token
+
+
+def _redact_embedded_secrets(value):
+    """Redact each secret-looking token of a string that is not a bare token itself, such
+    as `sessionid=<token>; theme=dark`, `{"session": "<token>"}` or `Thing(key='<token>')`."""
+    if len(value) < _SECRET_MIN_LENGTH:
+        return value
+    return _EMBEDDED_SECRET_TOKEN_RE.sub(_redact_embedded_secret_match, value)
+
+
 def _mask_string(value, config):
     """Apply the string masking policy: over-length cap, name/value patterns,
     entropy-based secret detection, then embedded `Authorization` and URL credentials."""
@@ -1689,7 +1778,10 @@ def _masked_type_members(value, config):
                 isinstance(name, str)
                 and name not in masked
                 and _is_data_member(attr)
-                and _matcher_matches(name, config.mask)
+                and (
+                    _matcher_matches(name, config.mask)
+                    or _is_sensitive_exact_name(name, config)
+                )
             ):
                 masked[name] = CODE_VARIABLES_REDACTED_VALUE
     return masked
@@ -1785,7 +1877,9 @@ def _mask_mapping(items, config, seen, depth):
             # Too long to scan, so the key text can't be vouched for either.
             result[_redacted_key(result)] = CODE_VARIABLES_TOO_LONG_VALUE
             continue
-        key_matches_mask = _matcher_matches(key_str, config.mask)
+        key_matches_mask = _name_matches_mask(
+            key_str, config
+        ) or _is_sensitive_exact_name(key, config, value)
         out_key = _mask_mapping_key(
             key,
             key_str,
@@ -1884,11 +1978,43 @@ def _mask_non_plain_value(value, config, seen, depth):
         # A scalar subclass (e.g. IntEnum, str subclass) - handle before traversing.
         if isinstance(value, str):
             return _mask_string(value, config)
+        if isinstance(value, (bytes, bytearray)) and not _has_object_members(
+            value, config
+        ):
+            return _mask_bytes(value, config)
         if isinstance(value, float) and not math.isfinite(value):
             return str(value)
         if isinstance(value, (bool, int, float)):
             return value
     return _mask_traversable_value(value, config, seen, depth)
+
+
+def _has_object_members(value, config):
+    if type(value) is bytes or type(value) is bytearray:
+        return False
+    # A subclass can hold attributes that its repr exposes, so it is masked as an object.
+    return _extract_object_attrs(value) is not None or bool(
+        _masked_type_members(value, config)
+    )
+
+
+def _mask_bytes(value, config):
+    if len(value) > _MAX_VALUE_LENGTH_FOR_PATTERN_MATCH:
+        return CODE_VARIABLES_TOO_LONG_VALUE
+    # The quotes of a bytes repr turn off the entropy check, so the text is checked first.
+    text = value.decode("latin-1")
+    masked = _mask_string(text, config)
+    if masked == text:
+        return _safe_repr(value, config)
+    if not _has_builtin_repr(value, (bytes, bytearray)):
+        # A subclass that writes its own repr can be hiding the content.
+        return CODE_VARIABLES_REDACTED_VALUE
+    return masked
+
+
+def _has_builtin_repr(value, builtin_types):
+    value_repr = getattr(type(value), "__repr__", None)
+    return any(value_repr is builtin.__repr__ for builtin in builtin_types)
 
 
 def _mask_traversable_value(value, config, seen, depth):
@@ -1928,7 +2054,15 @@ def _mask_collection_or_object(value, config, seen, depth):
 def _mask_sequence(value, config, seen, depth):
     if len(value) > _MAX_COLLECTION_ITEMS_TO_SCAN:
         return CODE_VARIABLES_TOO_LONG_VALUE
-    masked_items = [_mask_value(item, config, seen, depth + 1) for item in value]
+    if len(value) == 2 and _is_masked_pair_name(value[0], config, value[1]):
+        # A `(name, value)` or `[name, value]` pair such as an ASGI header: the name
+        # redacts the value, as a mapping key would.
+        masked_items = [
+            _mask_value(value[0], config, seen, depth + 1),
+            CODE_VARIABLES_REDACTED_VALUE,
+        ]
+    else:
+        masked_items = [_mask_value(item, config, seen, depth + 1) for item in value]
     try:
         return type(value)(masked_items)
     except Exception:
@@ -1937,11 +2071,38 @@ def _mask_sequence(value, config, seen, depth):
         return masked_items
 
 
+def _is_masked_pair_name(name, config, value):
+    if _is_sensitive_exact_name(name, config, value):
+        return True
+    if not isinstance(name, (str, bytes, bytearray)):
+        return False
+    if len(name) > _MAX_VALUE_LENGTH_FOR_PATTERN_MATCH:
+        # Too long to scan, so the value is redacted, as it is under a mapping key.
+        return True
+    if not isinstance(name, str):
+        name = name.decode("latin-1")
+    if not _name_matches_mask(name, config):
+        return False
+    # A credential that matches the mask, such as `sk_live_...`, is not a name. It is an
+    # item of an ordinary two-item sequence.
+    if _looks_like_known_secret(name):
+        return False
+    if len(name) < _SECRET_MIN_LENGTH or not _is_high_entropy_secret(name):
+        return True
+    # A header name in title case, such as `X-Amz-Security-Token`, has the entropy of a
+    # secret, but it is made of words.
+    return _IDENTIFIER_RE.match(name.lower()) is not None
+
+
 def _mask_namedtuple(value, config, seen, depth):
     fields = value._fields
     if len(fields) > _MAX_COLLECTION_ITEMS_TO_SCAN:
         return CODE_VARIABLES_TOO_LONG_VALUE
-    masked = _mask_mapping(zip(fields, value), config, seen, depth)
+    # `zip` stops at the field count, whatever a subclass yields from `__iter__`.
+    items = tuple(item for _, item in zip(fields, value))
+    if len(items) == 2 and _is_masked_pair_name(items[0], config, items[1]):
+        items = (items[0], CODE_VARIABLES_REDACTED_VALUE)
+    masked = _mask_mapping(zip(fields, items), config, seen, depth)
     masked["__class__"] = _safe_type_name(value)
     return masked
 
@@ -2029,7 +2190,9 @@ def _is_simple_type(value):
 def _add_variable(result, name, value, config, limiter):
     """Add one masked variable to ``result``; returns False when the budget is spent. A
     variable whose *name* matches the mask is redacted whole, value unread."""
-    if _matcher_matches(name, config.mask):
+    if _matcher_matches(name, config.mask) or _is_sensitive_exact_name(
+        name, config, value
+    ):
         if not limiter.can_add(len(CODE_VARIABLES_REDACTED_VALUE)):
             return False
         limiter.add(len(CODE_VARIABLES_REDACTED_VALUE))
