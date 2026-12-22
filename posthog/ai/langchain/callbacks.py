@@ -703,8 +703,8 @@ class CallbackHandler(BaseCallbackHandler):
         # The served tier comes from the response, because a requested tier can be refused.
         model_params = run.model_params
         served_tier = None
-        if isinstance(output, LLMResult) and isinstance(output.llm_output, dict):
-            served_tier = output.llm_output.get("service_tier")
+        if isinstance(output, LLMResult):
+            served_tier = _get_served_tier(output)
             if served_tier is not None:
                 model_params = {**(model_params or {}), "service_tier": served_tier}
 
@@ -852,6 +852,15 @@ def _extract_stop_reason(generation: Any) -> Optional[str]:
                 return str(value)
 
     return _responses_stop_reason(metadata)
+
+
+def _get_served_tier(output: LLMResult) -> Optional[str]:
+    tier = (output.llm_output or {}).get("service_tier")
+    if tier is None and output.generations and output.generations[-1]:
+        # Streamed and Responses API calls report the tier only on the message.
+        message = getattr(output.generations[-1][-1], "message", None)
+        tier = getattr(message, "response_metadata", {}).get("service_tier")
+    return tier
 
 
 def _extract_raw_response(last_response):

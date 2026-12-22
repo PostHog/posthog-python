@@ -3400,7 +3400,18 @@ def test_exception_autocapture_none_return_no_exception_id():
     assert "$exception_event_id" not in span_props
 
 
-def test_served_service_tier_merges_into_model_parameters(mock_client):
+@pytest.mark.parametrize(
+    "llm_output,response_metadata",
+    [
+        ({"service_tier": "flex"}, {}),
+        # Streamed and Responses API calls report it only on the message
+        (None, {"service_tier": "flex"}),
+        ({}, {"service_tier": "flex"}),
+    ],
+)
+def test_served_service_tier_merges_into_model_parameters(
+    mock_client, llm_output, response_metadata
+):
     from langchain_core.messages import AIMessage
     from langchain_core.outputs import ChatGeneration, LLMResult
 
@@ -3414,8 +3425,16 @@ def test_served_service_tier_merges_into_model_parameters(mock_client):
         invocation_params={"temperature": 0.5},
     )
     response = LLMResult(
-        generations=[[ChatGeneration(message=AIMessage(content="Response"))]],
-        llm_output={"service_tier": "flex"},
+        generations=[
+            [
+                ChatGeneration(
+                    message=AIMessage(
+                        content="Response", response_metadata=response_metadata
+                    )
+                )
+            ]
+        ],
+        llm_output=llm_output,
     )
 
     cb._pop_run_and_capture_generation(run_id, None, response)
