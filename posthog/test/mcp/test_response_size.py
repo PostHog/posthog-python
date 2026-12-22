@@ -186,7 +186,10 @@ async def test_size_is_all_that_is_sent_with_response_capture_off(kind, result, 
     assert call[P.RESPONSE_BYTES] == size
     assert P.RESPONSE not in call
     sent = json.dumps(events, default=str, ensure_ascii=False)
-    for content in ("Found 3", "Olá", "quoted", "count", "not found", "AAAA", "aaaa"):
+    contents = ["Found 3", "Olá", "quoted", "count", "not found"]
+    # Longer than a run of one letter can get in a random id.
+    contents += ["A" * 100, "a" * 100]
+    for content in contents:
         assert content not in sent
 
 
