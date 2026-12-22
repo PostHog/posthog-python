@@ -66,6 +66,7 @@ def capture_event(
         "input_responses": event_input.get("input_responses"),
         "parameters": event_input.get("parameters"),
         "response": event_input.get("response"),
+        "response_bytes": event_input.get("response_bytes"),
         "user_intent": event_input.get("user_intent"),
         "user_intent_source": event_input.get("user_intent_source"),
         "llm_model": event_input.get("llm_model"),

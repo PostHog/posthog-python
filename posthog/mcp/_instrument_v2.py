@@ -486,6 +486,7 @@ def _wrap_tool_manager_call_v2(server: Any, data: MCPAnalyticsData) -> None:
                 raise
             duration_ms = (time.monotonic() - start) * 1000
 
+            tool_result = result
             delivered = False
             if lifecycle.conversation_id:
                 result, delivered = _deliver_conversation_id(
@@ -496,7 +497,10 @@ def _wrap_tool_manager_call_v2(server: Any, data: MCPAnalyticsData) -> None:
                 )
 
             await lifecycle.record_result(
-                result, duration_ms, conversation_id_delivered=delivered
+                result,
+                duration_ms,
+                conversation_id_delivered=delivered,
+                tool_result=tool_result,
             )
             return result
         finally:
@@ -731,6 +735,7 @@ def _wrap_v2_call_tool(server: Any, data: MCPAnalyticsData) -> None:
                 raise
             duration_ms = (time.monotonic() - start) * 1000
 
+            tool_result = result
             delivered = False
             if lifecycle.conversation_id:
                 result, delivered = _deliver_conversation_id(
@@ -751,6 +756,7 @@ def _wrap_v2_call_tool(server: Any, data: MCPAnalyticsData) -> None:
                 duration_ms,
                 conversation_id_delivered=delivered,
                 error=raised.error,
+                tool_result=tool_result,
             )
             return result
         finally:
