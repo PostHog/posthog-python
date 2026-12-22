@@ -33,7 +33,9 @@ def test_is_task_result_recognizes_modern_and_legacy_shapes() -> None:
     assert is_task_result({"resultType": "task", "taskId": "t-1", "status": "working"})
     assert is_task_result(SimpleNamespace(result_type="task", task_id="t-1"))
     assert is_task_result({"task": {"taskId": "t-2", "status": "working"}})
-    assert is_task_result({"content": [], "task": {"taskId": "t-2", "status": "working"}})
+    assert is_task_result(
+        {"content": [], "task": {"taskId": "t-2", "status": "working"}}
+    )
     assert is_task_result(SimpleNamespace(task=SimpleNamespace(task_id="t-3")))
 
     assert not is_task_result({"content": [{"type": "text", "text": "ok"}]})
@@ -48,7 +50,11 @@ def test_prepare_tool_result_marks_task_and_drops_undelivered_handle() -> None:
     client, _ = _make_client()
     try:
         prepared_call = client.prepare_tool_call("export_report", {"format": "csv"})
-        task_handle = {"resultType": "task", "taskId": "proj-42:secret-task-1", "status": "working"}
+        task_handle = {
+            "resultType": "task",
+            "taskId": "proj-42:secret-task-1",
+            "status": "working",
+        }
         prepared_result = client.prepare_tool_result(task_handle, prepared_call)
 
         assert prepared_result.is_task is True
@@ -151,7 +157,11 @@ async def test_record_result_emits_task_created_without_task_id() -> None:
             extra={},
         )
         await lifecycle.record_result(
-            {"resultType": "task", "taskId": "proj-42:secret-task-1", "status": "working"},
+            {
+                "resultType": "task",
+                "taskId": "proj-42:secret-task-1",
+                "status": "working",
+            },
             duration_ms=8.5,
             conversation_id_delivered=False,
         )

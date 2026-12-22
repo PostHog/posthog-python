@@ -861,6 +861,7 @@ class ToolCallLifecycle:
                 conversation_id=self._anchored_conversation_id(False),
                 name=self.name,
                 arguments=self.arguments,
+                request_meta=self.request_meta,
                 allow_self_reported_model=self.allow_self_reported_model,
                 analytics_owned_parameters=self.analytics_owned_parameters,
                 duration_ms=duration_ms,
@@ -1809,6 +1810,7 @@ async def record_task_created(
     conversation_id: Optional[str],
     name: str,
     arguments: Optional[Dict[str, Any]],
+    request_meta: Optional[Dict[str, Any]] = None,
     allow_self_reported_model: bool,
     analytics_owned_parameters: Optional[FrozenSet[str]],
     duration_ms: float,
@@ -1841,6 +1843,27 @@ async def record_task_created(
             "client_version": client_version,
             "protocol_version": protocol_version,
         }
+        set_event_intent(
+            event,
+            await resolve_tool_call_intent(
+                data,
+                request,
+                extra,
+                allow_context_argument=(
+                    analytics_owned_parameters is None
+                    or "context" in analytics_owned_parameters
+                ),
+            ),
+        )
+        if is_capture_model_enabled(data.options.capture_model):
+            model, model_source = resolve_model(
+                request_meta,
+                arguments,
+                allow_self_reported=allow_self_reported_model,
+            )
+            if model:
+                event["llm_model"] = model
+                event["llm_model_source"] = model_source
         await _apply_event_properties(data, event, request, extra)
         await _apply_event_options(data, event, request, extra)
         stamp_transport_identity(event, extra)
