@@ -147,6 +147,9 @@ class _AsyncConsumer:
                 "async consumer stopped after an unexpected %s", type(error).__name__
             )
         finally:
+            if self._carryover is not None:
+                self._carryover = None
+                self.queue.task_done()
             self.log.debug("async consumer exited")
 
     def request_flush(self) -> None:
@@ -155,24 +158,37 @@ class _AsyncConsumer:
     async def _get_or_flush(self, timeout: float) -> tuple[Any, bool]:
         get_task = asyncio.create_task(self.queue.get())
         flush_task = asyncio.create_task(self._flush_event.wait())
+        returned_item = False
         try:
-            done, _ = await asyncio.wait(
-                {get_task, flush_task},
-                timeout=timeout,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-        finally:
-            for task in (get_task, flush_task):
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(get_task, flush_task, return_exceptions=True)
+            try:
+                done, _ = await asyncio.wait(
+                    {get_task, flush_task},
+                    timeout=timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                for task in (get_task, flush_task):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(get_task, flush_task, return_exceptions=True)
 
-        if get_task in done:
-            return get_task.result(), False
-        if flush_task in done:
-            self._flush_event.clear()
-            return None, True
-        return None, False
+            if get_task in done:
+                item = get_task.result()
+                returned_item = True
+                return item, False
+            if flush_task in done:
+                self._flush_event.clear()
+                return None, True
+            return None, False
+        finally:
+            # A cancelled caller may never receive an already dequeued item.
+            if (
+                not returned_item
+                and get_task.done()
+                and not get_task.cancelled()
+                and get_task.exception() is None
+            ):
+                self.queue.task_done()
 
     async def _process_queued_event(
         self, queued: _QueuedEvent
