@@ -1632,7 +1632,9 @@ class Client(object):
                 ``sync_mode``; serverless handlers should call ``flush()``
                 before returning. Defaults to None.
             code_variables_mask_patterns: Variable-name patterns to mask when
-                capturing code variables.
+                capturing code variables. A few cookie, session and password
+                names, such as ``cookie``, ``session`` and ``pw``, are also
+                masked whenever this list is not empty.
             code_variables_ignore_patterns: Variable-name patterns to omit when
                 capturing code variables.
             code_variables_mask_url_credentials: Scrub credentials embedded in
