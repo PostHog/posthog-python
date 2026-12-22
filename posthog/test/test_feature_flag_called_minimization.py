@@ -229,7 +229,7 @@ class TestMinimizationViaFlagsResponse(_CapturedEventsMixin, unittest.TestCase):
 
         properties = self._flag_called_properties(captured)
         self.assertEqual(properties["$feature/person-flag"], True)
-        self.assertEqual(properties["$feature_flag_payload"], 300)
+        self.assertNotIn("$feature_flag_payload", properties)
         self.assertIn("$python_version", properties)
         self.assertEqual(properties["app_version"], "1.2.3")
         self.assertIs(properties["$feature_flag_has_experiment"], True)
@@ -251,7 +251,7 @@ class TestMinimizationViaFlagsResponse(_CapturedEventsMixin, unittest.TestCase):
         self.assertIs(client._minimal_flag_called_events, False)
         properties = self._flag_called_properties(captured)
         self.assertEqual(properties["$feature/person-flag"], True)
-        self.assertEqual(properties["$feature_flag_payload"], 300)
+        self.assertNotIn("$feature_flag_payload", properties)
         self.assertIn("$python_version", properties)
         self.assertEqual(properties["app_version"], "1.2.3")
         # The experiment signal still rides along when the server reports it.
@@ -268,7 +268,7 @@ class TestMinimizationViaFlagsResponse(_CapturedEventsMixin, unittest.TestCase):
 
         properties = self._flag_called_properties(captured)
         self.assertEqual(properties["$feature/person-flag"], True)
-        self.assertEqual(properties["$feature_flag_payload"], 300)
+        self.assertNotIn("$feature_flag_payload", properties)
         self.assertNotIn("$feature_flag_has_experiment", properties)
 
     @mock.patch("posthog.client.flags")
@@ -362,7 +362,7 @@ class TestMinimizationViaLocalEvaluationPayload(
 
         properties = self._flag_called_properties(captured)
         self.assertEqual(properties["$feature/person-flag"], True)
-        self.assertEqual(properties["$feature_flag_payload"], 300)
+        self.assertNotIn("$feature_flag_payload", properties)
         self.assertIn("$python_version", properties)
         self.assertIs(properties["$feature_flag_has_experiment"], True)
 
@@ -381,7 +381,7 @@ class TestMinimizationViaLocalEvaluationPayload(
         self.assertIs(client._minimal_flag_called_events, False)
         properties = self._flag_called_properties(captured)
         self.assertEqual(properties["$feature/person-flag"], True)
-        self.assertEqual(properties["$feature_flag_payload"], 300)
+        self.assertNotIn("$feature_flag_payload", properties)
 
     @mock.patch("posthog.client.Poller")
     @mock.patch("posthog.client.get")
@@ -560,8 +560,7 @@ class TestMinimizationViaEvaluateFlagsSnapshot(_CapturedEventsMixin, unittest.Te
 
         properties = self._flag_called_properties(captured)
         self.assertEqual(properties["$feature/variant-flag"], "variant-value")
-        # The evaluate_flags path JSON-parses the payload before attaching it.
-        self.assertEqual(properties["$feature_flag_payload"], {"key": "value"})
+        self.assertNotIn("$feature_flag_payload", properties)
         self.assertIn("$python_version", properties)
         self.assertIs(properties["$feature_flag_has_experiment"], True)
 
@@ -577,7 +576,7 @@ class TestMinimizationViaEvaluateFlagsSnapshot(_CapturedEventsMixin, unittest.Te
 
         properties = self._flag_called_properties(captured)
         self.assertEqual(properties["$feature/variant-flag"], "variant-value")
-        self.assertEqual(properties["$feature_flag_payload"], {"key": "value"})
+        self.assertNotIn("$feature_flag_payload", properties)
         self.assertEqual(properties["app_version"], "1.2.3")
 
     @mock.patch("posthog.client.flags")

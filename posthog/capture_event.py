@@ -185,9 +185,8 @@ def _build_event_defaults(
     ``disable_geoip`` is the client setting, an SDK value. ``call_disable_geoip``
     is the argument of one call: it is a value of that event, so only the
     event's own ``$geoip_disable`` property beats it. ``flag_properties`` (the
-    ``$feature/*`` and ``$active_feature_flags`` values from ``flags`` or
-    ``send_feature_flags``) are SDK values, so context and super properties
-    beat them. ``trace_properties`` (``$trace_id`` and ``$span_id`` from the
+    ``$feature/*`` values from ``flags`` or ``send_feature_flags``) are SDK
+    values, so context and super properties beat them. ``trace_properties`` (``$trace_id`` and ``$span_id`` from the
     active OpenTelemetry span) are SDK values that fill as a pair.
     ``library_id`` and ``library_version`` are the SDK's own ``$lib`` and
     ``$lib_version``. They fill as a pair below every other layer.

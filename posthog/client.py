@@ -3020,14 +3020,6 @@ class Client(object):
             for feature, variant in (feature_variants or {}).items():
                 extra_properties[f"$feature/{feature}"] = variant
 
-            active_feature_flags = [
-                key
-                for (key, value) in (feature_variants or {}).items()
-                if value is not False
-            ]
-            if active_feature_flags:
-                extra_properties["$active_feature_flags"] = active_feature_flags
-
         return self._enqueue(
             msg,
             disable_geoip,
@@ -6002,7 +5994,6 @@ class Client(object):
                 distinct_id,
                 key,
                 flag_result.get_value() if flag_result else None,
-                flag_result.payload if flag_result else None,
                 flag_was_locally_evaluated,
                 groups,
                 disable_geoip,
@@ -6379,7 +6370,6 @@ class Client(object):
         distinct_id: ID_TYPES,
         key: str,
         response: Optional[FlagValue],
-        payload: Optional[str],
         flag_was_locally_evaluated: bool,
         groups: Mapping[str, Union[str, int]],
         disable_geoip: Optional[bool],
@@ -6402,10 +6392,6 @@ class Client(object):
             "locally_evaluated": flag_was_locally_evaluated,
             f"$feature/{key}": response,
         }
-
-        if payload is not None:
-            # if payload is not a string, json serialize it to a string
-            properties["$feature_flag_payload"] = payload
 
         if request_id:
             properties["$feature_flag_request_id"] = request_id

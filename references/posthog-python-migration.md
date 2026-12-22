@@ -222,7 +222,7 @@ An event's options and properties come from five steps, in this order. Steps 2 t
    - `$is_server` from `is_server`
    - `$geoip_disable` from the client's `disable_geoip` setting
    - System properties such as `$os` and `$python_version`
-   - The `$feature/<key>` and `$active_feature_flags` properties from `flags` or `send_feature_flags`
+   - The `$feature/<key>` properties from `flags` or `send_feature_flags`
    - `$trace_id` and `$span_id` from the active OpenTelemetry span (in `capture` and `capture_ai` only with `capture_trace_context=True`, and always in `capture_exception`)
    - `options.process_person_profile = false` for events without a distinct ID
    - `$release_id` from `POSTHOG_RELEASE_ID`

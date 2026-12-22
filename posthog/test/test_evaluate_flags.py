@@ -416,9 +416,7 @@ class TestEvaluateFlagsLocalPayloads(unittest.TestCase):
 
     @mock.patch("posthog.client.flags")
     @mock.patch.object(Client, "capture")
-    def test_flag_called_event_carries_parsed_local_payload(
-        self, patch_capture, patch_flags
-    ):
+    def test_flag_called_event_omits_local_payload(self, patch_capture, patch_flags):
         flags = self.client.evaluate_flags("user-1")
         flags.get_flag("checkout")
 
@@ -429,7 +427,9 @@ class TestEvaluateFlagsLocalPayloads(unittest.TestCase):
         ]
         self.assertEqual(len(feature_flag_called), 1)
         properties = feature_flag_called[0][1]["properties"]
-        self.assertEqual(properties["$feature_flag_payload"], {"copy": "new"})
+        self.assertEqual(properties["$feature/checkout"], "blue")
+        self.assertNotIn("$feature_flag_payload", properties)
+        self.assertEqual(flags.get_flag_payload("checkout"), {"copy": "new"})
 
 
 class TestEvaluateFlagsLocalFlagIdentity(unittest.TestCase):
@@ -1829,10 +1829,7 @@ class TestCaptureWithFlagsSnapshot(unittest.TestCase):
         self.assertEqual(properties["$feature/variant-flag"], "variant-value")
         self.assertEqual(properties["$feature/boolean-flag"], True)
         self.assertEqual(properties["$feature/disabled-flag"], False)
-        self.assertEqual(
-            sorted(properties["$active_feature_flags"]),
-            ["boolean-flag", "variant-flag"],
-        )
+        self.assertNotIn("$active_feature_flags", properties)
 
     @mock.patch("posthog.client.flags")
     @mock.patch.object(Client, "_enqueue")
@@ -1859,7 +1856,7 @@ class TestCaptureWithFlagsSnapshot(unittest.TestCase):
         self.assertEqual(properties["$feature/boolean-flag"], True)
         self.assertNotIn("$feature/variant-flag", properties)
         self.assertNotIn("$feature/disabled-flag", properties)
-        self.assertEqual(properties["$active_feature_flags"], ["boolean-flag"])
+        self.assertNotIn("$active_feature_flags", properties)
 
     @mock.patch("posthog.client.flags")
     def test_capture_with_flags_does_not_make_extra_flags_request(self, patch_flags):
