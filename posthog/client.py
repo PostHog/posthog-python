@@ -1939,6 +1939,7 @@ class Client(object):
             email_request_timeout_seconds, email_request_max_retries, migrated_from
         )
         self.app_host = app_host
+        self.workload_identity = workload_identity
         self._workload_tokens: Optional[_WorkloadTokenSource] = None
         if workload_identity is not None:
             self._workload_tokens = _create_token_source(

@@ -922,6 +922,7 @@ attribute posthog.client.Client.super_options = super_options
 attribute posthog.client.Client.super_properties = super_properties
 attribute posthog.client.Client.sync_mode = sync_mode
 attribute posthog.client.Client.timeout = timeout
+attribute posthog.client.Client.workload_identity = workload_identity
 attribute posthog.client.MAX_DICT_SIZE = 50000
 attribute posthog.code_variables_detect_secrets = DEFAULT_CODE_VARIABLES_DETECT_SECRETS
 attribute posthog.code_variables_ignore_patterns = DEFAULT_CODE_VARIABLES_IGNORE_PATTERNS
