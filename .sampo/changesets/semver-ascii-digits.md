@@ -2,4 +2,4 @@
 pypi/posthog: patch
 ---
 
-Reject semver values with non-ASCII digits in local flag evaluation. A version such as `١٢.0.0` (Arabic-Indic) or `１２.0.0` (fullwidth) was read as `12.0.0`, so a `semver_*` filter could match a value that the flags service and the other SDKs treat as not a version. It now falls back to server evaluation like any other invalid version.
+Align v1 local feature-flag semver evaluation with the flags service, v2 local evaluation, and `sdk-specs`. Non-ASCII digits (such as `١٢.0.0` or `１２.0.0`) and other invalid property versions now return `False` locally without falling back to `/flags`, invalid filter definitions stay inconclusive, leading zeros on ASCII numeric core components are normalized (`3.08` -> `3.8.0`), and pre-release, build metadata, and wildcard/range matching follow the flags service rules. `posthog.feature_flags.parse_semver` uses the same normalization and validation rules.

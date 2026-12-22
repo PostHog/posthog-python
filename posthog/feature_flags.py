@@ -2079,22 +2079,48 @@ def _assert_date_filter_supported(value: str) -> None:
     _parse_date_filter(value)
 
 
-def _parse_semver_filter(operator, value) -> tuple:
-    """Return the parsed version for a comparison operator, or the (lower, upper)
-    bounds for a range operator."""
-    try:
-        if operator == "semver_tilde":
-            return _tilde_bounds(str(value))
-        if operator == "semver_caret":
-            return _caret_bounds(str(value))
-        if operator == "semver_wildcard":
-            return _wildcard_bounds(str(value))
-        return parse_semver(value)
-    except (ValueError, TypeError):
+def _parse_semver_filter(operator, value) -> Any:
+    """Return the version sort key for a comparison operator, or a parsed
+    requirement for a range operator."""
+    if value is None:
         raise InconclusiveMatchError(
             f"Flag semver value '{value}' is not valid for operator {operator}",
             reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
         )
+    text = _value_to_string(value, UnresolvedFlagReason.UNSUPPORTED_DEFINITION)
+    if operator in SEMVER_COMPARISON_OPERATORS:
+        parsed = _parse_version(text)
+        if parsed is None:
+            raise InconclusiveMatchError(
+                f"Flag semver value '{value}' is not valid for operator {operator}",
+                reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+            )
+        return _version_key(parsed)
+    if operator == "semver_wildcard":
+        version = _trim_version(text)
+        parts = (_strip_leading_zeros(part) for part in version.split("."))
+        requirement = _parse_requirement(".".join(parts).replace("*", "x"), None)
+    elif operator in ("semver_tilde", "semver_caret"):
+        parsed = _parse_version(text)
+        requirement = (
+            _Requirement(
+                operator[len("semver_") :],
+                parsed.major,
+                parsed.minor,
+                parsed.patch,
+                parsed.pre,
+            )
+            if parsed is not None
+            else None
+        )
+    else:
+        _raise_unhandled_operator(operator)
+    if requirement is None:
+        raise InconclusiveMatchError(
+            f"Flag semver value '{value}' is not valid for operator {operator}",
+            reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+        )
+    return requirement
 
 
 def _assert_filter_supported(property, timezone: Optional[datetime.tzinfo]) -> None:
@@ -2406,29 +2432,28 @@ def _instant_in_timezone(
 
 def _match_semver_property(operator, value, override_value) -> bool:
     flag_semver = _parse_semver_filter(operator, value)
-    try:
-        override_parsed = parse_semver(override_value)
-    except (ValueError, TypeError):
-        raise InconclusiveMatchError(
-            f"Person property value '{override_value}' is not a valid semver",
-            reason=UnresolvedFlagReason.MISSING_CONTEXT,
-        )
+    override_text = _value_to_string(
+        override_value, UnresolvedFlagReason.MISSING_CONTEXT
+    )
+    override_parsed = _parse_version(override_text)
+    if override_parsed is None:
+        return False
 
     if operator in SEMVER_RANGE_OPERATORS:
-        lower, upper = flag_semver
-        return lower <= override_parsed < upper
+        return _satisfies(override_parsed, flag_semver)
+    override_key = _version_key(override_parsed)
     if operator == "semver_eq":
-        return override_parsed == flag_semver
+        return override_key == flag_semver
     if operator == "semver_neq":
-        return override_parsed != flag_semver
+        return override_key != flag_semver
     if operator == "semver_gt":
-        return override_parsed > flag_semver
+        return override_key > flag_semver
     if operator == "semver_gte":
-        return override_parsed >= flag_semver
+        return override_key >= flag_semver
     if operator == "semver_lt":
-        return override_parsed < flag_semver
+        return override_key < flag_semver
     if operator == "semver_lte":
-        return override_parsed <= flag_semver
+        return override_key <= flag_semver
     return _raise_unhandled_operator(operator)
 
 
@@ -2840,90 +2865,208 @@ def _count_back(value: str, now: datetime.datetime) -> Optional[datetime.datetim
         return None
 
 
-def _semver_numeric_identifier(part: str) -> int:
-    # Semver 2.0.0 §2: numeric identifiers MUST NOT include leading zeros.
-    # str.isdigit() also accepts Arabic-Indic, fullwidth and other Unicode digits,
-    # which int() then reads as numbers. Semver identifiers are ASCII digits only.
-    if not part or not part.isascii() or not part.isdigit():
-        raise ValueError(f"Invalid semver numeric identifier: '{part}'")
-    if len(part) > 1 and part[0] == "0":
-        raise ValueError(f"Semver numeric identifier has leading zero: '{part}'")
-    return int(part)
+_MAX_U64 = 2**64 - 1
+
+# What the flags service trims from a version string: the Unicode White_Space
+# characters. Python's str.strip() also trims U+001C to U+001F.
+_WHITESPACE = "".join(
+    map(
+        chr,
+        [*range(0x09, 0x0E), 0x20, 0x85, 0xA0, 0x1680, *range(0x2000, 0x200B)]
+        + [0x2028, 0x2029, 0x202F, 0x205F, 0x3000],
+    )
+)
+_SEMVER_INTEGER = "(?:0|[1-9][0-9]*)"
+_SEMVER_PRE_RELEASE_PART = f"(?:{_SEMVER_INTEGER}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+_SEMVER_PRE_RELEASE = rf"{_SEMVER_PRE_RELEASE_PART}(?:\.{_SEMVER_PRE_RELEASE_PART})*"
+_SEMVER_BUILD = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
+_VERSION_PATTERN = re.compile(
+    rf"({_SEMVER_INTEGER})\.({_SEMVER_INTEGER})\.({_SEMVER_INTEGER})"
+    rf"(?:-({_SEMVER_PRE_RELEASE}))?(?:\+({_SEMVER_BUILD}))?"
+)
+# A version requirement: a version that may end early, or in wildcard components.
+_REQUIREMENT_PATTERN = re.compile(
+    rf"(?P<major>{_SEMVER_INTEGER})"
+    rf"(?:(?P<any_minor>\.[xX*](?:\.[xX*])?)"
+    rf"|\.(?P<minor>{_SEMVER_INTEGER})"
+    rf"(?:(?P<any_patch>\.[xX*])"
+    rf"|\.(?P<patch>{_SEMVER_INTEGER})"
+    rf"(?:-(?P<pre>{_SEMVER_PRE_RELEASE}))?(?:\+{_SEMVER_BUILD})?)?)?"
+)
+
+
+class _Version(NamedTuple):
+    major: int
+    minor: int
+    patch: int
+    pre: str
+    build: str
+
+
+class _Requirement(NamedTuple):
+    """A version range. ``major``, ``minor`` and ``patch`` are ``None`` where any
+    number matches."""
+
+    kind: str  # "tilde", "caret" or "wildcard"
+    major: Optional[int]
+    minor: Optional[int]
+    patch: Optional[int]
+    pre: str
+
+
+def _is_u64(digits: str) -> bool:
+    digits = digits.lstrip("0")
+    return len(digits) <= 20 and int(digits or "0") <= _MAX_U64
+
+
+def _trim_version(text: str) -> str:
+    return (text[1:] if text.startswith("v") else text).strip(_WHITESPACE)
+
+
+def _strip_leading_zeros(part: str) -> str:
+    if not re.fullmatch("[0-9]+", part):
+        return part
+    return part.lstrip("0") or "0"
+
+
+def _canonical_version(version: str) -> str:
+    suffix = re.search("[-+]", version)
+    core = version[: suffix.start()] if suffix else version
+    parts = [_strip_leading_zeros(part) for part in core.split(".")]
+    parts += ["0"] * (3 - len(parts))
+    return ".".join(parts) + version[len(core) :]
+
+
+def _parse_version(text: str) -> Optional[_Version]:
+    """Read a version the way the flags service does, or ``None`` when it is not one.
+
+    One leading lowercase ``v`` is dropped before trimming whitespace, missing minor
+    or patch numbers default to 0, and leading zeros of ASCII numeric core components
+    are stripped. Non-ASCII digits and invalid SemVer syntax return ``None``.
+    """
+    match = _VERSION_PATTERN.fullmatch(_canonical_version(_trim_version(text)))
+    if match is None or not all(_is_u64(number) for number in match.group(1, 2, 3)):
+        return None
+    major, minor, patch = (int(number) for number in match.group(1, 2, 3))
+    return _Version(major, minor, patch, match.group(4) or "", match.group(5) or "")
+
+
+def _pre_release_key(pre: str) -> tuple[Any, ...]:
+    """Order pre-releases: a release is above each of its pre-releases."""
+    if pre == "":
+        return (1,)
+    # A numeric part is below a text part, and numeric parts compare as numbers.
+    return (
+        0,
+        [
+            (0, len(part), part) if part.isdigit() else (1, part)
+            for part in pre.split(".")
+        ],
+    )
+
+
+def _build_key(build: str) -> list[tuple[Any, ...]]:
+    parts: list[tuple[Any, ...]] = []
+    for part in build.split("."):
+        if part == "" or part.isdigit():
+            digits = part.lstrip("0")
+            parts.append((0, len(digits), digits, len(part)))
+        else:
+            parts.append((1, part))
+    return parts
+
+
+def _version_key(version: _Version) -> tuple[Any, ...]:
+    return (
+        version.major,
+        version.minor,
+        version.patch,
+        _pre_release_key(version.pre),
+        _build_key(version.build),
+    )
+
+
+def _parse_requirement(text: str, kind: Optional[str]) -> Optional[_Requirement]:
+    if kind is None and text in ("*", "x", "X"):
+        return _Requirement("wildcard", None, None, None, "")
+    match = _REQUIREMENT_PATTERN.fullmatch(text)
+    if match is None:
+        return None
+    major, minor, patch = match.group("major", "minor", "patch")
+    if not all(_is_u64(number) for number in (major, minor, patch) if number):
+        return None
+    if kind is None:
+        # Without a wildcard the flags service reads a bare version as a caret range.
+        wildcard = match.group("any_minor") or match.group("any_patch")
+        kind = "wildcard" if wildcard else "caret"
+    return _Requirement(
+        kind,
+        int(major),
+        int(minor) if minor else None,
+        int(patch) if patch else None,
+        match.group("pre") or "",
+    )
+
+
+def _satisfies(version: _Version, requirement: _Requirement) -> bool:
+    if not _in_range(version, requirement):
+        return False
+    # A pre-release matches only a range that names a pre-release of the same version.
+    return version.pre == "" or (
+        requirement.pre != "" and version[:3] == requirement[1:4]
+    )
+
+
+def _in_range(version: _Version, requirement: _Requirement) -> bool:
+    kind, major, minor, patch, pre = requirement
+    if major is None:
+        return True
+    if version.major != major:
+        return False
+    if kind == "wildcard":
+        return (
+            minor in (None, version.minor)
+            and patch in (None, version.patch)
+            and version.pre == pre
+        )
+    reached = _pre_release_key(version.pre) >= _pre_release_key(pre)
+    if kind == "tilde":
+        if minor is not None and version.minor != minor:
+            return False
+        if patch is not None and version.patch != patch:
+            return version.patch > patch
+        return reached
+    # A caret range keeps the leftmost number that is not zero.
+    if minor is None:
+        return True
+    if patch is None:
+        return version.minor >= minor if major > 0 else version.minor == minor
+    if major > 0:
+        if version.minor != minor:
+            return version.minor > minor
+        if version.patch != patch:
+            return version.patch > patch
+    elif minor > 0:
+        if version.minor != minor:
+            return False
+        if version.patch != patch:
+            return version.patch > patch
+    elif (version.minor, version.patch) != (minor, patch):
+        return False
+    return reached
 
 
 def parse_semver(value: str) -> tuple:
     """Parse a semver string into a comparable (major, minor, patch) integer tuple.
 
-    Matches the behavior of the sortableSemver HogQL function:
-    - Handles v-prefix, whitespace, pre-release suffixes
-    - Defaults missing components to 0 (e.g., 1.2 -> 1.2.0)
-    - Rejects numeric identifiers with leading zeros per semver 2.0.0 §2
+    Matches the normalization of the flags service semver parser:
+    - Strips one leading lowercase ``v`` prefix before trimming whitespace
+    - Defaults missing minor/patch components to 0 (e.g., 1.2 -> 1.2.0)
+    - Strips leading zeros from ASCII numeric core components (e.g., 3.08 -> 3.8.0)
+    - Rejects non-ASCII digits, >3 core components, and invalid SemVer syntax
     Raises ValueError if parsing fails.
     """
-    text = str(value).strip().lstrip("vV")
-    # Strip pre-release/build metadata suffix
-    text = text.split("-")[0].split("+")[0]
-    parts = text.split(".")
-
-    if not parts or not parts[0]:
-        raise ValueError("Invalid semver format")
-
-    major = _semver_numeric_identifier(parts[0])
-    minor = _semver_numeric_identifier(parts[1]) if len(parts) > 1 and parts[1] else 0
-    patch = _semver_numeric_identifier(parts[2]) if len(parts) > 2 and parts[2] else 0
-
-    return (major, minor, patch)
-
-
-def _tilde_bounds(value: str) -> tuple:
-    """~1.2.3 means >=1.2.3 <1.3.0 (allows patch-level changes)."""
-    major, minor, patch = parse_semver(value)
-    return (major, minor, patch), (major, minor + 1, 0)
-
-
-def _caret_bounds(value: str) -> tuple:
-    """Caret follows semver spec:
-    ^1.2.3 means >=1.2.3 <2.0.0
-    ^0.2.3 means >=0.2.3 <0.3.0
-    ^0.0.3 means >=0.0.3 <0.0.4
-    """
-    major, minor, patch = parse_semver(value)
-    lower = (major, minor, patch)
-
-    if major > 0:
-        upper = (major + 1, 0, 0)
-    elif minor > 0:
-        upper = (0, minor + 1, 0)
-    else:
-        upper = (0, 0, patch + 1)
-
-    return lower, upper
-
-
-def _wildcard_bounds(value: str) -> tuple:
-    """Wildcard matching:
-    1.* means >=1.0.0 <2.0.0
-    1.2.* means >=1.2.0 <1.3.0
-    """
-    cleaned = str(value).strip().lstrip("vV").replace("*", "").rstrip(".")
-    if not cleaned:
-        raise ValueError("Invalid wildcard pattern")
-
-    parts = [p for p in cleaned.split(".") if p]
-    if not parts:
-        raise ValueError("Invalid wildcard pattern")
-
-    if len(parts) == 1:
-        major = _semver_numeric_identifier(parts[0])
-        return (major, 0, 0), (major + 1, 0, 0)
-    elif len(parts) == 2:
-        major, minor = (
-            _semver_numeric_identifier(parts[0]),
-            _semver_numeric_identifier(parts[1]),
-        )
-        return (major, minor, 0), (major, minor + 1, 0)
-    else:
-        major = _semver_numeric_identifier(parts[0])
-        minor = _semver_numeric_identifier(parts[1])
-        patch = _semver_numeric_identifier(parts[2])
-        return (major, minor, patch), (major, minor, patch + 1)
+    version = _parse_version(str(value))
+    if version is None:
+        raise ValueError(f"Invalid semver format: '{value}'")
+    return (version.major, version.minor, version.patch)
