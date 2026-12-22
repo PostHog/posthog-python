@@ -618,10 +618,6 @@ def _describe(error: WorkloadIdentityError) -> str:
     )
 
 
-class _ExchangePending(Exception):
-    """The exchange runs on its own thread and there is no valid token yet."""
-
-
 class _WorkloadTokenSource:
     """Exchanges the platform's OIDC token for a PostHog token and caches it
     until it is due for a refresh. It has no timer: ``send`` checks it before
@@ -651,11 +647,14 @@ class _WorkloadTokenSource:
         self._retry_at = 0.0
         # Consecutive transient failures since the last success; sets the backoff.
         self._failures = 0
-        self._last_error: Optional[WorkloadIdentityError] = None
         # Code of the last failure logged at error level, so a failure that
         # repeats on every retry is logged once.
         self._logged_code: Optional[str] = None
-        self._inflight: Optional["Future[str]"] = None
+        # Resolves to None when the exchange failed and no valid token is left.
+        # The failure itself is logged and reported where it happens and never
+        # raised to waiters: raising would give the error that on_exchange
+        # received frames that hold this object and its token.
+        self._inflight: Optional["Future[Optional[str]]"] = None
         # The running attempt, which shutdown cancels.
         self._attempt: Optional["Future[_IssuedToken]"] = None
         self._unauthorized_at: Optional[float] = None
@@ -721,28 +720,26 @@ class _WorkloadTokenSource:
 
     def _usable_token(self, wait: bool = True) -> Optional[str]:
         try:
-            return self._access_token(wait)
-        except (WorkloadIdentityError, CancelledError, _ExchangePending) as exc:
-            # Raising the shared error again gave it this call's frames; drop
-            # them, as _detached does at the exchange.
-            exc.with_traceback(None)
+            token = self._access_token(wait)
+        except CancelledError:
+            token = None
+        if token is None:
             log.debug(
                 "[FEATURE FLAGS] No valid workload token; skipping the flag definitions request"
             )
-            return None
+        return token
 
     def _valid_token(self, now: float) -> Optional[str]:
         issued = self._issued
         return issued.token if issued is not None and now < issued.expires_at else None
 
-    def _access_token(self, wait: bool = True) -> str:
+    def _access_token(self, wait: bool = True) -> Optional[str]:
         """The cached token, or a new one when the cached one is due for a refresh.
 
         A failed exchange returns the cached token while it is still valid.
-        Raises ``WorkloadIdentityError`` when there is no valid token,
-        ``CancelledError`` once the client is shutting down, and
-        ``_ExchangePending`` when ``wait`` is False, the exchange runs on its
-        own thread, and the cached token is not valid.
+        Returns None when there is no valid token: the exchange for one failed,
+        or ``wait`` is False and it runs on its own thread. Raises
+        ``CancelledError`` once the client is shutting down.
         """
         with self._lock:
             if self._closed:
@@ -754,17 +751,13 @@ class _WorkloadTokenSource:
             running = self._inflight
             in_background = not wait and self._exchanged
             if running is None:
-                if now < self._retry_at and self._last_error is not None:
-                    if token is not None:
-                        return token
-                    raise self._last_error
+                if now < self._retry_at:
+                    return token
                 self._inflight = Future()
         if in_background:
             if running is None:
                 self._start_background_exchange()
-            if token is not None:
-                return token
-            raise _ExchangePending()
+            return token
         if running is not None:
             return running.result()
         return self._exchange()
@@ -774,9 +767,8 @@ class _WorkloadTokenSource:
         thread. It reports and logs its outcome as any exchange does."""
 
         def run() -> None:
-            # The failure is already logged and reported, and a cancelled
-            # exchange is not reported at all.
-            with suppress(Exception):
+            # Shutdown cancelled it, which is not reported.
+            with suppress(CancelledError):
                 self._exchange()
 
         thread = threading.Thread(
@@ -847,13 +839,15 @@ class _WorkloadTokenSource:
         delay *= 1 + _BACKOFF_JITTER * (2 * self._random() - 1)
         return min(delay, _MAX_BACKOFF_SECONDS)
 
-    def _exchange(self) -> str:
+    def _exchange(self) -> Optional[str]:
+        """Run the exchange claimed in ``_inflight``, log and report its outcome,
+        and return the valid token it leaves, if any."""
         issued: Optional[_IssuedToken] = None
         error: Optional[WorkloadIdentityError] = None
         try:
             issued = self._attempt_exchange()
         except WorkloadIdentityError as exc:
-            # Before it reaches on_exchange, _last_error and the waiters.
+            # Before it reaches on_exchange.
             error = _detached(exc)
         except CancelledError:
             self._abandon_inflight()
@@ -865,6 +859,7 @@ class _WorkloadTokenSource:
             raise
 
         level: Optional[int] = None
+        next_retry: Optional[datetime] = None
         with self._lock:
             running, self._inflight = self._inflight, None
             self._exchanged = True
@@ -874,7 +869,6 @@ class _WorkloadTokenSource:
                 self._refresh_at = self._refresh_point(issued)
                 self._failures = 0
                 self._retry_at = 0.0
-                self._last_error = None
                 self._logged_code = None
                 token: Optional[str] = issued.token
                 event = WorkloadExchangeEvent(expires_at=_utc(issued.expires_at))
@@ -883,11 +877,9 @@ class _WorkloadTokenSource:
                 if not error.terminal:
                     self._failures += 1
                 self._retry_at = now + self._retry_delay(error)
-                self._last_error = error
                 token = self._valid_token(now)
-                event = WorkloadExchangeEvent(
-                    error=error, next_retry=_utc(self._retry_at)
-                )
+                next_retry = _utc(self._retry_at)
+                event = WorkloadExchangeEvent(error=error, next_retry=next_retry)
                 if not _logs_as_error(error):
                     level = logging.WARNING
                 elif error.code != self._logged_code:
@@ -895,16 +887,12 @@ class _WorkloadTokenSource:
                     self._logged_code = error.code
 
         if running is not None:
-            if token is not None:
-                running.set_result(token)
-            else:
-                assert error is not None
-                running.set_exception(error)
-        if level is not None and error is not None:
+            running.set_result(token)
+        if level is not None and error is not None and next_retry is not None:
             when = (
                 "every 5 minutes"
                 if error.terminal
-                else f"after {_utc(self._retry_at).isoformat()}"
+                else f"after {next_retry.isoformat()}"
             )
             log.log(
                 level,
@@ -913,9 +901,6 @@ class _WorkloadTokenSource:
                 _describe(error),
             )
         self._notify(event)
-        if token is None:
-            assert error is not None
-            raise error
         return token
 
     def _abandon_inflight(self) -> None:
@@ -1012,7 +997,7 @@ class _WorkloadTokenSource:
         deadline: float,
     ) -> None:
         try:
-            subject_token = self._call_subject_token()
+            subject_token = self._call_subject_token(deadline)
             source_returned.set()
             issued = self._request(subject_token, deadline)
         except WorkloadIdentityError as exc:
@@ -1033,7 +1018,9 @@ class _WorkloadTokenSource:
             else:
                 attempt.set_exception(error)
 
-    def _await(self, awaitable: Awaitable[Any]) -> Any:
+    def _await(self, awaitable: Awaitable[Any], deadline: float) -> Any:
+        """Await an async source's result, raising ``TimeoutError`` and cancelling
+        it at ``deadline``, so a stuck source does not block later exchanges."""
         with self._lock:
             if self._runner is None and not self._closed:
                 self._runner = _BackgroundEventLoopRunner()
@@ -1042,16 +1029,30 @@ class _WorkloadTokenSource:
             if inspect.iscoroutine(awaitable):
                 awaitable.close()
             raise CancelledError()
-        return runner.run(awaitable)
+        try:
+            return runner.run(awaitable, timeout=max(0.0, deadline - time.monotonic()))
+        finally:
+            # close() may have closed the runner before run() used it, which
+            # starts its loop again.
+            with self._lock:
+                closed = self._closed
+            if closed:
+                runner.close(timeout=_RUNNER_CLOSE_TIMEOUT_SECONDS)
 
-    def _call_subject_token(self) -> str:
+    def _call_subject_token(self, deadline: float) -> str:
         try:
             value: Any = self._subject_token(self.exchange_host)
             if inspect.isawaitable(value):
-                value = self._await(value)
+                value = self._await(value, deadline)
         except _SubjectTokenUnavailable as exc:
             raise _subject_token_unavailable(str(exc)) from exc
         except BaseException as exc:
+            if isinstance(exc, TimeoutError) and time.monotonic() >= deadline:
+                raise _timed_out(
+                    WorkloadIdentityError.SUBJECT_TOKEN_UNAVAILABLE,
+                    "the subject token source",
+                    self._timeout,
+                ) from exc
             # The type only: the exception's text could hold the token.
             raise _subject_token_unavailable(
                 f"the subject token source raised {type(exc).__name__}"

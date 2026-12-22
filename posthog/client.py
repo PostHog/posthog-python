@@ -1608,9 +1608,10 @@ class Client(object):
                 evaluates nothing locally when it is ``False``.
             flag_definition_cache_provider: Optional external cache provider for
                 sharing feature flag definitions across workers, such as in Redis,
-                rather than polling in each worker. Without ``secret_key``, the
-                client reads definitions only from this cache, and never asks the
-                provider whether to fetch or makes a definitions request.
+                rather than polling in each worker. Without ``secret_key`` or
+                ``workload_identity``, the client reads definitions only from this
+                cache, and never asks the provider whether to fetch or makes a
+                definitions request.
             capture_exception_code_variables: Capture local variable values on
                 exception stack frames.
             capture_trace_context: When OpenTelemetry is installed and a valid span is
@@ -1939,10 +1940,6 @@ class Client(object):
         )
         self.app_host = app_host
         self._workload_tokens: Optional[_WorkloadTokenSource] = None
-        # Set while a flag evaluation loads the definitions it lacks.
-        self._loading_for_evaluation: ContextVar[bool] = ContextVar(
-            "posthog_loading_for_evaluation", default=False
-        )
         if workload_identity is not None:
             self._workload_tokens = _create_token_source(
                 workload_identity,
@@ -1964,7 +1961,11 @@ class Client(object):
             self.log.setLevel(logging.WARNING)
 
         self.poll_interval = self._normalize_poll_interval(poll_interval)
-        if not self.enable_local_evaluation and self.secret_key and not self.disabled:
+        if (
+            not self.enable_local_evaluation
+            and self._has_local_evaluation_auth()
+            and not self.disabled
+        ):
             warnings.warn(
                 "`enable_local_evaluation=False` only stops background polling of flag "
                 "definitions and is deprecated for that use; use `poll_interval=0` instead. "
@@ -1984,7 +1985,7 @@ class Client(object):
         if (
             not self.disabled
             and self.enable_local_evaluation
-            and self.secret_key
+            and self._has_local_evaluation_auth()
             and not self.poll_interval
         ):
             self.log.warning(
@@ -5187,7 +5188,7 @@ class Client(object):
         # checks, which mypy would otherwise treat as unreachable.
         return self._flag_definition_cache_provider_closed
 
-    def _load_feature_flags(self):
+    def _load_feature_flags(self, *, wait_for_exchange: bool = True):
         if (
             self._flag_definition_cache_provider is not None
             and not self._has_local_evaluation_auth()
@@ -5231,7 +5232,7 @@ class Client(object):
         if self._flag_definition_cache_provider_is_closed():
             # A poll that outlived shutdown must not start a fetch either.
             return
-        self._fetch_feature_flags_from_api()
+        self._fetch_feature_flags_from_api(wait_for_exchange=wait_for_exchange)
 
     def _load_flag_definitions_from_cache_provider(self) -> bool:
         """Install definitions from the cache provider.
@@ -5278,8 +5279,12 @@ class Client(object):
         """Whether the client can authenticate a flag definitions request."""
         return bool(self.personal_api_key) or self._workload_tokens is not None
 
-    def _fetch_feature_flags_from_api(self):
-        """Fetch feature flags from the PostHog API."""
+    def _fetch_feature_flags_from_api(self, *, wait_for_exchange: bool = True):
+        """Fetch feature flags from the PostHog API.
+
+        With ``wait_for_exchange=False``, as for a load that a flag evaluation
+        starts, only the first workload token exchange is waited for.
+        """
         tokens = self._workload_tokens
         personal_api_key = self.personal_api_key
         if not self._has_local_evaluation_auth():
@@ -5311,12 +5316,7 @@ class Client(object):
             if tokens is None:
                 response = send(cast(str, personal_api_key))
             else:
-                # A flag evaluation waits only for the first token exchange,
-                # as for a first definitions load; a later one runs on its
-                # own thread.
-                response = tokens.send(
-                    send, wait=not self._loading_for_evaluation.get()
-                )
+                response = tokens.send(send, wait=wait_for_exchange)
                 if response is None:
                     # The skipped refresh leaves its fetch generation
                     # unpublished, which neither blocks nor discards another fetch.
@@ -5538,6 +5538,11 @@ class Client(object):
         Category:
             Feature flags
         """
+        self._load_feature_flags_and_start_poller()
+
+    def _load_feature_flags_and_start_poller(
+        self, *, wait_for_exchange: bool = True
+    ) -> None:
         if self.disabled:
             with self._flag_definition_publication_lock:
                 self.feature_flags = []
@@ -5557,7 +5562,9 @@ class Client(object):
 
         load_error = None
         try:
-            self._load_feature_flags_tracking_failures(from_read=False)
+            self._load_feature_flags_tracking_failures(
+                from_read=False, wait_for_exchange=wait_for_exchange
+            )
         except Exception as e:
             load_error = e
 
@@ -5587,13 +5594,6 @@ class Client(object):
         the backoff since the last failed attempt has passed. The load does not
         wait for a workload token exchange other than the first.
         """
-        reset = self._loading_for_evaluation.set(True)
-        try:
-            self._load_feature_flags_for_read_unmarked()
-        finally:
-            self._loading_for_evaluation.reset(reset)
-
-    def _load_feature_flags_for_read_unmarked(self) -> None:
         if not self._can_load_flag_definitions():
             return
         # A client without a key only reads the cache, which its running poller
@@ -5609,12 +5609,16 @@ class Client(object):
         # behaviour; an explicit poll_interval=0 or None uses the read backoff.
         if self.poll_interval or self.disabled:
             if self.feature_flags is None:
-                self.load_feature_flags()
+                self._load_feature_flags_and_start_poller(wait_for_exchange=False)
             return
         if not self._definitions_loaded:
-            self._load_feature_flags_tracking_failures(from_read=True)
+            self._load_feature_flags_tracking_failures(
+                from_read=True, wait_for_exchange=False
+            )
 
-    def _load_feature_flags_tracking_failures(self, *, from_read: bool) -> None:
+    def _load_feature_flags_tracking_failures(
+        self, *, from_read: bool, wait_for_exchange: bool = True
+    ) -> None:
         thread_id = threading.get_ident()
         with self._definition_load_retry_lock:
             if (
@@ -5638,7 +5642,7 @@ class Client(object):
             self._definition_loads_in_flight += 1
             self._definition_loading_thread_ids.append(thread_id)
         try:
-            self._load_feature_flags()
+            self._load_feature_flags(wait_for_exchange=wait_for_exchange)
         finally:
             with self._definition_load_retry_lock:
                 self._definition_loads_in_flight -= 1
