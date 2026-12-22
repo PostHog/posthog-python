@@ -3,8 +3,10 @@
 The client calls :func:`_evaluate_definition` for every loaded definition whose config
 version is not 1. No name in this module is public.
 
-A config version 2 flag holds an ordered list of rules. The first rule whose targeting
-matches decides the result, unless its rollout misses and the rule says to continue.
+A config version 2 flag holds an ordered list of rules and an optional holdout. A person
+in the holdout gets the flag default before any rule is read. For anyone else, the first
+rule whose targeting matches decides the result, unless its rollout misses and the rule
+says to continue.
 The flags service is the reference for every result this module returns.
 
 :func:`_parse_config` reads a ``filters`` document. The parser is closed: an unknown
@@ -12,7 +14,8 @@ config version, rule type, property type, operator or field rejects the whole do
 and so does a filter value of a shape its operator does not read. A document is never
 partly evaluated. :func:`_evaluate` returns exactly one of:
 
-- :class:`_Evaluated`: the value, its reason code and the rule that produced it.
+- :class:`_Evaluated`: the value, its reason code and the rule that produced it, if
+  one did.
 - :class:`_Inconclusive`: a rule's targeting needs something the evaluator does not
   have, such as a person property the caller did not pass. Evaluation stops there. It
   does not skip the rule to try a later one, because an earlier rule that matches is
@@ -105,6 +108,7 @@ _CONFIG_FIELDS = frozenset(
         "return_type",
         "default_value",
         "rules",
+        "holdout",
         "aggregation_group_type_index",
     }
 )
@@ -121,7 +125,7 @@ _ROLLOUT_FIELDS = frozenset(
 _FIELDS_BY_RULE_TYPE = {
     "targeted_release": _RULE_FIELDS | {"value"},
     "percentage_rollout": _RULE_FIELDS | _ROLLOUT_FIELDS | {"value"},
-    "experiment": _RULE_FIELDS | _ROLLOUT_FIELDS | {"paused", "variants", "holdout"},
+    "experiment": _RULE_FIELDS | _ROLLOUT_FIELDS | {"paused", "variants"},
 }
 _VARIANT_FIELDS = frozenset({"key", "weight", "value"})
 _HOLDOUT_FIELDS = frozenset({"seed", "exclusion_percentage"})
@@ -342,7 +346,6 @@ class _Experiment:
     paused: bool
     rollout: _Rollout
     variants: Tuple[_Variant, ...]
-    holdout: Optional[_Holdout]
 
 
 _Rule = Union[_TargetedRelease, _PercentageRollout, _Experiment]
@@ -360,6 +363,7 @@ class _Config:
     default_value: Any
     rules: Tuple[_Rule, ...]
     compares_dates: bool = False
+    holdout: Optional[_Holdout] = None
 
 
 @dataclass(frozen=True)
@@ -453,6 +457,7 @@ def _read_config(filters: Any) -> _Config:
     delegates = default_value is None and return_type != "boolean"
     if not delegates and not _VALUE_CHECKS[return_type](default_value):
         raise _malformed("default_value")
+    holdout = _read_holdout(document["holdout"]) if "holdout" in document else None
     rules = _array(document, "rules", _MAX_RULES)
     parsed = tuple(_read_rule(rule, return_type) for rule in rules)
     if len({rule.id for rule in parsed}) != len(parsed):
@@ -462,7 +467,7 @@ def _read_config(filters: Any) -> _Config:
         for rule in parsed
         for predicate in rule.targeting
     )
-    return _Config(default_value, parsed, compares_dates)
+    return _Config(default_value, parsed, compares_dates, holdout)
 
 
 def _check_json(document: Any) -> None:
@@ -618,7 +623,6 @@ def _read_rule(value: Any, return_type: str) -> _Rule:
         paused,
         _read_rollout(rule),
         _read_variants(rule, return_type),
-        _read_holdout(rule["holdout"]) if "holdout" in rule else None,
     )
 
 
@@ -808,6 +812,12 @@ def _evaluate_with_hash(
         context = replace(context, now=now)
     draws = _Draws(context.identifier, draw)
     try:
+        # The holdout reads no property, so it decides even when a rule could not.
+        holdout = config.holdout
+        if holdout is not None and draws.includes(
+            "holdout", holdout.seed, holdout.exclusion_percentage
+        ):
+            return _Evaluated(config.default_value, "holdout")
         for index, rule in enumerate(config.rules):
             if not all(_matches(predicate, context) for predicate in rule.targeting):
                 continue
@@ -835,14 +845,9 @@ def _apply_rule(
     if isinstance(rule, _TargetedRelease):
         return result("targeting_match", rule.value)
     if isinstance(rule, _Experiment):
-        # A paused rule and a holdout are terminal whatever the rule says about a miss.
+        # A paused rule is terminal whatever the rule says about a miss.
         if rule.paused:
             return result("experiment_paused", default_value)
-        holdout = rule.holdout
-        if holdout is not None and draws.includes(
-            "holdout", holdout.seed, holdout.exclusion_percentage
-        ):
-            return result("holdout", default_value)
     rollout = rule.rollout
     if draws.includes("rollout", rollout.seed, rollout.percentage):
         if isinstance(rule, _PercentageRollout):
@@ -899,7 +904,7 @@ class _Draws:
     def draw(self, use: str, seed: str) -> float:
         # UTF-8 has no encoding for a lone surrogate, so the flags service rejects a
         # request whose identifier has one anywhere, before it cuts the identifier,
-        # and never hashes it. Checked once, and only when a rule draws a hash.
+        # and never hashes it. Checked once, and only when a hash is drawn.
         if self._identifier_is_text is None:
             self._identifier_is_text = _is_text(self._identifier)
         if not self._identifier_is_text:
