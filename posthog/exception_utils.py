@@ -1978,13 +1978,24 @@ def _mask_non_plain_value(value, config, seen, depth):
         # A scalar subclass (e.g. IntEnum, str subclass) - handle before traversing.
         if isinstance(value, str):
             return _mask_string(value, config)
-        if isinstance(value, (bytes, bytearray)):
+        if isinstance(value, (bytes, bytearray)) and not _has_object_members(
+            value, config
+        ):
             return _mask_bytes(value, config)
         if isinstance(value, float) and not math.isfinite(value):
             return str(value)
         if isinstance(value, (bool, int, float)):
             return value
     return _mask_traversable_value(value, config, seen, depth)
+
+
+def _has_object_members(value, config):
+    if type(value) is bytes or type(value) is bytearray:
+        return False
+    # A subclass can hold attributes that its repr exposes, so it is masked as an object.
+    return _extract_object_attrs(value) is not None or bool(
+        _masked_type_members(value, config)
+    )
 
 
 def _mask_bytes(value, config):

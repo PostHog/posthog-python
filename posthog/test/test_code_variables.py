@@ -380,6 +380,25 @@ class TestByteStringMasking:
         assert mask(Hidden(b"pin=1234")) == "<hidden>"
         assert mask(Hidden(b"pin=1234; ref=" + _OPAQUE_TOKEN.encode())) == REDACTED
 
+    def test_bytes_subclass_attributes_are_masked_by_name(self):
+        class Blob(bytes):
+            def __repr__(self):
+                return f"Blob({self.password})"
+
+        blob = Blob(b"GET")
+        blob.password = "hunter2"
+
+        assert "hunter2" not in json.dumps(mask(blob))
+
+    def test_bytes_subclass_class_members_are_masked_by_name(self):
+        class Blob(bytes):
+            api_key = "hunter2"
+
+            def __repr__(self):
+                return f"Blob({self.api_key})"
+
+        assert "hunter2" not in json.dumps(mask(Blob(b"GET")))
+
 
 class TestRequestScopeMasking:
     """Credentials in a request scope held by a frame local, as in an ASGI app."""
