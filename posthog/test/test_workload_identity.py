@@ -950,6 +950,33 @@ def test_the_backoff_stays_capped_after_many_failures(harness):
     assert event.next_retry - utc() <= timedelta(minutes=5)
 
 
+@pytest.mark.parametrize(
+    "expires_in", ["1e15", "1e308", "1e999", "NaN", "9" * 400], ids=lambda v: v[:5]
+)
+def test_an_expiry_that_is_not_a_date_is_a_server_error(harness, expires_in):
+    client = harness.client()
+    body = f'{{"access_token": "workload-token-1", "expires_in": {expires_in}}}'
+    harness.tokens.next = [wi._ExchangeResponse(200, None, body.encode())]
+
+    client._load_feature_flags()
+
+    error = only_failure(harness.events)
+    assert (error.code, error.status_code) == ("server_error", 200)
+    assert harness.definitions.calls == []
+
+
+def test_an_unexpected_error_after_an_exchange_releases_its_waiters(harness):
+    source = _token_source()
+    waited_for: Future = Future()
+    source._inflight = waited_for
+
+    with mock.patch.object(source, "_refresh_point", side_effect=RuntimeError):
+        with pytest.raises(RuntimeError):
+            source._exchange()
+
+    assert waited_for.cancelled()
+
+
 def test_a_fork_during_an_exchange_does_not_block_the_child(harness):
     client = harness.client()
     # The parent's exchange thread does not exist in the child.

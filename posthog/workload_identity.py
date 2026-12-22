@@ -565,20 +565,20 @@ def _error_from_response(response: _ExchangeResponse) -> WorkloadIdentityError:
 def _issued_from_response(response: _ExchangeResponse, sent_at: float) -> _IssuedToken:
     fields = _json_object(response.body)
     access_token, expires_in = fields.get("access_token"), fields.get("expires_in")
-    if (
-        not isinstance(access_token, str)
-        or not access_token
-        or isinstance(expires_in, bool)
-        or not isinstance(expires_in, (int, float))
-        or not math.isfinite(expires_in)
-        or expires_in <= 0
-    ):
+    lifetime = 0.0
+    if isinstance(expires_in, (int, float)) and not isinstance(expires_in, bool):
+        # An expiry that is not a date, such as NaN or one past the year 9999,
+        # is as unusable as a missing one.
+        with suppress(OverflowError, OSError, ValueError):
+            _utc(sent_at + expires_in)
+            lifetime = float(expires_in)
+    if not isinstance(access_token, str) or not access_token or lifetime <= 0:
         raise WorkloadIdentityError(
             WorkloadIdentityError.SERVER_ERROR,
-            "the token exchange response has no access_token or positive expires_in",
+            "the token exchange response has no access_token or valid expires_in",
             status_code=response.status_code,
         )
-    return _IssuedToken(token=access_token, lifetime=float(expires_in), sent_at=sent_at)
+    return _IssuedToken(token=access_token, lifetime=lifetime, sent_at=sent_at)
 
 
 # Token state
@@ -860,34 +860,41 @@ class _WorkloadTokenSource:
 
         level: Optional[int] = None
         next_retry: Optional[datetime] = None
-        with self._lock:
-            running, self._inflight = self._inflight, None
-            self._exchanged = True
-            now = self._clock()
-            if issued is not None:
-                self._issued = issued
-                self._refresh_at = self._refresh_point(issued)
-                self._failures = 0
-                self._retry_at = 0.0
-                self._logged_code = None
-                token: Optional[str] = issued.token
-                event = WorkloadExchangeEvent(expires_at=_utc(issued.expires_at))
-            else:
-                assert error is not None
-                if not error.terminal:
-                    self._failures += 1
-                self._retry_at = now + self._retry_delay(error)
-                token = self._valid_token(now)
-                next_retry = _utc(self._retry_at)
-                event = WorkloadExchangeEvent(error=error, next_retry=next_retry)
-                if not _logs_as_error(error):
-                    level = logging.WARNING
-                elif error.code != self._logged_code:
-                    level = logging.ERROR
-                    self._logged_code = error.code
+        running: Optional["Future[Optional[str]]"] = None
+        try:
+            with self._lock:
+                running, self._inflight = self._inflight, None
+                self._exchanged = True
+                now = self._clock()
+                if issued is not None:
+                    self._issued = issued
+                    self._refresh_at = self._refresh_point(issued)
+                    self._failures = 0
+                    self._retry_at = 0.0
+                    self._logged_code = None
+                    token: Optional[str] = issued.token
+                    event = WorkloadExchangeEvent(expires_at=_utc(issued.expires_at))
+                else:
+                    assert error is not None
+                    if not error.terminal:
+                        self._failures += 1
+                    self._retry_at = now + self._retry_delay(error)
+                    token = self._valid_token(now)
+                    next_retry = _utc(self._retry_at)
+                    event = WorkloadExchangeEvent(error=error, next_retry=next_retry)
+                    if not _logs_as_error(error):
+                        level = logging.WARNING
+                    elif error.code != self._logged_code:
+                        level = logging.ERROR
+                        self._logged_code = error.code
 
-        if running is not None:
-            running.set_result(token)
+            if running is not None:
+                running.set_result(token)
+        finally:
+            # Does nothing once settled. An unexpected error above must not
+            # leave waiters blocked on the detached future.
+            if running is not None:
+                running.cancel()
         if level is not None and error is not None and next_retry is not None:
             when = (
                 "every 5 minutes"
