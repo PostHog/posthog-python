@@ -47,7 +47,7 @@ def http_status(error: Any) -> Optional[int]:
     one found walking the raised exception's cause chain inward, so a status the
     tool raised itself beats the one on the error it wrapped (httpx and requests
     keep theirs on ``response.status_code``)."""
-    for link in _cause_chain(error):
+    for link in cause_chain(error):
         for holder in (link, _attribute(link, "response")):
             for name in _STATUS_ATTRIBUTES:
                 status = _attribute(holder, name)
@@ -60,7 +60,7 @@ def http_status(error: Any) -> Optional[int]:
     return None
 
 
-def _cause_chain(error: Any) -> Iterator[BaseException]:
+def cause_chain(error: Any) -> Iterator[BaseException]:
     """The chain a traceback prints, capped like ``$exception_list``."""
     seen: Set[int] = set()
     link = error

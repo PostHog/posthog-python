@@ -241,6 +241,7 @@ class PostHogMCP(Client):
         timestamp: Optional[datetime] = None,
         request_meta: Optional[JsonRecord] = None,
         client_info: Any = None,
+        error_expected: Optional[bool] = None,
     ) -> None:
         """Capture a tool invocation. Emits ``$mcp_tool_call`` (+ ``$exception`` on error).
 
@@ -252,6 +253,11 @@ class PostHogMCP(Client):
         capture it with :meth:`capture_input_required`. Passed here, it logs a
         warning and sends nothing, or the failed call without it when
         ``is_error`` is set.
+
+        ``error_expected`` says whether the server returns this error by design
+        for the agent to act on, such as a rate limit. It sets
+        ``$mcp_error_expected`` on a call with ``is_error``, which PostHog then
+        leaves out of failure rates. ``error_type`` names the kind of failure.
 
         ``request_meta`` is the ``tools/call`` request's ``_meta``. With the
         ``client_user_agent``, the ``_meta`` client name, or ``client_info`` (the
@@ -294,6 +300,7 @@ class PostHogMCP(Client):
         event["duration"] = duration_ms
         event["is_error"] = is_error
         event["error_type"] = error_type
+        event["error_expected"] = error_expected
         event["input_responses"] = _normalize_input_responses(input_responses)
         _apply_intent(event, intent, intent_source)
         _apply_model(event, llm_model, llm_model_source)

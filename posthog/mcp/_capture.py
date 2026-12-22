@@ -73,6 +73,7 @@ def capture_event(
         "is_error": event_input.get("is_error"),
         "error": event_input.get("error"),
         "error_type": event_input.get("error_type"),
+        "error_expected": event_input.get("error_expected"),
         "error_status": event_input.get("error_status"),
         "withhold_error_text": event_input.get("withhold_error_text"),
         "conversation_id": event_input.get("conversation_id"),

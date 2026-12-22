@@ -588,7 +588,8 @@ async def test_a_retry_that_asks_again_carries_the_first_answer():
 async def test_legacy_input_required_is_a_failed_tool_call():
     server = make_confirming_server()
     client = FakeClient()
-    instrument(server, client)
+    classified = []
+    instrument(server, client, MCPAnalyticsOptions(classify_error=classified.append))
 
     async with wire(server) as http:
         init = rpc(
@@ -615,6 +616,7 @@ async def test_legacy_input_required_is_a_failed_tool_call():
     assert len(calls) == 1
     assert calls[0]["properties"]["$mcp_is_error"] is True
     assert calls[0]["properties"]["$mcp_error_type"] == "input_required"
+    assert classified == [], "the framework ended the call, not the tool"
 
 
 async def test_modern_rejects_initialize_but_analytics_stays_out_of_it():
