@@ -2400,6 +2400,38 @@ def test_anthropic_provider_subtracts_both_cache_read_and_write_tokens(mock_clie
     assert generation_args["properties"]["$ai_cache_creation_input_tokens"] == 500
 
 
+@pytest.mark.parametrize("tier", ["flex", "priority"])
+def test_openai_service_tier_token_details(mock_client, tier):
+    """langchain-openai prefixes the token details of flex and priority calls."""
+    model = FakeMessagesListChatModel(
+        responses=[
+            AIMessage(
+                content="Response",
+                usage_metadata={
+                    "input_tokens": 1000,
+                    "output_tokens": 200,
+                    "total_tokens": 1200,
+                    "input_token_details": {
+                        f"{tier}_cache_read": 600,
+                        f"{tier}_cache_creation": 0,
+                        tier: 400,
+                    },
+                    "output_token_details": {f"{tier}_reasoning": 50, tier: 150},
+                },
+            )
+        ]
+    )
+
+    model.invoke("Hi", config={"callbacks": [CallbackHandler(mock_client)]})
+
+    props = mock_client.capture_ai.call_args_list[0].kwargs["properties"]
+    assert props["$ai_input_tokens"] == 1000
+    assert props["$ai_output_tokens"] == 200
+    assert props["$ai_cache_read_input_tokens"] == 600
+    assert props["$ai_cache_creation_input_tokens"] == 0
+    assert props["$ai_reasoning_tokens"] == 50
+
+
 def test_openai_cache_read_tokens(mock_client):
     """Test that OpenAI cache read tokens are captured correctly."""
     prompt = ChatPromptTemplate.from_messages(
