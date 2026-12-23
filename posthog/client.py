@@ -7406,9 +7406,12 @@ class Client(object):
             else {}
         )
         if groups:
-            for group_name in groups:
+            for group_name, group_key in groups.items():
+                if isinstance(group_key, UUID):
+                    # A request sends a UUID as its text, so local filters read the text.
+                    group_key = str(group_key)
                 all_group_properties[group_name] = {
-                    "$group_key": groups[group_name],
+                    "$group_key": group_key,
                     **((group_properties or {}).get(group_name) or {}),
                 }
 

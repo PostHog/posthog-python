@@ -7,6 +7,7 @@ import unittest
 
 from decimal import Decimal
 from unittest import mock
+from uuid import UUID
 from zoneinfo import ZoneInfo
 from dateutil import parser
 from dateutil.relativedelta import relativedelta
@@ -139,6 +140,8 @@ class _NumpyLikeInt:
 
 numbers.Integral.register(_NumpyLikeInt)
 
+UUID_GROUP_KEY = UUID("0190e6a4-0000-7000-8000-0000000000c9")
+
 
 class TestGroupKeyBucketing(unittest.TestCase):
     def setUp(self):
@@ -161,11 +164,19 @@ class TestGroupKeyBucketing(unittest.TestCase):
 
     @parameterized.expand([(False,), (True,)])
     @mock.patch("posthog.client.flags")
-    def test_numeric_group_keys_use_server_representation(self, mixed, patch_flags):
+    def test_group_keys_use_server_representation(self, mixed, patch_flags):
         self.set_group_flag(mixed)
         # For this flag, "0.00001" hashes below 50%, but Python's "1e-05"
-        # hashes above it. Integer keys should keep their existing bucketing.
-        for group_key in (0.00001, "0.00001", 42, "42", _NumpyLikeInt(42)):
+        # hashes above it. Integer keys should keep their existing bucketing. A
+        # request sends a UUID as its text, which hashes below 50%.
+        for group_key in (
+            0.00001,
+            "0.00001",
+            42,
+            "42",
+            _NumpyLikeInt(42),
+            UUID_GROUP_KEY,
+        ):
             with self.subTest(group_key=group_key):
                 self.assertTrue(
                     self.client.get_feature_flag(
@@ -186,12 +197,10 @@ class TestGroupKeyBucketing(unittest.TestCase):
 
     @parameterized.expand([(False,), (True,)])
     @mock.patch("posthog.client.flags")
-    def test_non_finite_number_group_keys_require_remote_evaluation(
-        self, mixed, patch_flags
-    ):
+    def test_unsupported_group_keys_require_remote_evaluation(self, mixed, patch_flags):
         self.set_group_flag(mixed, rollout=100)
         patch_flags.return_value = {"featureFlags": {"group-beta": "remote"}}
-        for group_key in (float("inf"), float("nan")):
+        for group_key in (float("inf"), float("nan"), datetime.date(2026, 1, 1)):
             with self.subTest(group_key=group_key):
                 self.assertIsNone(
                     self.client.get_feature_flag(
@@ -222,8 +231,7 @@ class TestGroupKeyBucketing(unittest.TestCase):
                 patch_flags.reset_mock()
 
 
-# A usable group key is a non-empty string or a number; any other value counts as
-# no group key (sdk-specs#250).
+# These values count as no group key (sdk-specs#250).
 UNUSABLE_GROUP_KEYS = [
     ("empty_string", ""),
     ("none", None),
@@ -846,6 +854,70 @@ class TestGroupFlagHoldoutWithoutGroupKey(unittest.TestCase):
             ),
             False,
         )
+        patch_flags.assert_not_called()
+
+
+class TestUUIDGroupKey(unittest.TestCase):
+    """A request sends a UUID as its text, so a UUID group key evaluates as its text."""
+
+    GROUP_KEY_FILTER = {
+        "key": "$group_key",
+        "value": str(UUID_GROUP_KEY),
+        "operator": "exact",
+        "type": "group",
+        "group_type_index": 0,
+    }
+    DEPENDENCY = {
+        "key": "dep",
+        "value": True,
+        "operator": "flag_evaluates_to",
+        "type": "flag",
+        "dependency_chain": ["dep"],
+    }
+
+    @parameterized.expand(
+        [
+            ("group_key_filter", [GROUP_KEY_FILTER], {}, True),
+            ("cohort_leaf", [{"key": "id", "value": 5, "type": "cohort"}], {}, True),
+            ("dependency", [DEPENDENCY], {"aggregation_group_type_index": None}, True),
+            (
+                "holdout",
+                [],
+                {"holdout": {"id": 727, "exclusion_percentage": 100}},
+                "holdout-727",
+            ),
+        ]
+    )
+    @mock.patch("posthog.client.flags")
+    def test_evaluates_as_its_text(
+        self, _name, properties, filters, expected, patch_flags
+    ):
+        client = Client(FAKE_TEST_API_KEY, send=False)
+        self.addCleanup(client.shutdown)
+        client.group_type_mapping = {"0": "company"}
+        client.cohorts = {"5": {"type": "AND", "values": [self.GROUP_KEY_FILTER]}}
+        everyone = {"properties": [], "rollout_percentage": 100}
+        client.feature_flags = [
+            _company_flag("flag", [{**everyone, "properties": properties}], **filters),
+            _company_flag("dep", [everyone]),
+        ]
+        groups = {"company": UUID_GROUP_KEY}
+
+        value = client.get_feature_flag(
+            "flag", "user-1", groups=groups, send_feature_flag_events=False
+        )
+        self.assertEqual(value, expected)
+        snapshot = client.evaluate_flags("user-1", groups=groups)
+        self.assertEqual(snapshot.get_flag("flag"), expected)
+        with mock.patch.object(client, "_enqueue") as enqueue:
+            client.capture(
+                "event",
+                distinct_id="user-1",
+                groups=groups,
+                send_feature_flags={"only_evaluate_locally": True},
+            )
+        captured = enqueue.call_args.kwargs["flag_properties"]
+        self.assertEqual(captured["$feature/flag"], expected)
         patch_flags.assert_not_called()
 
 
