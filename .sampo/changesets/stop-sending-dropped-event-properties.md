@@ -1,5 +1,5 @@
 ---
-pypi/posthog: minor
+pypi/posthog: patch
 ---
 
 Events no longer include `$active_feature_flags` (on events captured with `send_feature_flags` or `flags`) or `$feature_flag_payload` (on `$feature_flag_called` events). PostHog's current event store drops both properties. `$feature/<key>` properties are unchanged, payload getters return the same values as before, and a value the caller sets under either name is still sent.

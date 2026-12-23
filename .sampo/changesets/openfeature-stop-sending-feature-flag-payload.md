@@ -1,5 +1,5 @@
 ---
-pypi/openfeature-provider-posthog: minor
+pypi/openfeature-provider-posthog: patch
 ---
 
 `$feature_flag_called` events captured when the provider resolves a flag no longer include `$feature_flag_payload`, because the posthog-python release that ships with this version stops sending it. PostHog's current event store drops this property. Resolved flag values, including payloads returned by object resolution, are unchanged.
