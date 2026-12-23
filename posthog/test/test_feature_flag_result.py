@@ -44,6 +44,38 @@ class TestFeatureFlagResult(unittest.TestCase):
         self.assertEqual(result.variant, "control")
         self.assertEqual(result.payload, True)
 
+    def test_from_empty_string_value_is_disabled(self):
+        # sdk-specs get-feature-flag-result: an empty variant reads as disabled.
+        result = FeatureFlagResult.from_value_and_payload("legacy-ui", "", None)
+
+        self.assertEqual(result.enabled, False)
+        self.assertEqual(result.variant, "")
+        self.assertEqual(result.get_value(), "")
+
+    def test_from_json_empty_string_value_is_disabled(self):
+        flag = FeatureFlag.from_json({"key": "legacy-ui", "value": ""})
+
+        self.assertEqual(flag.enabled, False)
+        self.assertEqual(flag.variant, "")
+        self.assertEqual(flag.get_value(), "")
+
+    def test_from_older_record_empty_variant_is_disabled(self):
+        # /flags?v=2 sends {"enabled": true, "variant": ""} for the same flag.
+        flag = FeatureFlag.from_json(
+            {"key": "legacy-ui", "enabled": True, "variant": ""}
+        )
+
+        self.assertEqual(flag.enabled, False)
+        self.assertEqual(flag.variant, "")
+        self.assertEqual(flag.get_value(), "")
+
+    def test_from_flag_details_empty_override_is_disabled(self):
+        flag = FeatureFlag.from_json({"key": "legacy-ui", "value": ""})
+        result = FeatureFlagResult.from_flag_details(flag, override_match_value="")
+
+        self.assertEqual(result.enabled, False)
+        self.assertEqual(result.variant, "")
+
     def test_from_none_value_and_payload(self):
         result = FeatureFlagResult.from_value_and_payload(
             "test-flag", None, '{"some": "value"}'
@@ -423,6 +455,28 @@ class TestGetFeatureFlagResult(unittest.TestCase):
         # Verify error property is NOT present on successful evaluation
         captured_properties = patch_capture.call_args[1]["properties"]
         self.assertNotIn("$feature_flag_error", captured_properties)
+
+    @mock.patch("posthog.client.flags")
+    @mock.patch.object(Client, "capture")
+    def test_get_feature_flag_result_empty_variant_is_disabled(
+        self, patch_capture, patch_flags
+    ):
+        # sdk-specs get-feature-flag-result "Empty variant reads as disabled" and
+        # feature-flag-called-tracker "An empty variant key still renders as the
+        # empty string".
+        patch_flags.return_value = {
+            "flags": {"legacy-ui": {"key": "legacy-ui", "value": ""}},
+        }
+
+        flag_result = self.client.get_feature_flag_result("legacy-ui", "distinct_id")
+        self.assertEqual(flag_result.enabled, False)
+        self.assertEqual(flag_result.variant, "")
+        self.assertEqual(
+            patch_capture.call_args[1]["properties"]["$feature_flag_response"], ""
+        )
+
+        flags = self.client.evaluate_flags("distinct_id")
+        self.assertIs(flags.is_enabled("legacy-ui"), False)
 
     @mock.patch("posthog.client.flags")
     @mock.patch.object(Client, "capture")
