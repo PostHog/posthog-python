@@ -801,6 +801,18 @@ def test_post_serializes_non_finite_floats_as_null():
             {"n": float("nan"), "l": [float("inf"), (float("-inf"), 2.5)]},
             '{"n": null, "l": [null, [null, 2.5]]}',
         ),
+        (
+            {float("inf"): 1, float("nan"): 2, "nested": {float("-inf"): 3}},
+            '{"Infinity": 1, "NaN": 2, "nested": {"-Infinity": 3}}',
+        ),
+        (
+            {float("nan"): 1, float("nan"): 2, "Infinity": "a", float("inf"): "b"},
+            '{"NaN": 2, "Infinity": "b"}',
+        ),
+        (
+            {float("inf"): float("nan")},
+            '{"Infinity": null}',
+        ),
     ],
 )
 def test_datetime_serializer_writes_non_finite_floats_as_null(
@@ -816,6 +828,8 @@ def test_datetime_serializer_copies_only_events_with_non_finite_floats():
         wraps=request_module._replace_non_finite_floats,
     ) as copy:
         json.dumps({"n": [1.5]}, cls=DatetimeSerializer, allow_nan=False)
+        copy.assert_not_called()
+        json.dumps({1.5: "ok"}, cls=DatetimeSerializer, allow_nan=False)
         copy.assert_not_called()
         json.dumps({"n": [float("nan")]}, cls=DatetimeSerializer, allow_nan=False)
         copy.assert_called()
