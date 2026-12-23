@@ -27,6 +27,8 @@ from posthog.version import VERSION
 
 
 def make_client(**kwargs):
+    # send=False keeps the client from starting Consumer threads that outlive the test.
+    kwargs.setdefault("send", False)
     client = PostHogMCP("phc_test", host="https://us.i.posthog.com", **kwargs)
     captured = []
     # Intercept the inherited Client.capture so nothing is sent over the network.
@@ -594,15 +596,19 @@ async def test_round_message_is_cut():
 
 async def test_an_oversized_round_keeps_each_request_method():
     client, captured = make_client()
+    input_requests = {
+        f"k{i:03d}": {
+            "method": "elicitation/create",
+            "params": {f"p{j}": "x y " * 100 for j in range(3)},
+        }
+        for i in range(100)
+    }
+    # Over the event budget, so the size pass has to cut, yet small enough that
+    # sizing it stays fast under coverage on a loaded runner.
+    assert len(json.dumps(input_requests).encode()) > 102_400
     client.capture_input_required(
         "deploy",
-        input_requests={
-            f"k{i:03d}": {
-                "method": "elicitation/create",
-                "params": {f"p{j}": "x y " * 8000 for j in range(3)},
-            }
-            for i in range(100)
-        },
+        input_requests=input_requests,
         input_responses={"confirm": {"action": "accept"}},
     )
     await _flush()

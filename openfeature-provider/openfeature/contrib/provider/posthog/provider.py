@@ -42,8 +42,9 @@ class PostHogProvider(AbstractProvider):
     """OpenFeature provider backed by a configured :class:`posthog.Posthog` client.
 
     The caller owns the PostHog client lifecycle: construct and configure the
-    client yourself (project key, ``secret_key`` for local evaluation,
-    ``host``, ...), then hand it to this provider.
+    client yourself (project key, ``secret_key`` or
+    ``workload_identity`` for local evaluation, ``host``, ...), then hand it to
+    this provider.
 
     Evaluation-context mapping:
         * ``targeting_key``               -> PostHog ``distinct_id``
@@ -93,7 +94,10 @@ class PostHogProvider(AbstractProvider):
         # client is configured for local evaluation. We do not otherwise mutate
         # the caller-owned client, and a preload failure must not make the
         # OpenFeature client un-ready (remote evaluation still works).
-        if getattr(self._client, "secret_key", None):
+        # Older posthog versions have no ``workload_identity``.
+        if getattr(self._client, "secret_key", None) or getattr(
+            self._client, "workload_identity", None
+        ):
             try:
                 self._client.load_feature_flags()
             except Exception:

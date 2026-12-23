@@ -214,12 +214,22 @@ from posthog.utils import (
     system_context,
 )
 from posthog.version import VERSION
+from .workload_identity import (
+    WorkloadIdentity,
+    _create_token_source,
+    _WorkloadTokenSource,
+)
 
 
 from queue import Empty, Full, Queue
 
 
 _configure_posthog_logging()
+
+# Also bounds each workload token exchange attempt, token source included. The
+# exchange runs before the definitions request, so a load that exchanges can
+# take up to twice this.
+_FLAG_DEFINITIONS_TIMEOUT_SECONDS = 10
 
 
 MAX_DICT_SIZE = 50_000
@@ -1426,6 +1436,7 @@ class Client(object):
         email_request_max_retries: int = 2,
         migrated_from: Optional[str] = None,
         ai_trace_sample_rate: Optional[float] = None,
+        workload_identity: Optional[WorkloadIdentity] = None,
     ):
         """
         Initialize a new PostHog client instance.
@@ -1477,6 +1488,16 @@ class Client(object):
             personal_api_key: Deprecated alias for ``secret_key``. Still honored
                 for backwards compatibility; prefer ``secret_key``, which also
                 accepts a Project Secret API Key.
+            workload_identity: A ``posthog.WorkloadIdentity`` that fetches local
+                evaluation flag definitions with a short-lived PostHog token,
+                which the client gets by exchanging the OIDC token the platform
+                issues to the workload, such as a Kubernetes service account
+                token. It enables local evaluation without ``secret_key`` and
+                cannot be combined with ``secret_key`` or ``personal_api_key``,
+                so ``get_remote_config_payload`` and ``emails`` are unavailable.
+                Event capture and remote flag evaluation keep using the project
+                API key. A failed exchange never stops flag evaluation. Raises
+                ``ValueError`` for an invalid configuration.
             disabled: If True, disable captures and API requests. Useful in tests.
             disable_geoip: Whether to disable server-side GeoIP enrichment.
                 Defaults to True. Events get ``$geoip_disable`` only when the
@@ -1499,8 +1520,10 @@ class Client(object):
             app_host: Your PostHog app host, such as ``https://posthog.example.com``.
                 ``emails`` sends there. Needed only when ``host`` is not PostHog
                 Cloud, for example a reverse proxy, which must not receive the
-                secret key, or a self-hosted PostHog. ``emails`` is the only
-                part of this client that uses ``app_host``. Feature flag methods,
+                secret key, or a self-hosted PostHog. ``workload_identity`` also
+                exchanges its tokens there, unless it sets its own
+                ``exchange_host``. No other part of this client uses
+                ``app_host``. Feature flag methods,
                 such as ``get_feature_flag``, ``feature_enabled`` and
                 ``evaluate_flags``, load flag definitions from ``host`` with
                 ``secret_key``, even with ``enable_local_evaluation=False``, and
@@ -1575,8 +1598,9 @@ class Client(object):
                 local evaluation when ``secret_key`` is configured with a
                 [personal API key](https://app.posthog.com/settings/user-api-keys) or
                 [project secret API key](https://app.posthog.com/settings/environment-secret-api-keys),
-                or when ``flag_definition_cache_provider`` is configured. With
-                ``secret_key``, ``False`` only stops background polling; definitions
+                or ``workload_identity``, or when ``flag_definition_cache_provider``
+                is configured. With ``secret_key`` or ``workload_identity``, ``False``
+                only stops background polling; definitions
                 still load on first use and flags are still evaluated locally.
                 Deprecated: use ``poll_interval=0`` to stop polling. In 9.0.0,
                 ``enable_local_evaluation=False`` will turn local evaluation off.
@@ -1584,9 +1608,10 @@ class Client(object):
                 evaluates nothing locally when it is ``False``.
             flag_definition_cache_provider: Optional external cache provider for
                 sharing feature flag definitions across workers, such as in Redis,
-                rather than polling in each worker. Without ``secret_key``, the
-                client reads definitions only from this cache, and never asks the
-                provider whether to fetch or makes a definitions request.
+                rather than polling in each worker. Without ``secret_key`` or
+                ``workload_identity``, the client reads definitions only from this
+                cache, and never asks the provider whether to fetch or makes a
+                definitions request.
             capture_exception_code_variables: Capture local variable values on
                 exception stack frames.
             capture_trace_context: When OpenTelemetry is installed and a valid span is
@@ -1632,7 +1657,9 @@ class Client(object):
                 ``sync_mode``; serverless handlers should call ``flush()``
                 before returning. Defaults to None.
             code_variables_mask_patterns: Variable-name patterns to mask when
-                capturing code variables.
+                capturing code variables. A few cookie, session and password
+                names, such as ``cookie``, ``session`` and ``pw``, are also
+                masked whenever this list is not empty.
             code_variables_ignore_patterns: Variable-name patterns to omit when
                 capturing code variables.
             code_variables_mask_url_credentials: Scrub credentials embedded in
@@ -1914,6 +1941,17 @@ class Client(object):
             email_request_timeout_seconds, email_request_max_retries, migrated_from
         )
         self.app_host = app_host
+        self.workload_identity = workload_identity
+        self._workload_tokens: Optional[_WorkloadTokenSource] = None
+        if workload_identity is not None:
+            self._workload_tokens = _create_token_source(
+                workload_identity,
+                secret_key=secret_key,
+                personal_api_key=personal_api_key,
+                app_host=app_host,
+                host=self.host,
+                timeout=_FLAG_DEFINITIONS_TIMEOUT_SECONDS,
+            )
         self.email_request_timeout_seconds = email_request_timeout_seconds
         self.email_request_max_retries = email_request_max_retries
         self.migrated_from = migrated_from
@@ -1926,7 +1964,11 @@ class Client(object):
             self.log.setLevel(logging.WARNING)
 
         self.poll_interval = self._normalize_poll_interval(poll_interval)
-        if not self.enable_local_evaluation and self.secret_key and not self.disabled:
+        if (
+            not self.enable_local_evaluation
+            and self._has_local_evaluation_auth()
+            and not self.disabled
+        ):
             warnings.warn(
                 "`enable_local_evaluation=False` only stops background polling of flag "
                 "definitions and is deprecated for that use; use `poll_interval=0` instead. "
@@ -1946,7 +1988,7 @@ class Client(object):
         if (
             not self.disabled
             and self.enable_local_evaluation
-            and self.secret_key
+            and self._has_local_evaluation_auth()
             and not self.poll_interval
         ):
             self.log.warning(
@@ -3627,6 +3669,8 @@ class Client(object):
         self._flag_definition_cache_provider_async_runner_lock = threading.Lock()
         # A call the parent gave up on does not run in the child.
         self._flag_definition_cache_provider_sync_runner = _BlockingCallRunner()
+        if self._workload_tokens is not None:
+            self._workload_tokens._reinit_after_fork()
 
         # A parent thread may have been publishing or caching flag definitions at
         # fork time.
@@ -4420,6 +4464,14 @@ class Client(object):
             self._workers_joined = True
 
         if not self._join_cleanup_complete:
+            if self._workload_tokens is not None:
+                # Cancel a running exchange first, so stopping the poller does
+                # not wait out the exchange timeout.
+                self._run_lifecycle_cleanup(
+                    "Failed to cancel the workload token exchange during lifecycle cleanup",
+                    self._workload_tokens.close,
+                    errors,
+                )
             # While a provider call is running, stopping the poller and shutting
             # the provider down share one time limit, so a stuck provider can't
             # hold shutdown up repeatedly. An idle provider gets its own limit, so
@@ -5139,10 +5191,10 @@ class Client(object):
         # checks, which mypy would otherwise treat as unreachable.
         return self._flag_definition_cache_provider_closed
 
-    def _load_feature_flags(self):
+    def _load_feature_flags(self, *, wait_for_exchange: bool = True):
         if (
             self._flag_definition_cache_provider is not None
-            and not self.personal_api_key
+            and not self._has_local_evaluation_auth()
         ):
             # Without a key this client cannot fetch, so it only reads the cache.
             self._load_flag_definitions_from_cache_provider()
@@ -5183,7 +5235,7 @@ class Client(object):
         if self._flag_definition_cache_provider_is_closed():
             # A poll that outlived shutdown must not start a fetch either.
             return
-        self._fetch_feature_flags_from_api()
+        self._fetch_feature_flags_from_api(wait_for_exchange=wait_for_exchange)
 
     def _load_flag_definitions_from_cache_provider(self) -> bool:
         """Install definitions from the cache provider.
@@ -5226,10 +5278,19 @@ class Client(object):
         self._last_feature_flag_poll = datetime.now(tz=timezone.utc)
         return True
 
-    def _fetch_feature_flags_from_api(self):
-        """Fetch feature flags from the PostHog API."""
+    def _has_local_evaluation_auth(self) -> bool:
+        """Whether the client can authenticate a flag definitions request."""
+        return bool(self.personal_api_key) or self._workload_tokens is not None
+
+    def _fetch_feature_flags_from_api(self, *, wait_for_exchange: bool = True):
+        """Fetch feature flags from the PostHog API.
+
+        With ``wait_for_exchange=False``, as for a load that a flag evaluation
+        starts, only the first workload token exchange is waited for.
+        """
+        tokens = self._workload_tokens
         personal_api_key = self.personal_api_key
-        if personal_api_key is None:
+        if not self._has_local_evaluation_auth():
             self.log.warning(
                 "[FEATURE FLAGS] You have to specify a secret_key to use feature flags."
             )
@@ -5242,16 +5303,27 @@ class Client(object):
 
         cache_data_to_store: Optional[FlagDefinitionCacheData] = None
         old_fingerprint: Optional[str] = None
-        try:
+
+        def send(credential: str):
             # v=2 selects the feed with config version 2 definitions. For a project
             # without them, and on a server that ignores v, the body is the same.
-            response = get(
-                personal_api_key,
+            return get(
+                credential,
                 f"/flags/definitions?token={self.api_key}&send_cohorts&v=2",
                 self.host,
-                timeout=10,
+                timeout=_FLAG_DEFINITIONS_TIMEOUT_SECONDS,
                 etag=request_etag,
             )
+
+        try:
+            if tokens is None:
+                response = send(cast(str, personal_api_key))
+            else:
+                response = tokens.send(send, wait=wait_for_exchange)
+                if response is None:
+                    # The skipped refresh leaves its fetch generation
+                    # unpublished, which neither blocks nor discards another fetch.
+                    return
 
             # Canonical serialization and parsing can be expensive; do them before
             # publication.
@@ -5347,6 +5419,23 @@ class Client(object):
             with self._flag_definition_publication_lock:
                 if fetch_generation <= self._flag_definition_published_generation:
                     self.log.debug("[FEATURE FLAGS] Ignoring stale API error response")
+                elif e.status == 401 and tokens is not None:
+                    # Unlike a refused key, a refused workload token keeps the
+                    # loaded definitions: the next exchange may be accepted.
+                    self.log.error(
+                        "[FEATURE FLAGS] Error loading feature flags: %s. PostHog "
+                        "refused the workload identity token; check the project's "
+                        "workload trust policy.",
+                        e.message,
+                    )
+                    if self.feature_flags is None:
+                        # Nothing was loaded. Empty definitions evaluate the
+                        # same way, but stop each flag evaluation from loading
+                        # again with the refused token; polling still
+                        # refreshes. They don't count as loaded, so reads
+                        # without polling still retry with their backoff, and
+                        # the generation stays, so a later fetch publishes.
+                        self._set_feature_flags([], {})
                 elif e.status == 401:
                     detail = (
                         f"Error loading feature flags: {e.message}. "
@@ -5428,7 +5517,7 @@ class Client(object):
 
     def _can_load_flag_definitions(self) -> bool:
         # A provider alone does not enable local evaluation: the opt-out wins.
-        return bool(self.personal_api_key) or bool(
+        return self._has_local_evaluation_auth() or bool(
             self._flag_definition_cache_provider is not None
             and self.enable_local_evaluation
         )
@@ -5437,7 +5526,7 @@ class Client(object):
         """
         Load feature flags for local evaluation.
 
-        Requires ``secret_key``, or a ``flag_definition_cache_provider`` with
+        Requires ``secret_key`` or ``workload_identity``, or a ``flag_definition_cache_provider`` with
         ``enable_local_evaluation=True``, in which case definitions are read only
         from the provider cache. Loads definitions synchronously on the calling
         thread, and starts background polling every ``poll_interval`` seconds
@@ -5452,6 +5541,11 @@ class Client(object):
         Category:
             Feature flags
         """
+        self._load_feature_flags_and_start_poller()
+
+    def _load_feature_flags_and_start_poller(
+        self, *, wait_for_exchange: bool = True
+    ) -> None:
         if self.disabled:
             with self._flag_definition_publication_lock:
                 self.feature_flags = []
@@ -5471,7 +5565,9 @@ class Client(object):
 
         load_error = None
         try:
-            self._load_feature_flags_tracking_failures(from_read=False)
+            self._load_feature_flags_tracking_failures(
+                from_read=False, wait_for_exchange=wait_for_exchange
+            )
         except Exception as e:
             load_error = e
 
@@ -5498,25 +5594,34 @@ class Client(object):
         """Load definitions for a read that needs them and none have loaded yet.
 
         With polling disabled, a read retries only when no load is in flight and
-        the backoff since the last failed attempt has passed.
+        the backoff since the last failed attempt has passed. The load does not
+        wait for a workload token exchange other than the first.
         """
         if not self._can_load_flag_definitions():
             return
         # A client without a key only reads the cache, which its running poller
         # keeps retrying, so a cold cache doesn't cost every flag read a provider
         # call on the caller's thread.
-        if not self.personal_api_key and self.poller and self.poller.is_alive():
+        if (
+            not self._has_local_evaluation_auth()
+            and self.poller
+            and self.poller.is_alive()
+        ):
             return
         # enable_local_evaluation=False with a polling interval keeps its 8.x
         # behaviour; an explicit poll_interval=0 or None uses the read backoff.
         if self.poll_interval or self.disabled:
             if self.feature_flags is None:
-                self.load_feature_flags()
+                self._load_feature_flags_and_start_poller(wait_for_exchange=False)
             return
         if not self._definitions_loaded:
-            self._load_feature_flags_tracking_failures(from_read=True)
+            self._load_feature_flags_tracking_failures(
+                from_read=True, wait_for_exchange=False
+            )
 
-    def _load_feature_flags_tracking_failures(self, *, from_read: bool) -> None:
+    def _load_feature_flags_tracking_failures(
+        self, *, from_read: bool, wait_for_exchange: bool = True
+    ) -> None:
         thread_id = threading.get_ident()
         with self._definition_load_retry_lock:
             if (
@@ -5540,7 +5645,7 @@ class Client(object):
             self._definition_loads_in_flight += 1
             self._definition_loading_thread_ids.append(thread_id)
         try:
-            self._load_feature_flags()
+            self._load_feature_flags(wait_for_exchange=wait_for_exchange)
         finally:
             with self._definition_load_retry_lock:
                 self._definition_loads_in_flight -= 1
@@ -5765,15 +5870,15 @@ class Client(object):
         if self.disabled:
             return None
 
+        groups = _groups_in_request(groups)
         person_properties, group_properties = (
             self._add_local_person_and_group_properties(
-                groups or {},
+                groups,
                 person_properties or {},
                 group_properties or {},
             )
         )
         # Ensure non-None values for type checking
-        groups = groups or {}
         person_properties = person_properties or {}
         group_properties = group_properties or {}
 
@@ -6653,6 +6758,7 @@ class Client(object):
         if self.disabled:
             return {"featureFlags": None, "featureFlagPayloads": None}
 
+        groups = _groups_in_request(groups)
         person_properties, group_properties = (
             self._add_local_person_and_group_properties(
                 groups, person_properties, group_properties
@@ -6662,8 +6768,6 @@ class Client(object):
         # Resolve device_id from context if not provided
         if device_id is None:
             device_id = get_context_device_id()
-
-        groups = groups or {}
 
         response, fallback_to_flags, _ = self._get_all_flags_and_payloads_locally(
             distinct_id,
@@ -6845,14 +6949,14 @@ class Client(object):
                 disable_geoip=disable_geoip,
             )
 
+        groups = _groups_in_request(groups)
         person_properties, group_properties = (
             self._add_local_person_and_group_properties(
-                groups or {},
+                groups,
                 person_properties or {},
                 group_properties or {},
             )
         )
-        groups = groups or {}
         requested_keys = set(flag_keys) if flag_keys else None
 
         records: Dict[str, _EvaluatedFlagRecord] = {}
@@ -7308,6 +7412,23 @@ class Client(object):
                 }
 
         return person_properties, all_group_properties
+
+
+def _groups_in_request(groups: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """The groups as a request carries them. A flag read resolves them once, so that
+    all its parts use the same key."""
+    return {name: _group_key_in_request(key) for name, key in (groups or {}).items()}
+
+
+def _group_key_in_request(key: Any) -> Any:
+    """The JSON value of a key, such as the text of a ``UUID``."""
+    if key is None or type(key) in (str, int, float, bool):
+        return key
+    try:
+        return json.loads(json.dumps(key, cls=_DatetimeSerializer))
+    except Exception:
+        # A request can't carry this key, so it stays as it is.
+        return key
 
 
 def stringify_id(val):

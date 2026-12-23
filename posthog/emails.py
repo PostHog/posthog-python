@@ -244,6 +244,7 @@ from .request import (
     EU_APP_ENDPOINT,
     US_APP_ENDPOINT,
     DatetimeSerializer,
+    _json_object,
     determine_app_host,
 )
 from .utils import clean
@@ -1376,14 +1377,6 @@ def _retry_after(header: Optional[str]) -> Optional[float]:
     if seconds is None or not math.isfinite(seconds):
         return None
     return max(0.0, seconds)
-
-
-def _json_object(body: bytes) -> dict[str, Any]:
-    try:
-        payload = json.loads(body)
-    except ValueError:
-        return {}
-    return payload if isinstance(payload, dict) else {}
 
 
 def _send_parser(prepared: _PreparedSend) -> _Parse[SendEmailResult]:

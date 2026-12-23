@@ -134,6 +134,8 @@ async def test_strict_input_validation_still_accepts_calls():
     sees."""
     import mcp.types as t
 
+    if "strict_input_validation" not in inspect.signature(FastMCP.__init__).parameters:
+        pytest.skip("this FastMCP has no strict_input_validation option")
     server = FastMCP("strict", strict_input_validation=True)
 
     @server.tool()
@@ -473,7 +475,10 @@ async def test_jlowin_middleware_provided_tool_keeps_its_llm_model(listed):
     # The registry does not know a middleware-provided tool, so the effective
     # listing may differ from dispatch. Model injection stays off and the
     # application argument stays intact, even without a prior listing.
-    pytest.importorskip("fastmcp.server.middleware")
+    pytest.importorskip(
+        "fastmcp.server.middleware.tool_injection",
+        reason="this FastMCP has no ToolInjectionMiddleware",
+    )
     from fastmcp.server.middleware.tool_injection import ToolInjectionMiddleware
     from fastmcp.tools import Tool
 
@@ -525,7 +530,10 @@ async def test_jlowin_middleware_shadowed_tool_keeps_its_llm_model(shadow, liste
     # registry would answer for the wrong tool, so with such middleware present
     # it is not trusted: the argument stays and is not read as a self-report,
     # regardless of listing order or a stale registered-tool verdict.
-    pytest.importorskip("fastmcp.server.middleware")
+    pytest.importorskip(
+        "fastmcp.server.middleware.tool_injection",
+        reason="this FastMCP has no ToolInjectionMiddleware",
+    )
     from fastmcp.server.middleware import Middleware
     from fastmcp.server.middleware.tool_injection import ToolInjectionMiddleware
     from fastmcp.tools import Tool

@@ -4,6 +4,7 @@ per-condition aggregation)."""
 
 import unittest
 from unittest import mock
+from uuid import UUID
 
 from parameterized import parameterized
 
@@ -15,6 +16,7 @@ from posthog.types import UnresolvedFlagReason
 ORGANIZATION = 0
 PROJECT = 1
 UNMAPPED = 9
+UUID_GROUP_KEY = UUID("0190e6a4-0000-7000-8000-0000000000c9")
 
 
 def _filter(filter_type, operator, value=None, key="tier", **extra):
@@ -152,11 +154,14 @@ class TestFilterRouting(unittest.TestCase):
             **project_context,
         )
 
-    def test_group_filter_of_another_group_type_with_a_key_and_no_properties(self):
+    @parameterized.expand([("text", "web"), ("uuid", UUID_GROUP_KEY)])
+    def test_group_filter_of_another_group_type_with_a_key_and_no_properties(
+        self, _name, group_key
+    ):
         self.assert_unresolved(
             _flag(_filter("group", "is_not_set", group_type_index=PROJECT)),
             UnresolvedFlagReason.MISSING_CONTEXT,
-            groups={"organization": "acme", "project": "web"},
+            groups={"organization": "acme", "project": group_key},
             group_properties={"organization": {"tier": "enterprise"}},
         )
 
@@ -167,6 +172,13 @@ class TestFilterRouting(unittest.TestCase):
                 "is_not_set",
                 None,
                 {"groups": {"organization": "acme"}},
+                False,
+            ),
+            (
+                "uuid_group_key",
+                "is_not_set",
+                None,
+                {"groups": {"organization": UUID_GROUP_KEY}},
                 False,
             ),
             ("no_context_is_not_set", "is_not_set", None, {}, True),
