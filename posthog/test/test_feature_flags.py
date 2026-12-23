@@ -6164,6 +6164,14 @@ class TestEvaluationRuntime(unittest.TestCase):
         )
 
 
+class _VersionObject:
+    def __init__(self, text):
+        self.text = text
+
+    def __str__(self):
+        return self.text
+
+
 class TestMatchProperties(unittest.TestCase):
     def property(self, key, value, operator=None):
         result = {"key": key, "value": value}
@@ -6196,13 +6204,6 @@ class TestMatchProperties(unittest.TestCase):
                 "semver_gt",
                 {"key": "1.2.3"},
                 "UNSUPPORTED_DEFINITION",
-            ),
-            (
-                "non_json_property_semver",
-                "1.2.3",
-                "semver_gt",
-                {"key": object()},
-                "MISSING_CONTEXT",
             ),
             (
                 "invalid_flag_and_property_semver",
@@ -7520,6 +7521,54 @@ class TestMatchProperties(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 parse_semver(bad)
+
+    @parameterized.expand(
+        [
+            ("version_object", "semver_gte", _VersionObject("1.2.3"), True),
+            ("version_object_in_range", "semver_caret", _VersionObject("1.2.3"), True),
+            ("version_object_below", "semver_gte", _VersionObject("1.1.9"), False),
+            ("decimal", "semver_gte", Decimal("1.2"), True),
+            ("object_without_version", "semver_gte", object(), False),
+            ("object_without_version_neq", "semver_neq", object(), False),
+            ("non_finite_float", "semver_gte", float("nan"), False),
+        ]
+    )
+    @mock.patch("posthog.client.flags")
+    def test_semver_non_json_property_uses_its_string_form(
+        self, _name, operator, value, expected, patch_flags
+    ):
+        client = Client(FAKE_TEST_API_KEY, send=False)
+        self.addCleanup(client.shutdown)
+        client.feature_flags = [
+            {
+                "id": 1,
+                "key": "semver-flag",
+                "active": True,
+                "filters": {
+                    "groups": [
+                        {
+                            "properties": [
+                                {
+                                    "key": "version",
+                                    "type": "person",
+                                    "value": "1.2.0",
+                                    "operator": operator,
+                                }
+                            ],
+                            "rollout_percentage": 100,
+                        }
+                    ]
+                },
+            }
+        ]
+
+        self.assertIs(
+            client.get_feature_flag(
+                "semver-flag", "user", person_properties={"version": value}
+            ),
+            expected,
+        )
+        patch_flags.assert_not_called()
 
     @mock.patch("posthog.client.flags")
     def test_semver_invalid_property_resolves_locally_without_fallback(

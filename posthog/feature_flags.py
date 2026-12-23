@@ -2432,9 +2432,12 @@ def _instant_in_timezone(
 
 def _match_semver_property(operator, value, override_value) -> bool:
     flag_semver = _parse_semver_filter(operator, value)
-    override_text = _value_to_string(
-        override_value, UnresolvedFlagReason.MISSING_CONTEXT
-    )
+    try:
+        override_text = _value_to_string(
+            override_value, UnresolvedFlagReason.MISSING_CONTEXT
+        )
+    except InconclusiveMatchError:
+        override_text = str(override_value)
     override_parsed = _parse_version(override_text)
     if override_parsed is None:
         return False
