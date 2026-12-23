@@ -1082,6 +1082,11 @@ def sanitize_event(event: Dict[str, Any]) -> Dict[str, Any]:
     if result.get("user_intent") is not None:
         result["user_intent"] = sanitize_free_text(result["user_intent"])
 
+    # Written by the host, which can build it from the failure, so it is free
+    # text and not an exception's own type name.
+    if result.get("error_type") is not None:
+        result["error_type"] = sanitize_free_text(result["error_type"])
+
     if result.get("llm_model") is not None:
         result["llm_model"] = sanitize_captured_value(result["llm_model"])
 

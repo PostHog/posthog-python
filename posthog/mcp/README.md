@@ -124,6 +124,38 @@ With it off, `capture_tool_call(error=exc)` and `capture_tools_list(error=exc)`
 send the same placeholder as above and keep the exception's type and stack.
 `capture_tool_call` also keeps `$mcp_error_status`.
 
+## Errors you expect
+
+Some errors are part of how a server works: a rate limit, a record that does not
+exist, arguments the agent must fix. `classify_error` marks them, so they stop
+counting as failures in PostHog:
+
+```python
+from posthog.mcp import ToolErrorClassification
+
+
+def classify_error(failure):
+    if isinstance(failure.error, RecordNotFound):
+        return ToolErrorClassification(error_type="not_found", expected=True)
+    if failure.tool_name == "search" and failure.error_type == "TimeoutError":
+        return ToolErrorClassification(error_type="timeout")
+    return None
+
+
+instrument(server, posthog, MCPAnalyticsOptions(classify_error=classify_error))
+```
+
+It runs once for each tool call that raises or returns an `isError` result.
+`failure.error` is the exception the tool raised, or else the `isError` result.
+`error_type` sets `$mcp_error_type`, and `expected` sets `$mcp_error_expected`.
+An expected error keeps `$mcp_is_error: true` and is still sent to error
+tracking, so you can still find it. The function cannot be async. If it raises,
+the event is sent as if there were no classifier, and the tool's response never
+changes.
+
+With `PostHogMCP`, pass `error_type=` and `error_expected=` to
+`capture_tool_call()` instead.
+
 ## When the SDK sends `$mcp_initialize`
 
 One `$mcp_initialize` per `initialize` request the client sends, in the session

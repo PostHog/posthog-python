@@ -40,6 +40,7 @@ from ._conversation_id import (
     build_prompt_back,
     resolve_conversation_id,
 )
+from ._error_classifier import classify_tool_error
 from ._event_types import MCPAnalyticsEventType
 from ._exceptions import capture_exception, http_status
 from .feedback import (
@@ -822,12 +823,21 @@ class ToolCallLifecycle:
         duration_ms: float,
         *,
         conversation_id_delivered: bool,
+        tool_result: Any = None,
         error: Optional[BaseException] = None,
     ) -> None:
+        """``result`` is what the client gets, conversation handle included, and
+        ``tool_result`` the same result as the tool produced it, when the two can
+        differ. A failure is read from the latter: the handle is a fresh id in
+        every conversation, so it would split one recurring error into many."""
+        if tool_result is None:
+            tool_result = result
         conversation_id = self._anchored_conversation_id(conversation_id_delivered)
         session = await self.prepare_session(conversation_id)
         self._settle_custom_events(session)
         failure: Any = error
+        if failure is None and is_tool_result_error(tool_result):
+            failure = tool_result
         error_type: Optional[str] = None
         requests = input_requests(result, content=self.data.options.capture_responses)
         if requests is not None and not is_legacy_revision(self.protocol_version):
@@ -1041,6 +1051,7 @@ async def record_tool_call(
             event["error_type"] = error_type
             event["error_status"] = http_status(error)
             _set_error(event, error, data.options.capture_error_messages)
+            classify_tool_error(event, data, error)
 
         props = await resolve_event_properties(data, request, extra)
         await _apply_event_options(data, event, request, extra)

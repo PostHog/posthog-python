@@ -63,7 +63,8 @@ MCPAnalyticsModelSource = Literal["client_metadata", "self_reported"]
 # plain dict (constructed and read with ``.get()`` throughout) to mirror the TS
 # plain-object pipeline. Snake_case keys map to the ``$mcp_*`` wire keys in
 # ``posthog_events``. Known keys: callback_event_options, client_name,
-# client_version, conversation_id, duration, error, error_status, error_type,
+# client_version, conversation_id, duration, error, error_expected,
+# error_status, error_type,
 # event_name, event_options, event_type, groups, id, identify_actor_data,
 # identify_actor_given_id, is_error, listed_tool_names, parameters, properties,
 # resource_name, response, server_name, server_version, session_id, session_source,
@@ -201,6 +202,39 @@ class ToolInputOptions:
     input_aliases: Optional[InputAliasMap] = None
 
 
+@dataclass(frozen=True)
+class ToolErrorContext:
+    """One failed tool call, as handed to ``classify_error``."""
+
+    tool_name: str
+    # The `$mcp_error_type` the call has without a classification.
+    error_type: str
+    # The `$mcp_error_message` of the call: redacted, cut to size, and a
+    # placeholder when `capture_error_messages` is off.
+    error_message: str
+    # The exception the tool raised, without the wrapper the MCP SDK puts around
+    # it, or else the `isError` result the tool returned.
+    error: Any
+
+
+@dataclass(frozen=True)
+class ToolErrorClassification:
+    """What ``classify_error`` says about a failed tool call. Leave out either
+    field to keep what the SDK would send."""
+
+    # A low-cardinality label, sent as `$mcp_error_type`. Prefer `validation`,
+    # `permission`, `missing_context`, `not_found`, `timeout`, `rate_limited`,
+    # `api_4xx`, `api_5xx`, `cancelled`, `input_required` or `internal`, so
+    # failures group the same way across servers.
+    error_type: Optional[str] = None
+    # Whether the server returns this error by design, sent as
+    # `$mcp_error_expected`.
+    expected: Optional[bool] = None
+
+
+ClassifyErrorFn = Callable[[ToolErrorContext], Optional[ToolErrorClassification]]
+
+
 @dataclass
 class MCPAnalyticsOptions:
     """Configuration for ``instrument()``. Mirrors the TypeScript SDK's options."""
@@ -277,6 +311,13 @@ class MCPAnalyticsOptions:
     # requests). The failure, its type and its status are still captured.
     # An `isError` result's content is governed by `capture_responses`.
     capture_error_messages: bool = True
+    # Say what kind of failure a tool call ended in, and whether you expect it.
+    # Called once, synchronously, for every `tools/call` that raises or returns
+    # an `isError` result. An expected error keeps `$mcp_is_error: true`, and
+    # PostHog leaves it out of failure rates. An exception raised here is logged
+    # and changes nothing. Not called for an unknown tool, the virtual tools, or
+    # a call the framework ended while it waited for input.
+    classify_error: Optional[ClassifyErrorFn] = None
 
 
 @dataclass

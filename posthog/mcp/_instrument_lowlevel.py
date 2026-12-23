@@ -327,6 +327,7 @@ def _wrap_call_tool(
             # when it actually reached the agent, so we don't record an orphan id.
             # Errored results carry it on purpose: a first-call failure is exactly
             # when the agent needs the handle, or the retry starts a fresh conversation.
+            tool_result = call_result
             delivered = False
             if lifecycle.conversation_id:
                 if lifecycle.mirrors_output_instructions:
@@ -373,6 +374,7 @@ def _wrap_call_tool(
                 call_result,
                 duration_ms,
                 conversation_id_delivered=delivered,
+                tool_result=tool_result,
                 error=raised.error,
             )
             return result
