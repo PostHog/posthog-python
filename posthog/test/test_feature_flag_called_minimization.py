@@ -257,6 +257,38 @@ class TestMinimizationViaFlagsResponse(_CapturedEventsMixin, unittest.TestCase):
         # The experiment signal still rides along when the server reports it.
         self.assertIs(properties["$feature_flag_has_experiment"], False)
 
+    @parameterized.expand([("full", False), ("minimal", True)])
+    @mock.patch("posthog.client.flags")
+    def test_caller_feature_flag_payload(self, _name, minimal, patch_flags):
+        patch_flags.return_value = _flags_response(has_experiment=False, gate=minimal)
+        client, captured = self._make_client()
+        client.super_properties = {"$feature_flag_payload": "from-super"}
+
+        client.get_feature_flag_result("person-flag", "some-distinct-id")
+
+        properties = self._flag_called_properties(captured)
+        if minimal:
+            self.assertNotIn("$feature_flag_payload", properties)
+        else:
+            self.assertEqual(properties["$feature_flag_payload"], "from-super")
+
+    @mock.patch("posthog.client.flags")
+    def test_minimal_event_keeps_feature_flag_payload_set_in_before_send(
+        self, patch_flags
+    ):
+        patch_flags.return_value = _flags_response(has_experiment=False, gate=True)
+
+        def before_send(event):
+            event["properties"]["$feature_flag_payload"] = "from-before-send"
+            return event
+
+        client, captured = self._make_client(before_send=before_send)
+
+        client.get_feature_flag_result("person-flag", "some-distinct-id")
+
+        properties = self._flag_called_properties(captured)
+        self.assertEqual(properties["$feature_flag_payload"], "from-before-send")
+
     @mock.patch("posthog.client.flags")
     def test_gated_flag_without_has_experiment_sends_full_event(self, patch_flags):
         # Gate on, but the per-flag signal is missing (older deployment): fail safe

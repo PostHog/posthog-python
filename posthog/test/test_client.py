@@ -1468,7 +1468,9 @@ class TestClient(unittest.TestCase):
             self.assertEqual(patch_flags.call_count, 0)
 
     @mock.patch("posthog.client.flags")
-    def test_basic_capture_with_feature_flags_returns_active_only(self, patch_flags):
+    def test_basic_capture_with_feature_flags_includes_disabled_flags(
+        self, patch_flags
+    ):
         patch_flags.return_value = {
             "featureFlags": {
                 "beta-feature": "random-variant",
@@ -1506,6 +1508,7 @@ class TestClient(unittest.TestCase):
                 msg["properties"]["$feature/beta-feature"], "random-variant"
             )
             self.assertEqual(msg["properties"]["$feature/alpha-feature"], True)
+            self.assertIs(msg["properties"]["$feature/off-feature"], False)
             self.assertNotIn("$active_feature_flags", msg["properties"])
 
             self.assertEqual(patch_flags.call_count, 1)
