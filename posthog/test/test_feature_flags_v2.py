@@ -249,9 +249,9 @@ def test_the_replay_covers_every_corpus_case():
         (BOOLEAN_CORPUS, "omitted"): 3,
         (VALUE_CORPUS, "success"): 38,
         (VALUE_CORPUS, "parse_error"): 11,
-        (EXPERIMENT_CORPUS, "success"): 59,
+        (EXPERIMENT_CORPUS, "success"): 60,
         (EXPERIMENT_CORPUS, "parse_error"): 13,
-        (LOCAL_CORPUS, "success"): 11,
+        (LOCAL_CORPUS, "success"): 12,
         (LOCAL_CORPUS, "error"): 4,
     }
     local_outcomes = collections.Counter(
@@ -259,7 +259,7 @@ def test_the_replay_covers_every_corpus_case():
         for row in (_local_outcome(case["expected"]) for case in CASES)
     )
     assert local_outcomes == {
-        ("conclusive", None): 226,
+        ("conclusive", None): 228,
         ("inconclusive", "missing_context"): 10,
         ("inconclusive", "unsupported_definition"): 41,
         (NOT_APPLICABLE, None): 3,
@@ -283,13 +283,14 @@ def test_the_replay_covers_every_corpus_case():
         (VALUE_CORPUS, "ordering"): 27,
         (VALUE_CORPUS, "values"): 11,
         (VALUE_CORPUS, "parser"): 11,
-        (EXPERIMENT_CORPUS, "ordering"): 20,
-        (EXPERIMENT_CORPUS, "assignment"): 21,
+        (EXPERIMENT_CORPUS, "holdout"): 7,
+        (EXPERIMENT_CORPUS, "ordering"): 16,
+        (EXPERIMENT_CORPUS, "assignment"): 19,
         (EXPERIMENT_CORPUS, "values"): 8,
         (EXPERIMENT_CORPUS, "white_box"): 10,
         (EXPERIMENT_CORPUS, "parser"): 13,
         (LOCAL_CORPUS, "flag_disabled"): 6,
-        (LOCAL_CORPUS, "context"): 9,
+        (LOCAL_CORPUS, "context"): 10,
     }
 
 
@@ -469,7 +470,7 @@ def test_the_config_replay_covers_every_config_fixture():
     }
     assert vendored == {VENDORED[fixture["path"]] for fixture in CONFIG_FIXTURES}
     assert {fixture["expected"] for fixture in CONFIG_FIXTURES} == {"valid", "invalid"}
-    assert (len(INVALID_CONFIGS), len(PERSON_CONFIGS), len(GROUP_CONFIGS)) == (52, 8, 2)
+    assert (len(INVALID_CONFIGS), len(PERSON_CONFIGS), len(GROUP_CONFIGS)) == (54, 8, 2)
 
 
 # --- What the corpora do not cover ---------------------------------------------------
@@ -516,6 +517,10 @@ def _filters(*rules: Dict[str, Any], **fields: Any) -> Dict[str, Any]:
         "rules": list(rules),
         **fields,
     }
+
+
+def _holdout(percentage: float) -> Dict[str, Any]:
+    return {"seed": "layout-holdout", "exclusion_percentage": percentage}
 
 
 def _person(key: str, operator: str, value: Any) -> Dict[str, Any]:
@@ -572,8 +577,8 @@ def _document_with(path: List[Any], value: Any) -> Dict[str, Any]:
     document = _filters(
         _experiment(
             targeting={"properties": [_person("plan", "exact", "pro")]},
-            holdout={"seed": "layout-holdout", "exclusion_percentage": 5},
-        )
+        ),
+        holdout=_holdout(5),
     )
     target: Any = document
     for step in path[:-1]:
@@ -585,7 +590,7 @@ def _document_with(path: List[Any], value: Any) -> Dict[str, Any]:
 RULE = ["rules", 0]
 PROPERTY = RULE + ["targeting", "properties", 0]
 VARIANT = RULE + ["variants", 0]
-HOLDOUT = RULE + ["holdout"]
+HOLDOUT = ["holdout"]
 
 
 def test_the_document_the_parser_cases_change_is_valid():
@@ -607,6 +612,8 @@ def test_the_document_the_parser_cases_change_is_valid():
         # A field of config version 1, or of another rule type.
         (["groups"], [], "malformed"),
         (RULE + ["value"], True, "malformed"),
+        # A holdout belongs to the flag, not to a rule.
+        (RULE + ["holdout"], _holdout(5), "malformed"),
         # An unknown literal.
         (["return_type"], "integer", "malformed"),
         (RULE + ["rule_type"], "variant_rollout", "malformed"),
@@ -647,7 +654,7 @@ def test_the_document_the_parser_cases_change_is_valid():
         (RULE + ["metadata"], {"count": 10**400}, "malformed"),
         (RULE + ["metadata"], {"when": NOW}, "malformed"),
         (RULE + ["metadata"], {"nested": _nested(200)}, "malformed"),
-        (RULE + ["holdout"], None, "malformed"),
+        (HOLDOUT, None, "malformed"),
         (RULE + ["variants"], [], "malformed"),
         (VARIANT + ["key"], "con trol", "malformed"),
         (VARIANT + ["value"], 1, "malformed"),
@@ -892,6 +899,7 @@ def test_an_inactive_flag_has_no_value_whatever_its_version_2_document_holds():
     unknown_rule_field = _filters({**_targeted(), "schedule": "weekdays"})
 
     assert _evaluate(_filters(_targeted()), active=False) == disabled
+    assert _evaluate(_filters(holdout=_holdout(100)), active=False) == disabled
     assert _evaluate(unknown_rule_field, active=False) == disabled
 
 
@@ -945,9 +953,14 @@ PERCENTAGE_ROLLOUT = {
 
 
 @pytest.mark.parametrize(
-    "rule",
-    [_experiment(rollout_percentage=50), PERCENTAGE_ROLLOUT],
-    ids=["experiment", "percentage_rollout"],
+    "filters",
+    [
+        _filters(_experiment(rollout_percentage=50)),
+        _filters(PERCENTAGE_ROLLOUT),
+        # The rule alone would decide without a hash.
+        _filters(_targeted(), holdout=_holdout(10)),
+    ],
+    ids=["experiment", "percentage_rollout", "holdout"],
 )
 @pytest.mark.parametrize(
     "identifier",
@@ -955,11 +968,11 @@ PERCENTAGE_ROLLOUT = {
     ids=["before_the_truncation", "past_the_truncation"],
 )
 def test_a_lone_surrogate_anywhere_in_the_identifier_is_inconclusive_when_hashed(
-    rule, identifier
+    filters, identifier
 ):
     # The flags service rejects a request whose identifier has a lone surrogate, before
     # it cuts the identifier to the characters it hashes.
-    hashed = _evaluate(_filters(rule), identifier=identifier)
+    hashed = _evaluate(filters, identifier=identifier)
     not_hashed = _evaluate(_filters(_targeted()), identifier=identifier)
 
     assert isinstance(hashed, v2._Inconclusive)
@@ -1424,24 +1437,26 @@ def _hashes_drawn(
     return drawn
 
 
-def test_an_experiment_draws_its_holdout_rollout_and_variant_hashes_in_order():
-    holdout = {"seed": "layout-holdout", "exclusion_percentage": 10}
-    filters = _filters(_experiment(rollout_percentage=50, holdout=holdout))
+def test_the_holdout_hash_is_drawn_once_before_the_hashes_of_each_rule():
+    missed = {**PERCENTAGE_ROLLOUT, "id": OTHER_RULE_ID, "rollout_percentage": 10}
+    filters = _filters(missed, _experiment(rollout_percentage=50), holdout=_holdout(10))
 
     drawn = _hashes_drawn(filters, "v" * 250)
 
     assert drawn == [
         ("holdout", "layout-holdout", "v" * 200),
+        ("rollout", "layout-rollout", "v" * 200),
         ("rollout", "layout-test", "v" * 200),
         ("variant", "layout-test", "v" * 200),
     ]
 
 
 def test_a_full_percentage_and_an_empty_identifier_are_decided_without_a_hash():
-    holdout = {"seed": "layout-holdout", "exclusion_percentage": 100}
+    held_out = _filters(_experiment(), holdout=_holdout(100))
+    below_full = _filters(_experiment(rollout_percentage=50), holdout=_holdout(10))
 
-    assert _hashes_drawn(_filters(_experiment(holdout=holdout)), "visitor-42") == []
-    assert _hashes_drawn(_filters(_experiment(rollout_percentage=50)), "") == []
+    assert _hashes_drawn(held_out, "visitor-42") == []
+    assert _hashes_drawn(below_full, "") == []
     assert _hashes_drawn(_filters(_experiment()), "visitor-42") == [
         ("variant", "layout-test", "visitor-42")
     ]

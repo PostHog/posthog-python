@@ -433,24 +433,17 @@ ATTRIBUTION_CASES = [
             "$feature_flag_rule_type": "experiment",
         },
     ),
-    (
-        "holdout",
-        {
-            "$feature_flag_config_version": 2,
-            "$feature_flag_reason_code": "holdout",
-            "$feature_flag_rule_id": _RULE_ID,
-            "$feature_flag_rule_type": "experiment",
-        },
-    ),
-    # A holdout assigns no variant, even when its record names one.
-    (
-        "readers.holdout_variant_key",
-        {
-            "$feature_flag_config_version": 2,
-            "$feature_flag_reason_code": "holdout",
-            "$feature_flag_rule_id": _RULE_ID,
-            "$feature_flag_rule_type": "experiment",
-        },
+    # A holdout is the flag's own: it names no rule, and assigns no variant even when
+    # its record names one.
+    *(
+        (
+            source,
+            {
+                "$feature_flag_config_version": 2,
+                "$feature_flag_reason_code": "holdout",
+            },
+        )
+        for source in ("holdout", "readers.holdout_variant_key")
     ),
     (
         "no_rule_match",
@@ -535,6 +528,8 @@ def test_flag_called_attribution_follows_the_record(source, expected, path):
 # carries one. Neither sends an exposure. The contract's event schema accepts every
 # call, including one with a reason code this SDK does not know.
 STRAY_RULE_CASES = [
+    # A server whose holdouts belong to a rule still names it.
+    ("holdout", {}),
     ("no_rule_match", {}),
     ("missing_group_key", {}),
     ("flag_disabled", {}),
@@ -545,7 +540,6 @@ STRAY_RULE_CASES = [
         "experiment_split",
         {"failed": True, "value": None, "variant_key": "annual-first"},
     ),
-    ("holdout", {"failed": True, "value": None}),
     # A reason code this SDK does not know.
     ("future_reason", {}),
 ]
@@ -633,10 +627,9 @@ def test_a_config_version_2_call_without_a_value_must_list_evaluation_failed(
         ("rollout_miss", "percentage_rollout"),
         ("rollout_miss", "experiment"),
         ("experiment_paused", "experiment"),
-        ("holdout", "experiment"),
     ],
 )
-def test_rule_matches_misses_pauses_and_holdouts_name_their_rule(code, rule_type, path):
+def test_rule_matches_misses_and_pauses_name_their_rule(code, rule_type, path):
     record = _record(code, False, rule_type=rule_type, rule_id=RULE)
 
     events = _read_events(path, _response(record))
@@ -659,16 +652,13 @@ BROKEN_RULE_PAIR_CASES = [
     ("targeting_match", {"rule_id": RULE}),
     ("rollout_miss", {"rule_id": RULE}),
     ("experiment_paused", {"rule_id": RULE}),
-    ("holdout", {"rule_id": RULE}),
     ("targeting_match", {"rule_type": "targeted_release"}),
     ("rollout_miss", {"rule_type": "percentage_rollout"}),
     ("experiment_paused", {"rule_type": "experiment"}),
-    ("holdout", {"rule_type": "experiment"}),
     # Rule types the reason code does not allow.
     ("targeting_match", {"rule_id": RULE, "rule_type": "experiment"}),
     ("rollout_miss", {"rule_id": RULE, "rule_type": "targeted_release"}),
     ("experiment_paused", {"rule_id": RULE, "rule_type": "percentage_rollout"}),
-    ("holdout", {"rule_id": RULE, "rule_type": "targeted_release"}),
     # A rule type this SDK does not know.
     ("targeting_match", {"rule_id": RULE, "rule_type": "future_rule_type"}),
 ]
@@ -1209,10 +1199,8 @@ def test_the_exposure_dedupe_leaves_out_the_value(path):
 
 
 @pytest.mark.parametrize("path", list(SYNC_READS))
-def test_a_holdout_and_a_split_of_one_rule_are_both_reported(path):
-    holdout = _record(
-        "holdout", False, rule_type="experiment", rule_id=RULE, has_experiment=True
-    )
+def test_a_holdout_and_a_split_of_one_flag_are_both_reported(path):
+    holdout = _record("holdout", False, has_experiment=True)
     events = _read_events(
         path, _response(holdout), _response(_split(value=False)), reads=2
     )
