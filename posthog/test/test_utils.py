@@ -293,6 +293,8 @@ class TestUtils(unittest.TestCase):
             ("registered_integral", _NumpyLikeInt(3), 3, int),
             ("registered_real", _NumpyLikeFloat(1.5), 1.5, float),
             ("fraction", Fraction(1, 4), 0.25, float),
+            ("huge_fraction_pos", Fraction(10**400), float("inf"), float),
+            ("huge_fraction_neg", Fraction(-(10**400)), float("-inf"), float),
             ("complex", 1 + 2j, None, type(None)),
         ]
     )
@@ -315,6 +317,16 @@ class TestUtils(unittest.TestCase):
         assert utils.clean({"score": 1 + 2j, "ok": 1.5}) == {"score": None, "ok": 1.5}
         assert utils.clean([complex(1, 0)]) == [None]
         assert utils.clean(1 + 2j) is None
+
+    def test_clean_number_too_large_for_float(self):
+        # A Fraction beyond float range must not raise out of capture; it
+        # becomes non-finite, which the encoder writes as null, matching a
+        # huge Decimal or a float("inf") property.
+        assert utils.clean({"score": Fraction(10**400), "ok": 1.5}) == {
+            "score": float("inf"),
+            "ok": 1.5,
+        }
+        assert utils.clean(Fraction(-(10**400))) == float("-inf")
 
     def test_clean_with_dates(self):
         dict_with_dates = {

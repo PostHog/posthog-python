@@ -132,7 +132,18 @@ def _clean_number(item):
     if isinstance(item, numbers.Integral):
         return int(item)
     if isinstance(item, (Decimal, numbers.Real)):
-        return float(item)
+        try:
+            return float(item)
+        except OverflowError:
+            # Beyond float range (e.g. a huge Fraction): non-finite, which
+            # the encoder writes as null, as for a huge Decimal. Raising
+            # here would propagate out of capture and lose the event.
+            try:
+                return float("-inf") if item < 0 else float("inf")
+            except TypeError:
+                # A numbers.Real registered without ordering: no sign to
+                # preserve, so send null like other unserializable values.
+                return None
     # Remaining numbers are complex, which json cannot write at all. Send null, as for
     # other unserializable values, rather than lose the event.
     return None
