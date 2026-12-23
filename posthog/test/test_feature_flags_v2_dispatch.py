@@ -178,6 +178,13 @@ def _definition(
     }
 
 
+def _group_gate(key: str, group_type_index: int, *, active: bool = True):
+    """A flag that is on for every group of a group type."""
+    filters = _filters(_targeted(True))
+    filters["aggregation_group_type_index"] = group_type_index
+    return _definition(key, filters, active=active)
+
+
 def _v1_definition(
     key: str, *, variant: Optional[str] = None, **filters: Any
 ) -> Dict[str, Any]:
@@ -257,12 +264,13 @@ def _load(
     *definitions: Dict[str, Any],
     property_matching_version: int = 2,
     timezone: Any = "UTC",
+    group_type_mapping: Any = {"0": "company"},
 ) -> None:
     """Install definitions the way a definitions response does, with ``timezone`` as
     the project's timezone."""
     data: Dict[str, Any] = {
         "flags": copy.deepcopy(list(definitions)),
-        "group_type_mapping": {"0": "company"},
+        "group_type_mapping": group_type_mapping,
         "cohorts": {},
         "property_matching_version": property_matching_version,
     }
@@ -735,12 +743,12 @@ UNDECIDED = {
         {},
         UNSUPPORTED,
     ),
-    "group_aggregation": (
+    "person_filter_in_a_group_flag": (
         _definition(
             "company-shelf",
-            {**_filters(_targeted(True)), "aggregation_group_type_index": 0},
+            {**NEEDS_PLAN["filters"], "aggregation_group_type_index": 0},
         ),
-        {},
+        {"plan": "pro"},
         UNSUPPORTED,
     ),
     "missing_property": (NEEDS_PLAN, {}, MISSING_CONTEXT),
@@ -1154,13 +1162,17 @@ def test_the_load_warning_names_a_config_version_2_dependency_and_document(clien
             _definition("paused-shelf", UNKNOWN_RULE_FIELD["filters"], active=False),
             # Of another config version, so unsupported even while inactive.
             _definition("paused-future", UNKNOWN_VERSION["filters"], active=False),
+            # The definitions name group type 0 only, which an inactive flag never needs.
+            _group_gate("company-shelf", 0),
+            _group_gate("workspace-shelf", 1),
+            _group_gate("paused-workspace-shelf", 1, active=False),
         )
         client._warn_unresolvable_flags()
 
     [message] = [call.args[0] for call in warning.call_args_list]
     assert (
         "(reason: unsupported_definition): after-reading-mode, future-format, "
-        "paused-future." in message
+        "paused-future, workspace-shelf." in message
     )
 
 
@@ -1409,6 +1421,7 @@ NO_PAYLOAD_MATCHES = {
     "undecided_number_false": (NUMBER_NEEDS_PLAN, False),
     "object_false": (OBJECT, False),
     "object_string": (OBJECT, "wide"),
+    "group_flag": (_group_gate("company-shelf", 0), True),
 }
 
 LOCAL_ONLY = [pytest.param(False, id="default"), pytest.param(True, id="local_only")]
@@ -2114,13 +2127,17 @@ def _draw_for(case: Dict[str, Any]) -> Any:
 def _reachable(case: Dict[str, Any]) -> bool:
     """Whether the client, which never knows that a property map is complete, can
     reproduce the case: the evaluator gives the corpus result with a partial map."""
-    context = case["context"]
-    properties = dict(context["properties"] or {})
-    properties.setdefault("distinct_id", context["identifier"])
+    raw = case["context"]
+    properties = dict(raw["properties"] or {})
+    properties.setdefault("distinct_id", raw["identifier"])
+    context = _context(raw)
     outcome = v2._evaluate_with_hash(
         v2._parse_config(case["config"]),
         dataclasses.replace(
-            _context(context), properties=properties, properties_complete=False
+            context,
+            properties=properties,
+            properties_complete=False,
+            groups=dataclasses.replace(context.groups, properties_complete=False),
         ),
         _draw_for(case),
         active=case["flag"]["active"],
@@ -2147,6 +2164,8 @@ RULE_REASONS = {
 
 def _replay_through_client(case: Dict[str, Any]) -> Tuple[Any, Any, List[Any]]:
     context = case["context"]
+    # Only the cases about groups have these.
+    groups = {name: context.get(name) for name in ("groups", "group_properties")}
     key = case["flag"]["key"]
     definition = _definition(key, case["config"], active=case["flag"]["active"])
     client = Client(FAKE_TEST_API_KEY, send=False, secret_key="secret-key")
@@ -2157,6 +2176,7 @@ def _replay_through_client(case: Dict[str, Any]) -> Tuple[Any, Any, List[Any]]:
             definition,
             property_matching_version=2 if context["explicit_exact_matching"] else 1,
             timezone=context["timezone"],
+            group_type_mapping=context.get("group_type_mapping", {}),
         )
         recording, events = _record_events(client)
         with (
@@ -2170,6 +2190,7 @@ def _replay_through_client(case: Dict[str, Any]) -> Tuple[Any, Any, List[Any]]:
                 context["identifier"],
                 person_properties=context["properties"],
                 only_evaluate_locally=True,
+                **groups,
             )
             snapshot = None
             if context["identifier"]:
@@ -2177,6 +2198,7 @@ def _replay_through_client(case: Dict[str, Any]) -> Tuple[Any, Any, List[Any]]:
                     context["identifier"],
                     person_properties=context["properties"],
                     only_evaluate_locally=True,
+                    **groups,
                 )
                 snapshot.get_flag(key)
     finally:
@@ -2217,6 +2239,7 @@ def test_a_corpus_case_gives_its_result_through_the_client(case):
             events, EXPOSURE, key
         )
         assert called.properties["locally_evaluated"] is True
+        assert called.groups == case["context"].get("groups", {})
         assert _attribution(called.properties) == attribution
         assert len(exposures) == (1 if expected["reason"] == "experiment_split" else 0)
         for exposure in exposures:
@@ -2226,7 +2249,8 @@ def test_a_corpus_case_gives_its_result_through_the_client(case):
     if expected["status"] == "success":
         # A complete property map with a key the read never passed: the client cannot
         # know the key is absent, so the rule is undecided.
-        assert case["context"]["properties_complete"] is True
+        context = case["context"]
+        assert context.get("group_properties_complete", context["properties_complete"])
         reason = MISSING_CONTEXT
     else:
         local = _local_outcome(expected)
@@ -2255,4 +2279,4 @@ def test_the_client_replay_covers_the_corpora():
         len(unknown_timezone),
         len(succeeding) - len(reachable),
         len(REPLAYED) - len(succeeding),
-    ) == (220, 8, 4, 8, 51)
+    ) == (236, 8, 4, 9, 61)

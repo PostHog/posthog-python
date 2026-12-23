@@ -322,6 +322,8 @@ def health():
         # Definitions requests send v=2, and config version 2 flags evaluate locally.
         # /get_feature_flag honors allow_remote_fallback.
         "feature_flags_local_evaluation_v2",
+        # /get_feature_flag passes a group key that is not a string to the SDK unchanged.
+        "feature_flags_json_group_keys_v1",
         # /init honors feature_flags_polling_interval_ms and feature_flags_polling_default.
         "feature_flags_definition_polling_v1",
         # The SDK accepts negative feature_flags_polling_interval_ms values and

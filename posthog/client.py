@@ -155,6 +155,7 @@ from posthog.feature_flags import (
 )
 from ._feature_flags_v2 import (
     _evaluate_definition,
+    _Groups,
     _match_value_has_no_payload as _v2_match_value_has_no_payload,
     _parse_definitions,
     _ParsedDefinition,
@@ -5115,7 +5116,9 @@ class Client(object):
                 key = flag["key"]
                 if not _is_config_version_1(flag):
                     reason = _v2_unresolved_reason(
-                        flag, snapshot["parsed_v2_definitions"]
+                        flag,
+                        snapshot["parsed_v2_definitions"],
+                        snapshot["group_type_mapping"],
                     )
                 else:
                     reason = _get_definition_unresolved_reason(
@@ -5714,6 +5717,11 @@ class Client(object):
                 properties=_without_known_absent_markers(
                     evaluation_context.person_properties
                 ),
+                groups=_Groups(
+                    evaluation_context.group_type_mapping,
+                    evaluation_context.groups,
+                    evaluation_context.group_properties,
+                ),
                 property_matching_version=snapshot.get("property_matching_version", 1),
                 timezone=snapshot["project_timezone"],
             )
@@ -6304,7 +6312,10 @@ class Client(object):
                 flag
                 and match_value is not None
                 and _v2_match_value_has_no_payload(
-                    flag, snapshot["parsed_v2_definitions"], match_value
+                    flag,
+                    snapshot["parsed_v2_definitions"],
+                    snapshot["group_type_mapping"],
+                    match_value,
                 )
             ):
                 return FeatureFlagResult.from_value_and_payload(

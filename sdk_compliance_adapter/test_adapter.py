@@ -107,6 +107,7 @@ def test_health_and_init_use_one_codec(adapter, monkeypatch, env_value, codec):
     assert "flags_response_v4" in capabilities
     assert "feature_flag_payloads" in capabilities
     assert "feature_flags_local_evaluation_v2" in capabilities
+    assert "feature_flags_json_group_keys_v1" in capabilities
     assert "feature_flags_definition_polling_v1" in capabilities
     assert "feature_flags_definition_polling_negative_interval_v1" in capabilities
     assert "capture_v0" not in capabilities
