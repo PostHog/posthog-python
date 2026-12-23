@@ -1065,11 +1065,35 @@ class TestClient(unittest.TestCase):
             self.assertEqual(
                 msg["properties"]["$feature/beta-feature"], "random-variant"
             )
-            self.assertEqual(
-                msg["properties"]["$active_feature_flags"], ["beta-feature"]
-            )
+            self.assertNotIn("$active_feature_flags", msg["properties"])
 
             self.assertEqual(patch_flags.call_count, 1)
+
+    @mock.patch("posthog.client.flags")
+    def test_capture_with_feature_flags_sends_caller_active_feature_flags(
+        self, patch_flags
+    ):
+        patch_flags.return_value = {"featureFlags": {"beta-feature": "random-variant"}}
+
+        with patch_capture_send("client") as mock_post:
+            client = Client(
+                FAKE_TEST_API_KEY,
+                on_error=self.set_fail,
+                secret_key=FAKE_TEST_API_KEY,
+                sync_mode=True,
+            )
+            client.capture(
+                "python test event",
+                distinct_id="distinct_id",
+                properties={"$active_feature_flags": ["custom"]},
+                send_feature_flags=True,
+            )
+
+            msg = sent_batch(mock_post)[0]
+            self.assertEqual(msg["properties"]["$active_feature_flags"], ["custom"])
+            self.assertEqual(
+                msg["properties"]["$feature/beta-feature"], "random-variant"
+            )
 
     @mock.patch("posthog.client.flags")
     def test_basic_capture_with_locally_evaluated_feature_flags(self, patch_flags):
@@ -1191,9 +1215,7 @@ class TestClient(unittest.TestCase):
                 msg["properties"]["$feature/beta-feature-local"], "third-variant"
             )
             self.assertEqual(msg["properties"]["$feature/false-flag"], False)
-            self.assertEqual(
-                msg["properties"]["$active_feature_flags"], ["beta-feature-local"]
-            )
+            self.assertNotIn("$active_feature_flags", msg["properties"])
             assert "$feature/beta-feature" not in msg["properties"]
 
             self.assertEqual(patch_flags.call_count, 0)
@@ -1439,16 +1461,16 @@ class TestClient(unittest.TestCase):
             self.assertEqual(
                 msg["properties"]["$feature/beta-feature-local"], "my-custom-variant"
             )
-            self.assertEqual(
-                msg["properties"]["$active_feature_flags"], ["beta-feature-local"]
-            )
+            self.assertNotIn("$active_feature_flags", msg["properties"])
             assert "$feature/beta-feature" not in msg["properties"]
             assert "$feature/person-flag" not in msg["properties"]
 
             self.assertEqual(patch_flags.call_count, 0)
 
     @mock.patch("posthog.client.flags")
-    def test_basic_capture_with_feature_flags_returns_active_only(self, patch_flags):
+    def test_basic_capture_with_feature_flags_includes_disabled_flags(
+        self, patch_flags
+    ):
         patch_flags.return_value = {
             "featureFlags": {
                 "beta-feature": "random-variant",
@@ -1486,10 +1508,8 @@ class TestClient(unittest.TestCase):
                 msg["properties"]["$feature/beta-feature"], "random-variant"
             )
             self.assertEqual(msg["properties"]["$feature/alpha-feature"], True)
-            self.assertEqual(
-                msg["properties"]["$active_feature_flags"],
-                ["beta-feature", "alpha-feature"],
-            )
+            self.assertIs(msg["properties"]["$feature/off-feature"], False)
+            self.assertNotIn("$active_feature_flags", msg["properties"])
 
             self.assertEqual(patch_flags.call_count, 1)
             patch_flags.assert_called_with(
@@ -1576,10 +1596,7 @@ class TestClient(unittest.TestCase):
                 msg["properties"]["$feature/beta-feature"], "random-variant"
             )
             self.assertEqual(msg["properties"]["$feature/alpha-feature"], True)
-            self.assertEqual(
-                msg["properties"]["$active_feature_flags"],
-                ["beta-feature", "alpha-feature"],
-            )
+            self.assertNotIn("$active_feature_flags", msg["properties"])
 
             self.assertEqual(patch_flags.call_count, 1)
             patch_flags.assert_called_with(
@@ -1791,10 +1808,7 @@ class TestClient(unittest.TestCase):
             self.assertIn("$feature/simple-flag", msg["properties"])
             self.assertEqual(msg["properties"]["$feature/simple-flag"], True)
 
-            # Verify active feature flags are set correctly
-            active_flags = msg["properties"]["$active_feature_flags"]
-            self.assertIn("beta-feature-local", active_flags)
-            self.assertIn("simple-flag", active_flags)
+            self.assertNotIn("$active_feature_flags", msg["properties"])
 
             # The remote flag should NOT be included since we used local evaluation
             self.assertNotIn("$feature/remote-flag", msg["properties"])
@@ -1853,7 +1867,7 @@ class TestClient(unittest.TestCase):
             msg = batch_data[0]
 
             self.assertEqual(msg["properties"]["$feature/local-flag"], True)
-            self.assertEqual(msg["properties"]["$active_feature_flags"], ["local-flag"])
+            self.assertNotIn("$active_feature_flags", msg["properties"])
 
     @mock.patch("posthog.client.flags")
     def test_capture_with_send_feature_flags_options_only_evaluate_locally_false(

@@ -311,12 +311,11 @@ class FeatureFlagEvaluations:
     # --- Internal -------------------------------------------------------------
 
     def _get_event_properties(self) -> Dict[str, Any]:
-        """Build the ``$feature/*`` and ``$active_feature_flags`` properties for an event.
+        """Build the ``$feature/*`` properties for an event.
 
         Internal — called by capture() when an event is captured with ``flags=...``.
         """
         properties: Dict[str, Any] = {}
-        active_flags: List[str] = []
         for key, flag in self._flags.items():
             value: FlagValue = (
                 False
@@ -324,10 +323,6 @@ class FeatureFlagEvaluations:
                 else (flag.variant if flag.variant is not None else True)
             )
             properties[f"$feature/{key}"] = value
-            if flag.enabled:
-                active_flags.append(key)
-        if active_flags:
-            properties["$active_feature_flags"] = sorted(active_flags)
         return properties
 
     @property
@@ -444,8 +439,6 @@ def _flag_response(flag: Optional[_EvaluatedFlagRecord]) -> Optional[FlagValue]:
 def _add_flag_metadata_properties(
     properties: Dict[str, Any], flag: _EvaluatedFlagRecord
 ) -> None:
-    if flag.payload is not None:
-        properties["$feature_flag_payload"] = flag.payload
     if flag.id:
         properties["$feature_flag_id"] = flag.id
     if flag.version:
