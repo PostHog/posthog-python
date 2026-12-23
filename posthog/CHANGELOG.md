@@ -1,5 +1,25 @@
 # posthog
 
+## 8.20.1 — 2026-12-21
+
+### Patch changes
+
+- [f0a8cd2e](https://github.com/posthog/posthog-python/commit/f0a8cd2ea18203adffa6cbfb018d1eff0cb6bc44) `flag_definition_cache_provider`: a client with a provider and no `secret_key` now evaluates flags locally from the provider cache. It reads the cache on load and on each poll, including after fork, without calling `should_fetch_flag_definitions()` or `on_flag_definitions_received()` and without requesting definitions from PostHog. A cache miss or read error keeps the loaded definitions, and while the poller runs, flag reads on a client that has none loaded yet leave the retry to the poller instead of reading the cache themselves. `enable_local_evaluation=False` and `disabled=True` still turn local evaluation off. When `should_fetch_flag_definitions()` returns False and the cache read fails, a client with definitions loaded now keeps them instead of fetching from PostHog; one whose definitions were only cleared, such as by a 401 or 402, still fetches. Each awaited async provider call now times out after 10 seconds, is cancelled, and is handled like a provider error, so a hung provider can no longer block polling, the first load or shutdown. Every provider method now runs on a separate thread with the same 10-second limit, one call at a time: until a timed-out call has ended, later calls fail straight away and are handled like provider errors. For an async method, the call lasts until executor work it started, such as `asyncio.to_thread()`, has ended too. Client shutdown now bounds stopping the poller and the provider's `shutdown()`: while a provider call is running, both share one 10-second limit; otherwise `shutdown()` gets 10 seconds of its own. When a timed-out call is still running then, the provider's `shutdown()` runs once that call ends, and no other provider method after it. Once shutdown starts, even before definitions are first loaded, a poll still running makes no further provider calls and no longer fetches definitions from PostHog, a fetch already in flight skips storing its result in the provider, and a load that finishes afterwards no longer starts a poller. Malformed cache data, such as an empty dict, `flags` that is not a list of flag dicts with non-blank string keys and `filters` dicts (or `null`, read as empty filters like the API), or a `group_type_mapping` or `cohorts` that is not a dict, is now logged and treated as a cache miss, and no longer replaces or half-updates the loaded definitions. A missing `group_type_mapping` or `cohorts` loads as empty, and a `flags_v2` that is not a list, such as `null`, counts as omitted. — Thanks @marandaneto!
+
+## 8.20.0 — 2026-12-21
+
+### Minor changes
+
+- [8f1fd11c](https://github.com/posthog/posthog-python/commit/8f1fd11c3b01c0bbfbd2e4fc81cfbff1d3b40b63) `enable_local_evaluation=False` keeps working as before: it only stops background polling, and definitions still load on first use and evaluate locally. Using it to stop polling is now deprecated: with a `secret_key`, it emits a `DeprecationWarning` and logs a warning once per process; use `poll_interval=0` instead. When `poll_interval` is also `0` or `None`, reads use the retry backoff below. In posthog 9.0.0, `enable_local_evaluation=False` will turn local evaluation off.
+  
+  `poll_interval` now has a 5-second minimum: a lower value, including a negative one, is raised to 5 seconds with a warning. A value that isn't a number, such as a string read from an environment variable, falls back to 30 seconds with a warning, and a value above one year is lowered to one year. `0` or `None` disables background flag definition polling. Definitions still load on first use, and `load_feature_flags()` still refreshes them. No poller thread starts, including after a failed refresh or a fork. With a `secret_key` and `enable_local_evaluation` left on, a warning at client construction says that polling is disabled and that definitions refresh only through `load_feature_flags()`. If definitions have never loaded, a flag read retries the load at most once at a time, after a backoff that starts at 5 seconds and doubles up to 60 seconds; `load_feature_flags()` is not limited by it. A `401` or `402` before any definitions have loaded no longer clears cached remote flag values in the `flag_fallback_cache_url` cache.
+  
+  **Breaking changes:**
+  
+  - `poll_interval=0` used to poll in a tight loop, fetching definitions continuously. It now disables background polling. To keep polling, set a value of at least `5`.
+  - `poll_interval=None` with local evaluation used to fail when the poller started. It now disables background polling.
+  - A value below 5 seconds, including a negative one, used to poll at that rate or continuously. It now polls every 5 seconds and logs a warning. — Thanks @marandaneto!
+
 ## 8.19.1 — 2026-12-18
 
 ### Patch changes

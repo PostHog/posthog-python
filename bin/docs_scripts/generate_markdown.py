@@ -23,7 +23,10 @@ TYPES = """args.OptionalCaptureArgs feature_flag_evaluations.FeatureFlagEvaluati
 types.FeatureFlag types.FlagsAndPayloads types.UnresolvedFlagReason feature_flags.InconclusiveMatchError
 feature_flags.RequiresServerEvaluation capture_send.CaptureError tracing.span.Span emails.Emails
 emails.AsyncEmails emails.EmailError emails.SendEmailResult emails.EmailWarning emails.EmailStatus
-args.OptionalSetArgs emails.TemplateEmailArgs emails.CodeEmailArgs emails.EmailTracking emails.EmailAttachment""".split()
+args.OptionalSetArgs emails.TemplateEmailArgs emails.CodeEmailArgs emails.EmailTracking emails.EmailAttachment
+workload_identity.WorkloadIdentity workload_identity.WorkloadExchangeEvent
+workload_identity.WorkloadIdentityError workload_identity.file_subject_token
+workload_identity.gcp_subject_token""".split()
 UTILS = """integrations.django.PosthogContextMiddleware integrations.drf.exception_handler
 integrations.drf.create_exception_handler integrations.flask.PosthogFlaskIntegration
 integrations.asgi.PosthogASGIMiddleware integrations.celery.PosthogCeleryIntegration

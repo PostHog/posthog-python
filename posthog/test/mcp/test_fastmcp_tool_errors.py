@@ -16,7 +16,15 @@ from fastmcp import Client, FastMCP  # noqa: E402
 from fastmcp.exceptions import ToolError  # noqa: E402
 
 from posthog.mcp import MCPAnalyticsOptions, instrument  # noqa: E402
+from posthog.mcp._raised_tool_error import _DISPATCH_METHODS  # noqa: E402
 from posthog.test.mcp._helpers import FakeClient, events_named, flush_background  # noqa: E402
+
+# The raised exception is only seen through one of these dispatch seams; a
+# FastMCP without them reports a failed call with no exception to carry.
+_needs_dispatch_seam = pytest.mark.skipif(
+    not any(hasattr(FastMCP, method) for method in _DISPATCH_METHODS),
+    reason="this FastMCP has no call_tool or _call_tool_middleware dispatch seam",
+)
 
 
 def _upstream():
@@ -87,6 +95,7 @@ def _tool_error_worded_like_fastmcp():
         ),
     ],
 )
+@_needs_dispatch_seam
 async def test_failed_call_carries_the_raised_exception(
     raise_in_tool, mask_error_details, error_type, message, chain, status
 ):
@@ -161,6 +170,7 @@ async def test_exception_caught_by_the_tool_is_not_reported(
     assert events_named(sink, "$exception") == []
 
 
+@_needs_dispatch_seam
 async def test_secrets_in_frame_source_lines_are_redacted():
     server = FastMCP("example-server")
 
@@ -217,14 +227,14 @@ async def test_a_background_task_does_not_keep_the_failure_alive(logging_off):
     sink = FakeClient()
     instrument(server, sink, MCPAnalyticsOptions())
 
-    async with Client(server) as client:
-        await client.call_tool("fail", {}, raise_on_error=False)
-    await flush_background()
-    gc.collect()
-
     try:
+        async with Client(server) as client:
+            await client.call_tool("fail", {}, raise_on_error=False)
+        await flush_background()
+        gc.collect()
+
         assert not lingering[0].done()
         assert payload_refs[0]() is None
     finally:
         release.set()
-        await lingering[0]
+        await asyncio.gather(*lingering)

@@ -32,7 +32,7 @@ def workers():
                 FAKE_TEST_API_KEY,
                 secret_key=secret_key,
                 send=False,
-                enable_local_evaluation=False,
+                poll_interval=0,
             )
         clients.append(client)
         return client

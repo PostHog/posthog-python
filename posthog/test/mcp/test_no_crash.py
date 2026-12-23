@@ -23,14 +23,10 @@ async def test_unsupported_server_returns_noop_handle():
 
 
 async def test_unsupported_server_logs_instead_of_raising():
-    from posthog.mcp import set_logger
     from posthog.mcp.types import MCPAnalyticsOptions
 
     lines = []
-    try:
-        instrument(object(), FakeClient(), MCPAnalyticsOptions(logger=lines.append))
-    finally:
-        set_logger(None)
+    instrument(object(), FakeClient(), MCPAnalyticsOptions(logger=lines.append))
     assert any("failed to instrument" in line.lower() for line in lines)
 
 

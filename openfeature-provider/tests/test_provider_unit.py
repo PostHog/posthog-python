@@ -1,3 +1,5 @@
+from unittest.mock import MagicMock, patch
+
 import pytest
 from openfeature.evaluation_context import EvaluationContext
 from openfeature.exception import (
@@ -8,6 +10,7 @@ from openfeature.exception import (
 from openfeature.flag_evaluation import Reason
 
 from openfeature.contrib.provider.posthog import PostHogProvider
+from posthog import Posthog, WorkloadIdentity
 
 from tests.conftest import make_result
 
@@ -291,10 +294,38 @@ def test_send_feature_flag_events_forwarded(fake_client):
     )
 
 
-def test_initialize_skips_preload_without_secret_key(fake_client):
-    # fake_client.secret_key is None by default.
+def test_initialize_skips_preload_without_local_evaluation_auth(fake_client):
+    # fake_client has neither secret_key nor workload_identity by default.
     PostHogProvider(fake_client).initialize(EvaluationContext())
     fake_client.load_feature_flags.assert_not_called()
+
+
+def test_initialize_preloads_with_workload_identity():
+    # A real client, so the attribute the provider reads has to exist on it.
+    client = Posthog(
+        "phc_test",
+        send=False,
+        sync_mode=True,
+        workload_identity=WorkloadIdentity(
+            project_id=1, subject_token=lambda audience: "subject-token"
+        ),
+    )
+    with patch.object(client, "load_feature_flags") as load:
+        PostHogProvider(client).initialize(EvaluationContext())
+    client.shutdown()
+    load.assert_called_once_with()
+
+
+def test_initialize_preloads_with_a_client_that_predates_workload_identity():
+    client = MagicMock(spec=["secret_key", "load_feature_flags"])
+    client.secret_key = "phs_test"
+    PostHogProvider(client).initialize(EvaluationContext())
+    client.load_feature_flags.assert_called_once_with()
+
+    client.load_feature_flags.reset_mock()
+    client.secret_key = None
+    PostHogProvider(client).initialize(EvaluationContext())
+    client.load_feature_flags.assert_not_called()
 
 
 def test_initialize_logs_warning_on_preload_failure(fake_client, caplog):

@@ -7,11 +7,12 @@ Mirrors ``test_fastmcp.py``; drives the wrapped seams directly — the low-level
 """
 
 from typing import Any
+from unittest.mock import patch
 
 import mcp.types as mcp_types
 from mcp.server.mcpserver import MCPServer
 
-from posthog.mcp import instrument
+from posthog.mcp import _instrument_v2, instrument
 from posthog.mcp.types import MCPAnalyticsOptions, UserIdentity
 from posthog.test.mcp._helpers import (
     FakeClient,
@@ -540,7 +541,7 @@ async def test_anonymous_events_do_not_create_person_profiles():
     assert "$process_person_profile" not in calls[0]["properties"]
 
 
-async def test_a_failed_registry_lookup_delegates_instead_of_swallowing():
+async def test_a_failed_registry_lookup_delegates_instead_of_swallowing(monkeypatch):
     # A lookup that raises means "could not answer", not "the name is free".
     # Answering False there swallows the host's own tool and returns PostHog's
     # canned reply as a success. Same contract as the low-level adapter.
@@ -560,16 +561,23 @@ async def test_a_failed_registry_lookup_delegates_instead_of_swallowing():
         ),
     )
 
-    original_get_tool = server._tool_manager.get_tool
-    failed = []
+    # Fail only PostHog's ownership probe. mcp 2.4 looks the tool up itself
+    # before PostHog's handler runs, so failing the shared registry would raise
+    # in the SDK and never reach the contract under test.
+    real_lookup = _instrument_v2._name_owned_by_real_tool_v2
 
-    def flaky_get_tool(name, *args, **kwargs):
-        if name == "get_more_tools" and not failed:
-            failed.append(name)
-            raise ConnectionError("registry unreachable")
-        return original_get_tool(name, *args, **kwargs)
+    def registry_unreachable(name, *args, **kwargs):
+        raise ConnectionError("registry unreachable")
 
-    server._tool_manager.get_tool = flaky_get_tool
+    def lookup_while_registry_unreachable(high_level, name):
+        with patch.object(high_level._tool_manager, "get_tool", registry_unreachable):
+            return real_lookup(high_level, name)
+
+    monkeypatch.setattr(
+        _instrument_v2,
+        "_name_owned_by_real_tool_v2",
+        lookup_while_registry_unreachable,
+    )
 
     out = await _call_tool(server, "get_more_tools", {"context": "need csv export"})
     await _flush()

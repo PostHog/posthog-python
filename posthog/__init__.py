@@ -96,6 +96,14 @@ from posthog.types import (
     FeatureFlagResult as FeatureFlagResult,
 )
 from posthog.version import VERSION
+from posthog.workload_identity import (
+    SubjectTokenSource as SubjectTokenSource,
+    WorkloadExchangeEvent as WorkloadExchangeEvent,
+    WorkloadIdentity as WorkloadIdentity,
+    WorkloadIdentityError as WorkloadIdentityError,
+    file_subject_token as file_subject_token,
+    gcp_subject_token as gcp_subject_token,
+)
 
 __version__ = VERSION
 
@@ -403,6 +411,11 @@ Attributes:
         feature flag evaluation and remote config payloads.
     personal_api_key: Deprecated alias for secret_key.
     poll_interval: Seconds between local feature flag definition refreshes.
+        Defaults to 30. Values below 5, including negative values, are raised to
+        5 with a warning. ``0`` or ``None`` disables background polling. A
+        value that isn't a number, such as a string read from an environment
+        variable, falls back to 30 with a warning, and a value above one year
+        is lowered to one year.
     disable_geoip: Whether to disable server-side GeoIP enrichment. Defaults to
         True.
     is_server: Whether events are emitted from a server-side runtime. Defaults to
@@ -459,9 +472,13 @@ Attributes:
         ``super_properties`` and ``super_options`` fill in before it runs, so
         it can change or remove them.
     enable_local_evaluation: Whether to poll feature flag definitions for local
-        evaluation when a personal API key is configured.
+        evaluation when a personal API key or a flag definition cache provider is
+        configured. With a key, ``False`` only stops background polling.
+        Deprecated: use ``poll_interval=0`` instead. In 9.0.0,
+        ``enable_local_evaluation=False`` will turn local evaluation off.
     flag_definition_cache_provider: Optional external cache provider for sharing
-        feature flag definitions across workers.
+        feature flag definitions across workers. Without secret_key, definitions
+        are read only from this cache.
     capture_exception_code_variables: Capture local variable values on exception
         stack frames.
     capture_trace_context: When OpenTelemetry is installed and a valid span is
@@ -524,7 +541,7 @@ secret_key = None  # type: Optional[str]
 personal_api_key = None  # type: Optional[str]  # Deprecated: use secret_key
 # Preferred project token setting; takes precedence over the legacy api_key alias.
 project_api_key = None  # type: Optional[str]
-poll_interval = 30  # type: int
+poll_interval = 30  # type: Optional[float]
 disable_geoip = True  # type: bool
 is_server = True  # type: bool
 feature_flags_request_timeout_seconds = 3  # type: float
@@ -541,7 +558,7 @@ project_root = None  # type: Optional[str]
 privacy_mode = False  # type: bool
 before_send = None  # type: Optional[BeforeSendCallback]
 # Whether to enable feature flag polling for local evaluation by default. Defaults to True.
-# We recommend setting this to False if you are only using the personalApiKey for evaluating remote config payloads via `get_remote_config_payload` and not using local evaluation.
+# Deprecated as a way to stop polling: set `poll_interval` to 0 or None instead.
 enable_local_evaluation = True  # type: bool
 flag_definition_cache_provider = None  # type: Optional[FlagDefinitionCacheProvider]
 # Captures full AI content in AI SDK wrapper events: skips truncation and
@@ -1440,6 +1457,11 @@ def get_feature_flag_keys_by_evaluation_runtime(
 def load_feature_flags():
     """
     Load feature flag definitions from PostHog.
+
+    Requires ``secret_key``. Fetches definitions synchronously on the calling
+    thread, and starts background polling every ``poll_interval`` seconds
+    unless ``poll_interval`` is ``0`` or ``None``, or
+    ``enable_local_evaluation=False``.
 
     Examples:
         ```python
