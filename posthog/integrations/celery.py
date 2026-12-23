@@ -152,6 +152,7 @@ class PosthogCeleryIntegration:
         signals.task_success.connect(self._on_task_success, weak=False)
         signals.task_failure.connect(self._on_task_failure, weak=False)
         signals.task_retry.connect(self._on_task_retry, weak=False)
+        signals.task_postrun.connect(self._on_task_postrun, weak=False)
         signals.before_task_publish.connect(self._on_before_task_publish, weak=False)
         signals.after_task_publish.connect(self._on_after_task_publish, weak=False)
 
@@ -170,6 +171,7 @@ class PosthogCeleryIntegration:
         self._signals.task_success.disconnect(self._on_task_success)
         self._signals.task_failure.disconnect(self._on_task_failure)
         self._signals.task_retry.disconnect(self._on_task_retry)
+        self._signals.task_postrun.disconnect(self._on_task_postrun)
         self._signals.before_task_publish.disconnect(self._on_before_task_publish)
         self._signals.after_task_publish.disconnect(self._on_after_task_publish)
 
@@ -371,6 +373,15 @@ class PosthogCeleryIntegration:
             },
             **kwargs,
         )
+
+    def _on_task_postrun(self, *args, **kwargs):
+        # Ignore and Reject send no success, failure or retry signal, so the
+        # context entered in task_prerun is still open. For other outcomes it
+        # is already closed, and exiting it again does nothing.
+        request = getattr(kwargs.get("sender"), "request", None)
+        ctx = getattr(request, "_posthog_ctx", None)
+        if ctx is not None:
+            ctx.__exit__(None, None, None)
 
     def _handle_task_end(
         self,

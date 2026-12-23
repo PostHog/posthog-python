@@ -4,6 +4,8 @@ from types import ModuleType
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from celery import Celery
+from celery.exceptions import Ignore, Reject
 from parameterized import parameterized
 
 from posthog import contexts
@@ -36,6 +38,7 @@ class TestPosthogCeleryIntegration(unittest.TestCase):
         "task_success",
         "task_failure",
         "task_retry",
+        "task_postrun",
         "before_task_publish",
         "after_task_publish",
         "worker_process_shutdown",
@@ -978,3 +981,27 @@ class TestCeleryContextOptionsOnTheWire(unittest.TestCase):
                 "celery task success": personless,
             },
         )
+
+
+class TestCeleryTaskEndedEarly(unittest.TestCase):
+    """Ignore and Reject end a task without a success, failure or retry signal."""
+
+    @parameterized.expand([("ignore", Ignore()), ("reject", Reject("no"))])
+    def test_context_is_closed(self, _name, outcome):
+        app = Celery("ended-early")
+
+        @app.task
+        def end_early():
+            raise outcome
+
+        integration = PosthogCeleryIntegration(client=Mock())
+        integration.instrument()
+        self.addCleanup(integration.uninstrument)
+
+        with contexts.new_context(fresh=True):
+            contexts.identify_context("caller")
+
+            end_early.apply()
+
+            self.assertEqual(contexts.get_context_distinct_id(), "caller")
+            self.assertEqual(contexts.get_tags(), {})
