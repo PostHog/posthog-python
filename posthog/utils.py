@@ -95,8 +95,13 @@ def _normalize_timestamp(timestamp: Union[datetime, str]) -> str:
             raise ValueError(
                 f"Invalid timestamp {timestamp!r}. Expected an ISO 8601 datetime string."
             ) from None
-    else:
+    elif isinstance(timestamp, datetime):
         parsed_timestamp = timestamp
+    else:
+        raise ValueError(
+            f"Invalid timestamp of type {type(timestamp).__name__}. "
+            "Expected a datetime or an ISO 8601 datetime string."
+        )
     return _rfc3339_timestamp(guess_timezone(parsed_timestamp))
 
 

@@ -1,10 +1,12 @@
 import importlib
 import unittest
+from datetime import datetime, timezone
 from unittest import mock
 
 from parameterized import parameterized
 
 import posthog
+import posthog.capture_send
 
 from posthog.client import Client
 from posthog.test.logging_helpers import assert_before_send_failure_logged
@@ -78,6 +80,46 @@ class TestClient(unittest.TestCase):
             self.assertEqual(enqueued_msg["properties"]["original"], "value")
             self.assertEqual(len(processed_events), 1)
             self.assertEqual(processed_events[0]["event"], "test_event")
+
+    def test_before_send_invalid_timestamp_falls_back_to_current_utc_time(self):
+        """A timestamp before_send can't hand to capture is replaced, not fatal."""
+        now = datetime(2026, 6, 27, 12, 30, tzinfo=timezone.utc)
+
+        def set_bad_timestamp(event):
+            if event["event"] == "bad_timestamp":
+                event["timestamp"] = "not-a-timestamp"
+            return event
+
+        # Run the real sender (the class patches it out) so the event goes
+        # through the v1 wire conversion; only the HTTP post is stubbed.
+        with (
+            mock.patch(
+                "posthog.client._send_v1_batch", new=posthog.capture_send._send_v1_batch
+            ),
+            mock.patch("posthog.capture_send._post_v1") as mock_post,
+            mock.patch(
+                "posthog.capture_event.datetime", wraps=datetime
+            ) as mock_datetime,
+            mock.patch("posthog.capture_event.log.warning") as mock_warning,
+        ):
+            mock_post.return_value = mock.Mock(
+                status_code=200, headers={}, json=lambda: {"results": {}}, text=""
+            )
+            mock_datetime.now.return_value = now
+            client = Client(
+                FAKE_TEST_API_KEY,
+                on_error=self.set_fail,
+                before_send=set_bad_timestamp,
+                sync_mode=True,
+            )
+            client.capture("bad_timestamp", distinct_id="user1")
+
+        mock_post.assert_called_once()
+        msg = mock_post.call_args.args[2]["batch"][0]
+        self.assertEqual(msg["event"], "bad_timestamp")
+        self.assertEqual(msg["timestamp"], "2026-06-27T12:30:00.000000+00:00")
+        mock_warning.assert_called_once()
+        self.assertNotIn("not-a-timestamp", repr(mock_warning.call_args))
 
     def test_before_send_callback_replacing_uuid_changes_the_returned_uuid(self):
         """capture()'s return value must match the uuid on the wire event."""
