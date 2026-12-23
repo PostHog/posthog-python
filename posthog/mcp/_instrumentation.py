@@ -267,9 +267,7 @@ def _captured_parameters(
 def _set_error(event: Dict[str, Any], error: Any, capture_error_messages: bool) -> None:
     withhold = not capture_error_messages
     # Only an exception has a type and a stack worth keeping without its text.
-    event["error"] = capture_exception(
-        "" if withhold and not isinstance(error, BaseException) else error
-    )
+    event["error"] = capture_exception(error, withhold_text=withhold)
     event["withhold_error_text"] = withhold
 
 
