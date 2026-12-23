@@ -65,7 +65,11 @@ are on by default. Missing-capability reporting and feedback collection remain o
 ```python
 from posthog.mcp import MCPAnalyticsOptions, instrument
 
-instrument(server, posthog, MCPAnalyticsOptions(capture_model=False, enable_conversation_id=False))
+instrument(
+    server,
+    posthog,
+    MCPAnalyticsOptions(capture_model=False, enable_conversation_id=False),
+)
 ```
 
 Set `server_build` to connect each MCP event to the exact deployed code. Use an
@@ -109,9 +113,16 @@ instrument(
 | `capture_error_messages` | `$mcp_error_message` and the `$exception` value are `Tool <name> returned an error`, or `tools/list returned an error` and the like for a failed listing or resource read. The failure and `$mcp_error_type` are still captured, and so is `$mcp_error_status` on a tool call. |
 
 An option that is off skips the work, not only the property: the SDK does not
-serialize, sanitize or truncate that payload, so a large result adds nothing to
-the call. `before_send` runs after that work, so use it to edit a payload you
-still want and these options to leave one out.
+build, sanitize or truncate that payload. `before_send` runs after that work, so
+use it to edit a payload you still want and these options to leave one out.
+
+`$mcp_response_bytes` on `$mcp_tool_call` shows which tools return enough to fill
+an agent's context. It is the UTF-8 size, as JSON, of the `content` and
+`structuredContent` the tool returned, before redaction and truncation and
+without the conversation handle. It is only a number, so it is sent with
+`capture_responses=False` too, which takes one serialization of the result:
+about 1 ms for 1 MB. Bytes are a proxy for tokens, and images and other base64
+data count in full. To leave it out, delete it in `before_send`.
 
 A tool error often repeats its arguments, and an `isError` result's content is
 part of `$mcp_response`. To keep argument values out of failures, turn all three
@@ -252,9 +263,7 @@ instrument(
     posthog,
     MCPAnalyticsOptions(
         resolve_input_aliases=lambda tool_name: (
-            {"location": ["city", "place"]}
-            if tool_name == "weather-current"
-            else None
+            {"location": ["city", "place"]} if tool_name == "weather-current" else None
         )
     ),
 )
@@ -619,7 +628,7 @@ factories internally. Nothing extra to add, as long as `instrument()` runs first
 ```python
 server = FastMCP("my-server", stateless_http=True)
 instrument(server, posthog)
-server.run(transport="streamable-http")   # already wired
+server.run(transport="streamable-http")  # already wired
 ```
 
 ### Manual path, required when you build the app yourself
@@ -643,7 +652,7 @@ This is also the path for a custom `PostHogMCP` dispatcher (you own the ASGI app
 where you leave `server=` out and read the recovered session per request:
 
 ```python
-sess = get_mcp_session(request)   # sess.session_id, sess.client_name, ...
+sess = get_mcp_session(request)  # sess.session_id, sess.client_name, ...
 ```
 
 ### Or skip the middleware entirely: conversation ids

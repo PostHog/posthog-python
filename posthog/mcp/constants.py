@@ -115,6 +115,7 @@ class PostHogMCPAnalyticsProperty:
     PARAMETERS = "$mcp_parameters"
     RESOURCE_NAME = "$mcp_resource_name"
     RESPONSE = "$mcp_response"
+    RESPONSE_BYTES = "$mcp_response_bytes"
     SERVER_NAME = "$mcp_server_name"
     SERVER_BUILD = "$mcp_server_build"
     SERVER_VERSION = "$mcp_server_version"

@@ -188,6 +188,7 @@ def _wrap_tool_manager_call(server: Any, data: MCPAnalyticsData) -> None:
             # tools whose output schema we declared the key on — clients that read
             # structuredContent never see the text block), and the prompt-back text
             # block on the minting response only.
+            tool_result = result
             delivered = False
             if lifecycle.conversation_id:
                 if lifecycle.mirrors_output_instructions:
@@ -204,6 +205,7 @@ def _wrap_tool_manager_call(server: Any, data: MCPAnalyticsData) -> None:
                 result,
                 (time.monotonic() - start) * 1000,
                 conversation_id_delivered=delivered,
+                tool_result=tool_result,
             )
             return result
         finally:
