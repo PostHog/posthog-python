@@ -1954,7 +1954,7 @@ class TestMalformedCacheData(TestFlagDefinitionCacheProvider):
         self.assertEqual(len(client.feature_flags), 2)
 
     @mock.patch("posthog.client.get")
-    def test_flags_load_without_group_type_mapping_and_cohorts(self, mock_get):
+    def test_missing_group_type_mapping_and_cohorts_load_as_empty(self, mock_get):
         self.cache_provider.should_fetch_return_value = False
         self.cache_provider.stored_data = {
             "flags": [{"key": "x", "active": True, "filters": {}}]
@@ -1964,10 +1964,7 @@ class TestMalformedCacheData(TestFlagDefinitionCacheProvider):
         client._load_feature_flags()
 
         self.assertEqual([flag["key"] for flag in client.feature_flags], ["x"])
-        # Unknown to config version 2 flags, and empty to version 1 flags.
-        self.assertIsNone(client.group_type_mapping)
-        snapshot = client._local_evaluation_snapshot()
-        self.assertEqual(snapshot["group_type_mapping"], {})
+        self.assertEqual(client.group_type_mapping, {})
         self.assertEqual(client.cohorts, {})
         mock_get.assert_not_called()
 

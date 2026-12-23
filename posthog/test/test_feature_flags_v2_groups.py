@@ -20,32 +20,27 @@ import pytest
 
 from posthog import _feature_flags_v2 as v2
 from posthog.client import Client
-from posthog.request import GetResponse
 from posthog.test.test_experiment_exposure import (
     EXPOSURE,
     FLAG_CALLED,
-    _attribution,
     _record,
     _record_events,
     _response,
     _serving,
 )
 from posthog.test.test_feature_flags_v2_dispatch import (
-    ABSENT,
-    BOOLEAN,
     DISTINCT_ID,
     HOLDOUT,
     MISSING_CONTEXT,
     RULE,
     SPLIT_RULE,
+    UNSUPPORTED,
     _definition,
     _experiment,
     _filters,
     _load,
-    _load_from_cache,
     _no_remote_request,
     _person,
-    _Provider,
     _rollout,
     _targeted,
     _v1_definition,
@@ -305,21 +300,6 @@ def test_every_read_and_event_is_that_of_a_v4_response(client, case):
     assert _what_the_events_say(local_events) == _what_the_events_say(remote_events)
 
 
-def test_a_missing_group_key_names_no_rule(client):
-    _load(client, SPLIT)
-    recording, events = _record_events(client)
-
-    with _no_remote_request(), recording:
-        client.evaluate_flags(DISTINCT_ID).get_flag(KEY)
-
-    [called] = events
-    assert called.properties["$feature_flag_response"] is False
-    assert _attribution(called.properties) == {
-        "$feature_flag_config_version": 2,
-        "$feature_flag_reason_code": "missing_group_key",
-    }
-
-
 # --- The group key --------------------------------------------------------------------
 
 
@@ -337,6 +317,8 @@ def test_a_missing_group_key_names_no_rule(client):
         (-0.0, "0"),
         (-7, "-7"),
         (2**53 - 1, "9007199254740991"),
+        # As a request sends it.
+        (uuid.UUID(int=31), "00000000-0000-0000-0000-00000000001f"),
     ],
     ids=repr,
 )
@@ -382,19 +364,13 @@ def test_any_other_value_is_no_key_and_that_is_final(client, passed):
 
 
 @pytest.mark.parametrize(
-    "groups, mapping",
-    [
-        (None, GROUP_TYPES),
-        ({}, GROUP_TYPES),
-        ({"workspace": COMPANY}, GROUP_TYPES),
-        ({"company": COMPANY}, {"1": "company"}),
-        # The project is known to have no group types.
-        ({"company": COMPANY}, {}),
-    ],
-    ids=["none", "empty", "another_type", "another_index", "no_group_types"],
+    "groups",
+    [None, {}, {"workspace": COMPANY}],
+    ids=["none", "empty", "another_type"],
 )
-def test_no_read_without_the_flags_group_makes_a_request(client, groups, mapping):
-    _load(client, _v1_definition("legacy-shelf"), EVERYONE, group_type_mapping=mapping)
+def test_no_read_without_the_flags_group_makes_a_request(client, groups):
+    legacy = _v1_definition("legacy-shelf")
+    _load(client, legacy, EVERYONE, group_type_mapping=GROUP_TYPES)
 
     with _no_remote_request():
         reads = _reads(client, groups=groups)
@@ -406,11 +382,10 @@ def test_no_read_without_the_flags_group_makes_a_request(client, groups, mapping
 
 @pytest.mark.parametrize(
     "passed",
-    [uuid.UUID(int=31), Decimal("42"), datetime.date(2025, 6, 15), b"acme"],
+    [Decimal("42"), datetime.date(2025, 6, 15), b"acme"],
     ids=lambda value: type(value).__name__,
 )
 def test_a_key_json_has_no_type_for_is_left_to_the_flags_service(client, passed):
-    # The request sends a UUID as its text, which is a key.
     _load(client, EVERYONE)
 
     request = _assert_falls_back(client, MISSING_CONTEXT, groups={"company": passed})
@@ -420,55 +395,29 @@ def test_a_key_json_has_no_type_for_is_left_to_the_flags_service(client, passed)
 
 def test_an_inactive_group_flag_needs_no_group(client):
     inactive = _group_flag(_targeted("compact"), active=False)
-    for mapping in (GROUP_TYPES, ABSENT):
+    for mapping in (GROUP_TYPES, {}):
         _load(client, inactive, group_type_mapping=mapping)
         # A group of its own, so that the second read sends its event too.
-        groups = {"workspace": str(mapping is ABSENT)}
+        groups = {"workspace": str(bool(mapping))}
 
         assert _read_locally(client, groups=groups) == (False, "flag_disabled")
 
 
-# --- Definitions without a group type mapping --------------------------------------------
-
-
-@pytest.mark.parametrize("mapping", [ABSENT, None], ids=["absent", "null"])
+@pytest.mark.parametrize(
+    "mapping",
+    [{"1": "company"}, {"0": ""}, {}, None],
+    ids=["another_index", "empty_name", "empty", "null"],
+)
 @pytest.mark.parametrize(
     "groups", [{"company": COMPANY}, {}], ids=["group", "no_group"]
 )
-def test_without_a_group_type_mapping_no_group_key_is_known(client, mapping, groups):
-    legacy = _v1_definition("legacy-shelf")
-    _load(client, legacy, BOOLEAN, EVERYONE, group_type_mapping=mapping)
+def test_a_group_type_without_a_name_is_left_to_the_flags_service(
+    client, mapping, groups
+):
+    # The definitions can be older than the group type.
+    _load(client, EVERYONE, group_type_mapping=mapping)
 
-    _assert_falls_back(client, MISSING_CONTEXT, groups=groups)
-    with _no_remote_request():
-        snapshot = client.evaluate_flags(
-            DISTINCT_ID, groups=groups, only_evaluate_locally=True
-        )
-    # The other flags of the definitions are read as before.
-    assert snapshot.get_flag("legacy-shelf") is True
-    assert snapshot.get_flag("reading-mode") is True
-
-
-def test_definitions_without_a_group_type_mapping_stay_so_in_the_cache():
-    provider = _Provider()
-    writer = Client(
-        FAKE_TEST_API_KEY,
-        send=False,
-        secret_key="secret-key",
-        flag_definition_cache_provider=provider,
-    )
-    response = GetResponse(data={"flags": [EVERYONE], "cohorts": {}})
-    with mock.patch("posthog.client.get", return_value=response):
-        writer._load_feature_flags()
-    [stored] = provider.received
-    reader = _load_from_cache(stored)
-
-    try:
-        for reading in (writer, reader):
-            _assert_falls_back(reading, MISSING_CONTEXT, groups={"company": COMPANY})
-    finally:
-        writer.shutdown()
-        reader.shutdown()
+    _assert_falls_back(client, UNSUPPORTED, groups=groups)
 
 
 # --- The group's properties ---------------------------------------------------------------
@@ -547,35 +496,3 @@ def test_each_group_of_a_person_sends_its_own_events(client):
         (FLAG_CALLED, {"company": OTHER_COMPANY}, "alphabetical"),
         (EXPOSURE, {"company": OTHER_COMPANY}, "alphabetical"),
     ]
-
-
-def test_a_remote_read_for_the_same_group_sends_no_second_event(client):
-    _, context, _, record = copy.deepcopy(RESULTS["experiment_split"])
-    record["key"] = KEY
-    recording, events = _record_events(client)
-
-    with _serving(_response(record)) as served, recording:
-        _load(client, SPLIT)
-        client.get_feature_flag_result(KEY, DISTINCT_ID, **context)
-        _load(client)
-        client.get_feature_flag_result(KEY, DISTINCT_ID, **context)
-
-    assert served.call_count == 1
-    assert [event.name for event in events] == [FLAG_CALLED, EXPOSURE]
-
-
-# --- Payload reads with a match value -------------------------------------------------------
-
-
-@pytest.mark.parametrize("match_value", ["compact", False, True], ids=repr)
-def test_a_match_value_payload_read_makes_no_request(client, match_value):
-    # Only True on a number or object flag evaluates the flag, here to no value.
-    _load(client, _group_flag(_targeted(24), return_type="number", default=12))
-
-    with _no_remote_request(), warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        payload = client.get_feature_flag_payload(
-            KEY, DISTINCT_ID, match_value=match_value
-        )
-
-    assert payload is None

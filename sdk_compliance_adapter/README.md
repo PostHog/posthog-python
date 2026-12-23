@@ -70,7 +70,9 @@ explicit property matching; it does not change the SDK's default matching mode.
 
 The adapter also advertises `feature_flags_local_evaluation_v2`: the SDK asks for
 definitions with `v=2` and evaluates config version 2 flags locally. A read with
-`allow_remote_fallback: true` (above) sends its flag-called events.
+`allow_remote_fallback: true` (above) sends its flag-called events. With
+`feature_flags_json_group_keys_v1` the harness also passes group keys that are not
+strings, which `/get_feature_flag` gives to the SDK unchanged.
 
 The adapter is sequential (it does not advertise parallel-test support).
 

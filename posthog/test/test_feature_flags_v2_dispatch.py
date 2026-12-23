@@ -178,6 +178,13 @@ def _definition(
     }
 
 
+def _group_gate(key: str, group_type_index: int, *, active: bool = True):
+    """A flag that is on for every group of a group type."""
+    filters = _filters(_targeted(True))
+    filters["aggregation_group_type_index"] = group_type_index
+    return _definition(key, filters, active=active)
+
+
 def _v1_definition(
     key: str, *, variant: Optional[str] = None, **filters: Any
 ) -> Dict[str, Any]:
@@ -266,11 +273,10 @@ def _load(
         "group_type_mapping": group_type_mapping,
         "cohorts": {},
         "property_matching_version": property_matching_version,
-        "timezone": timezone,
     }
-    client._update_flag_state(
-        {field: value for field, value in data.items() if value is not ABSENT}
-    )
+    if timezone is not ABSENT:
+        data["timezone"] = timezone
+    client._update_flag_state(data)
 
 
 @contextlib.contextmanager
@@ -1156,13 +1162,17 @@ def test_the_load_warning_names_a_config_version_2_dependency_and_document(clien
             _definition("paused-shelf", UNKNOWN_RULE_FIELD["filters"], active=False),
             # Of another config version, so unsupported even while inactive.
             _definition("paused-future", UNKNOWN_VERSION["filters"], active=False),
+            # The definitions name group type 0 only, which an inactive flag never needs.
+            _group_gate("company-shelf", 0),
+            _group_gate("workspace-shelf", 1),
+            _group_gate("paused-workspace-shelf", 1, active=False),
         )
         client._warn_unresolvable_flags()
 
     [message] = [call.args[0] for call in warning.call_args_list]
     assert (
         "(reason: unsupported_definition): after-reading-mode, future-format, "
-        "paused-future." in message
+        "paused-future, workspace-shelf." in message
     )
 
 
@@ -1411,6 +1421,7 @@ NO_PAYLOAD_MATCHES = {
     "undecided_number_false": (NUMBER_NEEDS_PLAN, False),
     "object_false": (OBJECT, False),
     "object_string": (OBJECT, "wide"),
+    "group_flag": (_group_gate("company-shelf", 0), True),
 }
 
 LOCAL_ONLY = [pytest.param(False, id="default"), pytest.param(True, id="local_only")]
@@ -2008,11 +2019,9 @@ def test_the_identity_of_version_1_definitions_is_unchanged():
         ensure_ascii=True,
     )
 
-    identity = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-    assert Client._hash_flag_definitions(data) == identity
-    # They read a cache entry without a group type mapping as one with an empty mapping.
-    del data["group_type_mapping"]
-    assert Client._hash_flag_definitions(data) == identity
+    assert Client._hash_flag_definitions(data) == (
+        hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    )
 
 
 # --- Publication ----------------------------------------------------------------------
@@ -2155,7 +2164,7 @@ RULE_REASONS = {
 
 def _replay_through_client(case: Dict[str, Any]) -> Tuple[Any, Any, List[Any]]:
     context = case["context"]
-    # Only the group corpus has these.
+    # Only the cases about groups have these.
     groups = {name: context.get(name) for name in ("groups", "group_properties")}
     key = case["flag"]["key"]
     definition = _definition(key, case["config"], active=case["flag"]["active"])
@@ -2270,4 +2279,4 @@ def test_the_client_replay_covers_the_corpora():
         len(unknown_timezone),
         len(succeeding) - len(reachable),
         len(REPLAYED) - len(succeeding),
-    ) == (236, 8, 4, 9, 60)
+    ) == (236, 8, 4, 9, 61)

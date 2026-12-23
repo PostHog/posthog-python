@@ -20,7 +20,8 @@ partly evaluated. :func:`_evaluate` returns exactly one of:
 - :class:`_Inconclusive`: the evaluator needs something it does not have, such as a
   property the caller did not pass. Evaluation stops there. It does not skip a rule it
   cannot decide to try a later one, because an earlier rule that matches is terminal.
-- :class:`_Unsupported`: the parser rejected the document.
+- :class:`_Unsupported`: the parser rejected the document, or the definitions do not
+  name the flag's group type.
 - :class:`_EvaluationError`: a property value or a regular expression is invalid.
 
 None of them is a guess. A caller that cannot use the result must fall back to the
@@ -63,6 +64,7 @@ from typing import (
     TypeGuard,
     Union,
 )
+from uuid import UUID
 
 from .feature_flags import (
     InconclusiveMatchError,
@@ -237,10 +239,10 @@ class _Inconclusive:
 
 @dataclass(frozen=True)
 class _Unsupported:
-    """The parser rejected the document.
+    """The parser rejected the document, or the definitions do not name its group type.
 
     ``kind`` is ``"malformed"`` for a document that breaks the configuration format,
-    and ``"unsupported"`` for a format this evaluator does not read. ``field`` names
+    and ``"unsupported"`` for one that this evaluator cannot read. ``field`` names
     what was rejected.
     """
 
@@ -375,14 +377,13 @@ class _Groups:
     """The groups a read passed, by group type name.
 
     Attributes:
-        types: The project's group type names by index, or ``None`` when the loaded
-            definitions do not say, so that no group key is known.
+        types: The project's group type names by index, as the definitions have them.
         keys: The key of each group.
         properties: The properties of each group.
         properties_complete: Whether each map holds every property of its group.
     """
 
-    types: Optional[Mapping[str, str]]
+    types: Mapping[str, str]
     keys: Mapping[str, Any]
     properties: Mapping[str, Optional[Mapping[str, Any]]]
     properties_complete: bool = False
@@ -416,7 +417,7 @@ class _Context:
     explicit_exact_matching: bool
     timezone: Optional[datetime.tzinfo] = None
     now: Optional[datetime.datetime] = None
-    groups: _Groups = _Groups(None, {}, {})
+    groups: _Groups = _Groups({}, {}, {})
 
 
 # --- Parser --------------------------------------------------------------------------
@@ -835,6 +836,22 @@ def _read_operand(name: str, value: Any) -> Any:
 # --- Evaluation ----------------------------------------------------------------------
 
 
+def _with_named_group_type(
+    config: Union[_Config, _Unsupported], group_types: Mapping[str, str]
+) -> Union[_Config, _Unsupported]:
+    """The config, or unsupported when the definitions do not name its group type.
+
+    The definitions can be older than the group type, which the flags service knows.
+    """
+    if (
+        isinstance(config, _Config)
+        and config.group_type_index is not None
+        and not group_types.get(str(config.group_type_index))
+    ):
+        return _Unsupported("unsupported", "aggregation_group_type_index")
+    return config
+
+
 def _evaluate(
     config: Union[_Config, _Unsupported], context: _Context, *, active: bool = True
 ) -> _Outcome:
@@ -854,6 +871,7 @@ def _evaluate_with_hash(
     active: bool = True,
 ) -> _Outcome:
     """Test seam: ``draw(use, seed, subject)`` replaces every hash an evaluation draws."""
+    config = _with_named_group_type(config, context.groups.types)
     if _is_other_config_version(config):
         # Only a version 2 document makes the flag a disabled version 2 flag.
         return config
@@ -896,11 +914,9 @@ def _for_group(context: _Context, group_type_index: int) -> Optional[_Context]:
     """The context with the group of a group type in the place of the person, or
     ``None`` without a usable key for that group type."""
     groups = context.groups
-    if groups.types is None:
-        raise _unusable_context("The definitions have no group type mapping")
-    group_type = groups.types.get(str(group_type_index))
-    key = None if group_type is None else _group_key(groups.keys.get(group_type))
-    if group_type is None or key is None:
+    group_type = groups.types[str(group_type_index)]
+    key = _group_key(groups.keys.get(group_type))
+    if key is None:
         return None
     passed = groups.properties.get(group_type)
     properties = _without_known_absent_markers(passed or {})
@@ -917,11 +933,13 @@ def _for_group(context: _Context, group_type_index: int) -> Optional[_Context]:
 def _group_key(value: Any) -> Optional[str]:
     """The targeting key of a group, or ``None`` for a value that is not a key.
 
-    A type JSON does not have is inconclusive. The request encoder can turn it into a
-    key, as it does with a UUID.
+    A UUID is read as the text that a request sends. Any other type JSON does not have
+    is inconclusive.
     """
     if isinstance(value, str):
         return value or None
+    if isinstance(value, UUID):
+        return str(value)
     if _is_safe_number(value) and value == int(value):
         return str(int(value))
     if value is None or isinstance(value, (bool, int, float, list, dict)):
@@ -1646,10 +1664,12 @@ def _config_for(
 
 
 def _unresolved_reason(
-    definition: Mapping[str, Any], parsed: Mapping[Any, _ParsedDefinition]
+    definition: Mapping[str, Any],
+    parsed: Mapping[Any, _ParsedDefinition],
+    group_types: Mapping[str, str],
 ) -> Optional[UnresolvedFlagReason]:
-    """The reason the definition alone leaves the flag unresolved, known on load."""
-    config = _config_for(definition, parsed)
+    """The reason the definitions alone leave the flag unresolved, known on load."""
+    config = _with_named_group_type(_config_for(definition, parsed), group_types)
     if _is_other_config_version(config) or (
         definition.get("active") and isinstance(config, _Unsupported)
     ):
@@ -1660,6 +1680,7 @@ def _unresolved_reason(
 def _match_value_has_no_payload(
     definition: Mapping[str, Any],
     parsed: Mapping[Any, _ParsedDefinition],
+    group_types: Mapping[str, str],
     match_value: Any,
 ) -> bool:
     """Whether a match value has no payload in the flag, without evaluating it.
@@ -1669,7 +1690,7 @@ def _match_value_has_no_payload(
     render as True. So for a definition that is inactive or supported, only True on a
     flag that returns a number or an object needs the flag evaluated.
     """
-    if _unresolved_reason(definition, parsed) is not None:
+    if _unresolved_reason(definition, parsed, group_types) is not None:
         return False
     filters = definition.get("filters")
     returns_payloads = isinstance(filters, Mapping) and filters.get("return_type") in (

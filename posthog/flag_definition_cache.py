@@ -108,9 +108,8 @@ class FlagDefinitionCacheProvider(Protocol):
           and a ``secret_key`` is configured. Data is malformed unless it is a
           dict whose ``flags`` is a list of dicts each with a non-blank string
           ``key`` and a ``filters`` dict or ``None``, and whose ``group_type_mapping`` and
-          ``cohorts`` are dicts when present. Missing ``cohorts`` are read as
-          empty. A missing ``group_type_mapping`` leaves the project's group types
-          unknown. A ``flags_v2`` that is a list is checked like ``flags``; any
+          ``cohorts`` are dicts when present. When missing, those two are read
+          as empty. A ``flags_v2`` that is a list is checked like ``flags``; any
           other value, such as ``None``, counts as omitted.
         - `on_flag_definitions_received()` errors are logged but flags remain in memory
         - `shutdown()` errors are logged but shutdown continues

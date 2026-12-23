@@ -263,8 +263,6 @@ class _LocalEvaluationSnapshot(FlagDefinitionCacheData):
     parsed_v2_definitions: Dict[str, _ParsedDefinition]
     # The project's timezone, or None when it is unknown.
     project_timezone: Optional[tzinfo]
-    # The group type mapping, or None when the definitions had none.
-    group_types: Optional[Dict[str, str]]
 
 
 # The field of the external definition cache that holds the definitions whose config
@@ -305,8 +303,8 @@ def _check_cached_flags(flags: Any, field: str) -> None:
 
 
 def _validated_cache_data(data: Any) -> FlagDefinitionCacheData:
-    """Cache provider data checked before anything is published, with missing
-    ``cohorts`` read as empty.
+    """Cache provider data checked before anything is published, with a missing
+    ``group_type_mapping`` or ``cohorts`` read as empty.
 
     Raises ``_MalformedFlagDefinitionCacheData`` with the reason otherwise.
     """
@@ -322,9 +320,10 @@ def _validated_cache_data(data: Any) -> FlagDefinitionCacheData:
         _check_cached_flags(data[_V2_FLAGS_CACHE_FIELD], _V2_FLAGS_CACHE_FIELD)
     else:
         validated.pop(_V2_FLAGS_CACHE_FIELD, None)
-    validated.setdefault("cohorts", {})
     for field in ("group_type_mapping", "cohorts"):
-        if field in validated and not isinstance(validated[field], dict):
+        if field not in data:
+            validated[field] = {}
+        elif not isinstance(data[field], dict):
             raise _MalformedFlagDefinitionCacheData(f"{field} is not a dict")
     return cast(FlagDefinitionCacheData, validated)
 
@@ -4976,13 +4975,11 @@ class Client(object):
         v1_flags, v2_flags = _split_by_config_version(self.feature_flags or [])
         data: Dict[str, Any] = {
             "flags": v1_flags,
+            "group_type_mapping": self.group_type_mapping or {},
             "cohorts": self.cohorts or {},
             "minimal_flag_called_events": self._minimal_flag_called_events,
             "property_matching_version": self._property_matching_version,
         }
-        if self.group_type_mapping is not None:
-            # Left out when the definitions had none, as the group types are then unknown.
-            data["group_type_mapping"] = self.group_type_mapping
         if v2_flags:
             # Left out without such flags, so the data stays as before for them.
             data[_V2_FLAGS_CACHE_FIELD] = v2_flags
@@ -5003,7 +5000,7 @@ class Client(object):
         inputs: Dict[str, Any] = {
             "flags": flags,
             "cohorts": data["cohorts"],
-            "group_type_mapping": data.get("group_type_mapping", {}),
+            "group_type_mapping": data["group_type_mapping"],
             "property_matching_version": data.get("property_matching_version", 1),
         }
         timezone_name = _timezone_name(data)
@@ -5039,9 +5036,7 @@ class Client(object):
             _parsed_v2_definitions = _parse_definitions(flags)
         if _project_timezone is None:
             _project_timezone = _read_project_timezone(data)
-        # None leaves the group types unknown to config version 2 flags. Version 1
-        # flags read it as empty.
-        group_type_mapping = data.get("group_type_mapping")
+        group_type_mapping = data["group_type_mapping"]
         cohorts = data["cohorts"]
         property_matching_version = data.get("property_matching_version", 1)
         # Absent server-controlled metadata resets to its legacy default.
@@ -5121,7 +5116,9 @@ class Client(object):
                 key = flag["key"]
                 if not _is_config_version_1(flag):
                     reason = _v2_unresolved_reason(
-                        flag, snapshot["parsed_v2_definitions"]
+                        flag,
+                        snapshot["parsed_v2_definitions"],
+                        snapshot["group_type_mapping"],
                     )
                 else:
                     reason = _get_definition_unresolved_reason(
@@ -5189,7 +5186,6 @@ class Client(object):
                 "flag_definition_version": self.flag_definition_version,
                 "parsed_v2_definitions": self._parsed_v2_definitions,
                 "project_timezone": self._project_timezone.zone,
-                "group_types": self.group_type_mapping,
             }
 
     def _flag_definition_cache_provider_is_closed(self) -> bool:
@@ -5722,7 +5718,7 @@ class Client(object):
                     evaluation_context.person_properties
                 ),
                 groups=_Groups(
-                    snapshot["group_types"],
+                    evaluation_context.group_type_mapping,
                     evaluation_context.groups,
                     evaluation_context.group_properties,
                 ),
@@ -6316,7 +6312,10 @@ class Client(object):
                 flag
                 and match_value is not None
                 and _v2_match_value_has_no_payload(
-                    flag, snapshot["parsed_v2_definitions"], match_value
+                    flag,
+                    snapshot["parsed_v2_definitions"],
+                    snapshot["group_type_mapping"],
+                    match_value,
                 )
             ):
                 return FeatureFlagResult.from_value_and_payload(

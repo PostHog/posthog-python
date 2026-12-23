@@ -46,11 +46,11 @@ HASH_VECTORS = _load("hash_sha1_60_v1.json")
 # applicable.
 LOCAL_OUTCOMES = _load("local_outcomes.json")
 
-# A ``not_applicable`` case describes the remote request boundary: the flags service
-# leaves an inactive, deleted or unrequested flag out of its response before it
-# evaluates anything. The evaluator has no such boundary, so these cases are skipped.
+# A ``not_applicable`` case describes the flags service, so it is skipped here. The
+# service leaves an inactive, deleted or unrequested flag out of its response before it
+# evaluates anything, and it knows every group type of the project.
 NOT_APPLICABLE = "not_applicable"
-SKIP_NOT_APPLICABLE = "the case is about the remote request boundary, not the evaluator"
+SKIP_NOT_APPLICABLE = "the case is about the flags service, not a local evaluator"
 
 
 def _corpus_cases(name: str) -> Iterator[Dict[str, Any]]:
@@ -79,16 +79,13 @@ def _local_outcome(expected: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 CASES = [case for name in CORPORA for case in _corpus_cases(name)]
-REPLAYED = [
-    case
-    for case in CASES
-    if _local_outcome(case["expected"])["local_evaluation"] != NOT_APPLICABLE
-]
 SKIPPED = [
     case
     for case in CASES
-    if _local_outcome(case["expected"])["local_evaluation"] == NOT_APPLICABLE
+    if case["id"] in LOCAL_OUTCOMES["not_applicable_cases"]
+    or _local_outcome(case["expected"])["local_evaluation"] == NOT_APPLICABLE
 ]
+REPLAYED = [case for case in CASES if case not in SKIPPED]
 
 
 def _binary64(hexadecimal: str) -> float:
@@ -108,9 +105,9 @@ def _context(raw: Dict[str, Any]) -> v2._Context:
         # A null timezone is one the SDK does not know.
         timezone=None if raw["timezone"] is None else ZoneInfo(raw["timezone"]),
         now=datetime.datetime.fromisoformat(raw["now"].replace("Z", "+00:00")),
-        # Only the group corpus has these.
+        # Only the cases about groups have these.
         groups=v2._Groups(
-            types=raw.get("group_type_mapping"),
+            types=raw.get("group_type_mapping") or {},
             keys=raw.get("groups", {}),
             properties=raw.get("group_properties") or {},
             properties_complete=raw.get("group_properties_complete", False),
@@ -265,26 +262,27 @@ def test_the_replay_covers_every_corpus_case():
         (VALUE_CORPUS, "parse_error"): 11,
         (EXPERIMENT_CORPUS, "success"): 60,
         (EXPERIMENT_CORPUS, "parse_error"): 13,
-        (GROUP_CORPUS, "success"): 17,
+        (GROUP_CORPUS, "success"): 18,
         (GROUP_CORPUS, "error"): 2,
         (GROUP_CORPUS, "parse_error"): 7,
         (LOCAL_CORPUS, "success"): 12,
         (LOCAL_CORPUS, "error"): 4,
+        (LOCAL_CORPUS, "parse_error"): 1,
     }
     local_outcomes = collections.Counter(
         (row["local_evaluation"], row.get("unresolved_reason"))
-        for row in (_local_outcome(case["expected"]) for case in CASES)
+        for row in (_local_outcome(case["expected"]) for case in REPLAYED)
     )
     assert local_outcomes == {
         ("conclusive", None): 245,
         ("inconclusive", "missing_context"): 12,
-        ("inconclusive", "unsupported_definition"): 48,
-        (NOT_APPLICABLE, None): 3,
+        ("inconclusive", "unsupported_definition"): 49,
     }
     assert sorted(case["id"] for case in SKIPPED) == [
         "v2_boolean.eligibility.deleted",
         "v2_boolean.eligibility.inactive",
         "v2_boolean.eligibility.request_filtered",
+        "v2_group.key.unknown_group_type",
     ]
     families = collections.Counter(
         (case["corpus"], case["family"]) for case in REPLAYED
@@ -306,13 +304,13 @@ def test_the_replay_covers_every_corpus_case():
         (EXPERIMENT_CORPUS, "values"): 8,
         (EXPERIMENT_CORPUS, "white_box"): 10,
         (EXPERIMENT_CORPUS, "parser"): 13,
-        (GROUP_CORPUS, "key"): 8,
+        (GROUP_CORPUS, "key"): 7,
         (GROUP_CORPUS, "holdout"): 2,
         (GROUP_CORPUS, "properties"): 6,
-        (GROUP_CORPUS, "assignment"): 3,
+        (GROUP_CORPUS, "assignment"): 4,
         (GROUP_CORPUS, "parser"): 7,
         (LOCAL_CORPUS, "flag_disabled"): 6,
-        (LOCAL_CORPUS, "context"): 10,
+        (LOCAL_CORPUS, "context"): 11,
     }
 
 
