@@ -2419,6 +2419,27 @@ class Client(object):
         """
         _context_identify_context(distinct_id)
 
+    def get_distinct_id(self) -> Optional[str]:
+        """
+        Get the distinct ID the SDK would attribute an event to right now.
+
+        The Python SDK is a server SDK and holds no ambient identity of its own: a
+        distinct ID lives on the current
+        [context](/docs/libraries/python#posthognew_context) and is set by
+        ``identify_context()``. This returns that value when one is set, and ``None``
+        when nothing has identified the current context — including when it is called
+        outside a context.
+
+        This is a local read. It captures no event and makes no network request.
+
+        Returns:
+            The current context's distinct ID, or ``None`` when none is set.
+
+        Category:
+            Identification
+        """
+        return get_context_distinct_id()
+
     def set_context_session(self, session_id: str) -> None:
         """
         Set the session ID for the current context.

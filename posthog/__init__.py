@@ -18,6 +18,9 @@ from posthog.async_client import AsyncClient as AsyncClient
 from posthog.async_client import AsyncPosthog as AsyncPosthog
 from posthog.exception_capture import ExceptionCapture
 from posthog.contexts import (
+    get_context_distinct_id as inner_get_distinct_id,
+)
+from posthog.contexts import (
     identify_context as inner_identify_context,
 )
 from posthog.contexts import (
@@ -239,6 +242,35 @@ def identify_context(distinct_id: str):
         Identification
     """
     return inner_identify_context(distinct_id)
+
+
+def get_distinct_id() -> Optional[str]:
+    """
+    Get the distinct ID the SDK would attribute an event to right now.
+
+    The Python SDK is a server SDK and holds no ambient identity of its own: a
+    distinct ID lives on the current context and is set by ``identify_context()``.
+    This returns that value when one is set, and ``None`` when nothing has identified
+    the current context — including when it is called outside a context.
+
+    This is a local read. It captures no event and makes no network request, and it
+    does not require the SDK to be configured.
+
+    Returns:
+        The current context's distinct ID, or ``None`` when none is set.
+
+    Examples:
+        ```python
+        from posthog import new_context, identify_context, get_distinct_id
+        with new_context():
+            identify_context("user_123")
+            get_distinct_id()  # "user_123"
+        ```
+
+    Category:
+        Identification
+    """
+    return inner_get_distinct_id()
 
 
 def set_capture_exception_code_variables_context(enabled: bool):
