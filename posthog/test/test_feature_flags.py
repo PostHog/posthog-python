@@ -6,6 +6,7 @@ import threading
 import unittest
 
 from decimal import Decimal
+from enum import Enum
 from unittest import mock
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -140,6 +141,12 @@ class _NumpyLikeInt:
 
 numbers.Integral.register(_NumpyLikeInt)
 
+
+class _Region(str, Enum):
+    EU = "eu"
+    NO = "no"
+
+
 UUID_GROUP_KEY = UUID("0190e6a4-0000-7000-8000-0000000000c9")
 
 
@@ -164,19 +171,11 @@ class TestGroupKeyBucketing(unittest.TestCase):
 
     @parameterized.expand([(False,), (True,)])
     @mock.patch("posthog.client.flags")
-    def test_group_keys_use_server_representation(self, mixed, patch_flags):
+    def test_numeric_group_keys_use_server_representation(self, mixed, patch_flags):
         self.set_group_flag(mixed)
         # For this flag, "0.00001" hashes below 50%, but Python's "1e-05"
-        # hashes above it. Integer keys should keep their existing bucketing. A
-        # request sends a UUID as its text, which hashes below 50%.
-        for group_key in (
-            0.00001,
-            "0.00001",
-            42,
-            "42",
-            _NumpyLikeInt(42),
-            UUID_GROUP_KEY,
-        ):
+        # hashes above it. Integer keys should keep their existing bucketing.
+        for group_key in (0.00001, "0.00001", 42, "42", _NumpyLikeInt(42)):
             with self.subTest(group_key=group_key):
                 self.assertTrue(
                     self.client.get_feature_flag(
@@ -197,10 +196,33 @@ class TestGroupKeyBucketing(unittest.TestCase):
 
     @parameterized.expand([(False,), (True,)])
     @mock.patch("posthog.client.flags")
-    def test_unsupported_group_keys_require_remote_evaluation(self, mixed, patch_flags):
+    def test_group_key_objects_use_the_text_a_request_sends(self, mixed, patch_flags):
+        self.set_group_flag(mixed)
+        texts = {UUID(int=number): str(UUID(int=number)) for number in range(6)}
+        texts |= {datetime.date(2026, 1, day): f"2026-01-0{day}" for day in range(1, 7)}
+        texts |= {region: region.value for region in _Region}
+
+        def values(group_keys):
+            return [
+                self.client.evaluate_flags(
+                    "user-1", groups={"company": group_key}
+                ).get_flag("group-beta")
+                for group_key in group_keys
+            ]
+
+        expected = values(texts.values())
+        self.assertEqual(set(expected), {True, False})
+        self.assertEqual(values(texts), expected)
+        patch_flags.assert_not_called()
+
+    @parameterized.expand([(False,), (True,)])
+    @mock.patch("posthog.client.flags")
+    def test_non_finite_number_group_keys_require_remote_evaluation(
+        self, mixed, patch_flags
+    ):
         self.set_group_flag(mixed, rollout=100)
         patch_flags.return_value = {"featureFlags": {"group-beta": "remote"}}
-        for group_key in (float("inf"), float("nan"), datetime.date(2026, 1, 1)):
+        for group_key in (float("inf"), float("nan")):
             with self.subTest(group_key=group_key):
                 self.assertIsNone(
                     self.client.get_feature_flag(
@@ -231,7 +253,8 @@ class TestGroupKeyBucketing(unittest.TestCase):
                 patch_flags.reset_mock()
 
 
-# These values count as no group key (sdk-specs#250).
+# A usable group key is a non-empty string or a number; any other value counts as
+# no group key (sdk-specs#250).
 UNUSABLE_GROUP_KEYS = [
     ("empty_string", ""),
     ("none", None),
@@ -239,6 +262,7 @@ UNUSABLE_GROUP_KEYS = [
     ("false", False),
     ("list", []),
     ("dict", {}),
+    ("bytes", b"acme"),
 ]
 
 

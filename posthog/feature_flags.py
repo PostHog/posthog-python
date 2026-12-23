@@ -13,7 +13,6 @@ from decimal import Decimal
 from enum import Enum
 from functools import lru_cache as _lru_cache
 from typing import Any, NamedTuple, NoReturn, Optional
-from uuid import UUID
 
 from posthog import utils as utils
 from posthog.types import FlagValue, UnresolvedFlagReason
@@ -1608,20 +1607,16 @@ def _json_object_to_string(value: dict, reason: UnresolvedFlagReason) -> str:
 
 
 def _is_usable_group_key(value) -> bool:
-    """An omitted group type, ``None``, an empty string, a boolean, a list or a dict
-    counts as no group key, as in the flags service. ``_group_key_to_string`` decides
-    whether local evaluation can use any other value."""
+    """A usable group key is a non-empty string or a number. Anything else,
+    including an omitted group type, counts as no group key."""
     if isinstance(value, str):
         return value != ""
-    return value is not None and not isinstance(value, (bool, list, tuple, dict))
+    return isinstance(value, numbers.Number) and not isinstance(value, bool)
 
 
 def _group_key_to_string(value) -> str:
     if isinstance(value, str):
         return value
-    if isinstance(value, UUID):
-        # A request sends a UUID as its text.
-        return str(value)
     if not isinstance(value, bool) and isinstance(value, numbers.Integral):
         return str(int(value))
     if isinstance(value, float):
