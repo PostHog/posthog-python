@@ -3,7 +3,7 @@
 The corpora, the local outcome mapping, the hash vectors and the config fixtures in
 ``fixtures/feature_flag_rules_v2`` are copied unchanged from a
 ``PostHog/posthog-sdk-test-harness`` contract; ``SOURCE.json`` records which. Each
-corpus case gives a configuration, a person and the exact expected result, and
+corpus case gives a configuration, a person or group and the exact expected result, and
 ``local_outcomes.json`` says what a local evaluator does with it. ``manifest.json``
 says whether the config schema accepts each config fixture.
 """
@@ -31,8 +31,15 @@ from posthog.types import UnresolvedFlagReason
 BOOLEAN_CORPUS = "v2_boolean_evaluation.json"
 VALUE_CORPUS = "v2_value_evaluation.json"
 EXPERIMENT_CORPUS = "v2_experiment_evaluation.json"
+GROUP_CORPUS = "v2_group_evaluation.json"
 LOCAL_CORPUS = "v2_local_evaluation.json"
-CORPORA = (BOOLEAN_CORPUS, VALUE_CORPUS, EXPERIMENT_CORPUS, LOCAL_CORPUS)
+CORPORA = (
+    BOOLEAN_CORPUS,
+    VALUE_CORPUS,
+    EXPERIMENT_CORPUS,
+    GROUP_CORPUS,
+    LOCAL_CORPUS,
+)
 HASH_VECTORS = _load("hash_sha1_60_v1.json")
 # The local outcome of a case, by the status and the error or parse error kind of its
 # expected result: conclusive, inconclusive with an unresolved reason, or not
@@ -101,6 +108,13 @@ def _context(raw: Dict[str, Any]) -> v2._Context:
         # A null timezone is one the SDK does not know.
         timezone=None if raw["timezone"] is None else ZoneInfo(raw["timezone"]),
         now=datetime.datetime.fromisoformat(raw["now"].replace("Z", "+00:00")),
+        # Only the group corpus has these.
+        groups=v2._Groups(
+            types=raw.get("group_type_mapping"),
+            keys=raw.get("groups", {}),
+            properties=raw.get("group_properties") or {},
+            properties_complete=raw.get("group_properties_complete", False),
+        ),
     )
 
 
@@ -251,6 +265,9 @@ def test_the_replay_covers_every_corpus_case():
         (VALUE_CORPUS, "parse_error"): 11,
         (EXPERIMENT_CORPUS, "success"): 60,
         (EXPERIMENT_CORPUS, "parse_error"): 13,
+        (GROUP_CORPUS, "success"): 17,
+        (GROUP_CORPUS, "error"): 2,
+        (GROUP_CORPUS, "parse_error"): 7,
         (LOCAL_CORPUS, "success"): 12,
         (LOCAL_CORPUS, "error"): 4,
     }
@@ -259,9 +276,9 @@ def test_the_replay_covers_every_corpus_case():
         for row in (_local_outcome(case["expected"]) for case in CASES)
     )
     assert local_outcomes == {
-        ("conclusive", None): 228,
-        ("inconclusive", "missing_context"): 10,
-        ("inconclusive", "unsupported_definition"): 41,
+        ("conclusive", None): 245,
+        ("inconclusive", "missing_context"): 12,
+        ("inconclusive", "unsupported_definition"): 48,
         (NOT_APPLICABLE, None): 3,
     }
     assert sorted(case["id"] for case in SKIPPED) == [
@@ -289,6 +306,11 @@ def test_the_replay_covers_every_corpus_case():
         (EXPERIMENT_CORPUS, "values"): 8,
         (EXPERIMENT_CORPUS, "white_box"): 10,
         (EXPERIMENT_CORPUS, "parser"): 13,
+        (GROUP_CORPUS, "key"): 8,
+        (GROUP_CORPUS, "holdout"): 2,
+        (GROUP_CORPUS, "properties"): 6,
+        (GROUP_CORPUS, "assignment"): 3,
+        (GROUP_CORPUS, "parser"): 7,
         (LOCAL_CORPUS, "flag_disabled"): 6,
         (LOCAL_CORPUS, "context"): 10,
     }
@@ -406,25 +428,16 @@ CONFIG_FIXTURES = [
     for artifact in MANIFEST["artifacts"]
     if artifact["kind"] == "fixture"
 ]
-
-
-def _is_group_flag(document: Mapping[str, Any]) -> bool:
-    """Whether a document aggregates by a group type. Index 0 is a group type too."""
-    return "aggregation_group_type_index" in document
-
+# A group flag with a person filter. The schema cannot reject one, but a reader does.
+UNSUPPORTED_CONFIG = "config.valid.group_all_rule_types"
 
 INVALID_CONFIGS = [
     fixture for fixture in CONFIG_FIXTURES if fixture["expected"] == "invalid"
 ]
-PERSON_CONFIGS = [
+VALID_CONFIGS = [
     fixture
     for fixture in CONFIG_FIXTURES
-    if fixture["expected"] == "valid" and not _is_group_flag(fixture["document"])
-]
-GROUP_CONFIGS = [
-    fixture
-    for fixture in CONFIG_FIXTURES
-    if fixture["expected"] == "valid" and _is_group_flag(fixture["document"])
+    if fixture["expected"] == "valid" and fixture["fixture_id"] != UNSUPPORTED_CONFIG
 ]
 
 
@@ -445,17 +458,27 @@ def test_a_config_the_schema_rejects_is_unsupported(fixture):
     assert _falls_back_to_the_flags_service(config)
 
 
-@pytest.mark.parametrize("fixture", PERSON_CONFIGS, ids=_fixture_id)
-def test_a_person_config_the_schema_accepts_is_parsed(fixture):
-    assert isinstance(v2._parse_config(fixture["document"]), v2._Config)
+@pytest.mark.parametrize("fixture", VALID_CONFIGS, ids=_fixture_id)
+def test_a_config_the_schema_accepts_is_parsed(fixture):
+    document = fixture["document"]
+
+    config = v2._parse_config(document)
+
+    assert isinstance(config, v2._Config), config
+    assert config.group_type_index == document.get("aggregation_group_type_index")
 
 
-@pytest.mark.parametrize("fixture", GROUP_CONFIGS, ids=_fixture_id)
-def test_a_group_config_the_schema_accepts_is_unsupported_locally(fixture):
-    # The evaluator reads person flags only. The flags service evaluates a group flag.
+def test_a_group_config_with_a_person_filter_is_unsupported():
+    [fixture] = [
+        fixture
+        for fixture in CONFIG_FIXTURES
+        if fixture["fixture_id"] == UNSUPPORTED_CONFIG
+    ]
+
     config = v2._parse_config(fixture["document"])
 
-    assert config == v2._Unsupported("unsupported", "aggregation_group_type_index")
+    assert fixture["expected"] == "valid"
+    assert config == v2._Unsupported("unsupported", "property.type")
     assert _falls_back_to_the_flags_service(config)
 
 
@@ -470,7 +493,8 @@ def test_the_config_replay_covers_every_config_fixture():
     }
     assert vendored == {VENDORED[fixture["path"]] for fixture in CONFIG_FIXTURES}
     assert {fixture["expected"] for fixture in CONFIG_FIXTURES} == {"valid", "invalid"}
-    assert (len(INVALID_CONFIGS), len(PERSON_CONFIGS), len(GROUP_CONFIGS)) == (54, 8, 2)
+    # The valid configs do not include the unsupported one.
+    assert (len(INVALID_CONFIGS), len(VALID_CONFIGS)) == (54, 9)
 
 
 # --- What the corpora do not cover ---------------------------------------------------
@@ -624,12 +648,11 @@ def test_the_document_the_parser_cases_change_is_valid():
         (PROPERTY + ["operator"], "in", "malformed"),
         (PROPERTY + ["operator"], "min", "malformed"),
         (PROPERTY + ["type"], "event", "malformed"),
-        # A part of the format this evaluator does not read.
+        # A filter that does not read what the flag is assigned by.
         (PROPERTY + ["type"], "cohort", "unsupported"),
         (PROPERTY + ["type"], "group", "unsupported"),
         (PROPERTY + ["type"], "flag", "unsupported"),
         (["aggregation_group_type_index"], 0, "unsupported"),
-        (["aggregation_group_type_index"], 0.5, "malformed"),
         # A config version that is not the number 2.
         (["version"], 3, "unsupported"),
         (["version"], 1, "unsupported"),
@@ -670,6 +693,58 @@ def test_the_parser_rejects_the_whole_document(path, value, kind):
 
     assert isinstance(outcome, v2._Unsupported)
     assert outcome.kind == kind
+
+
+def _group_document_with(path: List[Any], value: Any) -> Dict[str, Any]:
+    """The same document for a flag that is assigned by group type 1."""
+    document = _document_with(PROPERTY + ["type"], "group")
+    document["aggregation_group_type_index"] = 1
+    document["rules"][0]["targeting"]["properties"][0]["group_type_index"] = 1
+    target: Any = document
+    for step in path[:-1]:
+        target = target[step]
+    target[path[-1]] = value
+    return document
+
+
+@pytest.mark.parametrize(
+    "path, value, kind",
+    [
+        # The group corpus has the operator ``in`` and the other filters that do not
+        # read the flag's group.
+        (PROPERTY + ["type"], "flag", "unsupported"),
+        (PROPERTY + ["operator"], "not_in", "unsupported"),
+        (PROPERTY + ["operator"], "flag_evaluates_to", "unsupported"),
+        (PROPERTY + ["operator"], "is_like", "malformed"),
+        (PROPERTY + ["group_type_index"], None, "unsupported"),
+        (PROPERTY + ["group_type_index"], 0.5, "malformed"),
+        (PROPERTY + ["group_type_index"], "1", "malformed"),
+        (PROPERTY + ["group_type_index"], True, "malformed"),
+        (["aggregation_group_type_index"], None, "malformed"),
+        (["aggregation_group_type_index"], 0.5, "malformed"),
+        (["aggregation_group_type_index"], "1", "malformed"),
+        (["aggregation_group_type_index"], True, "malformed"),
+        (RULE + ["assign_by"], None, "malformed"),
+    ],
+)
+def test_the_parser_rejects_the_whole_document_of_a_group_flag(path, value, kind):
+    config = v2._parse_config(_group_document_with(path, value))
+
+    assert isinstance(config, v2._Unsupported)
+    assert config.kind == kind
+
+
+@pytest.mark.parametrize(
+    "path",
+    [["aggregation_group_type_index"], PROPERTY + ["group_type_index"]],
+    ids=["flag", "filter"],
+)
+def test_a_group_type_index_with_a_zero_fraction_is_an_integer(path):
+    config = v2._parse_config(_group_document_with(path, 1.0))
+
+    assert isinstance(config, v2._Config)
+    # As text, so that 1.0 differs from 1: the mapping's keys are the text of integers.
+    assert str(config.group_type_index) == "1"
 
 
 @pytest.mark.parametrize(
@@ -1068,6 +1143,40 @@ def test_only_a_negative_operator_matches_a_person_without_the_property(operator
     negative = operator in v2._OPERATORS_MATCHING_ABSENCE or operator == "is_not_set"
     assert isinstance(outcome, v2._Evaluated)
     assert (outcome.reason == "targeting_match") is negative
+
+
+@pytest.mark.parametrize(
+    "group_properties, reason",
+    [
+        ({"company": {}}, "targeting_match"),
+        # No map of the group is not a complete one.
+        ({"company": None}, UnresolvedFlagReason.MISSING_CONTEXT),
+        ({"workspace": {}}, UnresolvedFlagReason.MISSING_CONTEXT),
+    ],
+    ids=["empty", "none", "another_group_type"],
+)
+def test_only_a_map_of_the_flags_own_group_can_be_complete(group_properties, reason):
+    prop = {**_person("plan", "is_not_set", None), "type": "group"}
+    rule = _targeted({**prop, "group_type_index": 0})
+    context = v2._Context(
+        identifier="visitor-42",
+        properties={},
+        properties_complete=True,
+        explicit_exact_matching=True,
+        groups=v2._Groups(
+            types={"0": "company"},
+            keys={"company": "acme"},
+            properties=group_properties,
+            properties_complete=True,
+        ),
+    )
+
+    outcome = v2._evaluate(
+        v2._parse_config(_filters(rule, aggregation_group_type_index=0)), context
+    )
+
+    assert isinstance(outcome, (v2._Evaluated, v2._Inconclusive))
+    assert outcome.reason == reason
 
 
 def test_an_invalid_pattern_is_an_error_for_a_person_without_the_property():

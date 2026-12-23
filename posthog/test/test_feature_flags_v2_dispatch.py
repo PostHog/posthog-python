@@ -257,18 +257,20 @@ def _load(
     *definitions: Dict[str, Any],
     property_matching_version: int = 2,
     timezone: Any = "UTC",
+    group_type_mapping: Any = {"0": "company"},
 ) -> None:
     """Install definitions the way a definitions response does, with ``timezone`` as
     the project's timezone."""
     data: Dict[str, Any] = {
         "flags": copy.deepcopy(list(definitions)),
-        "group_type_mapping": {"0": "company"},
+        "group_type_mapping": group_type_mapping,
         "cohorts": {},
         "property_matching_version": property_matching_version,
+        "timezone": timezone,
     }
-    if timezone is not ABSENT:
-        data["timezone"] = timezone
-    client._update_flag_state(data)
+    client._update_flag_state(
+        {field: value for field, value in data.items() if value is not ABSENT}
+    )
 
 
 @contextlib.contextmanager
@@ -735,12 +737,12 @@ UNDECIDED = {
         {},
         UNSUPPORTED,
     ),
-    "group_aggregation": (
+    "person_filter_in_a_group_flag": (
         _definition(
             "company-shelf",
-            {**_filters(_targeted(True)), "aggregation_group_type_index": 0},
+            {**NEEDS_PLAN["filters"], "aggregation_group_type_index": 0},
         ),
-        {},
+        {"plan": "pro"},
         UNSUPPORTED,
     ),
     "missing_property": (NEEDS_PLAN, {}, MISSING_CONTEXT),
@@ -2006,9 +2008,11 @@ def test_the_identity_of_version_1_definitions_is_unchanged():
         ensure_ascii=True,
     )
 
-    assert Client._hash_flag_definitions(data) == (
-        hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-    )
+    identity = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    assert Client._hash_flag_definitions(data) == identity
+    # They read a cache entry without a group type mapping as one with an empty mapping.
+    del data["group_type_mapping"]
+    assert Client._hash_flag_definitions(data) == identity
 
 
 # --- Publication ----------------------------------------------------------------------
@@ -2114,13 +2118,17 @@ def _draw_for(case: Dict[str, Any]) -> Any:
 def _reachable(case: Dict[str, Any]) -> bool:
     """Whether the client, which never knows that a property map is complete, can
     reproduce the case: the evaluator gives the corpus result with a partial map."""
-    context = case["context"]
-    properties = dict(context["properties"] or {})
-    properties.setdefault("distinct_id", context["identifier"])
+    raw = case["context"]
+    properties = dict(raw["properties"] or {})
+    properties.setdefault("distinct_id", raw["identifier"])
+    context = _context(raw)
     outcome = v2._evaluate_with_hash(
         v2._parse_config(case["config"]),
         dataclasses.replace(
-            _context(context), properties=properties, properties_complete=False
+            context,
+            properties=properties,
+            properties_complete=False,
+            groups=dataclasses.replace(context.groups, properties_complete=False),
         ),
         _draw_for(case),
         active=case["flag"]["active"],
@@ -2147,6 +2155,8 @@ RULE_REASONS = {
 
 def _replay_through_client(case: Dict[str, Any]) -> Tuple[Any, Any, List[Any]]:
     context = case["context"]
+    # Only the group corpus has these.
+    groups = {name: context.get(name) for name in ("groups", "group_properties")}
     key = case["flag"]["key"]
     definition = _definition(key, case["config"], active=case["flag"]["active"])
     client = Client(FAKE_TEST_API_KEY, send=False, secret_key="secret-key")
@@ -2157,6 +2167,7 @@ def _replay_through_client(case: Dict[str, Any]) -> Tuple[Any, Any, List[Any]]:
             definition,
             property_matching_version=2 if context["explicit_exact_matching"] else 1,
             timezone=context["timezone"],
+            group_type_mapping=context.get("group_type_mapping", {}),
         )
         recording, events = _record_events(client)
         with (
@@ -2170,6 +2181,7 @@ def _replay_through_client(case: Dict[str, Any]) -> Tuple[Any, Any, List[Any]]:
                 context["identifier"],
                 person_properties=context["properties"],
                 only_evaluate_locally=True,
+                **groups,
             )
             snapshot = None
             if context["identifier"]:
@@ -2177,6 +2189,7 @@ def _replay_through_client(case: Dict[str, Any]) -> Tuple[Any, Any, List[Any]]:
                     context["identifier"],
                     person_properties=context["properties"],
                     only_evaluate_locally=True,
+                    **groups,
                 )
                 snapshot.get_flag(key)
     finally:
@@ -2217,6 +2230,7 @@ def test_a_corpus_case_gives_its_result_through_the_client(case):
             events, EXPOSURE, key
         )
         assert called.properties["locally_evaluated"] is True
+        assert called.groups == case["context"].get("groups", {})
         assert _attribution(called.properties) == attribution
         assert len(exposures) == (1 if expected["reason"] == "experiment_split" else 0)
         for exposure in exposures:
@@ -2226,7 +2240,8 @@ def test_a_corpus_case_gives_its_result_through_the_client(case):
     if expected["status"] == "success":
         # A complete property map with a key the read never passed: the client cannot
         # know the key is absent, so the rule is undecided.
-        assert case["context"]["properties_complete"] is True
+        context = case["context"]
+        assert context.get("group_properties_complete", context["properties_complete"])
         reason = MISSING_CONTEXT
     else:
         local = _local_outcome(expected)
@@ -2255,4 +2270,4 @@ def test_the_client_replay_covers_the_corpora():
         len(unknown_timezone),
         len(succeeding) - len(reachable),
         len(REPLAYED) - len(succeeding),
-    ) == (220, 8, 4, 8, 51)
+    ) == (236, 8, 4, 9, 60)

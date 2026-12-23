@@ -6,7 +6,8 @@ version is not 1. No name in this module is public.
 A config version 2 flag holds an ordered list of rules and an optional holdout. A person
 in the holdout gets the flag default before any rule is read. For anyone else, the first
 rule whose targeting matches decides the result, unless its rollout misses and the rule
-says to continue.
+says to continue. A flag that is assigned by a group type reads the key and the
+properties of a group wherever another flag reads those of the person.
 The flags service is the reference for every result this module returns.
 
 :func:`_parse_config` reads a ``filters`` document. The parser is closed: an unknown
@@ -16,10 +17,9 @@ partly evaluated. :func:`_evaluate` returns exactly one of:
 
 - :class:`_Evaluated`: the value, its reason code and the rule that produced it, if
   one did.
-- :class:`_Inconclusive`: a rule's targeting needs something the evaluator does not
-  have, such as a person property the caller did not pass. Evaluation stops there. It
-  does not skip the rule to try a later one, because an earlier rule that matches is
-  terminal.
+- :class:`_Inconclusive`: the evaluator needs something it does not have, such as a
+  property the caller did not pass. Evaluation stops there. It does not skip a rule it
+  cannot decide to try a later one, because an earlier rule that matches is terminal.
 - :class:`_Unsupported`: the parser rejected the document.
 - :class:`_EvaluationError`: a property value or a regular expression is invalid.
 
@@ -75,6 +75,7 @@ from .feature_flags import (
     _subtract_months,
     _subtract_years,
     _value_to_string,
+    _without_known_absent_markers,
 )
 from .types import (
     FeatureFlag,
@@ -143,8 +144,7 @@ _PROPERTY_FIELDS = frozenset(
         "label",
     }
 )
-# Property types the configuration format defines but this evaluator does not read.
-_UNSUPPORTED_PROPERTY_TYPES = frozenset({"cohort", "group", "flag"})
+_PROPERTY_TYPES = frozenset({"person", "group", "cohort", "flag"})
 
 _EXACT_OPERATORS = frozenset({"exact", "is_not"})
 _PRESENCE_OPERATORS = frozenset({"is_set", "is_not_set"})
@@ -191,6 +191,8 @@ _OPERATORS = (
     | frozenset(_SEMVER_COMPARISONS)
     | frozenset(_DATE_COMPARISONS)
 )
+# The configuration format defines these for cohort and flag filters.
+_COHORT_AND_FLAG_OPERATORS = frozenset({"in", "not_in", "flag_evaluates_to"})
 # The operators that match a person who does not have the property.
 _OPERATORS_MATCHING_ABSENCE = frozenset(
     {
@@ -227,7 +229,7 @@ class _Evaluated:
 
 @dataclass(frozen=True)
 class _Inconclusive:
-    """A rule that evaluation reached could not be decided."""
+    """Evaluation reached something it could not decide."""
 
     reason: UnresolvedFlagReason
     detail: str
@@ -357,13 +359,33 @@ class _Config:
     which only a string, number or object flag has.
 
     ``compares_dates`` says whether a rule has a date filter, so that evaluating the
-    document can need the current time.
+    document can need the current time. ``group_type_index`` is the group type the flag
+    is assigned by, or ``None`` for a flag that is assigned by person.
     """
 
     default_value: Any
     rules: Tuple[_Rule, ...]
     compares_dates: bool = False
     holdout: Optional[_Holdout] = None
+    group_type_index: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class _Groups:
+    """The groups a read passed, by group type name.
+
+    Attributes:
+        types: The project's group type names by index, or ``None`` when the loaded
+            definitions do not say, so that no group key is known.
+        keys: The key of each group.
+        properties: The properties of each group.
+        properties_complete: Whether each map holds every property of its group.
+    """
+
+    types: Optional[Mapping[str, str]]
+    keys: Mapping[str, Any]
+    properties: Mapping[str, Optional[Mapping[str, Any]]]
+    properties_complete: bool = False
 
 
 @dataclass(frozen=True)
@@ -384,6 +406,8 @@ class _Context:
             dates are read in it. ``None`` makes a filter that needs it inconclusive.
         now: The time relative dates count back from, as an aware datetime. ``None``
             means the current time.
+        groups: The groups, one of which takes the place of the person when the flag is
+            assigned by its group type.
     """
 
     identifier: str
@@ -392,6 +416,7 @@ class _Context:
     explicit_exact_matching: bool
     timezone: Optional[datetime.tzinfo] = None
     now: Optional[datetime.datetime] = None
+    groups: _Groups = _Groups(None, {}, {})
 
 
 # --- Parser --------------------------------------------------------------------------
@@ -447,11 +472,11 @@ def _read_config(filters: Any) -> _Config:
     return_type = _string(document, "return_type")
     if return_type not in _VALUE_CHECKS:
         raise _malformed("return_type")
+    group_type_index = None
     if "aggregation_group_type_index" in document:
-        group = document["aggregation_group_type_index"]
-        if not _is_number(group) or not float(group).is_integer():
-            raise _malformed("aggregation_group_type_index")
-        raise _unsupported("aggregation_group_type_index")
+        group_type_index = _group_type_index(
+            document["aggregation_group_type_index"], "aggregation_group_type_index"
+        )
     default_value = _required(document, "default_value")
     # A null default delegates to the caller default. A boolean flag has none.
     delegates = default_value is None and return_type != "boolean"
@@ -459,7 +484,7 @@ def _read_config(filters: Any) -> _Config:
         raise _malformed("default_value")
     holdout = _read_holdout(document["holdout"]) if "holdout" in document else None
     rules = _array(document, "rules", _MAX_RULES)
-    parsed = tuple(_read_rule(rule, return_type) for rule in rules)
+    parsed = tuple(_read_rule(rule, return_type, group_type_index) for rule in rules)
     if len({rule.id for rule in parsed}) != len(parsed):
         raise _malformed("rule.id")
     compares_dates = any(
@@ -467,7 +492,7 @@ def _read_config(filters: Any) -> _Config:
         for rule in parsed
         for predicate in rule.targeting
     )
-    return _Config(default_value, parsed, compares_dates, holdout)
+    return _Config(default_value, parsed, compares_dates, holdout, group_type_index)
 
 
 def _check_json(document: Any) -> None:
@@ -552,6 +577,13 @@ def _array(mapping: Mapping[str, Any], field: str, limit: int) -> List[Any]:
     return value
 
 
+def _group_type_index(value: Any, field: str) -> int:
+    # JSON has one number type, so 1.0 is the integer 1.
+    if not _is_number(value) or not float(value).is_integer():
+        raise _malformed(field)
+    return int(value)
+
+
 def _check_closed(
     mapping: Mapping[str, Any], fields: FrozenSet[str], field: str
 ) -> None:
@@ -592,7 +624,7 @@ _RULE_ID_PATTERN = re.compile(
 _VARIANT_KEY_PATTERN = re.compile("[A-Za-z0-9_-]+")
 
 
-def _read_rule(value: Any, return_type: str) -> _Rule:
+def _read_rule(value: Any, return_type: str, group_type_index: Optional[int]) -> _Rule:
     rule = _object(value, "rule")
     rule_type = _string(rule, "rule_type")
     if rule_type not in _FIELDS_BY_RULE_TYPE:
@@ -606,11 +638,11 @@ def _read_rule(value: Any, return_type: str) -> _Rule:
         raise _malformed("description")
     if "metadata" in rule and not isinstance(rule["metadata"], dict):
         raise _malformed("metadata")
-    targeting = _read_targeting(_required(rule, "targeting"))
+    targeting = _read_targeting(_required(rule, "targeting"), group_type_index)
     if rule_type == "targeted_release":
         return _TargetedRelease(rule_id, targeting, _typed_value(rule, return_type))
     if rule_type == "percentage_rollout":
-        rollout = _read_rollout(rule)
+        rollout = _read_rollout(rule, group_type_index)
         return _PercentageRollout(
             rule_id, targeting, _typed_value(rule, return_type), rollout
         )
@@ -621,7 +653,7 @@ def _read_rule(value: Any, return_type: str) -> _Rule:
         rule_id,
         targeting,
         paused,
-        _read_rollout(rule),
+        _read_rollout(rule, group_type_index),
         _read_variants(rule, return_type),
     )
 
@@ -633,10 +665,13 @@ def _typed_value(mapping: Mapping[str, Any], return_type: str) -> Any:
     return value
 
 
-def _read_rollout(rule: Mapping[str, Any]) -> _Rollout:
+def _read_rollout(rule: Mapping[str, Any], group_type_index: Optional[int]) -> _Rollout:
     if _string(rule, "assignment_algorithm") != _ASSIGNMENT_ALGORITHM:
         raise _malformed("assignment_algorithm")
-    if "assign_by" in rule and rule["assign_by"] != "person":
+    # A rule of a group flag never says what it assigns by.
+    if "assign_by" in rule and (
+        group_type_index is not None or rule["assign_by"] != "person"
+    ):
         raise _malformed("assign_by")
     on_rollout_miss = _string(rule, "on_rollout_miss")
     if on_rollout_miss not in ("continue", "return_default"):
@@ -693,21 +728,28 @@ def _read_holdout(value: Any) -> _Holdout:
     return _Holdout(_seed(holdout), _percentage(holdout, "exclusion_percentage"))
 
 
-def _read_targeting(value: Any) -> Tuple[_Predicate, ...]:
+def _read_targeting(
+    value: Any, group_type_index: Optional[int]
+) -> Tuple[_Predicate, ...]:
     targeting = _object(value, "targeting")
     _check_closed(targeting, _TARGETING_FIELDS, "targeting")
     properties = _array(targeting, "properties", _MAX_PREDICATES)
-    return tuple(_read_predicate(item) for item in properties)
+    return tuple(_read_predicate(item, group_type_index) for item in properties)
 
 
-def _read_predicate(value: Any) -> _Predicate:
+def _read_predicate(value: Any, group_type_index: Optional[int]) -> _Predicate:
+    """Read a property filter.
+
+    A filter reads the person or the group that the flag is assigned by. Any other
+    filter is unsupported: in a group flag it could split a group.
+    """
     prop = _object(value, "property")
     _check_closed(prop, _PROPERTY_FIELDS, "property")
     property_type = _string(prop, "type")
-    if property_type in _UNSUPPORTED_PROPERTY_TYPES:
-        raise _unsupported("property.type")
-    if property_type != "person":
+    if property_type not in _PROPERTY_TYPES:
         raise _malformed("property.type")
+    if property_type != ("person" if group_type_index is None else "group"):
+        raise _unsupported("property.type")
     key = _string(prop, "key")
     if key == "":
         raise _malformed("property.key")
@@ -715,10 +757,14 @@ def _read_predicate(value: Any) -> _Predicate:
     if name is None:
         name = "exact"
     elif not isinstance(name, str) or name not in _OPERATORS:
+        # The configuration format rejects these operators only in a person filter.
+        if group_type_index is not None and name in _COHORT_AND_FLAG_OPERATORS:
+            raise _unsupported("property.operator")
         raise _malformed("property.operator")
     negation = prop.get("negation")
     if negation is not None and not isinstance(negation, bool):
         raise _malformed("property.negation")
+    _check_filter_group_type(prop, group_type_index)
     _check_unread_fields(prop)
     filter_value = prop.get("value")
     return _Predicate(
@@ -726,10 +772,19 @@ def _read_predicate(value: Any) -> _Predicate:
     )
 
 
+def _check_filter_group_type(
+    prop: Mapping[str, Any], group_type_index: Optional[int]
+) -> None:
+    field = "property.group_type_index"
+    index = prop.get("group_type_index")
+    if index is not None:
+        index = _group_type_index(index, field)
+    if index != group_type_index:
+        raise _malformed(field) if group_type_index is None else _unsupported(field)
+
+
 def _check_unread_fields(prop: Mapping[str, Any]) -> None:
-    """Check the fields a person filter may carry but evaluation does not read."""
-    if prop.get("group_type_index") is not None:
-        raise _malformed("property.group_type_index")
+    """Check the fields a filter may carry but evaluation does not read."""
     for field in ("cohort_name", "label"):
         if not isinstance(prop.get(field), (str, type(None))):
             raise _malformed("property.presentation")
@@ -783,7 +838,7 @@ def _read_operand(name: str, value: Any) -> Any:
 def _evaluate(
     config: Union[_Config, _Unsupported], context: _Context, *, active: bool = True
 ) -> _Outcome:
-    """Evaluate a parsed flag for one person.
+    """Evaluate a parsed flag for one person or group.
 
     ``active`` is the flag's own ``active`` field. An inactive flag has no value, with
     the reason ``flag_disabled``, unless its document is of another config version.
@@ -810,8 +865,13 @@ def _evaluate_with_hash(
         # Every date of one evaluation counts back from the same time.
         now = datetime.datetime.now(datetime.timezone.utc)
         context = replace(context, now=now)
-    draws = _Draws(context.identifier, draw)
     try:
+        if config.group_type_index is not None:
+            group = _for_group(context, config.group_type_index)
+            if group is None:
+                return _Evaluated(None, "missing_group_key")
+            context = group
+        draws = _Draws(context.identifier, draw)
         # The holdout reads no property, so it decides even when a rule could not.
         holdout = config.holdout
         if holdout is not None and draws.includes(
@@ -830,6 +890,43 @@ def _evaluate_with_hash(
     except InconclusiveMatchError as error:
         return _Inconclusive(error.reason, str(error))
     return _Evaluated(config.default_value, "no_rule_match")
+
+
+def _for_group(context: _Context, group_type_index: int) -> Optional[_Context]:
+    """The context with the group of a group type in the place of the person, or
+    ``None`` without a usable key for that group type."""
+    groups = context.groups
+    if groups.types is None:
+        raise _unusable_context("The definitions have no group type mapping")
+    group_type = groups.types.get(str(group_type_index))
+    key = None if group_type is None else _group_key(groups.keys.get(group_type))
+    if group_type is None or key is None:
+        return None
+    passed = groups.properties.get(group_type)
+    properties = _without_known_absent_markers(passed or {})
+    # Always known, and never what the caller passed for it.
+    properties["$group_key"] = key
+    return replace(
+        context,
+        identifier=key,
+        properties=properties,
+        properties_complete=passed is not None and groups.properties_complete,
+    )
+
+
+def _group_key(value: Any) -> Optional[str]:
+    """The targeting key of a group, or ``None`` for a value that is not a key.
+
+    A type JSON does not have is inconclusive. The request encoder can turn it into a
+    key, as it does with a UUID.
+    """
+    if isinstance(value, str):
+        return value or None
+    if _is_safe_number(value) and value == int(value):
+        return str(int(value))
+    if value is None or isinstance(value, (bool, int, float, list, dict)):
+        return None
+    raise _unusable_context(f"A group key is a {type(value).__name__}, not JSON")
 
 
 def _apply_rule(
@@ -924,13 +1021,13 @@ class _Draws:
 
 
 def _matches(predicate: _Predicate, context: _Context) -> bool:
-    """Whether a predicate holds for the person, after its negation."""
+    """Whether a predicate holds for the person or group, after its negation."""
     properties = context.properties
     if properties is None:
-        raise _unusable_context("No person properties were passed")
+        raise _unusable_context("No properties were passed")
     present = predicate.key in properties
     if not present and not context.properties_complete:
-        raise _unusable_context(f"The person property '{predicate.key}' was not passed")
+        raise _unusable_context(f"The property '{predicate.key}' was not passed")
     # An invalid pattern is an error even when the person lacks the property, and
     # negation does not turn it into a match.
     if (
@@ -1019,9 +1116,7 @@ def _match_any_substring(predicate: _Predicate, value: Any) -> bool:
 def _match_number(predicate: _Predicate, value: Any) -> bool:
     number = _to_number(value)
     if number is None:
-        raise _invalid_property(
-            f"The person property '{predicate.key}' is not a number"
-        )
+        raise _invalid_property(f"The property '{predicate.key}' is not a number")
     return _NUMBER_COMPARISONS[predicate.operator](number, predicate.operand)
 
 
@@ -1590,21 +1685,22 @@ def _evaluate_definition(
     *,
     distinct_id: Any,
     properties: Mapping[str, Any],
+    groups: _Groups,
     property_matching_version: int,
     timezone: Optional[datetime.tzinfo],
 ) -> FeatureFlag:
-    """Evaluate a config version 2 definition for one person.
+    """Evaluate a config version 2 definition for one person, or for one of ``groups``.
 
     Returns the record a ``/flags?v=4`` response gives for the same result, so the
     client reads it and sends its flag events as for a remote record. Raises
     :class:`InconclusiveMatchError` with the unresolved reason when the evaluator
     gives no value; the caller then falls back as for a version 1 flag.
 
-    The flags service evaluates these flags with the distinct ID only, so experience
-    continuity and device bucketing do not apply. The caller never knows that its
-    properties are complete. ``timezone`` is the project's timezone from the loaded
-    definitions: dates without an offset and relative dates are read in it, as the
-    flags service reads them. When it is None, the timezone is unknown, so a date
+    The flags service evaluates these flags with the distinct ID or the group key only,
+    so experience continuity and device bucketing do not apply. The caller never knows
+    that its properties are complete. ``timezone`` is the project's timezone from the
+    loaded definitions: dates without an offset and relative dates are read in it, as
+    the flags service reads them. When it is None, the timezone is unknown, so a date
     predicate that needs it is inconclusive and the flag falls back; dates with an
     offset and epoch numbers still decide.
     """
@@ -1616,6 +1712,7 @@ def _evaluate_definition(
             properties_complete=False,
             explicit_exact_matching=property_matching_version == 2,
             timezone=timezone,
+            groups=groups,
         ),
         active=bool(definition.get("active")),
     )
@@ -1668,7 +1765,7 @@ def _reason_of(
     if isinstance(outcome, _Inconclusive):
         return outcome.reason
     if isinstance(outcome, _EvaluationError) and outcome.kind == "invalid_property":
-        # The person property is not in a form the rule can compare.
+        # The property is not in a form the rule can compare.
         return UnresolvedFlagReason.MISSING_CONTEXT
     return UnresolvedFlagReason.UNSUPPORTED_DEFINITION
 
