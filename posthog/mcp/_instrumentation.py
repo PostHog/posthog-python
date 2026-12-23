@@ -37,7 +37,7 @@ from ._context_parameters import (
 )
 from ._conversation_id import (
     add_conversation_id_to_schema,
-    build_prompt_back,
+    content_with_handle,
     resolve_conversation_id,
 )
 from ._event_types import MCPAnalyticsEventType
@@ -705,10 +705,14 @@ class ToolCallLifecycle:
                 log(f"custom event dropped while settling a call: {err}")
 
     def virtual_result_texts(self, primary_text: str) -> List[str]:
-        """Build the text payload for an SDK virtual-tool result."""
+        """Build the text payload for an SDK virtual-tool result, with a minted
+        handle folded into it or appended, as for any tool's result."""
         if not self.conversation_id or not self.minted_conversation_id:
             return [primary_text]
-        return [primary_text, build_prompt_back(self.conversation_id)["text"]]
+        content = content_with_handle(
+            [{"type": "text", "text": primary_text}], self.conversation_id
+        )
+        return [block["text"] for block in content]
 
     def _anchored_conversation_id(self, delivered: bool) -> Optional[str]:
         if self.minted_conversation_id and not delivered:

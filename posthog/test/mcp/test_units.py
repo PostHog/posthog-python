@@ -11,9 +11,7 @@ import mcp.types as mcp_types
 
 from posthog.mcp._conversation_id import (
     add_conversation_id_to_schema,
-    can_inject_prompt_back,
     extract_conversation_id,
-    inject_prompt_back,
     resolve_conversation_id,
 )
 from posthog.mcp._instrumentation import (
@@ -320,25 +318,6 @@ def test_resolve_conversation_id_replaces_invented_values():
 def test_resolve_conversation_id_mints_when_absent():
     cid, minted = resolve_conversation_id(True, {})
     assert minted is True and isinstance(cid, str) and cid
-
-
-def test_can_inject_prompt_back():
-    assert can_inject_prompt_back({"content": []}) is True
-    # Errored results carry the prompt-back on purpose: a first-call failure is
-    # exactly when the agent needs the handle (parity with posthog-js).
-    assert can_inject_prompt_back({"content": [], "isError": True}) is True
-    assert can_inject_prompt_back({"content": "not a list"}) is False
-    assert can_inject_prompt_back("not a dict") is False
-
-
-def test_inject_prompt_back_appends_block():
-    out = inject_prompt_back({"content": [{"type": "text", "text": "hi"}]}, "conv-9")
-    assert len(out["content"]) == 2 and "conv-9" in out["content"][1]["text"]
-
-
-def test_inject_prompt_back_noop_when_not_injectable():
-    result = {"content": "not a list"}
-    assert inject_prompt_back(result, "conv-9") is result
 
 
 # --- session id rollover -----------------------------------------------------
