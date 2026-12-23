@@ -148,3 +148,113 @@ async def test_ai_event_still_oversize_without_content_is_dropped(caplog):
 
     assert batch == []
     assert "exceeds the 2048 byte limit" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_next_marks_dequeued_items_done_on_cancellation():
+    consumer = make_consumer(retries=0)
+    consumer.flush_at = 10
+    consumer.flush_interval = 60
+    second_started = asyncio.Event()
+
+    async def process_event(event, defaults):
+        if event["event"] == "second":
+            second_started.set()
+            await asyncio.Event().wait()
+        return event
+
+    consumer.process_event = process_event
+    await consumer.queue.put(_queued({"event": "first"}))
+    await consumer.queue.put(_queued({"event": "second"}))
+
+    task = asyncio.create_task(consumer.next())
+    await asyncio.wait_for(second_started.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert consumer.queue._unfinished_tasks == 0
+    await asyncio.wait_for(consumer.queue.join(), timeout=0.2)
+
+
+@pytest.mark.asyncio
+async def test_next_marks_carryover_done_on_cancellation():
+    consumer = make_consumer(retries=0)
+    consumer.flush_at = 10
+    consumer.flush_interval = 60
+    fit_started = asyncio.Event()
+    await consumer.queue.put(_queued({"event": "carried"}))
+    # Simulate an event already dequeued and saved as carryover from the previous batch.
+    queued = consumer.queue.get_nowait()
+    consumer._carryover = (queued.event, 16, 16)
+
+    async def block_fit(*args, **kwargs):
+        fit_started.set()
+        await asyncio.Event().wait()
+
+    with mock.patch.object(consumer, "_fit_to_limit", side_effect=block_fit):
+        task = asyncio.create_task(consumer.next())
+        await fit_started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert consumer._carryover is None
+    assert consumer.queue._unfinished_tasks == 0
+    await asyncio.wait_for(consumer.queue.join(), timeout=0.2)
+
+
+@pytest.mark.asyncio
+async def test_next_marks_item_done_when_cancelled_after_get():
+    consumer = make_consumer(retries=0)
+    consumer.flush_interval = 60
+    await consumer.queue.put(_queued({"event": "ready"}))
+    task = asyncio.create_task(consumer.next())
+
+    async def wait_for_dequeue():
+        while not consumer.queue.empty():
+            await asyncio.sleep(0)
+
+    await asyncio.wait_for(wait_for_dequeue(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert consumer.queue._unfinished_tasks == 0
+    await asyncio.wait_for(consumer.queue.join(), timeout=0.2)
+
+
+@pytest.mark.asyncio
+async def test_run_marks_carryover_done_when_cancelled_during_upload():
+    consumer = make_consumer(retries=0)
+    consumer.flush_interval = 60
+    upload_started = asyncio.Event()
+
+    async def block_request(batch):
+        upload_started.set()
+        await asyncio.Event().wait()
+
+    consumer.request = block_request
+    await consumer.queue.put(_queued({"event": "first", "payload": "a" * 400}))
+    await consumer.queue.put(_queued({"event": "second", "payload": "b" * 400}))
+    with mock.patch("posthog._async_consumer.BATCH_SIZE_LIMIT", 600):
+        task = asyncio.create_task(consumer.run())
+        await asyncio.wait_for(upload_started.wait(), timeout=2)
+        assert consumer._carryover is not None
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert consumer._carryover is None
+    assert consumer.queue._unfinished_tasks == 0
+    await asyncio.wait_for(consumer.queue.join(), timeout=0.2)
+
+
+@pytest.mark.asyncio
+async def test_next_releases_pending_items_on_unexpected_error():
+    consumer = make_consumer(retries=0)
+    await consumer.queue.put(_queued({"event": "first"}))
+    with mock.patch.object(consumer, "_fit_to_limit", side_effect=RuntimeError):
+        with pytest.raises(RuntimeError):
+            await consumer.next()
+    assert consumer.queue._unfinished_tasks == 0
+    await asyncio.wait_for(consumer.queue.join(), timeout=0.2)
