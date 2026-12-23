@@ -6,7 +6,9 @@ import threading
 import unittest
 
 from decimal import Decimal
+from enum import Enum
 from unittest import mock
+from uuid import UUID
 from zoneinfo import ZoneInfo
 from dateutil import parser
 from dateutil.relativedelta import relativedelta
@@ -140,6 +142,14 @@ class _NumpyLikeInt:
 numbers.Integral.register(_NumpyLikeInt)
 
 
+class _Region(str, Enum):
+    EU = "eu"
+    NO = "no"
+
+
+UUID_GROUP_KEY = UUID("0190e6a4-0000-7000-8000-0000000000c9")
+
+
 class TestGroupKeyBucketing(unittest.TestCase):
     def setUp(self):
         self.client = Client(FAKE_TEST_API_KEY, send=False)
@@ -182,6 +192,27 @@ class TestGroupKeyBucketing(unittest.TestCase):
                     only_evaluate_locally=True,
                 )
                 self.assertTrue(flags.get_flag("group-beta"))
+        patch_flags.assert_not_called()
+
+    @parameterized.expand([(False,), (True,)])
+    @mock.patch("posthog.client.flags")
+    def test_group_key_objects_use_the_text_a_request_sends(self, mixed, patch_flags):
+        self.set_group_flag(mixed)
+        texts = {UUID(int=number): str(UUID(int=number)) for number in range(6)}
+        texts |= {datetime.date(2026, 1, day): f"2026-01-0{day}" for day in range(1, 7)}
+        texts |= {region: region.value for region in _Region}
+
+        def values(group_keys):
+            return [
+                self.client.evaluate_flags(
+                    "user-1", groups={"company": group_key}
+                ).get_flag("group-beta")
+                for group_key in group_keys
+            ]
+
+        expected = values(texts.values())
+        self.assertEqual(set(expected), {True, False})
+        self.assertEqual(values(texts), expected)
         patch_flags.assert_not_called()
 
     @parameterized.expand([(False,), (True,)])
@@ -231,6 +262,7 @@ UNUSABLE_GROUP_KEYS = [
     ("false", False),
     ("list", []),
     ("dict", {}),
+    ("bytes", b"acme"),
 ]
 
 
@@ -846,6 +878,70 @@ class TestGroupFlagHoldoutWithoutGroupKey(unittest.TestCase):
             ),
             False,
         )
+        patch_flags.assert_not_called()
+
+
+class TestUUIDGroupKey(unittest.TestCase):
+    """A request sends a UUID as its text, so a UUID group key evaluates as its text."""
+
+    GROUP_KEY_FILTER = {
+        "key": "$group_key",
+        "value": str(UUID_GROUP_KEY),
+        "operator": "exact",
+        "type": "group",
+        "group_type_index": 0,
+    }
+    DEPENDENCY = {
+        "key": "dep",
+        "value": True,
+        "operator": "flag_evaluates_to",
+        "type": "flag",
+        "dependency_chain": ["dep"],
+    }
+
+    @parameterized.expand(
+        [
+            ("group_key_filter", [GROUP_KEY_FILTER], {}, True),
+            ("cohort_leaf", [{"key": "id", "value": 5, "type": "cohort"}], {}, True),
+            ("dependency", [DEPENDENCY], {"aggregation_group_type_index": None}, True),
+            (
+                "holdout",
+                [],
+                {"holdout": {"id": 727, "exclusion_percentage": 100}},
+                "holdout-727",
+            ),
+        ]
+    )
+    @mock.patch("posthog.client.flags")
+    def test_evaluates_as_its_text(
+        self, _name, properties, filters, expected, patch_flags
+    ):
+        client = Client(FAKE_TEST_API_KEY, send=False)
+        self.addCleanup(client.shutdown)
+        client.group_type_mapping = {"0": "company"}
+        client.cohorts = {"5": {"type": "AND", "values": [self.GROUP_KEY_FILTER]}}
+        everyone = {"properties": [], "rollout_percentage": 100}
+        client.feature_flags = [
+            _company_flag("flag", [{**everyone, "properties": properties}], **filters),
+            _company_flag("dep", [everyone]),
+        ]
+        groups = {"company": UUID_GROUP_KEY}
+
+        value = client.get_feature_flag(
+            "flag", "user-1", groups=groups, send_feature_flag_events=False
+        )
+        self.assertEqual(value, expected)
+        snapshot = client.evaluate_flags("user-1", groups=groups)
+        self.assertEqual(snapshot.get_flag("flag"), expected)
+        with mock.patch.object(client, "_enqueue") as enqueue:
+            client.capture(
+                "event",
+                distinct_id="user-1",
+                groups=groups,
+                send_feature_flags={"only_evaluate_locally": True},
+            )
+        captured = enqueue.call_args.kwargs["flag_properties"]
+        self.assertEqual(captured["$feature/flag"], expected)
         patch_flags.assert_not_called()
 
 

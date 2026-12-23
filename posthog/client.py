@@ -5870,15 +5870,15 @@ class Client(object):
         if self.disabled:
             return None
 
+        groups = _groups_in_request(groups)
         person_properties, group_properties = (
             self._add_local_person_and_group_properties(
-                groups or {},
+                groups,
                 person_properties or {},
                 group_properties or {},
             )
         )
         # Ensure non-None values for type checking
-        groups = groups or {}
         person_properties = person_properties or {}
         group_properties = group_properties or {}
 
@@ -6758,6 +6758,7 @@ class Client(object):
         if self.disabled:
             return {"featureFlags": None, "featureFlagPayloads": None}
 
+        groups = _groups_in_request(groups)
         person_properties, group_properties = (
             self._add_local_person_and_group_properties(
                 groups, person_properties, group_properties
@@ -6767,8 +6768,6 @@ class Client(object):
         # Resolve device_id from context if not provided
         if device_id is None:
             device_id = get_context_device_id()
-
-        groups = groups or {}
 
         response, fallback_to_flags, _ = self._get_all_flags_and_payloads_locally(
             distinct_id,
@@ -6950,14 +6949,14 @@ class Client(object):
                 disable_geoip=disable_geoip,
             )
 
+        groups = _groups_in_request(groups)
         person_properties, group_properties = (
             self._add_local_person_and_group_properties(
-                groups or {},
+                groups,
                 person_properties or {},
                 group_properties or {},
             )
         )
-        groups = groups or {}
         requested_keys = set(flag_keys) if flag_keys else None
 
         records: Dict[str, _EvaluatedFlagRecord] = {}
@@ -7413,6 +7412,23 @@ class Client(object):
                 }
 
         return person_properties, all_group_properties
+
+
+def _groups_in_request(groups: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """The groups as a request carries them. A flag read resolves them once, so that
+    all its parts use the same key."""
+    return {name: _group_key_in_request(key) for name, key in (groups or {}).items()}
+
+
+def _group_key_in_request(key: Any) -> Any:
+    """The JSON value of a key, such as the text of a ``UUID``."""
+    if key is None or type(key) in (str, int, float, bool):
+        return key
+    try:
+        return json.loads(json.dumps(key, cls=_DatetimeSerializer))
+    except Exception:
+        # A request can't carry this key, so it stays as it is.
+        return key
 
 
 def stringify_id(val):
