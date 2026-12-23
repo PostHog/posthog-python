@@ -33,6 +33,7 @@ _BUILT_IN_EVENT_NAME_BY_TYPE = {
     MCPAnalyticsEventType.MCP_PROMPTS_LIST: PostHogMCPAnalyticsEvent.PROMPTS_LIST,
     MCPAnalyticsEventType.MCP_RESOURCES_LIST: PostHogMCPAnalyticsEvent.RESOURCES_LIST,
     MCPAnalyticsEventType.MCP_RESOURCES_READ: PostHogMCPAnalyticsEvent.RESOURCE_READ,
+    MCPAnalyticsEventType.MCP_TASK_CREATED: PostHogMCPAnalyticsEvent.TASK_CREATED,
     MCPAnalyticsEventType.MCP_TOOLS_CALL: PostHogMCPAnalyticsEvent.TOOL_CALL,
     MCPAnalyticsEventType.MCP_TOOLS_LIST: PostHogMCPAnalyticsEvent.TOOLS_LIST,
     MCPAnalyticsEventType.MCP_UNKNOWN_TOOL: "$mcp_unknown_tool",
@@ -191,6 +192,8 @@ def _add_common_properties(event: Event, properties: Dict[str, Any]) -> None:
     )
     if event.get("is_error") is not None:
         properties[_P.IS_ERROR] = event["is_error"]
+    if event.get("is_task") is True and _is_tool_call(event):
+        properties[_P.IS_TASK] = True
     if event.get("is_error"):
         _add_error_details(event, properties)
     _add_payload_properties(event, properties)
@@ -421,8 +424,10 @@ def _add_resource_properties(event: Event, properties: Dict[str, Any]) -> None:
         properties[_P.INPUT_RESPONSES] = event["input_responses"]
     if event.get("resource_name"):
         # Neither event is a tool call, so neither carries `$mcp_resource_name`.
-        names_tool_only = is_input_required or (
-            event.get("event_type") == MCPAnalyticsEventType.MCP_UNKNOWN_TOOL
+        names_tool_only = (
+            is_input_required
+            or event.get("event_type") == MCPAnalyticsEventType.MCP_TASK_CREATED
+            or event.get("event_type") == MCPAnalyticsEventType.MCP_UNKNOWN_TOOL
         )
         if not names_tool_only:
             properties[_P.RESOURCE_NAME] = event["resource_name"]

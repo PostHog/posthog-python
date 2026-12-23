@@ -41,6 +41,7 @@ from ._input_required import (
     methods_of,
     normalize_input_requests,
 )
+from ._tasks import is_task_result as _is_task_result
 from ._instrumentation import (
     VIRTUAL_TOOL_FEEDBACK,
     VIRTUAL_TOOL_MISSING_CAPABILITY,
@@ -128,6 +129,7 @@ class PostHogMCP(Client):
     build to custom events. Other inherited methods work unchanged."""
 
     _warned_round_as_tool_call = False
+    _warned_task_as_tool_call = False
 
     def __init__(
         self,
@@ -221,6 +223,7 @@ class PostHogMCP(Client):
         response: Any = None,
         duration_ms: Optional[float] = None,
         is_error: bool = False,
+        is_task: bool = False,
         error: Any = None,
         error_type: Optional[str] = None,
         input_responses: Optional[Dict[str, Any]] = None,
@@ -270,6 +273,11 @@ class PostHogMCP(Client):
             if not is_error:
                 return
             response = None
+        if _is_task_result(response):
+            self._warn_task_as_tool_call()
+            if not is_error:
+                return
+            response = None
         event = self._base_event(
             MCPAnalyticsEventType.MCP_TOOLS_CALL,
             distinct_id,
@@ -293,6 +301,8 @@ class PostHogMCP(Client):
         event["response"] = response
         event["duration"] = duration_ms
         event["is_error"] = is_error
+        if is_task:
+            event["is_task"] = True
         event["error_type"] = error_type
         event["input_responses"] = _normalize_input_responses(input_responses)
         _apply_intent(event, intent, intent_source)
@@ -370,6 +380,55 @@ class PostHogMCP(Client):
         event["input_responses"] = _normalize_input_responses(input_responses)
         self._emit(event)
 
+    def capture_task_created(
+        self,
+        tool_name: str,
+        *,
+        intent: Optional[str] = None,
+        intent_source: Optional[str] = None,
+        llm_model: Optional[str] = None,
+        llm_model_source: Optional[MCPAnalyticsModelSource] = None,
+        parameters: Any = None,
+        duration_ms: Optional[float] = None,
+        protocol_version: Optional[str] = None,
+        distinct_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        client_user_agent: Optional[str] = None,
+        vendor_client: Optional[str] = None,
+        set_properties: Optional[JsonRecord] = None,
+        groups: Optional[Dict[str, str]] = None,
+        properties: Optional[JsonRecord] = None,
+        event_options: Optional[Dict[str, Any]] = None,
+        timestamp: Optional[datetime] = None,
+        request_meta: Optional[JsonRecord] = None,
+        client_info: Any = None,
+    ) -> None:
+        """Capture a task creation when a tool returns a task handle instead of
+        a final result. Emits ``$mcp_task_created`` without ``taskId``."""
+        event = self._base_event(
+            MCPAnalyticsEventType.MCP_TASK_CREATED,
+            distinct_id,
+            session_id,
+            conversation_id,
+            set_properties,
+            groups,
+            properties,
+            event_options,
+            timestamp,
+            client_user_agent,
+            vendor_client,
+        )
+        _apply_client_conversation(event, client_user_agent, request_meta, client_info)
+        _apply_client_capabilities(event, request_meta)
+        event["resource_name"] = tool_name
+        event["protocol_version"] = protocol_version
+        event["duration"] = duration_ms
+        event["parameters"] = parameters
+        _apply_intent(event, intent, intent_source)
+        _apply_model(event, llm_model, llm_model_source)
+        self._emit(event)
+
     def capture_initialize(
         self,
         *,
@@ -430,6 +489,7 @@ class PostHogMCP(Client):
         response: Any = None,
         duration_ms: Optional[float] = None,
         is_error: bool = False,
+        is_task: bool = False,
         error: Any = None,
         error_type: Optional[str] = None,
         protocol_version: Optional[str] = None,
@@ -473,6 +533,8 @@ class PostHogMCP(Client):
         event["response"] = response
         event["duration"] = duration_ms
         event["is_error"] = is_error
+        if is_task:
+            event["is_task"] = True
         event["error_type"] = error_type
         if is_error:
             _set_error(
@@ -945,13 +1007,20 @@ class PostHogMCP(Client):
         ``input_requests`` is set: capture it with
         :meth:`capture_input_required` instead of :meth:`capture_tool_call`."""
         requests = _round_input_requests(result)
+        is_task = _is_task_result(result)
         conversation_id = prepared_call.conversation_id
         session_id = prepared_call.session_id
         state = prepared_call._conversation_state or PreparedConversationState()
         minted_conversation_id = state.minted_conversation_id
         handle = conversation_id or minted_conversation_id
-        if not handle:
-            return PreparedToolResult(result, session_id, None, requests)
+        if not handle or is_task or requests is not None:
+            return PreparedToolResult(
+                result,
+                session_id,
+                None if minted_conversation_id else conversation_id,
+                requests,
+                is_task=is_task,
+            )
 
         prepared: Any = result
         delivered = False
@@ -969,6 +1038,7 @@ class PostHogMCP(Client):
             session_id,
             None if minted_conversation_id and not delivered else conversation_id,
             requests,
+            is_task=is_task,
         )
 
     # --- internals -----------------------------------------------------------
@@ -981,6 +1051,17 @@ class PostHogMCP(Client):
             "capture_tool_call() received a result that asks the user for input, "
             "which is not a tool call, so it was not captured. Use "
             "capture_input_required() for it instead."
+        )
+
+    def _warn_task_as_tool_call(self) -> None:
+        if self._warned_task_as_tool_call:
+            return
+        self._warned_task_as_tool_call = True
+        warn(
+            "capture_tool_call() received a task handle, which is not a finished "
+            "tool call, so no $mcp_tool_call was sent. Use capture_task_created() "
+            "when the task is created, and capture_tool_call(..., is_task=True) "
+            "when it finishes."
         )
 
     def _base_event(
