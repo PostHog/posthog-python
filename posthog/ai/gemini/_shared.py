@@ -68,12 +68,10 @@ def _build_gemini_client_args(
             or os.environ.get("GEMINI_API_KEY")
             or os.environ.get("API_KEY")
         )
-    if resolved_api_key is None:
-        raise ValueError(
-            "API key must be provided either as parameter or via GOOGLE_API_KEY/GEMINI_API_KEY/API_KEY environment variable"
-        )
-
-    client_args["api_key"] = resolved_api_key
+    # The provider can select Vertex AI from the environment without an API
+    # key. Let it validate credentials instead of rejecting that configuration.
+    if resolved_api_key is not None:
+        client_args["api_key"] = resolved_api_key
     return client_args
 
 
