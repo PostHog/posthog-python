@@ -9,6 +9,7 @@ from collections import defaultdict, deque
 from dataclasses import asdict, is_dataclass
 from datetime import date, datetime, timezone, timedelta
 from decimal import Decimal
+from enum import Enum
 from functools import lru_cache
 from typing import Any, Optional, Union
 from uuid import UUID
@@ -115,6 +116,8 @@ def clean(item):
         return item
     if isinstance(item, (set, frozenset, list, tuple, deque)):
         return _clean_list(item)
+    if isinstance(item, Enum):
+        return clean(item.value)
 
     item = _clean_pydantic_model(item)
     if isinstance(item, dict):
