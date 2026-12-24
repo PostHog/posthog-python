@@ -2333,8 +2333,11 @@ class Client(object):
                 return self.__dict__.get("before_send")
             if callable(from_setup):
                 return from_setup
-            if default_client is None or default_client.api_key != self.api_key:
-                # The module-level callback can belong to another project now.
+            if default_client is None or (
+                (default_client.api_key, default_client.host)
+                != (self.api_key, self.host)
+            ):
+                # The module-level callback can belong to another project or host now.
                 return None
         if module_before_send is None:
             # Read again, because another thread can move the callback to the client.
@@ -2346,7 +2349,7 @@ class Client(object):
     def before_send(self, before_send: Any) -> None:
         # Stored under the name of the property, so that `mock.patch.object` puts back
         # what was there, or deletes it. `False` or `""` also clears the callback.
-        is_set = bool(before_send) or callable(before_send)
+        is_set = callable(before_send) or bool(before_send)
         self.__dict__["before_send"] = before_send if is_set else None
 
     @before_send.deleter
@@ -2357,7 +2360,8 @@ class Client(object):
         """Replace the callback set on this client with the module-level one."""
         self._was_global = True
         self._setup_before_send = before_send
-        del self.before_send
+        # Not `del self.before_send`, which fails on a subclass with its own property.
+        self.__dict__.pop("before_send", None)
         if before_send is not None and not callable(before_send):
             self.log.warning("before_send is not callable, it will be ignored")
 

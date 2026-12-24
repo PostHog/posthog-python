@@ -952,11 +952,12 @@ def test_changing_module_before_send_reaches_integrations_that_already_exist(
 
 
 @pytest.mark.parametrize(
-    "first_before_send, next_api_key, sends_events",
+    "first_before_send, next_client, sends_events",
     [
-        (lambda event: None, FAKE_TEST_API_KEY, False),
-        (lambda event: None, "phc_another_project", False),
-        (None, "phc_another_project", True),
+        (lambda event: None, (FAKE_TEST_API_KEY,), False),
+        (lambda event: None, ("phc_another_project",), False),
+        (None, ("phc_another_project",), True),
+        (None, (FAKE_TEST_API_KEY, "https://proxy.example.com"), True),
         # The next module-level call creates the next client.
         (None, None, True),
     ],
@@ -964,12 +965,13 @@ def test_changing_module_before_send_reaches_integrations_that_already_exist(
         "same_project",
         "another_project",
         "another_project_without_a_first",
+        "another_host_without_a_first",
         "no_next_client_yet",
     ],
 )
 def test_replaced_client_does_not_take_the_before_send_of_the_next_one(
     first_before_send: Any,
-    next_api_key: Optional[str],
+    next_client: Optional[tuple[str, ...]],
     sends_events: bool,
     global_capture_send: MagicMock,
     monkeypatch: pytest.MonkeyPatch,
@@ -980,9 +982,7 @@ def test_replaced_client_does_not_take_the_before_send_of_the_next_one(
     call = _failing_openai_call()
     # Undone before the fixture closes the exception capture of the global client.
     with monkeypatch.context() as changed:
-        changed.setattr(
-            posthog, "default_client", next_api_key and Client(next_api_key)
-        )
+        changed.setattr(posthog, "default_client", next_client and Client(*next_client))
         changed.setattr(
             posthog, "before_send", lambda event: {**event, "event": "next project"}
         )
@@ -1045,6 +1045,8 @@ def test_setting_that_moves_to_the_client_during_a_capture_still_applies(
         return True
 
     monkeypatch.setattr(posthog, setting, client_value)
+    # It makes the same check before the client reads the callback.
+    monkeypatch.setattr("posthog.client._disabled_by_module", lambda _client: False)
     monkeypatch.setattr(f"{module_name}._follows_module_settings", move_the_setting)
     call()
 

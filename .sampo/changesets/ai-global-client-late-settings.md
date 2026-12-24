@@ -6,6 +6,6 @@ AI integrations that use the global client now follow `posthog.privacy_mode`, `p
 
 The global client now uses the current `posthog.before_send` for every event it sends, unless you set a `before_send` on the client itself. Setting `client.before_send` to `None` brings the module-level callback back. `posthog.disabled = True` now stops every event of the global client, including exceptions and MCP events, and its `/flags` requests.
 
-After you replace `posthog.default_client`, an integration that uses the previous one still follows `posthog.privacy_mode` and `posthog.disabled`. The previous client keeps the `before_send` that the last module-level call gave it. Without one, it uses the current `posthog.before_send` once the new global client sends to the same project.
+After you replace `posthog.default_client`, an integration that uses the previous one still follows `posthog.privacy_mode` and `posthog.disabled`. The previous client keeps the `before_send` that the last module-level call gave it. Without one, it uses the current `posthog.before_send` once the new global client sends to the same project and host.
 
 AI events don't replace a `before_send` or `privacy_mode=True` that you set on the global client itself. A module-level call, or creating an integration without a client, still resets both to the module settings. Turning `posthog.privacy_mode` or `posthog.disabled` off again, or changing `posthog.enable_full_ai_capture`, can also take effect only after such a call.
