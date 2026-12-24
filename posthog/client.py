@@ -2007,6 +2007,9 @@ class Client(object):
             )
 
         self._set_before_send(before_send)
+        # The module-level callback last applied to this client, which tells it
+        # apart from a callback that the application set on the client itself.
+        self._module_before_send: Any = None
 
         if self.enable_exception_autocapture:
             self.exception_capture = ExceptionCapture(

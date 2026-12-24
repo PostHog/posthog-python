@@ -155,14 +155,19 @@ def _apply_module_capture_limits(ph_client: Any) -> bool:
     An integration keeps the global client from when it was built, and only
     ``setup()`` copies later module settings to that client. ``setup()`` can also
     loosen settings that the application set on the client itself, so this
-    applies only the settings that restrict capture.
+    applies only the settings that restrict capture, and keeps a ``before_send``
+    that the module didn't set.
     """
     if not _is_global_client(ph_client):
         return True
     from .. import before_send, disabled
 
-    if before_send is not None:
+    applied = ph_client._module_before_send
+    if before_send is not applied and (
+        ph_client.before_send is None or ph_client.before_send is applied
+    ):
         ph_client._set_before_send(before_send)
+        ph_client._module_before_send = before_send
     return not disabled
 
 
