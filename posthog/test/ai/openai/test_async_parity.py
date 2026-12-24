@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from openai.types.chat import ChatCompletionChunk
 
 from posthog.ai.openai import AsyncOpenAI, OpenAI
 from posthog.test.ai.utils import make_response_usage
@@ -190,6 +191,66 @@ async def test_embedding_telemetry_has_sync_async_parity(mock_client):
     assert async_capture.kwargs["options"] == {"process_person_profile": False}
     assert async_capture.kwargs["distinct_id"] == "shared-trace"
     assert async_capture.kwargs["groups"] == {"company": "test-company"}
+
+
+def _chat_chunk(content, usage):
+    return ChatCompletionChunk.model_validate(
+        {
+            "id": "chatcmpl-1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "sonar",
+            "choices": [{"index": 0, "delta": {"content": content}}],
+            "usage": usage,
+        }
+    )
+
+
+def _chat_usage(completion_tokens, reasoning_tokens):
+    return {
+        "prompt_tokens": 100,
+        "completion_tokens": completion_tokens,
+        "total_tokens": 100 + completion_tokens,
+        "prompt_tokens_details": {"cached_tokens": 40},
+        "completion_tokens_details": {"reasoning_tokens": reasoning_tokens},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize(
+    "usages",
+    [
+        pytest.param([None, None, _chat_usage(9, 3)], id="on_last_chunk"),
+        # Perplexity and other OpenAI-compatible providers send the running total
+        # on every chunk
+        pytest.param(
+            [_chat_usage(2, 1), _chat_usage(5, 2), _chat_usage(9, 3)],
+            id="running_total_on_every_chunk",
+        ),
+        pytest.param(
+            [_chat_usage(2, 1), _chat_usage(9, 3), None], id="missing_on_last_chunk"
+        ),
+    ],
+)
+async def test_chat_streaming_reports_the_latest_usage_total(
+    mock_client, usages, is_async
+):
+    chunks = [_chat_chunk("word ", usage) for usage in usages]
+    # Set on the first chunk only, so later usage must not discard the search
+    chunks[0].citations = ["https://example.com"]
+
+    if is_async:
+        props = await _async_props(mock_client, chunks)
+    else:
+        props = _sync_props(mock_client, chunks)
+
+    assert props["$ai_input_tokens"] == 100
+    assert props["$ai_output_tokens"] == 9
+    assert props["$ai_cache_read_input_tokens"] == 40
+    assert props["$ai_reasoning_tokens"] == 3
+    assert props["$ai_web_search_count"] == 1
+    assert props["$ai_usage"]["total_tokens"] == 109
 
 
 def test_sync_stream_close_after_early_exit_captures_partial_state(
