@@ -1348,6 +1348,34 @@ class _Lane:
             self.start()
 
 
+def _follows_module_settings(client: Any) -> bool:
+    """Whether module-level settings such as ``posthog.before_send`` apply to this client.
+
+    They still apply after the application replaces the global client, because an
+    integration keeps the client that it was built with.
+    """
+    _remember_global_client(client)
+    return getattr(client, "_was_global", False) is True
+
+
+def _remember_global_client(client: Any) -> None:
+    """Keep the module-level settings on a global client that an integration takes.
+
+    ``setup()`` marks the clients that it configures. An application can also set
+    ``posthog.default_client`` itself.
+    """
+    from . import default_client
+
+    if client is not None and client is default_client:
+        client._was_global = True
+
+
+def _disabled_by_module(client: Any) -> bool:
+    from . import disabled
+
+    return _follows_module_settings(client) and bool(disabled)
+
+
 class Client(object):
     """
     This is the SDK reference for the PostHog Python SDK.
@@ -2006,6 +2034,8 @@ class Client(object):
                 "PostHog is disabled. Use the project API key (phc_...)."
             )
 
+        self._was_global = False
+        self._setup_before_send: Any = None
         self._set_before_send(before_send)
 
         if self.enable_exception_autocapture:
@@ -2278,14 +2308,62 @@ class Client(object):
             self._duplicate_client_registry_key = None
 
     def _set_before_send(self, before_send):
-        if before_send is not None:
-            if callable(before_send):
-                self.before_send = before_send
-            else:
-                self.log.warning("before_send is not callable, it will be ignored")
-                self.before_send = None
-        else:
-            self.before_send = None
+        if callable(before_send):
+            self.before_send = before_send
+        elif before_send is not None:
+            self.log.warning("before_send is not callable, it will be ignored")
+
+    @property
+    def before_send(self) -> Any:
+        """The callback that can change or drop an event before the client sends it.
+
+        This is the callback set on the client itself. Without one, the global client
+        uses the module-level ``posthog.before_send`` as it is now. A replaced global
+        client keeps the callback that it got from ``setup()``.
+        """
+        own = self.__dict__.get("before_send")
+        if own is not None or not _follows_module_settings(self):
+            return own
+        from . import before_send as module_before_send, default_client
+
+        from_setup = self._setup_before_send
+        if self is not default_client:
+            if "before_send" in self.__dict__:
+                # The application cleared it, or another thread set it just now.
+                return self.__dict__.get("before_send")
+            if callable(from_setup):
+                return from_setup
+            if default_client is None or (
+                (default_client.api_key, default_client.host)
+                != (self.api_key, self.host)
+            ):
+                # The module-level callback can belong to another project or host now.
+                return None
+        if module_before_send is None:
+            # Read again, because another thread can move the callback to the client.
+            return self.__dict__.get("before_send")
+        # An invalid callback doesn't turn off the one that works.
+        return next(filter(callable, (module_before_send, from_setup)), None)
+
+    @before_send.setter
+    def before_send(self, before_send: Any) -> None:
+        # Stored under the name of the property, so that `mock.patch.object` puts back
+        # what was there, or deletes it. `False` or `""` also clears the callback.
+        is_set = callable(before_send) or bool(before_send)
+        self.__dict__["before_send"] = before_send if is_set else None
+
+    @before_send.deleter
+    def before_send(self) -> None:
+        self.__dict__.pop("before_send", None)
+
+    def _use_module_before_send(self, before_send: Any) -> None:
+        """Replace the callback set on this client with the module-level one."""
+        self._was_global = True
+        self._setup_before_send = before_send
+        # Not `del self.before_send`, which fails on a subclass with its own property.
+        self.__dict__.pop("before_send", None)
+        if before_send is not None and not callable(before_send):
+            self.log.warning("before_send is not callable, it will be ignored")
 
     def new_context(self, fresh=False, capture_exceptions: Optional[bool] = None):
         """
@@ -2725,7 +2803,7 @@ class Client(object):
         person_property_keys_known_absent: Optional[Iterable[str]] = None,
         group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None,
     ) -> FlagsResponse:
-        if self.disabled:
+        if self.disabled or _disabled_by_module(self):
             return normalize_flags_response({})
 
         groups = groups or {}
@@ -3804,7 +3882,7 @@ class Client(object):
         if lane is None:
             lane = self._analytics_lane
 
-        if self.disabled:
+        if self.disabled or _disabled_by_module(self):
             return None
 
         timestamp = msg["timestamp"]
@@ -3862,10 +3940,12 @@ class Client(object):
 
         msg = clean(msg)
 
-        if self.before_send:
+        # Read once, because the module-level callback can change in another thread.
+        before_send = self.before_send
+        if before_send is not None:
             event_name = msg.get("event")
             try:
-                modified_msg = self.before_send(msg)
+                modified_msg = before_send(msg)
                 if modified_msg is None:
                     self.log.debug("Event dropped by before_send callback")
                     if before_send_drops is not None:

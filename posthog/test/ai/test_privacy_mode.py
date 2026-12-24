@@ -2,12 +2,13 @@
 
 import json
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, Iterator, List
+from typing import Any, Callable, Dict, Iterator, List, Optional
 from unittest.mock import MagicMock, patch
 
 import pytest
 from pydantic import BaseModel, ValidationError
 
+from posthog.ai.prompts import Prompts
 from posthog.ai.utils import (
     _REDACTED_MCP_CREDENTIAL,
     _redact_mcp_tool_credentials,
@@ -15,6 +16,7 @@ from posthog.ai.utils import (
     _summarize_error_for_privacy,
 )
 from posthog.client import Client
+from posthog.test.capture_helpers import patch_capture_send, sent_events
 from posthog.test.test_utils import FAKE_TEST_API_KEY
 
 CANARY = "CANARY_7f3a"
@@ -774,6 +776,491 @@ def test_langchain_privacy_mode_sends_no_content_or_exception_event(
     assert "OutputParserException" in errors
 
 
+@pytest.fixture
+def global_capture_send(monkeypatch: pytest.MonkeyPatch) -> Iterator[MagicMock]:
+    import posthog
+
+    for setting, value in {
+        "default_client": None,
+        "api_key": FAKE_TEST_API_KEY,
+        "project_api_key": None,
+        "send": True,
+        "sync_mode": True,
+        "disabled": False,
+        "privacy_mode": False,
+        "before_send": None,
+        "enable_exception_autocapture": True,
+    }.items():
+        monkeypatch.setattr(posthog, setting, value)
+    with patch_capture_send("client") as send:
+        yield send
+    if posthog.default_client and posthog.default_client.exception_capture:
+        posthog.default_client.exception_capture.close()
+
+
+def _failing_openai_call(posthog_client: Optional[Client] = None) -> Callable[[], None]:
+    import openai
+
+    from posthog.ai.openai import OpenAI
+
+    client = OpenAI(posthog_client=posthog_client, api_key="test-key")
+
+    def call() -> None:
+        error = _openai_bad_request()
+        with patch.object(
+            openai.resources.chat.completions.Completions, "create", side_effect=error
+        ):
+            with pytest.raises(type(error)):
+                client.chat.completions.create(
+                    model="gpt-4o", messages=[{"role": "user", "content": CANARY}]
+                )
+
+    return call
+
+
+def _failing_langchain_call(
+    posthog_client: Optional[Client] = None,
+) -> Callable[[], None]:
+    import uuid
+
+    from langchain_core.messages import HumanMessage
+
+    from posthog.ai.langchain import CallbackHandler
+
+    callbacks = CallbackHandler(posthog_client)
+
+    def call() -> None:
+        run_id = uuid.uuid4()
+        callbacks.on_chat_model_start(
+            {"kwargs": {"model_name": "gpt-4o"}},
+            [[HumanMessage(content=CANARY)]],
+            run_id=run_id,
+        )
+        callbacks.on_llm_error(_openai_bad_request(), run_id=run_id)
+
+    return call
+
+
+class _EventAllowlist(set):
+    def __call__(self, event: dict[str, Any]) -> Optional[dict[str, Any]]:
+        return event if event["event"] in self else None
+
+
+@pytest.mark.parametrize(
+    "client_is_supplied, client_is_replaced",
+    [(False, False), (False, True), (True, True)],
+    ids=["global_client", "replaced_client", "replaced_client_of_the_application"],
+)
+@pytest.mark.parametrize(
+    "setting, value, sends_events",
+    [
+        ("privacy_mode", True, True),
+        ("before_send", lambda event: {**event, "properties": {}}, True),
+        ("before_send", _EventAllowlist(), False),
+        ("disabled", True, False),
+    ],
+    ids=["privacy_mode", "before_send", "falsy_before_send", "disabled"],
+)
+@pytest.mark.parametrize(
+    "build_call",
+    [_failing_openai_call, _failing_langchain_call],
+    ids=["openai", "langchain"],
+)
+def test_module_settings_apply_to_integrations_that_already_exist(
+    build_call: Callable[[], Callable[[], None]],
+    setting: str,
+    value: Any,
+    sends_events: bool,
+    client_is_supplied: bool,
+    client_is_replaced: bool,
+    global_capture_send: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import posthog
+
+    supplied = None
+    if client_is_supplied:
+        supplied = Client(FAKE_TEST_API_KEY, sync_mode=True)
+        monkeypatch.setattr(posthog, "default_client", supplied)
+    call = build_call(supplied)
+    # Undone before the fixture closes the exception capture of the global client.
+    with monkeypatch.context() as changed:
+        if client_is_replaced:
+            changed.setattr(posthog, "default_client", Client(FAKE_TEST_API_KEY))
+        changed.setattr(posthog, setting, value)
+        call()
+
+    events = sent_events(global_capture_send)
+    assert bool(events) is sends_events
+    assert CANARY not in json.dumps(events, default=str)
+
+
+def _capture_with_its_own_before_send(client: Client) -> None:
+    client.before_send = lambda event: event
+    client.capture("while global")
+
+
+def _instrument_mcp_server(client: Client) -> None:
+    from mcp.server import Server
+
+    from posthog.mcp import instrument
+
+    instrument(Server("a server"), client)
+
+
+@pytest.mark.parametrize(
+    "use_while_global",
+    [
+        _capture_with_its_own_before_send,
+        lambda client: Prompts(client),
+        _instrument_mcp_server,
+    ],
+    ids=["capture", "prompts", "mcp"],
+)
+def test_client_used_while_global_follows_module_settings_after_it_is_replaced(
+    use_while_global: Callable[[Client], Any],
+    global_capture_send: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import posthog
+
+    client = Client(FAKE_TEST_API_KEY, sync_mode=True)
+    monkeypatch.setattr(posthog, "default_client", client)
+    use_while_global(client)
+    global_capture_send.reset_mock()
+    monkeypatch.setattr(posthog, "default_client", Client(FAKE_TEST_API_KEY))
+    monkeypatch.setattr(posthog, "disabled", True)
+    client.capture("after")
+
+    assert not sent_events(global_capture_send)
+
+
+def test_changing_module_before_send_reaches_integrations_that_already_exist(
+    global_capture_send: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import posthog
+
+    monkeypatch.setattr(posthog, "before_send", lambda event: event)
+    call = _failing_openai_call()
+    monkeypatch.setattr(posthog, "before_send", lambda event: None)
+    call()
+    assert not sent_events(global_capture_send)
+
+    monkeypatch.setattr(posthog, "before_send", None)
+    call()
+    assert sent_events(global_capture_send)
+
+
+@pytest.mark.parametrize(
+    "first_before_send, next_client, sends_events",
+    [
+        (lambda event: None, (FAKE_TEST_API_KEY,), False),
+        (lambda event: None, ("phc_another_project",), False),
+        (None, ("phc_another_project",), True),
+        (None, (FAKE_TEST_API_KEY, "https://proxy.example.com"), True),
+        # The next module-level call creates the next client.
+        (None, None, True),
+    ],
+    ids=[
+        "same_project",
+        "another_project",
+        "another_project_without_a_first",
+        "another_host_without_a_first",
+        "no_next_client_yet",
+    ],
+)
+def test_replaced_client_does_not_take_the_before_send_of_the_next_one(
+    first_before_send: Any,
+    next_client: Optional[tuple[str, ...]],
+    sends_events: bool,
+    global_capture_send: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import posthog
+
+    monkeypatch.setattr(posthog, "before_send", first_before_send)
+    call = _failing_openai_call()
+    # Undone before the fixture closes the exception capture of the global client.
+    with monkeypatch.context() as changed:
+        changed.setattr(posthog, "default_client", next_client and Client(*next_client))
+        changed.setattr(
+            posthog, "before_send", lambda event: {**event, "event": "next project"}
+        )
+        call()
+
+    events = sent_events(global_capture_send)
+    assert bool(events) is sends_events
+    assert "next project" not in {event["event"] for event in events}
+
+
+def test_replaced_client_keeps_its_module_before_send_until_the_client_clears_it(
+    global_capture_send: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import posthog
+
+    monkeypatch.setattr(posthog, "before_send", lambda event: None)
+    client = posthog.setup()
+    with monkeypatch.context() as changed:
+        changed.setattr(posthog, "default_client", None)
+        changed.setattr(posthog, "before_send", None)
+        client.capture("an event")
+        with patch.object(client, "before_send", wraps=client.before_send) as spy:
+            client.capture("an event")
+        spy.assert_called_once()
+        with patch.object(client, "before_send", None):
+            pass
+        client.capture("an event")
+        assert not sent_events(global_capture_send)
+
+        client.before_send = None
+        client.capture("an event")
+        assert sent_events(global_capture_send)
+
+
+@pytest.mark.parametrize(
+    "module_name, setting, module_value, client_value",
+    [
+        ("posthog.client", "before_send", None, lambda event: None),
+        ("posthog.ai.utils", "privacy_mode", False, True),
+    ],
+    ids=["before_send", "privacy_mode"],
+)
+def test_setting_that_moves_to_the_client_during_a_capture_still_applies(
+    module_name: str,
+    setting: str,
+    module_value: Any,
+    client_value: Any,
+    global_capture_send: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import posthog
+
+    call = _failing_openai_call()
+    client = posthog.default_client
+
+    # Runs between the read of the client's own setting and the read of the module's.
+    def move_the_setting(_client: Any) -> bool:
+        setattr(client, setting, client_value)
+        setattr(posthog, setting, module_value)
+        return True
+
+    monkeypatch.setattr(posthog, setting, client_value)
+    # It makes the same check before the client reads the callback.
+    monkeypatch.setattr("posthog.client._disabled_by_module", lambda _client: False)
+    monkeypatch.setattr(f"{module_name}._follows_module_settings", move_the_setting)
+    call()
+
+    assert CANARY not in json.dumps(sent_events(global_capture_send), default=str)
+
+
+def test_module_disabled_stops_every_event_of_the_global_client(
+    global_capture_send: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import posthog
+
+    client = posthog.setup()
+    monkeypatch.setattr(posthog, "disabled", True)
+    with patch("posthog.client.flags") as flags:
+        client.capture("an event", distinct_id="a user", send_feature_flags=True)
+    client.capture_exception(ValueError(CANARY))
+
+    flags.assert_not_called()
+    assert not sent_events(global_capture_send)
+
+
+def test_module_before_send_applies_again_after_the_global_client_drops_its_own(
+    global_capture_send: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import posthog
+
+    monkeypatch.setattr(posthog, "before_send", lambda event: None)
+    call = _failing_openai_call()
+    client = posthog.default_client
+    assert client is not None
+    client.before_send = lambda event: event
+    call()
+    assert sent_events(global_capture_send)
+
+    global_capture_send.reset_mock()
+    client.before_send = None
+    call()
+    assert not sent_events(global_capture_send)
+
+    with patch.object(client, "before_send", lambda event: event):
+        call()
+    assert sent_events(global_capture_send)
+
+    global_capture_send.reset_mock()
+    call()
+    assert not sent_events(global_capture_send)
+
+
+def _without_properties(event: dict[str, Any]) -> dict[str, Any]:
+    return {**event, "properties": {}}
+
+
+def test_before_send_put_back_on_the_global_client_still_applies(
+    global_capture_send: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import posthog
+
+    monkeypatch.setattr(posthog, "before_send", _without_properties)
+    call = _failing_openai_call()
+    client = posthog.default_client
+    assert client is not None
+    saved = client.before_send
+    client.before_send = lambda event: None
+    monkeypatch.setattr(posthog, "before_send", None)
+    call()
+    assert not sent_events(global_capture_send)
+
+    client.before_send = saved
+    call()
+    events = sent_events(global_capture_send)
+    assert events
+    assert CANARY not in json.dumps(events, default=str)
+
+
+def test_langchain_event_is_private_after_before_send_turns_privacy_mode_on(
+    global_capture_send: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import uuid
+
+    import posthog
+    from posthog.ai.langchain import CallbackHandler
+
+    def turn_privacy_mode_on(event: dict[str, Any]) -> Optional[dict[str, Any]]:
+        if event["event"] != "$exception":
+            return event
+        monkeypatch.setattr(posthog, "privacy_mode", True)
+        return None
+
+    monkeypatch.setattr(posthog, "before_send", turn_privacy_mode_on)
+    _failing_langchain_call()()
+    monkeypatch.setattr(posthog, "privacy_mode", False)
+    callbacks, run_id = CallbackHandler(), uuid.uuid4()
+    callbacks.on_chain_start({}, {"question": CANARY}, run_id=run_id, name="chain")
+    callbacks.on_chain_error(_openai_bad_request(), run_id=run_id)
+
+    events = sent_events(global_capture_send)
+    assert {"$ai_generation", "$ai_trace"} <= {event["event"] for event in events}
+    assert CANARY not in json.dumps(events, default=str)
+
+
+@pytest.mark.parametrize(
+    "integration", ["PostHogTraceExporter", "PostHogSpanProcessor"]
+)
+def test_otel_follows_the_module_privacy_mode_after_its_global_client_is_replaced(
+    integration: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import posthog
+    from posthog.ai import otel
+    from posthog.ai.otel._privacy import _otel_privacy_mode_enabled
+
+    client = Client(FAKE_TEST_API_KEY, sync_mode=True)
+    monkeypatch.setattr(posthog, "default_client", client)
+    built = getattr(otel, integration)(api_key=FAKE_TEST_API_KEY, client=client)
+    monkeypatch.setattr(posthog, "default_client", None)
+    monkeypatch.setattr(posthog, "privacy_mode", True)
+
+    assert _otel_privacy_mode_enabled(False, built._client) is True
+    built.shutdown()
+
+
+@pytest.mark.parametrize(
+    "client_privacy_mode, private",
+    [(False, False), (True, True), ("true", True)],
+    ids=["off", "on", "on_from_an_environment_variable"],
+)
+def test_otel_uses_the_privacy_mode_of_the_supplied_client(
+    client_privacy_mode: Any, private: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import posthog
+    from posthog.ai.otel import _privacy
+
+    client = Client(FAKE_TEST_API_KEY, privacy_mode=client_privacy_mode, sync_mode=True)
+    client._was_global = True
+    replacement = Client(FAKE_TEST_API_KEY, privacy_mode=True, sync_mode=True)
+    monkeypatch.setattr(posthog, "privacy_mode", False)
+    monkeypatch.setattr(posthog, "default_client", replacement)
+
+    assert _privacy._otel_privacy_mode_enabled(False, client) is private
+
+
+@pytest.mark.parametrize(
+    "first_before_send, sends_events",
+    [(None, True), (lambda event: None, False)],
+    ids=["without_a_first", "keeps_the_first"],
+)
+def test_ai_events_ignore_a_module_before_send_that_is_not_callable(
+    first_before_send: Any,
+    sends_events: bool,
+    global_capture_send: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import posthog
+
+    monkeypatch.setattr(posthog, "before_send", first_before_send)
+    call = _failing_openai_call()
+    monkeypatch.setattr(posthog, "before_send", "app.hooks.before_send")
+    call()
+
+    assert bool(sent_events(global_capture_send)) is sends_events
+    # A log handler that calls the SDK would log this again for each event.
+    assert "before_send is not callable" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "client_is_global, client_settings, module_settings, sends_content",
+    [
+        (True, {"privacy_mode": True}, {"privacy_mode": False}, False),
+        (
+            True,
+            {"before_send": _without_properties},
+            {"before_send": lambda event: event},
+            False,
+        ),
+        (False, {}, {"privacy_mode": True}, True),
+        (False, {}, {"before_send": _without_properties}, True),
+        (False, {}, {"disabled": True}, True),
+    ],
+    ids=[
+        "private_global_client",
+        "global_client_with_before_send",
+        "separate_client_privacy_mode",
+        "separate_client_before_send",
+        "separate_client_disabled",
+    ],
+)
+def test_module_settings_do_not_override_a_supplied_client(
+    client_is_global: bool,
+    client_settings: dict[str, Any],
+    module_settings: dict[str, Any],
+    sends_content: bool,
+    global_capture_send: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import posthog
+
+    client = Client(FAKE_TEST_API_KEY, sync_mode=True, **client_settings)
+    if client_is_global:
+        monkeypatch.setattr(posthog, "default_client", client)
+    for name, value in module_settings.items():
+        monkeypatch.setattr(posthog, name, value)
+
+    call = _failing_openai_call(client)
+    # A setting that the first event changes on the client shows in the second.
+    call()
+    call()
+
+    events = sent_events(global_capture_send)
+    assert len(events) > 1
+    assert {CANARY in json.dumps(event, default=str) for event in events} == {
+        sends_content
+    }
+
+
 def test_openai_agents_privacy_mode_sends_no_content(private_client: Client) -> None:
     pytest.importorskip("agents")
     from agents.tracing.span_data import (
@@ -1055,7 +1542,9 @@ def _export_spans(
     ids=["gateway_cost", "no_gateway_cost", "unparseable"],
 )
 @pytest.mark.parametrize("integration", ["processor", "exporter"])
-@pytest.mark.parametrize("privacy_source", ["option", "client", "module"])
+@pytest.mark.parametrize(
+    "privacy_source", ["option", "client", "module", "module_for_global_client"]
+)
 def test_otel_privacy_mode_sends_no_content(
     integration: str,
     privacy_source: str,
@@ -1067,20 +1556,25 @@ def test_otel_privacy_mode_sends_no_content(
     import posthog
     from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
 
-    monkeypatch.setattr(posthog, "privacy_mode", privacy_source == "module")
+    clients = {
+        "client": Client(FAKE_TEST_API_KEY, privacy_mode=True),
+        "module_for_global_client": Client(FAKE_TEST_API_KEY),
+    }
+    monkeypatch.setattr(posthog, "privacy_mode", False)
+    monkeypatch.setattr(posthog, "default_client", clients["module_for_global_client"])
     options: Dict[str, Any] = {
         "privacy_mode": privacy_source == "option",
-        "client": (
-            Client(FAKE_TEST_API_KEY, privacy_mode=True)
-            if privacy_source == "client"
-            else None
-        ),
+        "client": clients.get(privacy_source),
     }
-    [span] = _export_spans(
-        integration,
-        options,
-        lambda provider: _emit_canary_span(provider, provider_metadata),
-    )
+
+    def emit(provider: Any) -> None:
+        # Set after the integration exists, so that a value read at creation fails.
+        monkeypatch.setattr(
+            posthog, "privacy_mode", privacy_source.startswith("module")
+        )
+        _emit_canary_span(provider, provider_metadata)
+
+    [span] = _export_spans(integration, options, emit)
 
     assert CANARY.encode() not in encode_spans([span]).SerializeToString()
     assert dict(span.attributes or {}) == {
@@ -1097,15 +1591,24 @@ def test_otel_privacy_mode_sends_no_content(
     assert span.status.description is None
 
 
+@pytest.mark.parametrize(
+    "separate_client", [False, True], ids=["no_client", "separate_client"]
+)
 @pytest.mark.parametrize("integration", ["processor", "exporter"])
 def test_otel_masks_mcp_credentials_without_privacy_mode(
-    integration: str, monkeypatch: pytest.MonkeyPatch
+    integration: str, separate_client: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pytest.importorskip("opentelemetry.exporter.otlp.proto.http")
     import posthog
     from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
 
-    monkeypatch.setattr(posthog, "privacy_mode", False)
+    # A client that isn't the global client ignores the module setting.
+    monkeypatch.setattr(posthog, "privacy_mode", separate_client)
+    monkeypatch.setattr(posthog, "default_client", Client(FAKE_TEST_API_KEY))
+    options = {
+        "privacy_mode": False,
+        "client": Client(FAKE_TEST_API_KEY) if separate_client else None,
+    }
     attributes = {
         **_KEPT_OTEL_ATTRIBUTES,
         **_MCP_OTEL_TOOL_ATTRIBUTES,
@@ -1118,7 +1621,7 @@ def test_otel_masks_mcp_credentials_without_privacy_mode(
         ):
             pass
 
-    [span] = _export_spans(integration, {"privacy_mode": False}, emit)
+    [span] = _export_spans(integration, options, emit)
 
     encode_spans([span])
     assert dict(span.attributes or {}) == {

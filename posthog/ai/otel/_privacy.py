@@ -11,7 +11,11 @@ from opentelemetry.sdk.util import BoundedList
 from opentelemetry.trace.status import Status
 from opentelemetry.util.types import Attributes, AttributeValue
 
-from ..utils import _redact_mcp_tool_credentials, _redact_mcp_tool_or_stub
+from ..utils import (
+    _privacy_mode_enabled,
+    _redact_mcp_tool_credentials,
+    _redact_mcp_tool_or_stub,
+)
 from ._span_copy import _replace_attributes
 
 if TYPE_CHECKING:
@@ -156,16 +160,16 @@ def _is_content_attribute(key: str) -> bool:
 
 
 def _otel_privacy_mode_enabled(privacy_mode: bool, client: Optional["Client"]) -> bool:
-    """Explicit flag, else the given client's `privacy_mode`, else the module-level configuration."""
-    if privacy_mode:
-        return True
+    """Explicit flag, else the given client's `privacy_mode`, else the module-level configuration.
+
+    The module-level configuration also applies when the given client is the global client."""
     if client is not None:
-        return getattr(client, "privacy_mode", False) is True
+        return _privacy_mode_enabled(client, privacy_mode)
     # Imported here so later changes to the module-level settings still apply.
     from ... import default_client, privacy_mode as global_privacy_mode
 
-    return bool(global_privacy_mode) or (
-        getattr(default_client, "privacy_mode", False) is True
+    return bool(global_privacy_mode) or _privacy_mode_enabled(
+        default_client, privacy_mode
     )
 
 

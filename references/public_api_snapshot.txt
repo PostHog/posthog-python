@@ -864,7 +864,7 @@ attribute posthog.capture_trace_context = False
 attribute posthog.client.Client.ai_trace_sample_rate = _resolve_ai_trace_sample_rate(ai_trace_sample_rate, self.log)
 attribute posthog.client.Client.api_key = (project_api_key or '').strip()
 attribute posthog.client.Client.app_host = app_host
-attribute posthog.client.Client.before_send = before_send
+attribute posthog.client.Client.before_send: Any
 attribute posthog.client.Client.capture_ai_compression = _resolve_capture_ai_compression(capture_ai_compression)
 attribute posthog.client.Client.capture_compression = _resolve_capture_compression(capture_compression)
 attribute posthog.client.Client.capture_exception_code_variables = capture_exception_code_variables

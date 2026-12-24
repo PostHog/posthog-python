@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Literal, Optional, Union, overload
 
 from posthog.capture_send import _parse_retry_after
+from posthog.client import _remember_global_client
 from posthog.request import USER_AGENT, _get_session
 from posthog.utils import remove_trailing_slash
 
@@ -312,6 +313,7 @@ class Prompts:
         self._capture_errors = capture_errors
 
         if posthog is not None:
+            _remember_global_client(posthog)
             self._personal_api_key = getattr(posthog, "personal_api_key", None) or ""
             self._project_api_key = getattr(posthog, "api_key", None) or ""
             self._host = remove_trailing_slash(

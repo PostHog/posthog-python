@@ -27,7 +27,12 @@ from posthog.ai.gateway import warn_if_posthog_ai_gateway
 from posthog.ai.sanitization import redact_media
 from posthog.ai.sanitization import sanitize_messages  # noqa: F401 -- re-exported for back-compat
 from posthog.ai.types import FormattedMessage, StreamingEventData, TokenUsage
-from posthog.client import Client as PostHogClient, _explicit_distinct_id
+from posthog.client import (
+    Client as PostHogClient,
+    _explicit_distinct_id,
+    _follows_module_settings,
+    _remember_global_client,
+)
 
 from ..version import VERSION as _POSTHOG_VERSION
 
@@ -192,6 +197,7 @@ def _resolve_ai_client(posthog_client: Optional[PostHogClient]) -> PostHogClient
     integration, and provider calls still work.
     """
     client = posthog_client or _client_being_copied.get() or setup()
+    _remember_global_client(client)
     if not callable(getattr(client, "capture_ai", None)):
         logging.getLogger("posthog").error(
             "The PostHog client for an AI integration must implement capture_ai(). "
@@ -1022,7 +1028,14 @@ def finalize_ai_content(value: Any, ph_client: Any = None) -> Any:
 
 
 def _privacy_mode_enabled(ph_client: Any, privacy_mode: Optional[bool]) -> bool:
-    return bool(getattr(ph_client, "privacy_mode", False) or privacy_mode)
+    if getattr(ph_client, "privacy_mode", False) or privacy_mode:
+        return True
+    if not _follows_module_settings(ph_client):
+        return False
+    from .. import privacy_mode as global_privacy_mode
+
+    # Read again, because another thread can move the setting to the client.
+    return bool(global_privacy_mode or getattr(ph_client, "privacy_mode", False))
 
 
 def with_privacy_mode(ph_client: PostHogClient, privacy_mode: bool, value: Any):
