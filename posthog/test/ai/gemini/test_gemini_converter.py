@@ -14,6 +14,7 @@ from posthog.ai.gemini.gemini_converter import (
     extract_gemini_content_from_chunk,
     extract_gemini_usage_from_response,
     format_gemini_input,
+    format_gemini_input_with_system,
     format_gemini_response,
     format_gemini_streaming_output,
 )
@@ -23,6 +24,61 @@ pytestmark = pytest.mark.skipif(
 )
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 40
+
+
+def _system_instructions():
+    if not GEMINI_AVAILABLE:
+        return []
+    text = {"type": "text", "text": "Be brief."}
+    more = {"type": "text", "text": "Use French."}
+    part, more_part = types.Part(text="Be brief."), types.Part(text="Use French.")
+    image = types.Part(inline_data=types.Blob(data=PNG, mime_type="image/png"))
+    image_block = {
+        "type": "image",
+        "inline_data": {
+            "data": base64.b64encode(PNG).decode(),
+            "mime_type": "image/png",
+        },
+    }
+    return [
+        pytest.param("Be brief.", "Be brief.", id="string"),
+        pytest.param(part, [text], id="part"),
+        pytest.param([part, more_part], [text, more], id="part_list"),
+        pytest.param(["Be brief.", more_part], [text, more], id="mixed_list"),
+        pytest.param(
+            types.Content(parts=[part, more_part]), [text, more], id="content"
+        ),
+        pytest.param([part, image], [text, image_block], id="image_part"),
+        pytest.param({"text": "Be brief."}, [text], id="part_dict"),
+        pytest.param(
+            {"role": "user", "parts": [{"text": "Be brief."}]},
+            [text],
+            id="content_dict",
+        ),
+    ]
+
+
+class TestGeminiSystemInstruction:
+    @pytest.mark.parametrize("typed_config", [False, True])
+    @pytest.mark.parametrize("instruction, expected", _system_instructions())
+    def test_parts_become_content_blocks(self, instruction, expected, typed_config):
+        config = {"system_instruction": instruction}
+        if typed_config:
+            config = types.GenerateContentConfig(**config)
+
+        assert format_gemini_input_with_system("hi", config) == [
+            {"role": "system", "content": expected},
+            {"role": "user", "content": "hi"},
+        ]
+
+    def test_instruction_without_parts_is_left_out(self):
+        config = types.GenerateContentConfig(
+            system_instruction=types.Content(role="user", parts=[])
+        )
+
+        assert format_gemini_input_with_system("hi", config) == [
+            {"role": "user", "content": "hi"}
+        ]
 
 
 class TestGeminiInputParts:

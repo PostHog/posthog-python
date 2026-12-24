@@ -300,7 +300,9 @@ def format_gemini_input_with_system(
     formatted_messages = format_gemini_input(contents)
 
     # Check if system instruction is provided in config parameter
-    system_instruction = extract_gemini_system_instruction(config)
+    system_instruction = _format_system_instruction(
+        extract_gemini_system_instruction(config)
+    )
 
     if system_instruction is not None:
         has_system = any(msg.get("role") == "system" for msg in formatted_messages)
@@ -614,6 +616,20 @@ def _format_message_content(content: Any) -> Any:
     if not isinstance(content, str):
         return str(content)
     return content
+
+
+def _format_system_instruction(instruction: Any) -> Any:
+    # Besides a string, google-genai accepts a Content, a Part or a list of parts,
+    # typed or as dicts. Format those as content blocks, like the input contents.
+    if isinstance(instruction, (list, tuple)):
+        parts = list(instruction)
+    else:
+        plain = to_plain(instruction)
+        if not isinstance(plain, dict):
+            return instruction
+        is_content = "parts" in plain or "role" in plain
+        parts = list(plain.get("parts") or []) if is_content else [plain]
+    return _format_parts_as_content_blocks(parts) or None
 
 
 def _is_bare_part(plain: Any) -> bool:
