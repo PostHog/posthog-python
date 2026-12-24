@@ -11,6 +11,7 @@ from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 
+from ...client import _remember_global_client
 from ..gateway import warn_if_posthog_ai_gateway_otel_attributes
 from ._prepare import _prepared_spans
 from ._privacy import _otel_privacy_mode_enabled
@@ -65,6 +66,7 @@ class PostHogTraceExporter(SpanExporter):
         self._host = host.rstrip("/")
         self._privacy_mode = privacy_mode
         self._client = client
+        _remember_global_client(client)
 
         self._exporter = OTLPSpanExporter(
             endpoint=f"{self._host}/i/v0/ai/otel",

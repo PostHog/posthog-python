@@ -52,7 +52,6 @@ from posthog.ai.utils import (
     finalize_ai_content,
     _format_ai_error,
     get_model_params,
-    _module_allows_capture,
     _privacy_mode_enabled,
     _redact_mcp_tool_credentials,
     _responses_stop_reason,
@@ -645,31 +644,28 @@ class CallbackHandler(BaseCallbackHandler):
         options: Dict[str, Any],
     ) -> Dict[str, Any]:
         # An `$exception` event carries the message and stack, which echo prompts and output.
-        if (
-            not getattr(self._ph_client, "enable_exception_autocapture", False)
-            or _privacy_mode_enabled(self._ph_client, self._privacy_mode)
-            or not _module_allows_capture(self._ph_client)
-        ):
-            return event_properties
-
-        exception_options = dict(options)
-        resolved_distinct_id = _resolve_distinct_id(self._distinct_id)
-        if resolved_distinct_id is None:
-            # Matches the AI event: without a user, person processing stays off.
-            exception_options["process_person_profile"] = False
-        exception_id = self._ph_client.capture_exception(
-            exception,
-            distinct_id=resolved_distinct_id
-            if resolved_distinct_id is not None
-            else self._distinct_id,
-            groups=self._groups,
-            properties=event_properties,
-            options=exception_options or None,
-        )
-        if exception_id:
-            event_properties["$exception_event_id"] = exception_id
+        if getattr(
+            self._ph_client, "enable_exception_autocapture", False
+        ) and not _privacy_mode_enabled(self._ph_client, self._privacy_mode):
+            exception_options = dict(options)
+            resolved_distinct_id = _resolve_distinct_id(self._distinct_id)
+            if resolved_distinct_id is None:
+                # Matches the AI event: without a user, person processing stays off.
+                exception_options["process_person_profile"] = False
+            exception_id = self._ph_client.capture_exception(
+                exception,
+                distinct_id=resolved_distinct_id
+                if resolved_distinct_id is not None
+                else self._distinct_id,
+                groups=self._groups,
+                properties=event_properties,
+                options=exception_options or None,
+            )
+            if exception_id:
+                event_properties["$exception_event_id"] = exception_id
         if _privacy_mode_enabled(self._ph_client, self._privacy_mode):
-            # `before_send` turned privacy mode on when it got the exception.
+            # Another request, or `before_send` on the exception, can turn privacy
+            # mode on after the caller built these properties.
             for key in {"$ai_input", "$ai_input_state"} & event_properties.keys():
                 event_properties[key] = None
             event_properties["$ai_error"] = _format_ai_error(

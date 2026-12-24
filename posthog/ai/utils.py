@@ -31,6 +31,7 @@ from posthog.client import (
     Client as PostHogClient,
     _explicit_distinct_id,
     _follows_module_settings,
+    _remember_global_client,
 )
 
 from ..version import VERSION as _POSTHOG_VERSION
@@ -145,29 +146,12 @@ def _ai_event_options(value: Any) -> Dict[str, Any]:
     return dict(value)
 
 
-def _module_allows_capture(ph_client: Any) -> bool:
-    """Whether ``posthog.disabled`` lets this client capture.
-
-    An integration keeps the global client from when it was built, and only
-    ``setup()`` copies a later ``posthog.disabled`` to that client. ``setup()`` also
-    resets settings that the application set on the client itself, so AI events
-    don't call it.
-    """
-    if not _follows_module_settings(ph_client):
-        return True
-    from .. import disabled
-
-    return not disabled
-
-
 def _capture_ai_event(ph_client, event: str, *, personless: bool = False, **kwargs):
     """Capture a wrapper-emitted AI event with the PostHog AI library identity.
 
     ``options`` are the caller's per-event options. ``personless`` marks an
     event whose distinct ID is a fallback, such as a trace ID, not a real user.
     """
-    if not _module_allows_capture(ph_client):
-        return None
     kwargs["properties"] = {
         **_AI_LIB_PROPERTIES,
         **(kwargs.get("properties") or {}),
@@ -213,6 +197,7 @@ def _resolve_ai_client(posthog_client: Optional[PostHogClient]) -> PostHogClient
     integration, and provider calls still work.
     """
     client = posthog_client or _client_being_copied.get() or setup()
+    _remember_global_client(client)
     if not callable(getattr(client, "capture_ai", None)):
         logging.getLogger("posthog").error(
             "The PostHog client for an AI integration must implement capture_ai(). "
@@ -1049,7 +1034,8 @@ def _privacy_mode_enabled(ph_client: Any, privacy_mode: Optional[bool]) -> bool:
         return False
     from .. import privacy_mode as global_privacy_mode
 
-    return bool(global_privacy_mode)
+    # Read again, because another thread can move the setting to the client.
+    return bool(global_privacy_mode or getattr(ph_client, "privacy_mode", False))
 
 
 def with_privacy_mode(ph_client: PostHogClient, privacy_mode: bool, value: Any):
