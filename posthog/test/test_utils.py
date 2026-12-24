@@ -10,6 +10,7 @@ from unittest import mock
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from decimal import Decimal
+from enum import Enum, IntEnum
 from fractions import Fraction
 from typing import Iterator, Optional
 from uuid import UUID
@@ -451,6 +452,47 @@ class TestUtils(unittest.TestCase):
             "bad",
             type(bad_value),
         )
+
+    def test_clean_enums(self):
+        class Plan(Enum):
+            PRO = "pro"
+            PRICE = Decimal("1.5")
+            UNSUPPORTED = object()
+
+        class Level(IntEnum):
+            TWO = 2
+
+        class Tier(str, Enum):
+            GOLD = "gold"
+
+        class Order(BaseModel):
+            plan: Plan
+
+        @dataclass
+        class Cart:
+            plan: Plan
+
+        assert utils.clean(
+            {
+                "plain": Plan.PRO,
+                "value_is_cleaned": Plan.PRICE,
+                "unsupported_value": Plan.UNSUPPORTED,
+                "list": [Plan.PRO],
+                "model": Order(plan=Plan.PRO),
+                "dataclass": Cart(plan=Plan.PRO),
+                "int": Level.TWO,
+                "str": Tier.GOLD,
+            }
+        ) == {
+            "plain": "pro",
+            "value_is_cleaned": 1.5,
+            "unsupported_value": None,
+            "list": ["pro"],
+            "model": {"plan": "pro"},
+            "dataclass": {"plan": "pro"},
+            "int": 2,
+            "str": "gold",
+        }
 
     @parameterized.expand(
         [
