@@ -11,11 +11,8 @@ from opentelemetry.sdk.util import BoundedList
 from opentelemetry.trace.status import Status
 from opentelemetry.util.types import Attributes, AttributeValue
 
-from ..utils import (
-    _is_global_client,
-    _redact_mcp_tool_credentials,
-    _redact_mcp_tool_or_stub,
-)
+from ...client import _follows_module_settings
+from ..utils import _redact_mcp_tool_credentials, _redact_mcp_tool_or_stub
 from ._span_copy import _replace_attributes
 
 if TYPE_CHECKING:
@@ -166,7 +163,7 @@ def _otel_privacy_mode_enabled(privacy_mode: bool, client: Optional["Client"]) -
     # The given client comes first, because another thread can replace the global client.
     if privacy_mode or getattr(client, "privacy_mode", False) is True:
         return True
-    if client is not None and not _is_global_client(client):
+    if client is not None and not _follows_module_settings(client):
         return False
     # Imported here so later changes to the module-level settings still apply.
     from ... import default_client, privacy_mode as global_privacy_mode

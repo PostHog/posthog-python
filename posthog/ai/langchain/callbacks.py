@@ -668,6 +668,13 @@ class CallbackHandler(BaseCallbackHandler):
         )
         if exception_id:
             event_properties["$exception_event_id"] = exception_id
+        if _privacy_mode_enabled(self._ph_client, self._privacy_mode):
+            # `before_send` turned privacy mode on when it got the exception.
+            for key in {"$ai_input", "$ai_input_state"} & event_properties.keys():
+                event_properties[key] = None
+            event_properties["$ai_error"] = _format_ai_error(
+                self._ph_client, self._privacy_mode, exception, _stringify_exception
+            )
         return event_properties
 
     def _pop_run_and_capture_generation(

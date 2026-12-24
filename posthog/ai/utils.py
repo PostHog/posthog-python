@@ -27,7 +27,11 @@ from posthog.ai.gateway import warn_if_posthog_ai_gateway
 from posthog.ai.sanitization import redact_media
 from posthog.ai.sanitization import sanitize_messages  # noqa: F401 -- re-exported for back-compat
 from posthog.ai.types import FormattedMessage, StreamingEventData, TokenUsage
-from posthog.client import Client as PostHogClient, _explicit_distinct_id
+from posthog.client import (
+    Client as PostHogClient,
+    _explicit_distinct_id,
+    _follows_module_settings,
+)
 
 from ..version import VERSION as _POSTHOG_VERSION
 
@@ -141,13 +145,6 @@ def _ai_event_options(value: Any) -> Dict[str, Any]:
     return dict(value)
 
 
-def _is_global_client(ph_client: Any) -> bool:
-    # Read at call time because the application can create or replace the global client later.
-    from .. import default_client
-
-    return default_client is not None and ph_client is default_client
-
-
 def _module_allows_capture(ph_client: Any) -> bool:
     """Whether ``posthog.disabled`` lets this client capture.
 
@@ -156,7 +153,7 @@ def _module_allows_capture(ph_client: Any) -> bool:
     resets settings that the application set on the client itself, so AI events
     don't call it.
     """
-    if not _is_global_client(ph_client):
+    if not _follows_module_settings(ph_client):
         return True
     from .. import disabled
 
@@ -1048,7 +1045,7 @@ def finalize_ai_content(value: Any, ph_client: Any = None) -> Any:
 def _privacy_mode_enabled(ph_client: Any, privacy_mode: Optional[bool]) -> bool:
     if getattr(ph_client, "privacy_mode", False) or privacy_mode:
         return True
-    if not _is_global_client(ph_client):
+    if not _follows_module_settings(ph_client):
         return False
     from .. import privacy_mode as global_privacy_mode
 

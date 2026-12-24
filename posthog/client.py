@@ -1348,6 +1348,20 @@ class _Lane:
             self.start()
 
 
+def _follows_module_settings(client: Any) -> bool:
+    """Whether module-level settings such as ``posthog.before_send`` apply to this client.
+
+    They still apply after the application replaces the global client, because an
+    integration keeps the client that it was built with.
+    """
+    from . import default_client
+
+    return client is not None and (
+        client is default_client
+        or getattr(client, "_configured_by_setup", False) is True
+    )
+
+
 class Client(object):
     """
     This is the SDK reference for the PostHog Python SDK.
@@ -2006,7 +2020,7 @@ class Client(object):
                 "PostHog is disabled. Use the project API key (phc_...)."
             )
 
-        self._module_before_send: Any = None
+        self._configured_by_setup = False
         self._set_before_send(before_send)
 
         if self.enable_exception_autocapture:
@@ -2289,35 +2303,29 @@ class Client(object):
             self.before_send = None
 
     @property
-    def before_send(self) -> Optional[Callable]:
+    def before_send(self) -> Any:
         """The callback that can change or drop an event before the client sends it.
 
         This is the callback set on the client itself. Without one, the global client
         uses the module-level ``posthog.before_send`` as it is now.
         """
         own = self.__dict__.get("before_send")
-        if own is not None:
+        if own is not None or not _follows_module_settings(self):
             return own
-        from . import before_send as module_before_send, default_client
+        from . import before_send as module_before_send
 
         # An application can set a value that isn't callable.
-        callback: Any = self._module_before_send
-        if self is default_client:
-            # Stored, so that this client keeps the callback when the application
-            # replaces the global client.
-            callback = self._module_before_send = module_before_send
-        return callback if callable(callback) else None
+        return module_before_send if callable(module_before_send) else None
 
     @before_send.setter
-    def before_send(self, before_send: Optional[Callable]) -> None:
+    def before_send(self, before_send: Any) -> None:
         # Stored under the name of the property, so that `mock.patch.object` finds the
         # value and puts it back.
         self.__dict__["before_send"] = before_send
 
     def _use_module_before_send(self, before_send: Any) -> None:
         """Replace the callback set on this client with the module-level one."""
-        # The module-level callback goes first, so that no event is sent without one.
-        self._module_before_send = before_send
+        self._configured_by_setup = True
         self.before_send = None
         if before_send is not None and not callable(before_send):
             self.log.warning("before_send is not callable, it will be ignored")
@@ -3899,7 +3907,7 @@ class Client(object):
 
         # Read once, because the module-level callback can change in another thread.
         before_send = self.before_send
-        if before_send:
+        if before_send is not None:
             event_name = msg.get("event")
             try:
                 modified_msg = before_send(msg)

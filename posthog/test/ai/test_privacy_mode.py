@@ -840,14 +840,23 @@ def _failing_langchain_call(
     return call
 
 
+class _EventAllowlist(set):
+    def __call__(self, event: dict[str, Any]) -> Optional[dict[str, Any]]:
+        return event if event["event"] in self else None
+
+
+@pytest.mark.parametrize(
+    "client_is_replaced", [False, True], ids=["global_client", "replaced_client"]
+)
 @pytest.mark.parametrize(
     "setting, value, sends_events",
     [
         ("privacy_mode", True, True),
         ("before_send", lambda event: {**event, "properties": {}}, True),
+        ("before_send", _EventAllowlist(), False),
         ("disabled", True, False),
     ],
-    ids=["privacy_mode", "before_send", "disabled"],
+    ids=["privacy_mode", "before_send", "falsy_before_send", "disabled"],
 )
 @pytest.mark.parametrize(
     "build_call",
@@ -859,14 +868,19 @@ def test_module_settings_apply_to_integrations_that_already_exist(
     setting: str,
     value: Any,
     sends_events: bool,
+    client_is_replaced: bool,
     global_capture_send: MagicMock,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import posthog
 
     call = build_call()
-    monkeypatch.setattr(posthog, setting, value)
-    call()
+    # Undone before the fixture closes the exception capture of the global client.
+    with monkeypatch.context() as changed:
+        if client_is_replaced:
+            changed.setattr(posthog, "default_client", Client(FAKE_TEST_API_KEY))
+        changed.setattr(posthog, setting, value)
+        call()
 
     events = sent_events(global_capture_send)
     assert bool(events) is sends_events
@@ -907,6 +921,14 @@ def test_module_before_send_applies_again_after_the_global_client_drops_its_own(
     call()
     assert not sent_events(global_capture_send)
 
+    with patch.object(client, "before_send", lambda event: event):
+        call()
+    assert sent_events(global_capture_send)
+
+    global_capture_send.reset_mock()
+    call()
+    assert not sent_events(global_capture_send)
+
 
 def _without_properties(event: dict[str, Any]) -> dict[str, Any]:
     return {**event, "properties": {}}
@@ -934,22 +956,39 @@ def test_before_send_put_back_on_the_global_client_still_applies(
     assert CANARY not in json.dumps(events, default=str)
 
 
-def test_integration_keeps_the_module_before_send_when_the_global_client_is_replaced(
+def test_langchain_event_is_private_after_before_send_turns_privacy_mode_on(
     global_capture_send: MagicMock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import posthog
+    import uuid
 
-    call = _failing_openai_call()
-    monkeypatch.setattr(posthog, "before_send", _without_properties)
-    call()
-    monkeypatch.setattr(posthog, "default_client", Client(FAKE_TEST_API_KEY))
-    monkeypatch.setattr(posthog, "before_send", None)
-    global_capture_send.reset_mock()
-    call()
+    import posthog
+    from posthog.ai.langchain import CallbackHandler
+
+    def turn_privacy_mode_on(event: dict[str, Any]) -> Optional[dict[str, Any]]:
+        if event["event"] != "$exception":
+            return event
+        monkeypatch.setattr(posthog, "privacy_mode", True)
+        return None
+
+    monkeypatch.setattr(posthog, "before_send", turn_privacy_mode_on)
+    _failing_langchain_call()()
+    monkeypatch.setattr(posthog, "privacy_mode", False)
+    callbacks, run_id = CallbackHandler(), uuid.uuid4()
+    callbacks.on_chain_start({}, {"question": CANARY}, run_id=run_id, name="chain")
+    callbacks.on_chain_error(_openai_bad_request(), run_id=run_id)
 
     events = sent_events(global_capture_send)
-    assert events
+    assert {"$ai_generation", "$ai_trace"} <= {event["event"] for event in events}
     assert CANARY not in json.dumps(events, default=str)
+
+
+def test_otel_reads_the_privacy_mode_of_the_client_before_the_module_setting() -> None:
+    from posthog.ai.otel import _privacy
+
+    client = Client(FAKE_TEST_API_KEY, privacy_mode=True, sync_mode=True)
+    # Another thread can replace the global client between the two reads.
+    with patch.object(_privacy, "_follows_module_settings", return_value=True):
+        assert _privacy._otel_privacy_mode_enabled(False, client) is True
 
 
 def test_ai_events_ignore_a_module_before_send_that_is_not_callable(
