@@ -2010,7 +2010,7 @@ class Client(object):
         # The module-level callback last applied to this client, which tells it
         # apart from a callback that the application set on the client itself.
         self._module_before_send: Any = None
-        # Reentrant, because a log handler can call back into the SDK.
+        # Reentrant, because a signal handler can call the SDK while its thread holds it.
         self._module_before_send_lock = threading.RLock()
 
         if self.enable_exception_autocapture:
@@ -2292,22 +2292,30 @@ class Client(object):
         else:
             self.before_send = None
 
-    def _apply_module_before_send(self, before_send, keep_own: bool = False):
-        """Apply the module-level callback to this client.
+    def _apply_module_before_send(self, keep_own: bool = False):
+        """Apply the module-level ``posthog.before_send`` to this client.
 
         ``keep_own`` keeps a callback that the application set on the client itself.
         """
-        # The callback and its marker must change together. Otherwise a concurrent
-        # call can leave a module callback that looks like the client's own.
         with self._module_before_send_lock:
+            # Read here, so that a thread that waited for the lock can't bring back
+            # an older callback. The marker changes with the callback, so that a
+            # module callback never looks like the client's own.
+            from . import before_send as module_before_send
+
+            # An application can set a value that isn't callable.
+            before_send: Any = module_before_send
             current = self.before_send
             if keep_own and (
                 current is before_send
                 or (current is not None and current is not self._module_before_send)
             ):
                 return
-            self._set_before_send(before_send)
+            self.before_send = before_send if callable(before_send) else None
             self._module_before_send = before_send
+        # Outside the lock, because a log handler can call the SDK from another thread.
+        if before_send is not None and not callable(before_send):
+            self.log.warning("before_send is not callable, it will be ignored")
 
     def new_context(self, fresh=False, capture_exceptions: Optional[bool] = None):
         """

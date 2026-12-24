@@ -160,9 +160,9 @@ def _apply_module_capture_limits(ph_client: Any) -> bool:
     """
     if not _is_global_client(ph_client):
         return True
-    from .. import before_send, disabled
+    from .. import disabled
 
-    ph_client._apply_module_before_send(before_send, keep_own=True)
+    ph_client._apply_module_before_send(keep_own=True)
     return not disabled
 
 
