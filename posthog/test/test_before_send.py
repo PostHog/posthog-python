@@ -351,15 +351,16 @@ class TestClient(unittest.TestCase):
             for event in sent_events(mock_post):
                 self.assertTrue(event["properties"]["marked"])
 
-    def test_before_send_callback_disabled_when_none(self):
-        """Test that client works normally when before_send is None."""
+    @parameterized.expand([("none", None), ("false", False)])
+    def test_before_send_callback_disabled_when_cleared(self, _name, cleared):
         with patch_capture_send("client") as mock_post:
             client = Client(
                 FAKE_TEST_API_KEY,
                 on_error=self.set_fail,
-                before_send=None,
+                before_send=lambda event: None,
                 sync_mode=True,
             )
+            client.before_send = cleared
             msg_uuid = client.capture("normal_event", distinct_id="user1")
             self.assertIsNotNone(msg_uuid)
 

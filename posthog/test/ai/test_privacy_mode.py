@@ -895,6 +895,11 @@ def test_module_settings_apply_to_integrations_that_already_exist(
     assert CANARY not in json.dumps(events, default=str)
 
 
+def _capture_with_its_own_before_send(client: Client) -> None:
+    client.before_send = lambda event: event
+    client.capture("while global")
+
+
 def _instrument_mcp_server(client: Client) -> None:
     from mcp.server import Server
 
@@ -906,7 +911,7 @@ def _instrument_mcp_server(client: Client) -> None:
 @pytest.mark.parametrize(
     "use_while_global",
     [
-        lambda client: client.capture("while global"),
+        _capture_with_its_own_before_send,
         lambda client: Prompts(client),
         _instrument_mcp_server,
     ],
@@ -1002,6 +1007,8 @@ def test_replaced_client_keeps_its_module_before_send_until_the_client_clears_it
         with patch.object(client, "before_send", wraps=client.before_send) as spy:
             client.capture("an event")
         spy.assert_called_once()
+        with patch.object(client, "before_send", None):
+            pass
         client.capture("an event")
         assert not sent_events(global_capture_send)
 
@@ -1178,18 +1185,26 @@ def test_otel_uses_the_privacy_mode_of_the_supplied_client(
     assert _privacy._otel_privacy_mode_enabled(False, client) is private
 
 
+@pytest.mark.parametrize(
+    "first_before_send, sends_events",
+    [(None, True), (lambda event: None, False)],
+    ids=["without_a_first", "keeps_the_first"],
+)
 def test_ai_events_ignore_a_module_before_send_that_is_not_callable(
+    first_before_send: Any,
+    sends_events: bool,
     global_capture_send: MagicMock,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     import posthog
 
+    monkeypatch.setattr(posthog, "before_send", first_before_send)
     call = _failing_openai_call()
     monkeypatch.setattr(posthog, "before_send", "app.hooks.before_send")
     call()
 
-    assert sent_events(global_capture_send)
+    assert bool(sent_events(global_capture_send)) is sends_events
     # A log handler that calls the SDK would log this again for each event.
     assert "before_send is not callable" not in caplog.text
 

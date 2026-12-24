@@ -1373,7 +1373,7 @@ def _remember_global_client(client: Any) -> None:
 def _disabled_by_module(client: Any) -> bool:
     from . import disabled
 
-    return bool(disabled) and _follows_module_settings(client)
+    return _follows_module_settings(client) and bool(disabled)
 
 
 class Client(object):
@@ -2308,14 +2308,10 @@ class Client(object):
             self._duplicate_client_registry_key = None
 
     def _set_before_send(self, before_send):
-        if before_send is not None:
-            if callable(before_send):
-                self.before_send = before_send
-            else:
-                self.log.warning("before_send is not callable, it will be ignored")
-                self.before_send = None
-        else:
-            self.before_send = None
+        if callable(before_send):
+            self.before_send = before_send
+        elif before_send is not None:
+            self.log.warning("before_send is not callable, it will be ignored")
 
     @property
     def before_send(self) -> Any:
@@ -2330,29 +2326,28 @@ class Client(object):
             return own
         from . import before_send as module_before_send, default_client
 
+        from_setup = self._setup_before_send
         if self is not default_client:
-            if callable(self._setup_before_send):
-                return self._setup_before_send
-            if default_client is None or (
-                (self.api_key, self.raw_host)
-                != (default_client.api_key, default_client.raw_host)
-            ):
+            if "before_send" in self.__dict__:
+                # The application cleared it, or another thread set it just now.
+                return self.__dict__.get("before_send")
+            if callable(from_setup):
+                return from_setup
+            if default_client is None or default_client.api_key != self.api_key:
                 # The module-level callback can belong to another project now.
                 return None
-        if callable(module_before_send):
-            return module_before_send
-        # Read again, because another thread can move the callback to the client.
-        return self.__dict__.get("before_send")
+        if module_before_send is None:
+            # Read again, because another thread can move the callback to the client.
+            return self.__dict__.get("before_send")
+        # An invalid callback doesn't turn off the one that works.
+        return next(filter(callable, (module_before_send, from_setup)), None)
 
     @before_send.setter
     def before_send(self, before_send: Any) -> None:
-        # Stored under the name of the property, and only while it is set, so that
-        # `mock.patch.object` puts back what was there.
-        if before_send is None:
-            self.__dict__.pop("before_send", None)
-            self._setup_before_send = None
-        else:
-            self.__dict__["before_send"] = before_send
+        # Stored under the name of the property, so that `mock.patch.object` puts back
+        # what was there, or deletes it. `False` or `""` also clears the callback.
+        is_set = bool(before_send) or callable(before_send)
+        self.__dict__["before_send"] = before_send if is_set else None
 
     @before_send.deleter
     def before_send(self) -> None:
@@ -2361,8 +2356,8 @@ class Client(object):
     def _use_module_before_send(self, before_send: Any) -> None:
         """Replace the callback set on this client with the module-level one."""
         self._was_global = True
-        self.before_send = None
         self._setup_before_send = before_send
+        del self.before_send
         if before_send is not None and not callable(before_send):
             self.log.warning("before_send is not callable, it will be ignored")
 
