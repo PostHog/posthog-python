@@ -1,5 +1,6 @@
 """Event token counts trace back to a provider report: absent means unknown, 0 is a report of nothing."""
 
+from typing import Any, Dict, Optional
 from unittest.mock import patch
 
 import pytest
@@ -16,7 +17,9 @@ def mock_client():
 
 
 def _event_data(
-    usage_stats: TokenUsage, provider: str = "gemini"
+    usage_stats: TokenUsage,
+    provider: str = "gemini",
+    properties: Optional[Dict[str, Any]] = None,
 ) -> StreamingEventData:
     return StreamingEventData(
         provider=provider,
@@ -29,7 +32,7 @@ def _event_data(
         latency=0.5,
         distinct_id="user-1",
         trace_id="trace-1",
-        properties=None,
+        properties=properties,
         privacy_mode=False,
         groups=None,
         stop_reason=None,
@@ -95,3 +98,30 @@ def test_aux_token_fields_trace_back_to_a_provider_report(
             assert props[key] == expected[key]
         else:
             assert key not in props
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "gemini", "openai"])
+def test_caller_token_counts_win_over_streamed_usage(mock_client, provider):
+    # As in a non-streamed call, counts passed through posthog_properties
+    # replace the ones the stream reported.
+    usage_stats = TokenUsage(
+        input_tokens=100,
+        output_tokens=10,
+        cache_read_input_tokens=60,
+        cache_creation_input_tokens=40,
+        reasoning_tokens=30,
+    )
+    caller_counts = {
+        "$ai_cache_read_input_tokens": 5,
+        "$ai_cache_creation_input_tokens": 6,
+        "$ai_reasoning_tokens": 7,
+    }
+
+    capture_streaming_event(
+        mock_client,
+        _event_data(usage_stats, provider=provider, properties=caller_counts),
+    )
+
+    props = mock_client.capture_ai.call_args[1]["properties"]
+    assert {key: props.get(key) for key in caller_counts} == caller_counts
+    assert props["$ai_tokens_source"] == "passthrough"
