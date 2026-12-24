@@ -141,12 +141,39 @@ def _ai_event_options(value: Any) -> Dict[str, Any]:
     return dict(value)
 
 
+def _is_global_client(ph_client: Any) -> bool:
+    # Read at call time because the application can create or replace the global client later.
+    from .. import default_client
+
+    return default_client is not None and ph_client is default_client
+
+
+def _apply_module_capture_limits(ph_client: Any) -> bool:
+    """Apply module settings that restrict capture to the global client, and
+    return whether the client may capture.
+
+    An integration keeps the global client from when it was built, and only
+    ``setup()`` copies later module settings to that client. ``setup()`` can also
+    loosen settings that the application set on the client itself, so this
+    applies only the settings that restrict capture.
+    """
+    if not _is_global_client(ph_client):
+        return True
+    from .. import before_send, disabled
+
+    if before_send is not None:
+        ph_client._set_before_send(before_send)
+    return not disabled
+
+
 def _capture_ai_event(ph_client, event: str, *, personless: bool = False, **kwargs):
     """Capture a wrapper-emitted AI event with the PostHog AI library identity.
 
     ``options`` are the caller's per-event options. ``personless`` marks an
     event whose distinct ID is a fallback, such as a trace ID, not a real user.
     """
+    if not _apply_module_capture_limits(ph_client):
+        return None
     kwargs["properties"] = {
         **_AI_LIB_PROPERTIES,
         **(kwargs.get("properties") or {}),
@@ -1022,7 +1049,13 @@ def finalize_ai_content(value: Any, ph_client: Any = None) -> Any:
 
 
 def _privacy_mode_enabled(ph_client: Any, privacy_mode: Optional[bool]) -> bool:
-    return bool(getattr(ph_client, "privacy_mode", False) or privacy_mode)
+    if getattr(ph_client, "privacy_mode", False) or privacy_mode:
+        return True
+    if not _is_global_client(ph_client):
+        return False
+    from .. import privacy_mode as global_privacy_mode
+
+    return bool(global_privacy_mode)
 
 
 def with_privacy_mode(ph_client: PostHogClient, privacy_mode: bool, value: Any):

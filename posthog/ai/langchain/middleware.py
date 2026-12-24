@@ -21,6 +21,7 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.errors import GraphBubbleUp
 from langgraph.types import Command
 from ...client import Client
+from ..utils import _privacy_mode_enabled
 from .callbacks import (
     CallbackHandler,
     GenerationMetadata,
@@ -320,9 +321,8 @@ class PostHogMiddleware(AgentMiddleware[_PostHogMiddlewareState, Any, Any]):
         return self._callback._trace_id or fallback
 
     def _privacy_mode_enabled(self) -> bool:
-        return bool(
-            self._callback._privacy_mode
-            or getattr(self._callback._ph_client, "privacy_mode", False)
+        return _privacy_mode_enabled(
+            self._callback._ph_client, self._callback._privacy_mode
         )
 
     @staticmethod

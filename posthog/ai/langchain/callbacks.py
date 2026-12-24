@@ -52,6 +52,7 @@ from posthog.ai.utils import (
     finalize_ai_content,
     _format_ai_error,
     get_model_params,
+    _apply_module_capture_limits,
     _privacy_mode_enabled,
     _redact_mcp_tool_credentials,
     _responses_stop_reason,
@@ -644,9 +645,11 @@ class CallbackHandler(BaseCallbackHandler):
         options: Dict[str, Any],
     ) -> Dict[str, Any]:
         # An `$exception` event carries the message and stack, which echo prompts and output.
-        if not getattr(
-            self._ph_client, "enable_exception_autocapture", False
-        ) or _privacy_mode_enabled(self._ph_client, self._privacy_mode):
+        if (
+            not getattr(self._ph_client, "enable_exception_autocapture", False)
+            or _privacy_mode_enabled(self._ph_client, self._privacy_mode)
+            or not _apply_module_capture_limits(self._ph_client)
+        ):
             return event_properties
 
         exception_options = dict(options)
