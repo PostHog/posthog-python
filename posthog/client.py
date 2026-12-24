@@ -1354,11 +1354,8 @@ def _follows_module_settings(client: Any) -> bool:
     They still apply after the application replaces the global client, because an
     integration keeps the client that it was built with.
     """
-    from . import default_client
-
-    return client is not None and (
-        client is default_client or getattr(client, "_was_global", False) is True
-    )
+    _remember_global_client(client)
+    return getattr(client, "_was_global", False) is True
 
 
 def _remember_global_client(client: Any) -> None:
@@ -2336,11 +2333,11 @@ class Client(object):
         if self is not default_client:
             if callable(self._setup_before_send):
                 return self._setup_before_send
-            if default_client is not None and (
+            if default_client is None or (
                 (self.api_key, self.raw_host)
                 != (default_client.api_key, default_client.raw_host)
             ):
-                # The module-level callback belongs to another project now.
+                # The module-level callback can belong to another project now.
                 return None
         if callable(module_before_send):
             return module_before_send
@@ -2349,10 +2346,17 @@ class Client(object):
 
     @before_send.setter
     def before_send(self, before_send: Any) -> None:
-        # Stored under the name of the property, so that `mock.patch.object` finds the
-        # value and puts it back.
-        self.__dict__["before_send"] = before_send
-        self._setup_before_send = None
+        # Stored under the name of the property, and only while it is set, so that
+        # `mock.patch.object` puts back what was there.
+        if before_send is None:
+            self.__dict__.pop("before_send", None)
+            self._setup_before_send = None
+        else:
+            self.__dict__["before_send"] = before_send
+
+    @before_send.deleter
+    def before_send(self) -> None:
+        self.__dict__.pop("before_send", None)
 
     def _use_module_before_send(self, before_send: Any) -> None:
         """Replace the callback set on this client with the module-level one."""
@@ -2800,7 +2804,7 @@ class Client(object):
         person_property_keys_known_absent: Optional[Iterable[str]] = None,
         group_property_keys_known_absent: Optional[Mapping[str, Iterable[str]]] = None,
     ) -> FlagsResponse:
-        if self.disabled:
+        if self.disabled or _disabled_by_module(self):
             return normalize_flags_response({})
 
         groups = groups or {}

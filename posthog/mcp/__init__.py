@@ -36,7 +36,7 @@ import weakref
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
-from posthog.client import Client
+from posthog.client import Client, _remember_global_client
 
 from ._capture import capture_event
 from ._server_build import validate_server_build
@@ -233,6 +233,7 @@ class _NoopAnalytics(McpAnalytics):
 
 def _resolve_client(posthog_client: Optional[Client]) -> Optional[Client]:
     if posthog_client is not None:
+        _remember_global_client(posthog_client)
         return posthog_client
     try:
         from posthog import setup
