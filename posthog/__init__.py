@@ -1736,7 +1736,7 @@ def setup() -> Client:
     )
     default_client.debug = debug
     default_client.privacy_mode = bool(privacy_mode)
-    default_client._apply_module_before_send()
+    default_client._use_module_before_send(before_send)
     default_client.enable_full_ai_capture = _full_ai_capture_enabled()
     # Metrics config is consumed lazily on first `.metrics` access, so late
     # module-attr assignment (e.g. a Django ready() hook running after something

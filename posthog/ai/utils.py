@@ -148,21 +148,18 @@ def _is_global_client(ph_client: Any) -> bool:
     return default_client is not None and ph_client is default_client
 
 
-def _apply_module_capture_limits(ph_client: Any) -> bool:
-    """Apply module settings that restrict capture to the global client, and
-    return whether the client may capture.
+def _module_allows_capture(ph_client: Any) -> bool:
+    """Whether ``posthog.disabled`` lets this client capture.
 
     An integration keeps the global client from when it was built, and only
-    ``setup()`` copies later module settings to that client. ``setup()`` can also
-    loosen settings that the application set on the client itself, so this
-    applies only the settings that restrict capture, and keeps a ``before_send``
-    that the module didn't set.
+    ``setup()`` copies a later ``posthog.disabled`` to that client. ``setup()`` also
+    resets settings that the application set on the client itself, so AI events
+    don't call it.
     """
     if not _is_global_client(ph_client):
         return True
     from .. import disabled
 
-    ph_client._apply_module_before_send(keep_own=True)
     return not disabled
 
 
@@ -172,7 +169,7 @@ def _capture_ai_event(ph_client, event: str, *, personless: bool = False, **kwar
     ``options`` are the caller's per-event options. ``personless`` marks an
     event whose distinct ID is a fallback, such as a trace ID, not a real user.
     """
-    if not _apply_module_capture_limits(ph_client):
+    if not _module_allows_capture(ph_client):
         return None
     kwargs["properties"] = {
         **_AI_LIB_PROPERTIES,

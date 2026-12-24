@@ -912,6 +912,62 @@ def _without_properties(event: dict[str, Any]) -> dict[str, Any]:
     return {**event, "properties": {}}
 
 
+def test_before_send_put_back_on_the_global_client_still_applies(
+    global_capture_send: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import posthog
+
+    monkeypatch.setattr(posthog, "before_send", _without_properties)
+    call = _failing_openai_call()
+    client = posthog.default_client
+    assert client is not None
+    saved = client.before_send
+    client.before_send = lambda event: None
+    monkeypatch.setattr(posthog, "before_send", None)
+    call()
+    assert not sent_events(global_capture_send)
+
+    client.before_send = saved
+    call()
+    events = sent_events(global_capture_send)
+    assert events
+    assert CANARY not in json.dumps(events, default=str)
+
+
+def test_integration_keeps_the_module_before_send_when_the_global_client_is_replaced(
+    global_capture_send: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import posthog
+
+    call = _failing_openai_call()
+    monkeypatch.setattr(posthog, "before_send", _without_properties)
+    call()
+    monkeypatch.setattr(posthog, "default_client", Client(FAKE_TEST_API_KEY))
+    monkeypatch.setattr(posthog, "before_send", None)
+    global_capture_send.reset_mock()
+    call()
+
+    events = sent_events(global_capture_send)
+    assert events
+    assert CANARY not in json.dumps(events, default=str)
+
+
+def test_ai_events_ignore_a_module_before_send_that_is_not_callable(
+    global_capture_send: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import posthog
+
+    call = _failing_openai_call()
+    monkeypatch.setattr(posthog, "before_send", "app.hooks.before_send")
+    call()
+
+    assert sent_events(global_capture_send)
+    # A log handler that calls the SDK would log this again for each event.
+    assert "before_send is not callable" not in caplog.text
+
+
 @pytest.mark.parametrize(
     "client_is_global, client_settings, module_settings, sends_content",
     [
@@ -1261,17 +1317,21 @@ def test_otel_privacy_mode_sends_no_content(
         "client": Client(FAKE_TEST_API_KEY, privacy_mode=True),
         "module_for_global_client": Client(FAKE_TEST_API_KEY),
     }
-    monkeypatch.setattr(posthog, "privacy_mode", privacy_source.startswith("module"))
+    monkeypatch.setattr(posthog, "privacy_mode", False)
     monkeypatch.setattr(posthog, "default_client", clients["module_for_global_client"])
     options: Dict[str, Any] = {
         "privacy_mode": privacy_source == "option",
         "client": clients.get(privacy_source),
     }
-    [span] = _export_spans(
-        integration,
-        options,
-        lambda provider: _emit_canary_span(provider, provider_metadata),
-    )
+
+    def emit(provider: Any) -> None:
+        # Set after the integration exists, so that a value read at creation fails.
+        monkeypatch.setattr(
+            posthog, "privacy_mode", privacy_source.startswith("module")
+        )
+        _emit_canary_span(provider, provider_metadata)
+
+    [span] = _export_spans(integration, options, emit)
 
     assert CANARY.encode() not in encode_spans([span]).SerializeToString()
     assert dict(span.attributes or {}) == {

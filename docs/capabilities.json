@@ -76,6 +76,7 @@
   "posthog.shutdown": "shutdown",
   "posthog.start_span": "traces",
   "utils": [
+    "Client.before_send",
     "Client.consumers",
     "Client.feature_flags",
     "Client.get_context_options",

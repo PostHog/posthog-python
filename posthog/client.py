@@ -2006,12 +2006,8 @@ class Client(object):
                 "PostHog is disabled. Use the project API key (phc_...)."
             )
 
-        self._set_before_send(before_send)
-        # The module-level callback last applied to this client, which tells it
-        # apart from a callback that the application set on the client itself.
         self._module_before_send: Any = None
-        # Reentrant, because a signal handler can call the SDK while its thread holds it.
-        self._module_before_send_lock = threading.RLock()
+        self._set_before_send(before_send)
 
         if self.enable_exception_autocapture:
             self.exception_capture = ExceptionCapture(
@@ -2292,28 +2288,37 @@ class Client(object):
         else:
             self.before_send = None
 
-    def _apply_module_before_send(self, keep_own: bool = False):
-        """Apply the module-level ``posthog.before_send`` to this client.
+    @property
+    def before_send(self) -> Optional[Callable]:
+        """The callback that can change or drop an event before the client sends it.
 
-        ``keep_own`` keeps a callback that the application set on the client itself.
+        This is the callback set on the client itself. Without one, the global client
+        uses the module-level ``posthog.before_send`` as it is now.
         """
-        with self._module_before_send_lock:
-            # Read here, so that a thread that waited for the lock can't bring back
-            # an older callback. The marker changes with the callback, so that a
-            # module callback never looks like the client's own.
-            from . import before_send as module_before_send
+        own = self.__dict__.get("before_send")
+        if own is not None:
+            return own
+        from . import before_send as module_before_send, default_client
 
-            # An application can set a value that isn't callable.
-            before_send: Any = module_before_send
-            current = self.before_send
-            if keep_own and (
-                current is before_send
-                or (current is not None and current is not self._module_before_send)
-            ):
-                return
-            self.before_send = before_send if callable(before_send) else None
-            self._module_before_send = before_send
-        # Outside the lock, because a log handler can call the SDK from another thread.
+        # An application can set a value that isn't callable.
+        callback: Any = self._module_before_send
+        if self is default_client:
+            # Stored, so that this client keeps the callback when the application
+            # replaces the global client.
+            callback = self._module_before_send = module_before_send
+        return callback if callable(callback) else None
+
+    @before_send.setter
+    def before_send(self, before_send: Optional[Callable]) -> None:
+        # Stored under the name of the property, so that `mock.patch.object` finds the
+        # value and puts it back.
+        self.__dict__["before_send"] = before_send
+
+    def _use_module_before_send(self, before_send: Any) -> None:
+        """Replace the callback set on this client with the module-level one."""
+        # The module-level callback goes first, so that no event is sent without one.
+        self._module_before_send = before_send
+        self.before_send = None
         if before_send is not None and not callable(before_send):
             self.log.warning("before_send is not callable, it will be ignored")
 
@@ -3702,8 +3707,6 @@ class Client(object):
         if self._workload_tokens is not None:
             self._workload_tokens._reinit_after_fork()
 
-        self._module_before_send_lock = threading.RLock()
-
         # A parent thread may have been publishing or caching flag definitions at
         # fork time.
         self._flag_definition_publication_lock = threading.RLock()
@@ -3894,10 +3897,12 @@ class Client(object):
 
         msg = clean(msg)
 
-        if self.before_send:
+        # Read once, because the module-level callback can change in another thread.
+        before_send = self.before_send
+        if before_send:
             event_name = msg.get("event")
             try:
-                modified_msg = self.before_send(msg)
+                modified_msg = before_send(msg)
                 if modified_msg is None:
                     self.log.debug("Event dropped by before_send callback")
                     if before_send_drops is not None:

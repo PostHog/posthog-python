@@ -394,7 +394,7 @@ def test_completed_private_state_is_redacted_and_cleared_from_checkpoint(
     client.privacy_mode = privacy_source == "client"
     if privacy_source == "module":
         monkeypatch.setattr(posthog, "default_client", client)
-        monkeypatch.setattr(posthog, "privacy_mode", True)
+        monkeypatch.setattr(posthog, "privacy_mode", False)
     checkpointer = InMemorySaver()
     agent = create_agent(
         model=StubAgentModel(responses=[AIMessage(content="Done")]),
@@ -407,6 +407,9 @@ def test_completed_private_state_is_redacted_and_cleared_from_checkpoint(
         ],
         checkpointer=checkpointer,
     )
+    if privacy_source == "module":
+        # Set after the agent exists, so that a value read at creation fails.
+        monkeypatch.setattr(posthog, "privacy_mode", True)
     secret = "customer-secret-agent-input"
     config = {"configurable": {"thread_id": f"privacy-{privacy_source}"}}
 

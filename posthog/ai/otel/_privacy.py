@@ -163,10 +163,11 @@ def _otel_privacy_mode_enabled(privacy_mode: bool, client: Optional["Client"]) -
     """Explicit flag, else the given client's `privacy_mode`, else the module-level configuration.
 
     The module-level configuration also applies when the given client is the global client."""
-    if privacy_mode:
+    # The given client comes first, because another thread can replace the global client.
+    if privacy_mode or getattr(client, "privacy_mode", False) is True:
         return True
     if client is not None and not _is_global_client(client):
-        return getattr(client, "privacy_mode", False) is True
+        return False
     # Imported here so later changes to the module-level settings still apply.
     from ... import default_client, privacy_mode as global_privacy_mode
 
