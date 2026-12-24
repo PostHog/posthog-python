@@ -446,6 +446,7 @@ class TestPostHogTracingProcessor:
                 "input_tokens": 100,
                 "output_tokens": 50,
                 "cache_read_input_tokens": 60,
+                "cache_creation_input_tokens": 30,
             },
         )
 
@@ -454,6 +455,7 @@ class TestPostHogTracingProcessor:
 
         props = mock_client.capture_ai.call_args[1]["properties"]
         assert props["$ai_cache_read_input_tokens"] == 60
+        assert props["$ai_cache_creation_input_tokens"] == 30
         assert "$ai_cache_reporting_exclusive" not in props
 
     def test_caller_cache_reporting_convention_takes_precedence(
@@ -472,7 +474,10 @@ class TestPostHogTracingProcessor:
             usage={
                 "input_tokens": 100,
                 "output_tokens": 50,
-                "input_tokens_details": {"cached_tokens": 60},
+                "input_tokens_details": {
+                    "cached_tokens": 60,
+                    "cache_write_tokens": 30,
+                },
             },
         )
 
@@ -481,7 +486,112 @@ class TestPostHogTracingProcessor:
 
         props = mock_client.capture_ai.call_args[1]["properties"]
         assert props["$ai_cache_read_input_tokens"] == 60
+        assert props["$ai_cache_creation_input_tokens"] == 30
         assert props["$ai_cache_reporting_exclusive"] is True
+
+    @pytest.mark.parametrize("cached_tokens", [0, 1000])
+    @pytest.mark.parametrize("span_type", ["generation", "response", "response_usage"])
+    def test_spans_read_cache_write_tokens(
+        self, processor, mock_client, mock_span, span_type, cached_tokens
+    ):
+        """OpenAI counts cache writes inside input_tokens, apart from cached
+        tokens. The first call of a conversation writes without reading."""
+        from agents.usage import Usage, model_usage_to_span_usage
+        from openai.types.responses import Response, ResponseUsage
+
+        usage = ResponseUsage.model_validate(
+            {
+                "input_tokens": 10000,
+                "output_tokens": 100,
+                "total_tokens": 10100,
+                "input_tokens_details": {
+                    "cached_tokens": cached_tokens,
+                    "cache_write_tokens": 8000,
+                },
+                "output_tokens_details": {"reasoning_tokens": 0},
+            }
+        )
+        span_usage = model_usage_to_span_usage(
+            Usage(
+                requests=1,
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                total_tokens=usage.total_tokens,
+                input_tokens_details=usage.input_tokens_details,
+                output_tokens_details=usage.output_tokens_details,
+            )
+        )
+        if span_type == "generation":
+            mock_span.span_data = GenerationSpanData(model="gpt-5.6", usage=span_usage)
+        elif span_type == "response":
+            response = Response.model_construct(
+                id="resp_123", model="gpt-5.6", output=[], usage=usage
+            )
+            mock_span.span_data = ResponseSpanData(response=response, input="Hi")
+        else:
+            # trace_include_sensitive_data=False leaves only the span usage.
+            mock_span.span_data = ResponseSpanData(usage=span_usage)
+
+        processor.on_span_start(mock_span)
+        processor.on_span_end(mock_span)
+
+        props = mock_client.capture_ai.call_args[1]["properties"]
+        assert props["$ai_input_tokens"] == 10000
+        assert props["$ai_cache_creation_input_tokens"] == 8000
+        assert props.get("$ai_cache_read_input_tokens", 0) == cached_tokens
+        assert props["$ai_cache_reporting_exclusive"] is False
+
+    @pytest.mark.parametrize("span_type", ["generation", "response"])
+    @pytest.mark.parametrize(
+        "details",
+        [
+            {"cached_tokens": 0, "cache_write_tokens": 0},
+            {"cached_tokens": 0, "cache_write_tokens": None},
+            {"cached_tokens": 0},
+            None,
+        ],
+    )
+    def test_spans_without_cache_writes_report_none(
+        self, processor, mock_client, mock_span, span_type, details
+    ):
+        span_data_class = (
+            GenerationSpanData if span_type == "generation" else ResponseSpanData
+        )
+        mock_span.span_data = span_data_class(
+            usage={
+                "input_tokens": 100,
+                "output_tokens": 50,
+                "input_tokens_details": details,
+            }
+        )
+
+        processor.on_span_start(mock_span)
+        processor.on_span_end(mock_span)
+
+        props = mock_client.capture_ai.call_args[1]["properties"]
+        assert props["$ai_input_tokens"] == 100
+        assert "$ai_cache_creation_input_tokens" not in props
+        assert "$ai_cache_reporting_exclusive" not in props
+
+    def test_generation_span_reads_chat_completions_cache_write_tokens(
+        self, processor, mock_client, mock_span
+    ):
+        mock_span.span_data = GenerationSpanData(
+            model="gpt-5.6",
+            usage={
+                "prompt_tokens": 10000,
+                "completion_tokens": 100,
+                "prompt_tokens_details": {"cache_write_tokens": 8000},
+            },
+        )
+
+        processor.on_span_start(mock_span)
+        processor.on_span_end(mock_span)
+
+        props = mock_client.capture_ai.call_args[1]["properties"]
+        assert props["$ai_input_tokens"] == 10000
+        assert props["$ai_cache_creation_input_tokens"] == 8000
+        assert props["$ai_cache_reporting_exclusive"] is False
 
     def test_function_span_mapping(self, processor, mock_client, mock_span):
         """Test FunctionSpanData maps to $ai_span event with type=tool."""
