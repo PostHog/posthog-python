@@ -2010,6 +2010,8 @@ class Client(object):
         # The module-level callback last applied to this client, which tells it
         # apart from a callback that the application set on the client itself.
         self._module_before_send: Any = None
+        # Reentrant, because a log handler can call back into the SDK.
+        self._module_before_send_lock = threading.RLock()
 
         if self.enable_exception_autocapture:
             self.exception_capture = ExceptionCapture(
@@ -2289,6 +2291,23 @@ class Client(object):
                 self.before_send = None
         else:
             self.before_send = None
+
+    def _apply_module_before_send(self, before_send, keep_own: bool = False):
+        """Apply the module-level callback to this client.
+
+        ``keep_own`` keeps a callback that the application set on the client itself.
+        """
+        # The callback and its marker must change together. Otherwise a concurrent
+        # call can leave a module callback that looks like the client's own.
+        with self._module_before_send_lock:
+            current = self.before_send
+            if keep_own and (
+                current is before_send
+                or (current is not None and current is not self._module_before_send)
+            ):
+                return
+            self._set_before_send(before_send)
+            self._module_before_send = before_send
 
     def new_context(self, fresh=False, capture_exceptions: Optional[bool] = None):
         """
@@ -3674,6 +3693,8 @@ class Client(object):
         self._flag_definition_cache_provider_sync_runner = _BlockingCallRunner()
         if self._workload_tokens is not None:
             self._workload_tokens._reinit_after_fork()
+
+        self._module_before_send_lock = threading.RLock()
 
         # A parent thread may have been publishing or caching flag definitions at
         # fork time.

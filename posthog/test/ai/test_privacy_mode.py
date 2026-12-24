@@ -873,11 +873,12 @@ def test_module_settings_apply_to_integrations_that_already_exist(
     assert CANARY not in json.dumps(events, default=str)
 
 
-def test_clearing_module_before_send_reaches_integrations_that_already_exist(
+def test_changing_module_before_send_reaches_integrations_that_already_exist(
     global_capture_send: MagicMock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import posthog
 
+    monkeypatch.setattr(posthog, "before_send", lambda event: event)
     call = _failing_openai_call()
     monkeypatch.setattr(posthog, "before_send", lambda event: None)
     call()
@@ -886,6 +887,25 @@ def test_clearing_module_before_send_reaches_integrations_that_already_exist(
     monkeypatch.setattr(posthog, "before_send", None)
     call()
     assert sent_events(global_capture_send)
+
+
+def test_module_before_send_applies_again_after_the_global_client_drops_its_own(
+    global_capture_send: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import posthog
+
+    monkeypatch.setattr(posthog, "before_send", lambda event: None)
+    call = _failing_openai_call()
+    client = posthog.default_client
+    assert client is not None
+    client.before_send = lambda event: event
+    call()
+    assert sent_events(global_capture_send)
+
+    global_capture_send.reset_mock()
+    client.before_send = None
+    call()
+    assert not sent_events(global_capture_send)
 
 
 def _without_properties(event: dict[str, Any]) -> dict[str, Any]:
@@ -1268,15 +1288,24 @@ def test_otel_privacy_mode_sends_no_content(
     assert span.status.description is None
 
 
+@pytest.mark.parametrize(
+    "separate_client", [False, True], ids=["no_client", "separate_client"]
+)
 @pytest.mark.parametrize("integration", ["processor", "exporter"])
 def test_otel_masks_mcp_credentials_without_privacy_mode(
-    integration: str, monkeypatch: pytest.MonkeyPatch
+    integration: str, separate_client: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pytest.importorskip("opentelemetry.exporter.otlp.proto.http")
     import posthog
     from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
 
-    monkeypatch.setattr(posthog, "privacy_mode", False)
+    # A client that isn't the global client ignores the module setting.
+    monkeypatch.setattr(posthog, "privacy_mode", separate_client)
+    monkeypatch.setattr(posthog, "default_client", Client(FAKE_TEST_API_KEY))
+    options = {
+        "privacy_mode": False,
+        "client": Client(FAKE_TEST_API_KEY) if separate_client else None,
+    }
     attributes = {
         **_KEPT_OTEL_ATTRIBUTES,
         **_MCP_OTEL_TOOL_ATTRIBUTES,
@@ -1289,7 +1318,7 @@ def test_otel_masks_mcp_credentials_without_privacy_mode(
         ):
             pass
 
-    [span] = _export_spans(integration, {"privacy_mode": False}, emit)
+    [span] = _export_spans(integration, options, emit)
 
     encode_spans([span])
     assert dict(span.attributes or {}) == {

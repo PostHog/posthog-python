@@ -162,12 +162,7 @@ def _apply_module_capture_limits(ph_client: Any) -> bool:
         return True
     from .. import before_send, disabled
 
-    applied = ph_client._module_before_send
-    if before_send is not applied and (
-        ph_client.before_send is None or ph_client.before_send is applied
-    ):
-        ph_client._set_before_send(before_send)
-        ph_client._module_before_send = before_send
+    ph_client._apply_module_before_send(before_send, keep_own=True)
     return not disabled
 
 

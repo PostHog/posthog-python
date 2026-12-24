@@ -58,7 +58,8 @@ class PostHogTraceExporter(SpanExporter):
             privacy_mode: Drop prompts, completions, tool arguments and results,
                 and error messages from exported spans.
             client: PostHog client whose ``privacy_mode`` also applies. Without
-                one, the module-level ``posthog.privacy_mode`` setting applies.
+                one, or with the global client, the module-level
+                ``posthog.privacy_mode`` setting applies too.
         """
         self._api_key = api_key
         self._host = host.rstrip("/")
