@@ -130,6 +130,10 @@ class TestKnownAbsentLocalEvaluation(unittest.TestCase):
             ("is_not", "pro", True),
             ("icontains", "pro", False),
             ("not_icontains", "pro", True),
+            ("icontains_multi", ["pro"], False),
+            ("not_icontains_multi", ["pro"], True),
+            ("icontains_multi", [], False),
+            ("not_icontains_multi", [], True),
             ("starts_with", "pro", False),
             ("not_starts_with", "pro", True),
             ("ends_with", "pro", False),
@@ -185,8 +189,6 @@ class TestKnownAbsentLocalEvaluation(unittest.TestCase):
 
     @parameterized.expand(
         [
-            ("icontains_multi", ["pro"]),
-            ("not_icontains_multi", ["pro"]),
             ("between", [1, 2]),
             ("not_between", [1, 2]),
             ("some_future_operator", "pro"),
@@ -247,6 +249,8 @@ class TestKnownAbsentLocalEvaluation(unittest.TestCase):
             ("regex null", "regex", True),
             ("semver_gt null", "semver_gt", True),
             ("is_date_after omitted", "is_date_after", False),
+            ("icontains_multi null", "icontains_multi", True),
+            ("not_icontains_multi omitted", "not_icontains_multi", False),
         ]
     )
     def test_listed_key_with_omitted_or_null_value_stays_inconclusive(
@@ -258,6 +262,33 @@ class TestKnownAbsentLocalEvaluation(unittest.TestCase):
         flag = _flag("flag", [prop])
         self.assert_unresolved_locally(flag)
         self.assert_remote(flag, person_property_keys_known_absent=["plan"])
+
+    def test_icontains_multi_evaluates_locally_and_falls_back_on_scalar_condition(self):
+        flag_match = _flag(
+            "flag", [_person_filter("icontains_multi", ["enterprise", "PRO"])]
+        )
+        self.assert_local(flag_match, True, person_properties={"plan": "pro account"})
+
+        flag_negated = _flag(
+            "flag", [_person_filter("not_icontains_multi", ["enterprise", "PRO"])]
+        )
+        self.assert_local(
+            flag_negated, False, person_properties={"plan": "pro account"}
+        )
+
+        flag_scalar = _flag("flag", [_person_filter("icontains_multi", "pro")])
+        self.client.feature_flags = [flag_scalar]
+        snapshot = self.client.evaluate_flags(
+            "user-1",
+            person_properties={"plan": "pro account"},
+            only_evaluate_locally=True,
+        )
+        self.assertIsNone(snapshot.get_flag("flag"))
+        self.assertEqual(
+            snapshot.unresolved_flags,
+            {"flag": UnresolvedFlagReason.UNSUPPORTED_DEFINITION},
+        )
+        self.assert_remote(flag_scalar, person_properties={"plan": "pro account"})
 
     @parameterized.expand([("is_not_set", True), ("is_set", False)])
     def test_listed_key_with_null_value_resolves_presence_operator(
