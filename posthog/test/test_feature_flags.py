@@ -7073,6 +7073,62 @@ class TestMatchProperties(unittest.TestCase):
                 {"key": "é"},
                 "UNSUPPORTED_DEFINITION",
             ),
+            (
+                "icontains_multi_scalar_string",
+                "pro",
+                "icontains_multi",
+                {"key": "pro account"},
+                "UNSUPPORTED_DEFINITION",
+            ),
+            (
+                "not_icontains_multi_scalar_string_and_missing_property",
+                "pro",
+                "not_icontains_multi",
+                {},
+                "UNSUPPORTED_DEFINITION",
+            ),
+            (
+                "icontains_multi_none_condition",
+                None,
+                "icontains_multi",
+                {"key": "pro account"},
+                "UNSUPPORTED_DEFINITION",
+            ),
+            (
+                "icontains_multi_int_condition",
+                42,
+                "icontains_multi",
+                {"key": "42"},
+                "UNSUPPORTED_DEFINITION",
+            ),
+            (
+                "icontains_multi_eager_nan_after_matching_element",
+                ["pro", float("nan")],
+                "icontains_multi",
+                {"key": "pro account"},
+                "UNSUPPORTED_DEFINITION",
+            ),
+            (
+                "icontains_multi_nan_element_and_missing_property",
+                [float("nan")],
+                "icontains_multi",
+                {},
+                "UNSUPPORTED_DEFINITION",
+            ),
+            (
+                "icontains_multi_missing_property",
+                ["pro"],
+                "icontains_multi",
+                {},
+                "MISSING_CONTEXT",
+            ),
+            (
+                "not_icontains_multi_empty_list_missing_property",
+                [],
+                "not_icontains_multi",
+                {},
+                "MISSING_CONTEXT",
+            ),
         ]
     )
     def test_inconclusive_match_reports_reason(
@@ -7306,6 +7362,75 @@ class TestMatchProperties(unittest.TestCase):
     @parameterized.expand(
         [
             (
+                "match_any_case_insensitive",
+                "icontains_multi",
+                ["enterprise", "PRO"],
+                "pro account",
+                True,
+            ),
+            (
+                "negated_match_any",
+                "not_icontains_multi",
+                ["enterprise", "PRO"],
+                "pro account",
+                False,
+            ),
+            ("no_match", "icontains_multi", ["enterprise", "PRO"], "starter", False),
+            (
+                "negated_no_match",
+                "not_icontains_multi",
+                ["enterprise", "PRO"],
+                "starter",
+                True,
+            ),
+            ("empty_list_positive", "icontains_multi", [], "pro account", False),
+            ("empty_list_negative", "not_icontains_multi", [], "pro account", True),
+            (
+                "non_string_int_candidate",
+                "icontains_multi",
+                [2, {"a": 1}],
+                "item 2",
+                True,
+            ),
+            (
+                "non_string_object_candidate",
+                "icontains_multi",
+                [2, {"a": 1}],
+                'prefix {"a":1} suffix',
+                True,
+            ),
+            (
+                "non_string_property_value",
+                "icontains_multi",
+                ["true", "false"],
+                True,
+                True,
+            ),
+            (
+                "ascii_only_case_folding_positive",
+                "icontains_multi",
+                ["ä"],
+                "Äbc",
+                False,
+            ),
+            (
+                "ascii_only_case_folding_negative",
+                "not_icontains_multi",
+                ["ä"],
+                "Äbc",
+                True,
+            ),
+        ]
+    )
+    def test_match_properties_icontains_multi(
+        self, _name, operator, flag_value, property_value, expected
+    ):
+        prop = self.property(key="key", value=flag_value, operator=operator)
+        self.assertEqual(expected, match_property(prop, {"key": property_value}))
+
+    @parameterized.expand(
+        [
+            (
                 "starts_with",
                 "Val",
                 ["value", "VALUE", "vaLue4"],
@@ -7393,6 +7518,12 @@ class TestMatchProperties(unittest.TestCase):
             ("not_regex", "^None$", True),
             ("regex", "[", False),
             ("not_regex", "[", False),
+            ("icontains_multi", ["pro"], False),
+            ("not_icontains_multi", ["pro"], True),
+            ("icontains_multi", ["ULL"], True),
+            ("not_icontains_multi", ["ULL"], False),
+            ("icontains_multi", [], False),
+            ("not_icontains_multi", [], True),
         ]
     )
     def test_string_operators_match_explicit_null(self, operator, value, expected):
