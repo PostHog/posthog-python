@@ -15,7 +15,7 @@ from typing import Iterator, Optional
 from uuid import UUID
 
 from parameterized import parameterized
-from pydantic import BaseModel
+from pydantic import BaseModel, RootModel
 from pydantic.v1 import BaseModel as BaseModelV1
 
 from posthog import utils
@@ -398,6 +398,23 @@ class TestUtils(unittest.TestCase):
         assert utils.clean(NestedModel(foo=ModelV2(foo="1", bar=2, baz="3"))) == {
             "foo": {"foo": "1", "bar": 2, "baz": "3"}
         }
+
+    def test_capture_preserves_pydantic_root_values(self):
+        sent = record_sync_capture_sends(self)
+        client = Client(FAKE_TEST_API_KEY, sync_mode=True)
+        item_id = UUID("12345678123456781234567812345678")
+
+        client.capture(
+            "event",
+            distinct_id="user",
+            properties={
+                "ids": RootModel[list[UUID]]([item_id]),
+                "count": RootModel[int](0),
+            },
+        )
+
+        self.assertEqual(sent[0]["properties"]["ids"], [str(item_id)])
+        self.assertEqual(sent[0]["properties"]["count"], 0)
 
     def test_clean_pydantic_like_class(self) -> None:
         class Dummy:
