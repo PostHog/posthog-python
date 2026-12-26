@@ -466,7 +466,12 @@ Attributes:
     enable_exception_autocapture: Automatically capture uncaught exceptions.
     log_captured_exceptions: Also log exceptions captured by error tracking.
     project_root: Root path used to determine in-app exception stack frames.
-    privacy_mode: Capture AI usage metadata without prompt inputs or outputs.
+    privacy_mode: Capture AI usage metadata without prompts or responses.
+        You can enable this setting after creating an OpenAI, Anthropic,
+        Gemini, LangChain, OpenAI Agents, or Claude Agent SDK integration
+        that uses the global client. This includes integrations where you
+        passed the global client explicitly. Separate clients keep their
+        own privacy settings.
     before_send: Optional callback that can modify or drop events before upload.
         Return ``None`` to drop an event. Context tags, context options,
         ``super_properties`` and ``super_options`` fill in before it runs, so
