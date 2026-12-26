@@ -15,6 +15,7 @@ from posthog.ai.utils import (
     _summarize_error_for_privacy,
 )
 from posthog.client import Client
+from posthog.test.capture_helpers import patch_capture_send, sent_events
 from posthog.test.test_utils import FAKE_TEST_API_KEY
 
 CANARY = "CANARY_7f3a"
@@ -622,6 +623,92 @@ def _function_tool() -> Dict[str, Any]:
     }
 
 
+@pytest.mark.parametrize("provider", ["openai", "anthropic", "gemini"])
+@pytest.mark.parametrize("client_source", ["implicit", "explicit_global", "separate"])
+def test_module_privacy_mode_enabled_after_wrapper_creation(
+    provider: str, client_source: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import posthog
+
+    monkeypatch.setattr(
+        posthog, "default_client", Client(FAKE_TEST_API_KEY, sync_mode=True)
+    )
+    monkeypatch.setattr(posthog, "privacy_mode", False)
+    monkeypatch.setattr(posthog, "disabled", False)
+    monkeypatch.setattr(posthog, "before_send", None)
+
+    wrapper_options: Dict[str, Any] = {"api_key": "test-key"}
+    if client_source == "explicit_global":
+        wrapper_options["posthog_client"] = posthog.default_client
+    elif client_source == "separate":
+        wrapper_options["posthog_client"] = Client(FAKE_TEST_API_KEY, sync_mode=True)
+
+    prompt = f"question {CANARY}"
+    answer = f"answer {CANARY}"
+    messages = [{"role": "user", "content": prompt}]
+    if provider == "openai":
+        from posthog.ai.openai import OpenAI
+
+        create = OpenAI(**wrapper_options).chat.completions.create
+        request = {"messages": messages}
+        target = "openai.resources.chat.completions.Completions.create"
+        message = SimpleNamespace(role="assistant", content=answer)
+        response = SimpleNamespace(
+            choices=[SimpleNamespace(message=message)],
+            usage=SimpleNamespace(prompt_tokens=5, completion_tokens=3),
+        )
+    elif provider == "anthropic":
+        from posthog.ai.anthropic import Anthropic
+
+        create = Anthropic(**wrapper_options).messages.create
+        request = {"messages": messages, "max_tokens": 16}
+        target = "anthropic.resources.Messages.create"
+        response = SimpleNamespace(
+            content=[SimpleNamespace(type="text", text=answer)],
+            usage=SimpleNamespace(input_tokens=5, output_tokens=3),
+        )
+    else:
+        from posthog.ai.gemini import Client as GeminiClient
+
+        create = GeminiClient(**wrapper_options).models.generate_content
+        request = {"contents": [prompt]}
+        target = "google.genai.models.Models.generate_content"
+        response = SimpleNamespace(
+            text=answer,
+            usage_metadata=SimpleNamespace(
+                prompt_token_count=5, candidates_token_count=3
+            ),
+        )
+
+    def enable_privacy_and_respond(*args: Any, **kwargs: Any) -> Any:
+        posthog.privacy_mode = True
+        return response
+
+    kwargs = {"model": "test-model", "posthog_privacy_mode": False, **request}
+    with (
+        patch(target, return_value=response) as provider_call,
+        patch_capture_send() as send,
+    ):
+        assert create(**kwargs) is response
+        provider_call.side_effect = enable_privacy_and_respond
+        assert create(**kwargs) is response
+
+    before, after = sent_events(send)
+    assert prompt in json.dumps(before["properties"]["$ai_input"])
+    assert answer in json.dumps(before["properties"]["$ai_output_choices"])
+    assert before["event"] == after["event"] == "$ai_generation"
+    props = after["properties"]
+    assert props["$ai_input_tokens"] == 5
+    assert props["$ai_output_tokens"] == 3
+    if client_source == "separate":
+        assert prompt in json.dumps(props["$ai_input"])
+        assert answer in json.dumps(props["$ai_output_choices"])
+    else:
+        assert props.get("$ai_input") is None
+        assert props.get("$ai_output_choices") is None
+        assert CANARY not in json.dumps(after, default=str)
+
+
 @pytest.mark.parametrize(
     "resource, method",
     [("chat_create", "create"), ("chat_parse", "parse"), ("responses", "create")],
@@ -729,8 +816,9 @@ def test_gemini_privacy_mode_sends_no_content(
     _assert_no_canary(private_client)
 
 
+@pytest.mark.parametrize("privacy_source", ["client", "module"])
 def test_langchain_privacy_mode_sends_no_content_or_exception_event(
-    private_client: Client,
+    private_client: Client, privacy_source: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import uuid
 
@@ -739,9 +827,16 @@ def test_langchain_privacy_mode_sends_no_content_or_exception_event(
     from langchain_core.prompts import ChatPromptTemplate
     from langchain_core.runnables import RunnableLambda
 
+    import posthog
     from posthog.ai.langchain import CallbackHandler
 
+    if privacy_source == "module":
+        private_client.privacy_mode = False
+        monkeypatch.setattr(posthog, "default_client", private_client)
+        monkeypatch.setattr(posthog, "privacy_mode", False)
     callbacks = CallbackHandler(private_client)
+    if privacy_source == "module":
+        posthog.privacy_mode = True
 
     def failing_parser(_: Any) -> None:
         raise OutputParserException(
@@ -772,6 +867,60 @@ def test_langchain_privacy_mode_sends_no_content_or_exception_event(
     assert "$exception" not in {event["event"] for event in events}
     errors = {event["properties"].get("$ai_error") for event in events}
     assert "OutputParserException" in errors
+
+
+@pytest.mark.parametrize("event_name", ["$ai_generation", "$ai_trace"])
+@pytest.mark.parametrize("keep_exception", [False, True], ids=["drop", "keep"])
+def test_langchain_rechecks_privacy_after_exception_capture(
+    event_name: str,
+    keep_exception: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> None:
+    import uuid
+
+    import posthog
+    from posthog.ai.langchain import CallbackHandler
+
+    def before_send(event: dict[str, Any]) -> dict[str, Any] | None:
+        if event["event"] == "$exception":
+            posthog.privacy_mode = True
+            return event if keep_exception else None
+        return event
+
+    client = Client(
+        FAKE_TEST_API_KEY, sync_mode=True, enable_exception_autocapture=True
+    )
+    request.addfinalizer(client.shutdown)
+    monkeypatch.setattr(posthog, "default_client", client)
+    monkeypatch.setattr(posthog, "privacy_mode", False)
+    monkeypatch.setattr(posthog, "before_send", before_send)
+    callbacks = CallbackHandler()
+    run_id = uuid.uuid4()
+    error = ValueError(f"failed to parse {CANARY}")
+    with patch_capture_send() as send:
+        if event_name == "$ai_generation":
+            callbacks.on_llm_start({}, [CANARY], run_id=run_id)
+            callbacks.on_llm_error(error, run_id=run_id)
+        else:
+            callbacks.on_chain_start({}, {"question": CANARY}, run_id=run_id)
+            callbacks.on_chain_error(error, run_id=run_id)
+
+    assert posthog.privacy_mode is True
+    if keep_exception:
+        exception, event = sent_events(send)
+        assert exception["event"] == "$exception"
+        assert event["properties"]["$exception_event_id"] == exception["uuid"]
+    else:
+        (event,) = sent_events(send)
+        assert "$exception_event_id" not in event["properties"]
+
+    assert event["event"] == event_name
+    props = event["properties"]
+    assert props.get("$ai_input") is None
+    assert props.get("$ai_input_state") is None
+    assert props["$ai_error"] == "ValueError"
+    assert CANARY not in json.dumps(event, default=str)
 
 
 def test_openai_agents_privacy_mode_sends_no_content(private_client: Client) -> None:

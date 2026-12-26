@@ -1022,6 +1022,10 @@ def finalize_ai_content(value: Any, ph_client: Any = None) -> Any:
 
 
 def _privacy_mode_enabled(ph_client: Any, privacy_mode: Optional[bool]) -> bool:
+    from .. import default_client, privacy_mode as module_privacy_mode
+
+    if ph_client is not None and ph_client is default_client and module_privacy_mode:
+        return True
     return bool(getattr(ph_client, "privacy_mode", False) or privacy_mode)
 
 
