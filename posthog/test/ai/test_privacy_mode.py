@@ -869,6 +869,50 @@ def test_langchain_privacy_mode_sends_no_content_or_exception_event(
     assert "OutputParserException" in errors
 
 
+@pytest.mark.parametrize("event_name", ["$ai_generation", "$ai_trace"])
+def test_langchain_rechecks_privacy_after_exception_capture(
+    event_name: str, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    import uuid
+
+    import posthog
+    from posthog.ai.langchain import CallbackHandler
+
+    def before_send(event: dict[str, Any]) -> dict[str, Any] | None:
+        if event["event"] == "$exception":
+            posthog.privacy_mode = True
+            return None
+        return event
+
+    client = Client(
+        FAKE_TEST_API_KEY, sync_mode=True, enable_exception_autocapture=True
+    )
+    request.addfinalizer(client.shutdown)
+    monkeypatch.setattr(posthog, "default_client", client)
+    monkeypatch.setattr(posthog, "privacy_mode", False)
+    monkeypatch.setattr(posthog, "before_send", before_send)
+    callbacks = CallbackHandler()
+    run_id = uuid.uuid4()
+    error = ValueError(f"failed to parse {CANARY}")
+    with patch_capture_send() as send:
+        if event_name == "$ai_generation":
+            callbacks.on_llm_start({}, [CANARY], run_id=run_id)
+            callbacks.on_llm_error(error, run_id=run_id)
+        else:
+            callbacks.on_chain_start({}, {"question": CANARY}, run_id=run_id)
+            callbacks.on_chain_error(error, run_id=run_id)
+
+    assert posthog.privacy_mode is True
+    (event,) = sent_events(send)
+    assert event["event"] == event_name
+    props = event["properties"]
+    assert props.get("$ai_input") is None
+    assert props.get("$ai_input_state") is None
+    assert props["$ai_error"] == "ValueError"
+    assert "$exception_event_id" not in props
+    assert CANARY not in json.dumps(event, default=str)
+
+
 def test_openai_agents_privacy_mode_sends_no_content(private_client: Client) -> None:
     pytest.importorskip("agents")
     from agents.tracing.span_data import (
