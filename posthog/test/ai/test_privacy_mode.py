@@ -15,6 +15,7 @@ from posthog.ai.utils import (
     _summarize_error_for_privacy,
 )
 from posthog.client import Client
+from posthog.test.capture_helpers import patch_capture_send, sent_events
 from posthog.test.test_utils import FAKE_TEST_API_KEY
 
 CANARY = "CANARY_7f3a"
@@ -620,6 +621,82 @@ def _function_tool() -> Dict[str, Any]:
         "type": "function",
         "function": {"name": "lookup", "parameters": {"type": "object"}},
     }
+
+
+@pytest.mark.parametrize("provider", ["openai", "anthropic", "gemini"])
+@pytest.mark.parametrize("client_source", ["implicit", "explicit_global", "separate"])
+def test_module_privacy_mode_enabled_after_wrapper_creation(
+    provider: str, client_source: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import posthog
+
+    monkeypatch.setattr(
+        posthog, "default_client", Client(FAKE_TEST_API_KEY, sync_mode=True)
+    )
+    monkeypatch.setattr(posthog, "privacy_mode", False)
+    monkeypatch.setattr(posthog, "disabled", False)
+    monkeypatch.setattr(posthog, "before_send", None)
+
+    wrapper_options: Dict[str, Any] = {"api_key": "test-key"}
+    if client_source == "explicit_global":
+        wrapper_options["posthog_client"] = posthog.default_client
+    elif client_source == "separate":
+        wrapper_options["posthog_client"] = Client(FAKE_TEST_API_KEY, sync_mode=True)
+
+    prompt = f"question {CANARY}"
+    answer = f"answer {CANARY}"
+    messages = [{"role": "user", "content": prompt}]
+    if provider == "openai":
+        from posthog.ai.openai import OpenAI
+
+        create = OpenAI(**wrapper_options).chat.completions.create
+        request = {"messages": messages}
+        target = "openai.resources.chat.completions.Completions.create"
+        message = SimpleNamespace(role="assistant", content=answer)
+        response = SimpleNamespace(
+            choices=[SimpleNamespace(message=message)],
+            usage=SimpleNamespace(prompt_tokens=5, completion_tokens=3),
+        )
+    elif provider == "anthropic":
+        from posthog.ai.anthropic import Anthropic
+
+        create = Anthropic(**wrapper_options).messages.create
+        request = {"messages": messages, "max_tokens": 16}
+        target = "anthropic.resources.Messages.create"
+        response = SimpleNamespace(
+            content=[SimpleNamespace(type="text", text=answer)],
+            usage=SimpleNamespace(input_tokens=5, output_tokens=3),
+        )
+    else:
+        from posthog.ai.gemini import Client as GeminiClient
+
+        create = GeminiClient(**wrapper_options).models.generate_content
+        request = {"contents": [prompt]}
+        target = "google.genai.models.Models.generate_content"
+        response = SimpleNamespace(
+            text=answer,
+            usage_metadata=SimpleNamespace(
+                prompt_token_count=5, candidates_token_count=3
+            ),
+        )
+
+    posthog.privacy_mode = True
+    with patch(target, return_value=response), patch_capture_send() as send:
+        result = create(model="test-model", posthog_privacy_mode=False, **request)
+
+    assert result is response
+    (event,) = sent_events(send)
+    assert event["event"] == "$ai_generation"
+    props = event["properties"]
+    assert props["$ai_input_tokens"] == 5
+    assert props["$ai_output_tokens"] == 3
+    if client_source == "separate":
+        assert prompt in json.dumps(props["$ai_input"])
+        assert answer in json.dumps(props["$ai_output_choices"])
+    else:
+        assert props.get("$ai_input") is None
+        assert props.get("$ai_output_choices") is None
+        assert CANARY not in json.dumps(event, default=str)
 
 
 @pytest.mark.parametrize(
