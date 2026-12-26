@@ -859,7 +859,9 @@ def _get_served_tier(output: LLMResult) -> Optional[str]:
     if tier is None and output.generations and output.generations[-1]:
         # Streamed and Responses API calls report the tier only on the message.
         message = getattr(output.generations[-1][-1], "message", None)
-        tier = getattr(message, "response_metadata", {}).get("service_tier")
+        metadata = getattr(message, "response_metadata", None)
+        if isinstance(metadata, dict):
+            tier = metadata.get("service_tier")
     return tier
 
 

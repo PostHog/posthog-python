@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import math
 import os
@@ -3407,6 +3408,8 @@ def test_exception_autocapture_none_return_no_exception_id():
         # Streamed and Responses API calls report it only on the message
         (None, {"service_tier": "flex"}),
         ({}, {"service_tier": "flex"}),
+        # llm_output wins when both report a tier
+        ({"service_tier": "flex"}, {"service_tier": "default"}),
     ],
 )
 def test_served_service_tier_merges_into_model_parameters(
@@ -3443,6 +3446,108 @@ def test_served_service_tier_merges_into_model_parameters(
     assert props["$ai_model_parameters"]["service_tier"] == "flex"
     assert props["$ai_model_parameters"]["temperature"] == 0.5
     assert props["$ai_service_tier"] == "flex"
+
+
+@pytest.mark.parametrize("response_metadata", [{}, None])
+def test_requested_service_tier_is_not_reported_as_served(
+    mock_client, response_metadata
+):
+    from langchain_core.outputs import ChatGeneration, LLMResult
+
+    cb = CallbackHandler(mock_client)
+    run_id = uuid.uuid4()
+    cb._set_llm_metadata(
+        serialized={},
+        run_id=run_id,
+        messages=[{"role": "user", "content": "test"}],
+        metadata={"ls_provider": "openai", "ls_model_name": "gpt-5-mini"},
+        invocation_params={"temperature": 0.5, "service_tier": "flex"},
+    )
+    message = AIMessage(content="Response")
+    message.response_metadata = response_metadata
+    response = LLMResult(generations=[[ChatGeneration(message=message)]])
+
+    cb._pop_run_and_capture_generation(run_id, None, response)
+
+    props = mock_client.capture_ai.call_args.kwargs["properties"]
+    assert "$ai_service_tier" not in props
+    assert props["$ai_model_parameters"] == {"temperature": 0.5}
+
+
+@pytest.mark.parametrize(
+    "use_responses_api,streaming", [(False, True), (True, False), (True, True)]
+)
+def test_openai_served_service_tier(mock_client, use_responses_api, streaming):
+    """langchain-openai reports the served tier only on the message for these calls."""
+    import httpx
+
+    completion_chunk = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "gpt-5-mini",
+        "service_tier": "default",
+        "choices": [
+            {
+                "index": 0,
+                "delta": {"role": "assistant", "content": "Hi"},
+                "finish_reason": "stop",
+            }
+        ],
+    }
+    response = {
+        "id": "resp_1",
+        "object": "response",
+        "created_at": 1,
+        "model": "gpt-5-mini",
+        "status": "completed",
+        "service_tier": "default",
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+        "output": [
+            {
+                "type": "message",
+                "id": "msg_1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "Hi", "annotations": []}],
+            }
+        ],
+    }
+    # The first event of a Responses stream echoes the requested tier.
+    created = {**response, "status": "in_progress", "service_tier": "flex"}
+    events = (
+        [
+            {"type": "response.created", "sequence_number": 0, "response": created},
+            {"type": "response.completed", "sequence_number": 1, "response": response},
+        ]
+        if use_responses_api
+        else [completion_chunk]
+    )
+
+    def respond(request):
+        if not streaming:
+            return httpx.Response(200, json=response)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text="".join(f"data: {json.dumps(event)}\n\n" for event in events),
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http_client:
+        ChatOpenAI(
+            api_key="test",
+            model="gpt-5-mini",
+            http_client=http_client,
+            service_tier="flex",
+            streaming=streaming,
+            use_responses_api=use_responses_api,
+        ).invoke("Hi", config={"callbacks": [CallbackHandler(mock_client)]})
+
+    props = mock_client.capture_ai.call_args.kwargs["properties"]
+    assert props["$ai_service_tier"] == "default"
+    assert props["$ai_model_parameters"]["service_tier"] == "default"
 
 
 @pytest.mark.parametrize(
