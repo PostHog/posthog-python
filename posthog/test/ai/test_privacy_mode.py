@@ -870,8 +870,12 @@ def test_langchain_privacy_mode_sends_no_content_or_exception_event(
 
 
 @pytest.mark.parametrize("event_name", ["$ai_generation", "$ai_trace"])
+@pytest.mark.parametrize("keep_exception", [False, True], ids=["drop", "keep"])
 def test_langchain_rechecks_privacy_after_exception_capture(
-    event_name: str, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    event_name: str,
+    keep_exception: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
 ) -> None:
     import uuid
 
@@ -881,7 +885,7 @@ def test_langchain_rechecks_privacy_after_exception_capture(
     def before_send(event: dict[str, Any]) -> dict[str, Any] | None:
         if event["event"] == "$exception":
             posthog.privacy_mode = True
-            return None
+            return event if keep_exception else None
         return event
 
     client = Client(
@@ -903,13 +907,19 @@ def test_langchain_rechecks_privacy_after_exception_capture(
             callbacks.on_chain_error(error, run_id=run_id)
 
     assert posthog.privacy_mode is True
-    (event,) = sent_events(send)
+    if keep_exception:
+        exception, event = sent_events(send)
+        assert exception["event"] == "$exception"
+        assert event["properties"]["$exception_event_id"] == exception["uuid"]
+    else:
+        (event,) = sent_events(send)
+        assert "$exception_event_id" not in event["properties"]
+
     assert event["event"] == event_name
     props = event["properties"]
     assert props.get("$ai_input") is None
     assert props.get("$ai_input_state") is None
     assert props["$ai_error"] == "ValueError"
-    assert "$exception_event_id" not in props
     assert CANARY not in json.dumps(event, default=str)
 
 
