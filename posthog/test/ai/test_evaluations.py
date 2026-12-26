@@ -741,15 +741,23 @@ def test_item_models_count_towards_the_encoded_request_limit(client, monkeypatch
         assert json.loads(call.kwargs["body"])["items"] == [item.to_dict()]
 
 
-def test_shared_item_model_survives_partial_bulk_failure_and_recovery(client):
+@pytest.mark.parametrize("retry_by_id", [False, True])
+def test_shared_item_model_survives_partial_bulk_failure_and_recovery(
+    client, retry_by_id
+):
     evaluations, transport = client
     item = EvaluationItem(model_version="model-b")
     results = [
         EvaluationResult(
             item=item, scorer_version_id=uuid5(UUID(VERSION_ID), str(index)), value=True
         )
-        for index in range(1001)
+        for index in range(1002)
     ]
+
+    pending = tuple(results[1000:])
+    if retry_by_id:
+        # Only the acknowledged chunk has the item attached to its results.
+        results[1000:] = [EvaluationResult.from_dict(row.to_dict()) for row in pending]
 
     def fail_second(method, path, *, body):
         if transport.request.call_count == 2:
@@ -763,7 +771,7 @@ def test_shared_item_model_survives_partial_bulk_failure_and_recovery(client):
     error = caught.value
     assert len(error.completed.chunks[0].results) == 1000
     assert error.failed_index == 1000
-    assert error.pending_results == (results[-1],)
+    assert error.pending_results == pending
     assert error.failed_chunk["items"] == [item.to_dict()]
     failed_body = transport.request.call_args.kwargs["body"]
     error.failed_chunk["items"][0]["model_version"] = "changed"

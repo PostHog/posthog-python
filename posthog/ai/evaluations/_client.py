@@ -239,6 +239,22 @@ def _chunks(results: tuple[EvaluationResult, ...]) -> list[_Chunk]:
     return chunks
 
 
+def _pending_results(
+    results: tuple[EvaluationResult, ...], start: int
+) -> tuple[EvaluationResult, ...]:
+    # Chunking finds declarations across the whole upload. A retry only
+    # sees the suffix, so carry known items along even on ID-only results.
+    items = {
+        row.item_id: row.item for row in results if isinstance(row.item, EvaluationItem)
+    }
+    return tuple(
+        EvaluationResult.from_dict(row.to_dict(), item=items[row.item])
+        if isinstance(row.item, str) and row.item in items
+        else row
+        for row in results[start:]
+    )
+
+
 class Experiment:
     """A project-bound experiment handle. Closing its client does not close the run.
 
@@ -420,7 +436,7 @@ class Experiment:
                     raise BulkUploadError(
                         exc,
                         completed=BulkUploadReceipt(tuple(receipts)),
-                        pending_results=prepared[chunk.start :],
+                        pending_results=_pending_results(prepared, chunk.start),
                         failed_index=chunk.start,
                         failed_body=chunk.body,
                     ) from exc
@@ -616,7 +632,7 @@ class AsyncExperiment:
                     raise BulkUploadError(
                         exc,
                         completed=BulkUploadReceipt(tuple(receipts)),
-                        pending_results=prepared[chunk.start :],
+                        pending_results=_pending_results(prepared, chunk.start),
                         failed_index=chunk.start,
                         failed_body=chunk.body,
                     ) from exc
