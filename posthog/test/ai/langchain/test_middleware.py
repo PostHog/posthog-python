@@ -23,6 +23,7 @@ from langchain_core.tools import BaseTool, tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command, interrupt
 
+import posthog
 import posthog.ai.langchain.middleware as middleware_module
 from posthog.ai.langchain import CallbackHandler
 from posthog.ai.langchain.middleware import PostHogMiddleware
@@ -385,12 +386,15 @@ async def test_async_hooks_do_not_capture_on_the_event_loop_thread() -> None:
     assert all(thread_id != event_loop_thread for thread_id in capture_threads)
 
 
-@pytest.mark.parametrize("privacy_source", ["middleware", "client"])
+@pytest.mark.parametrize("privacy_source", ["middleware", "client", "module"])
 def test_completed_private_state_is_redacted_and_cleared_from_checkpoint(
-    privacy_source: str,
+    privacy_source: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client = _client()
     client.privacy_mode = privacy_source == "client"
+    if privacy_source == "module":
+        monkeypatch.setattr(posthog, "default_client", client)
+        monkeypatch.setattr(posthog, "privacy_mode", False)
     checkpointer = InMemorySaver()
     agent = create_agent(
         model=StubAgentModel(responses=[AIMessage(content="Done")]),
@@ -403,6 +407,8 @@ def test_completed_private_state_is_redacted_and_cleared_from_checkpoint(
         ],
         checkpointer=checkpointer,
     )
+    if privacy_source == "module":
+        posthog.privacy_mode = True
     secret = "customer-secret-agent-input"
     config = {"configurable": {"thread_id": f"privacy-{privacy_source}"}}
 

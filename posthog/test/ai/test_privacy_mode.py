@@ -680,14 +680,24 @@ def test_module_privacy_mode_enabled_after_wrapper_creation(
             ),
         )
 
-    posthog.privacy_mode = True
-    with patch(target, return_value=response), patch_capture_send() as send:
-        result = create(model="test-model", posthog_privacy_mode=False, **request)
+    def enable_privacy_and_respond(*args: Any, **kwargs: Any) -> Any:
+        posthog.privacy_mode = True
+        return response
 
-    assert result is response
-    (event,) = sent_events(send)
-    assert event["event"] == "$ai_generation"
-    props = event["properties"]
+    kwargs = {"model": "test-model", "posthog_privacy_mode": False, **request}
+    with (
+        patch(target, return_value=response) as provider_call,
+        patch_capture_send() as send,
+    ):
+        assert create(**kwargs) is response
+        provider_call.side_effect = enable_privacy_and_respond
+        assert create(**kwargs) is response
+
+    before, after = sent_events(send)
+    assert prompt in json.dumps(before["properties"]["$ai_input"])
+    assert answer in json.dumps(before["properties"]["$ai_output_choices"])
+    assert before["event"] == after["event"] == "$ai_generation"
+    props = after["properties"]
     assert props["$ai_input_tokens"] == 5
     assert props["$ai_output_tokens"] == 3
     if client_source == "separate":
@@ -696,7 +706,7 @@ def test_module_privacy_mode_enabled_after_wrapper_creation(
     else:
         assert props.get("$ai_input") is None
         assert props.get("$ai_output_choices") is None
-        assert CANARY not in json.dumps(event, default=str)
+        assert CANARY not in json.dumps(after, default=str)
 
 
 @pytest.mark.parametrize(
@@ -806,8 +816,9 @@ def test_gemini_privacy_mode_sends_no_content(
     _assert_no_canary(private_client)
 
 
+@pytest.mark.parametrize("privacy_source", ["client", "module"])
 def test_langchain_privacy_mode_sends_no_content_or_exception_event(
-    private_client: Client,
+    private_client: Client, privacy_source: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import uuid
 
@@ -816,9 +827,16 @@ def test_langchain_privacy_mode_sends_no_content_or_exception_event(
     from langchain_core.prompts import ChatPromptTemplate
     from langchain_core.runnables import RunnableLambda
 
+    import posthog
     from posthog.ai.langchain import CallbackHandler
 
+    if privacy_source == "module":
+        private_client.privacy_mode = False
+        monkeypatch.setattr(posthog, "default_client", private_client)
+        monkeypatch.setattr(posthog, "privacy_mode", False)
     callbacks = CallbackHandler(private_client)
+    if privacy_source == "module":
+        posthog.privacy_mode = True
 
     def failing_parser(_: Any) -> None:
         raise OutputParserException(
