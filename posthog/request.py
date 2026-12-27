@@ -553,23 +553,20 @@ class DatetimeSerializer(json.JSONEncoder):
 
 
 def _response_retry_after(res: requests.Response) -> Optional[float]:
-    retry_after = None
     retry_after_header = res.headers.get("Retry-After")
-    if retry_after_header:
+    if not retry_after_header:
+        return None
+    try:
+        seconds = float(retry_after_header)
+    except (ValueError, TypeError):
         try:
-            retry_after = float(retry_after_header)
-        except (ValueError, TypeError):
-            try:
-                from email.utils import parsedate_to_datetime
+            from email.utils import parsedate_to_datetime
 
-                retry_after = max(
-                    0.0,
-                    (
-                        parsedate_to_datetime(retry_after_header)
-                        - datetime.now(timezone.utc)
-                    ).total_seconds(),
-                )
-            except (ValueError, TypeError):
-                pass
+            retry_at = parsedate_to_datetime(retry_after_header)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            seconds = (retry_at - datetime.now(timezone.utc)).total_seconds()
+        except (ValueError, TypeError, OverflowError):
+            return None
 
-    return retry_after
+    return max(0.0, seconds) if math.isfinite(seconds) else None

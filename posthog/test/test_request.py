@@ -819,3 +819,44 @@ def test_datetime_serializer_copies_only_events_with_non_finite_floats():
         copy.assert_not_called()
         json.dumps({"n": [float("nan")]}, cls=DatetimeSerializer, allow_nan=False)
         copy.assert_called()
+
+
+@pytest.mark.parametrize(
+    "header_value, expected",
+    [
+        ("12", 12.0),
+        ("0", 0.0),
+        ("-5", 0.0),
+        ("nan", None),
+        ("NaN", None),
+        ("inf", None),
+        ("-inf", None),
+        ("not-a-date", None),
+    ],
+)
+def test_retry_after_parsers_clamp_negative_and_reject_non_finite(
+    header_value, expected
+):
+    from posthog.capture_send import _parse_retry_after
+    from posthog.request import _response_retry_after
+
+    res = requests.Response()
+    res.headers["Retry-After"] = header_value
+
+    assert _parse_retry_after(header_value) == expected
+    assert _response_retry_after(res) == expected
+
+
+def test_retry_after_parsers_accept_rfc5322_negative_zero_utc_offset():
+    from posthog.capture_send import _parse_retry_after
+    from posthog.request import _response_retry_after
+
+    # RFC 5322 "-0000" yields a naive datetime from email.utils.parsedate_to_datetime.
+    header_value = "Wed, 21 Oct 2036 07:28:00 -0000"
+    res = requests.Response()
+    res.headers["Retry-After"] = header_value
+
+    parsed_v1 = _parse_retry_after(header_value)
+    parsed_v0 = _response_retry_after(res)
+    assert parsed_v1 is not None and parsed_v1 > 0
+    assert parsed_v0 is not None and parsed_v0 > 0

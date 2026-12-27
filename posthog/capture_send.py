@@ -26,6 +26,7 @@ Request bodies are optionally compressed per :class:`~posthog.capture_compressio
 import itertools
 import json
 import logging
+import math
 import random
 import re
 import time
@@ -312,14 +313,16 @@ def _parse_retry_after(header_value: Optional[str]) -> Optional[float]:
     if not header_value:
         return None
     try:
-        return float(header_value)
+        seconds = float(header_value)
     except (ValueError, TypeError):
-        pass
-    try:
-        delta = parsedate_to_datetime(header_value) - datetime.now(timezone.utc)
-        return max(0.0, delta.total_seconds())
-    except (ValueError, TypeError):
-        return None
+        try:
+            retry_at = parsedate_to_datetime(header_value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            seconds = (retry_at - datetime.now(timezone.utc)).total_seconds()
+        except (ValueError, TypeError, OverflowError):
+            return None
+    return max(0.0, seconds) if math.isfinite(seconds) else None
 
 
 def _compress_v1(
