@@ -414,6 +414,23 @@ class TestGet(unittest.TestCase):
         ("https://eu.posthog.com/", "https://eu.i.posthog.com"),
         ("https://us.posthog.com/", "https://us.i.posthog.com"),
         (" \nhttps://eu.posthog.com/\t ", "https://eu.i.posthog.com"),
+        # The same Cloud origin spelled differently still routes to ingestion:
+        # hostnames are case-insensitive and :443 is the default https port.
+        ("https://US.POSTHOG.COM", "https://us.i.posthog.com"),
+        ("HTTPS://eu.posthog.com", "https://eu.i.posthog.com"),
+        ("https://eu.posthog.com:443/", "https://eu.i.posthog.com"),
+        ("https://us.i.posthog.com/", "https://us.i.posthog.com"),
+        ("https://us.i.posthog.com:443", "https://us.i.posthog.com"),
+        # Non-origin spellings (path, credentials, query, fragment, non-default
+        # port, non-https, or invalid port) are kept as configured without raising.
+        ("https://us.posthog.com//", "https://us.posthog.com//"),
+        ("https://us.posthog.com/custom", "https://us.posthog.com/custom"),
+        ("https://us.posthog.com:8443", "https://us.posthog.com:8443"),
+        ("http://us.posthog.com", "http://us.posthog.com"),
+        ("https://user:pass@us.posthog.com", "https://user:pass@us.posthog.com"),
+        ("https://us.posthog.com?a=1", "https://us.posthog.com?a=1"),
+        ("https://us.posthog.com#frag", "https://us.posthog.com#frag"),
+        ("https://us.posthog.com:notaport", "https://us.posthog.com:notaport"),
         (" \n\t ", "https://us.i.posthog.com"),
         (None, "https://us.i.posthog.com"),
     ],

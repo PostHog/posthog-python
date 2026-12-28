@@ -221,18 +221,6 @@ def normalize_host(host: Optional[str]) -> str:
     return normalized_host
 
 
-def determine_server_host(host: Optional[str]) -> str:
-    """Determines the server host to use."""
-    host_or_default = normalize_host(host)
-    trimmed_host = remove_trailing_slash(host_or_default)
-    if trimmed_host in ("https://app.posthog.com", "https://us.posthog.com"):
-        return US_INGESTION_ENDPOINT
-    elif trimmed_host == "https://eu.posthog.com":
-        return EU_INGESTION_ENDPOINT
-    else:
-        return host_or_default
-
-
 _CLOUD_APP_HOSTS = {
     "us.i.posthog.com": US_APP_ENDPOINT,
     "us.posthog.com": US_APP_ENDPOINT,
@@ -280,6 +268,30 @@ def _cloud_app_host(value: str) -> Optional[str]:
     ):
         return None
     return _CLOUD_APP_HOSTS.get(parts.hostname or "")
+
+
+_CLOUD_INGESTION_ENDPOINTS = {
+    US_APP_ENDPOINT: US_INGESTION_ENDPOINT,
+    EU_APP_ENDPOINT: EU_INGESTION_ENDPOINT,
+}
+
+
+def determine_server_host(host: Optional[str]) -> str:
+    """Determines the server host to use.
+
+    A PostHog Cloud origin (app or ingestion host) is mapped to its region's
+    canonical ingestion host, however the origin is spelled: hostnames are
+    case-insensitive and ``:443`` is the default https port, so
+    ``https://EU.posthog.com:443/`` maps to ``https://eu.i.posthog.com`` just
+    as ``https://eu.posthog.com`` does. Anything that is not exactly a Cloud
+    origin — a custom host, or a Cloud host with a path prefix, which may be a
+    proxy — is returned as configured.
+    """
+    host_or_default = normalize_host(host)
+    app_host = _cloud_app_host(host_or_default)
+    if app_host is not None:
+        return _CLOUD_INGESTION_ENDPOINTS[app_host]
+    return host_or_default
 
 
 def determine_app_host(host: Optional[str]) -> str:
