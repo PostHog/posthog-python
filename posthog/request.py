@@ -6,6 +6,7 @@ import socket
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, List, Optional, Tuple, Union, cast
 from urllib.parse import SplitResult, quote, urlsplit
 from uuid import UUID
@@ -564,24 +565,23 @@ class DatetimeSerializer(json.JSONEncoder):
         return super().encode(_replace_non_finite_floats(o))
 
 
-def _response_retry_after(res: requests.Response) -> Optional[float]:
-    retry_after = None
-    retry_after_header = res.headers.get("Retry-After")
-    if retry_after_header:
+def _parse_retry_after(header_value: Optional[str]) -> Optional[float]:
+    """Parse a ``Retry-After`` header (delta-seconds or HTTP-date) to seconds."""
+    if not header_value:
+        return None
+    try:
+        seconds = float(header_value)
+    except (ValueError, TypeError):
         try:
-            retry_after = float(retry_after_header)
-        except (ValueError, TypeError):
-            try:
-                from email.utils import parsedate_to_datetime
+            retry_at = parsedate_to_datetime(header_value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            seconds = (retry_at - datetime.now(timezone.utc)).total_seconds()
+        except (ValueError, TypeError, OverflowError, IndexError):
+            return None
+    # Clamp negative delays to 0.0 (matches emails.py and ai/evaluations/_transport.py).
+    return max(0.0, seconds) if math.isfinite(seconds) else None
 
-                retry_after = max(
-                    0.0,
-                    (
-                        parsedate_to_datetime(retry_after_header)
-                        - datetime.now(timezone.utc)
-                    ).total_seconds(),
-                )
-            except (ValueError, TypeError):
-                pass
 
-    return retry_after
+def _response_retry_after(res: requests.Response) -> Optional[float]:
+    return _parse_retry_after(res.headers.get("Retry-After"))
