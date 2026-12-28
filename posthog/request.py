@@ -279,16 +279,16 @@ _CLOUD_INGESTION_ENDPOINTS = {
 def determine_server_host(host: Optional[str]) -> str:
     """Determines the server host to use.
 
-    A PostHog Cloud app host is routed to its region's ingestion host, however
-    the origin is spelled: hostnames are case-insensitive and ``:443`` is the
-    default https port, so ``https://EU.posthog.com:443/`` is the EU app host
-    just as ``https://eu.posthog.com`` is. Anything that is not exactly a
-    Cloud origin — a custom host, or a Cloud host with a path prefix, which
-    may be a proxy — is returned as configured.
+    A PostHog Cloud origin (app or ingestion host) is mapped to its region's
+    canonical ingestion host, however the origin is spelled: hostnames are
+    case-insensitive and ``:443`` is the default https port, so
+    ``https://EU.posthog.com:443/`` maps to ``https://eu.i.posthog.com`` just
+    as ``https://eu.posthog.com`` does. Anything that is not exactly a Cloud
+    origin — a custom host, or a Cloud host with a path prefix, which may be a
+    proxy — is returned as configured.
     """
     host_or_default = normalize_host(host)
-    trimmed_host = remove_trailing_slash(host_or_default)
-    app_host = _cloud_app_host(trimmed_host)
+    app_host = _cloud_app_host(host_or_default)
     if app_host is not None:
         return _CLOUD_INGESTION_ENDPOINTS[app_host]
     return host_or_default
