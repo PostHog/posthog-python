@@ -26,14 +26,12 @@ Request bodies are optionally compressed per :class:`~posthog.capture_compressio
 import itertools
 import json
 import logging
-import math
 import random
 import re
 import time
 import zlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from gzip import GzipFile
 from io import BytesIO
 from typing import TYPE_CHECKING, NamedTuple, Optional, Sequence
@@ -54,6 +52,7 @@ from ._event_limit import (
     EventLimit,
     parse_max_event_bytes,
 )
+from .request import _parse_retry_after
 from posthog.capture_compression import CaptureCompression, _zstandard
 from posthog.capture_event import _build_v1_batch_body, _to_v1_event
 from posthog.request import (
@@ -306,23 +305,6 @@ def _capture_loss_message(error: Exception, batch_size: int, endpoint: str) -> s
     if status is not None:
         detail = f"{detail} (status={status})"
     return f"{count} event(s) not persisted by {endpoint}: {detail}"
-
-
-def _parse_retry_after(header_value: Optional[str]) -> Optional[float]:
-    """Parse a ``Retry-After`` header (delta-seconds or HTTP-date) to seconds."""
-    if not header_value:
-        return None
-    try:
-        seconds = float(header_value)
-    except (ValueError, TypeError):
-        try:
-            retry_at = parsedate_to_datetime(header_value)
-            if retry_at.tzinfo is None:
-                retry_at = retry_at.replace(tzinfo=timezone.utc)
-            seconds = (retry_at - datetime.now(timezone.utc)).total_seconds()
-        except (ValueError, TypeError, OverflowError):
-            return None
-    return max(0.0, seconds) if math.isfinite(seconds) else None
 
 
 def _compress_v1(

@@ -7,6 +7,7 @@ from uuid import UUID
 
 import pytest
 import requests
+from freezegun import freeze_time
 from parameterized import parameterized
 
 import posthog.request as request_module
@@ -852,11 +853,65 @@ def test_retry_after_parsers_accept_rfc5322_negative_zero_utc_offset():
     from posthog.request import _response_retry_after
 
     # RFC 5322 "-0000" yields a naive datetime from email.utils.parsedate_to_datetime.
-    header_value = "Wed, 21 Oct 2036 07:28:00 -0000"
+    header_value = "Wed, 21 Oct 2026 07:28:00 -0000"
     res = requests.Response()
     res.headers["Retry-After"] = header_value
 
-    parsed_v1 = _parse_retry_after(header_value)
-    parsed_v0 = _response_retry_after(res)
-    assert parsed_v1 is not None and parsed_v1 > 0
-    assert parsed_v0 is not None and parsed_v0 > 0
+    with freeze_time("2026-10-21T07:27:30Z"):
+        assert _parse_retry_after(header_value) == 30.0
+        assert _response_retry_after(res) == 30.0
+
+
+@pytest.mark.parametrize(
+    "header_value",
+    [
+        "Wed, 21 Oct 2026 07:28:00 +9999999999999",
+        "1 Jan 9999999999999999999999 00:00:00 GMT",
+    ],
+)
+def test_retry_after_parsers_handle_overflow_dates(header_value):
+    from posthog.capture_send import _parse_retry_after
+    from posthog.request import _response_retry_after
+
+    res = requests.Response()
+    res.headers["Retry-After"] = header_value
+
+    assert _parse_retry_after(header_value) is None
+    assert _response_retry_after(res) is None
+
+
+@pytest.mark.parametrize("exc_cls", [OverflowError, IndexError])
+def test_retry_after_parsers_catch_overflow_and_index_error(exc_cls):
+    from posthog.capture_send import _parse_retry_after
+    from posthog.request import _response_retry_after
+
+    res = requests.Response()
+    res.headers["Retry-After"] = "Wed, 21 Oct 2026 07:28:00 GMT"
+
+    with mock.patch("posthog.request.parsedate_to_datetime", side_effect=exc_cls):
+        assert _parse_retry_after(res.headers["Retry-After"]) is None
+        assert _response_retry_after(res) is None
+
+
+def test_process_response_sanitizes_non_finite_retry_after():
+    res = requests.Response()
+    res.status_code = 429
+    res.headers["Retry-After"] = "inf"
+    res._content = b'{"detail": "rate limited"}'
+
+    with pytest.raises(APIError) as exc_info:
+        request_module._process_response(res, "ok")
+
+    assert exc_info.value.retry_after is None
+
+
+def test_parse_v1_response_sanitizes_non_finite_retry_after():
+    from posthog.capture_send import _parse_v1_response
+
+    res = requests.Response()
+    res.status_code = 429
+    res.headers["Retry-After"] = "inf"
+    res._content = b'{"error": "rate limited"}'
+
+    parsed = _parse_v1_response(res)
+    assert parsed.retry_after is None
