@@ -7532,9 +7532,15 @@ class TestMatchProperties(unittest.TestCase):
 
     def test_string_operators_with_omitted_key_are_inconclusive(self):
         for operator in posthog.feature_flags.STRING_OPERATORS:
+            value = (
+                ["x"] if operator in ("icontains_multi", "not_icontains_multi") else "x"
+            )
             with self.subTest(operator=operator):
-                with self.assertRaises(InconclusiveMatchError):
-                    match_property(self.property("key", "x", operator), {})
+                with self.assertRaises(InconclusiveMatchError) as ctx:
+                    match_property(self.property("key", value, operator), {})
+                self.assertEqual(
+                    ctx.exception.reason, UnresolvedFlagReason.MISSING_CONTEXT
+                )
 
     def test_match_properties_regex(self):
         property_a = self.property(key="key", value=r"\.com$", operator="regex")

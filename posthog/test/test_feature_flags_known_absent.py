@@ -222,6 +222,10 @@ class TestKnownAbsentLocalEvaluation(unittest.TestCase):
             ("semver_wildcard", "semver_wildcard", "not-a-version", False),
             ("is_date_before", "is_date_before", "not-a-date", False),
             ("is_date_after", "is_date_after", "not-a-date", False),
+            ("icontains_multi scalar", "icontains_multi", "pro", False),
+            ("not_icontains_multi scalar", "not_icontains_multi", "pro", True),
+            ("icontains_multi nan", "icontains_multi", [float("nan")], False),
+            ("not_icontains_multi nan", "not_icontains_multi", [float("nan")], True),
         ]
     )
     def test_listed_key_resolves_without_reading_the_condition_value(
