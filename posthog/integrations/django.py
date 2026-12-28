@@ -266,8 +266,9 @@ class PosthogContextMiddleware:
         if request.path:
             tags["$request_path"] = request.path
 
-        # Extract IP address
-        ip_address = request.headers.get("X-Forwarded-For")
+        # Extract the first forwarded IP address; proxies append theirs after it
+        forwarded_for = request.headers.get("X-Forwarded-For") or ""
+        ip_address = forwarded_for.split(",", 1)[0].strip()
         if ip_address:
             tags["$ip"] = ip_address
 
