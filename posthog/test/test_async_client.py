@@ -1115,3 +1115,22 @@ async def test_flush_timeout_reports_unfinished_items(caplog):
         assert "items pending" in caplog.text
         allow_upload.set()
         await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_after_before_send_cancels_one_worker():
+    cancelled = asyncio.Event()
+
+    async def before_send(event):
+        cancelled.set()
+        raise asyncio.CancelledError
+
+    client = AsyncPosthog(
+        "test-key", thread=2, before_send=before_send, flush_interval=30
+    )
+    client.capture("cancelled", distinct_id="user-1")
+    try:
+        await asyncio.wait_for(cancelled.wait(), timeout=2)
+        await asyncio.wait_for(client.shutdown(), timeout=2)
+    finally:
+        await asyncio.wait_for(client.shutdown(), timeout=2)
