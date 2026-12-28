@@ -103,9 +103,12 @@ class _ChatCompletionsStreamState:
         if self.service_tier is None:
             self.service_tier = getattr(chunk, "service_tier", None)
 
+        # OpenAI reports usage once, on the last chunk. Some compatible providers
+        # (e.g. Perplexity) report the running total on every chunk, so the latest
+        # value replaces the earlier ones instead of adding to them.
         chunk_usage = extract_openai_usage_from_chunk(chunk, "chat")
         if chunk_usage:
-            merge_usage_stats(self.usage_stats, chunk_usage)
+            merge_usage_stats(self.usage_stats, chunk_usage, mode="cumulative")
 
         for choice in getattr(chunk, "choices", None) or []:
             self._process_choice(choice)
