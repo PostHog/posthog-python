@@ -1087,7 +1087,7 @@ attribute posthog.feature_flags.RequiresServerEvaluation.reason: UnresolvedFlagR
 attribute posthog.feature_flags.SEMVER_COMPARISON_OPERATORS = ('semver_eq', 'semver_neq', 'semver_gt', 'semver_gte', 'semver_lt', 'semver_lte')
 attribute posthog.feature_flags.SEMVER_OPERATORS = SEMVER_COMPARISON_OPERATORS + SEMVER_RANGE_OPERATORS
 attribute posthog.feature_flags.SEMVER_RANGE_OPERATORS = ('semver_tilde', 'semver_caret', 'semver_wildcard')
-attribute posthog.feature_flags.STRING_OPERATORS = ('icontains', 'not_icontains', 'regex', 'not_regex', 'starts_with', 'not_starts_with', 'ends_with', 'not_ends_with')
+attribute posthog.feature_flags.STRING_OPERATORS = ('icontains', 'not_icontains', 'icontains_multi', 'not_icontains_multi', 'regex', 'not_regex', 'starts_with', 'not_starts_with', 'ends_with', 'not_ends_with')
 attribute posthog.feature_flags.log = logging.getLogger('posthog')
 attribute posthog.feature_flags_request_max_retries = 1
 attribute posthog.feature_flags_request_timeout_seconds = 3

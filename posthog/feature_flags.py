@@ -41,6 +41,7 @@ _KNOWN_ABSENT_MATCHING_OPERATORS = frozenset(
         "is_not_set",
         "is_not",
         "not_icontains",
+        "not_icontains_multi",
         "not_starts_with",
         "not_ends_with",
         "not_regex",
@@ -248,6 +249,8 @@ EQUALITY_OPERATORS = ("exact", "is_not", "is_set", "is_not_set")
 STRING_OPERATORS = (
     "icontains",
     "not_icontains",
+    "icontains_multi",
+    "not_icontains_multi",
     "regex",
     "not_regex",
     "starts_with",
@@ -2139,6 +2142,14 @@ def _assert_filter_supported(property, timezone: Optional[datetime.tzinfo]) -> N
             _value_to_string(item, UnresolvedFlagReason.UNSUPPORTED_DEFINITION)
     elif operator in _TEXT_OPERATORS:
         _value_to_string(value, UnresolvedFlagReason.UNSUPPORTED_DEFINITION)
+    elif operator in ("icontains_multi", "not_icontains_multi"):
+        if not isinstance(value, list):
+            raise InconclusiveMatchError(
+                f"Operator {operator} requires a list condition value",
+                reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+            )
+        for item in value:
+            _value_to_string(item, UnresolvedFlagReason.UNSUPPORTED_DEFINITION)
     else:
         _assert_parsed_filter_supported(operator, value, timezone)
 
@@ -2292,6 +2303,21 @@ def _match_text_property(operator, value, override_value) -> bool:
         matched = property_string.endswith(filter_string)
 
     return not matched if operator.startswith("not_") else matched
+
+
+def _match_icontains_multi_property(operator, value, override_value) -> bool:
+    if not isinstance(value, list):
+        raise InconclusiveMatchError(
+            f"Operator {operator} requires a list condition value",
+            reason=UnresolvedFlagReason.UNSUPPORTED_DEFINITION,
+        )
+    candidates = [
+        _ascii_lower(item, UnresolvedFlagReason.UNSUPPORTED_DEFINITION)
+        for item in value
+    ]
+    property_string = _ascii_lower(override_value, UnresolvedFlagReason.MISSING_CONTEXT)
+    matched = any(candidate in property_string for candidate in candidates)
+    return not matched if operator == "not_icontains_multi" else matched
 
 
 def _match_regex_property(operator, value, override_value) -> bool:
@@ -2463,6 +2489,8 @@ def _match_semver_property(operator, value, override_value) -> bool:
 def _match_scalar_property(operator, value, override_value, timezone) -> bool:
     if operator in _TEXT_OPERATORS:
         return _match_text_property(operator, value, override_value)
+    if operator in ("icontains_multi", "not_icontains_multi"):
+        return _match_icontains_multi_property(operator, value, override_value)
     if operator in ("regex", "not_regex"):
         return _match_regex_property(operator, value, override_value)
     if operator in DATE_OPERATORS and timezone is not None:
