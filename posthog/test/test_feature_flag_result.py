@@ -70,7 +70,7 @@ class TestFeatureFlagResult(unittest.TestCase):
         self.assertEqual(flag.get_value(), "")
 
     def test_from_flag_details_empty_override_is_disabled(self):
-        flag = FeatureFlag.from_json({"key": "legacy-ui", "value": ""})
+        flag = FeatureFlag.from_json({"key": "legacy-ui", "value": "control"})
         result = FeatureFlagResult.from_flag_details(flag, override_match_value="")
 
         self.assertEqual(result.enabled, False)
@@ -477,6 +477,7 @@ class TestGetFeatureFlagResult(unittest.TestCase):
 
         flags = self.client.evaluate_flags("distinct_id")
         self.assertIs(flags.is_enabled("legacy-ui"), False)
+        self.assertEqual(patch_capture.call_count, 1)
 
     @mock.patch("posthog.client.flags")
     @mock.patch.object(Client, "capture")

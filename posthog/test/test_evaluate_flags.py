@@ -120,6 +120,7 @@ class TestEvaluateFlagsRemote(unittest.TestCase):
         flags = self.client.evaluate_flags("user-1")
 
         self.assertIs(flags.is_enabled("legacy-ui"), False)
+        self.assertIs(flags.is_enabled("legacy-ui", default_value=True), False)
         self.assertEqual(flags.get_flag("legacy-ui"), "")
         self.assertEqual(patch_capture.call_count, 1)
         properties = patch_capture.call_args.kwargs["properties"]
