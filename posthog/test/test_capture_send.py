@@ -186,7 +186,12 @@ class TestPostV1(unittest.TestCase):
     def test_non_finite_floats_are_sent_as_null(self) -> None:
         session = _RecordingSession(_results_response({}))
         event = _msg(
-            "u-1", properties={"score": float("inf"), "nested": [float("nan"), 1.5]}
+            "u-1",
+            properties={
+                "score": float("inf"),
+                "nested": [float("nan"), 1.5],
+                float("inf"): "keyed",
+            },
         )
         _post_v1(
             "phc_key",
@@ -203,6 +208,7 @@ class TestPostV1(unittest.TestCase):
         properties = body["batch"][0]["properties"]
         self.assertIsNone(properties["score"])
         self.assertEqual(properties["nested"], [None, 1.5])
+        self.assertEqual(properties["Infinity"], "keyed")
 
     @parameterized.expand(
         [
