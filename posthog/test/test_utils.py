@@ -416,6 +416,19 @@ class TestUtils(unittest.TestCase):
         self.assertEqual(sent[0]["properties"]["ids"], [str(item_id)])
         self.assertEqual(sent[0]["properties"]["count"], 0)
 
+    def test_clean_pydantic_model_dumps_only_once(self) -> None:
+        calls = 0
+
+        class SelfWrapping:
+            def model_dump(self):
+                nonlocal calls
+                calls += 1
+                return SelfWrapping()
+
+        self.assertIsNone(utils.clean(SelfWrapping()))
+        self.assertEqual(calls, 1)
+        self.assertIsNone(utils.clean(mock.MagicMock()))
+
     def test_clean_pydantic_like_class(self) -> None:
         class Dummy:
             def model_dump(self, required_param: str) -> dict:
