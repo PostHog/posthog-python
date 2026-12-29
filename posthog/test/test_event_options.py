@@ -454,7 +454,7 @@ async def test_async_caller_values_beat_sdk_values(source):
 
 class _FlagSnapshot:
     def _get_event_properties(self):
-        return {"$feature/beta": "snapshot", "$active_feature_flags": ["beta"]}
+        return {"$feature/beta": "snapshot", "$feature/other": "snapshot"}
 
 
 def _capture_with_flags_and_caller_value(source):
@@ -480,7 +480,7 @@ def _assert_flag_layers(events, source):
     properties = events[0]["properties"]
     expected = "snapshot" if source is None else "caller"
     assert properties["$feature/beta"] == expected
-    assert properties["$active_feature_flags"] == ["beta"]
+    assert properties["$feature/other"] == "snapshot"
 
 
 @pytest.mark.parametrize("source", ["event", "context", "super", None])

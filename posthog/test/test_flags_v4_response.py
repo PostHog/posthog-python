@@ -1257,7 +1257,6 @@ def test_feature_flag_called_properties_are_unchanged_for_a_v1_flag(client):
             "$feature_flag_response": "compact",
             "locally_evaluated": False,
             "$feature/garden-layout": "compact",
-            "$feature_flag_payload": {"columns": 2},
             "$feature_flag_request_id": "20000000-0000-4000-8000-000000000002",
             "$feature_flag_evaluated_at": 1800000000000,
             "$feature_flag_version": 9,

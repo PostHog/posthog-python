@@ -23,6 +23,20 @@ RELEASED = json.loads(
     )
 )["results"]
 SHAPES = ["v2", "v4"]
+# Events no longer carry the properties PostHog does not store, which 7.82.1 sent.
+DROPPED_EVENT_PROPERTIES = ("$active_feature_flags", "$feature_flag_payload")
+
+
+def _released(*path: str) -> Any:
+    """A copy of a 7.82.1 result, without the event properties no longer sent."""
+    expected = RELEASED
+    for key in path:
+        expected = expected[key]
+    expected = copy.deepcopy(expected)
+    for _, properties in expected["events"]:
+        for key in DROPPED_EVENT_PROPERTIES:
+            properties.pop(key, None)
+    return expected
 
 
 @pytest.fixture(scope="module", params=SHAPES)
@@ -31,7 +45,7 @@ def results(request: Any) -> Dict[str, Any]:
 
 
 def test_every_legacy_getter_and_event_matches_7_82_1(request, results):
-    expected = copy.deepcopy(RELEASED["getters"])
+    expected = _released("getters")
     # A record without a flag ID or version reads them as absent (None), where 7.82.1
     # read 0. Events already left out both, so only the parsed record differs.
     sparse = expected["get_flags_decision"]["flags"]["sparse"]["metadata"]
@@ -63,7 +77,6 @@ def test_every_legacy_getter_and_event_matches_7_82_1(request, results):
     ]
     assert failed_events
     for properties in failed_events:
-        assert properties.pop("$feature_flag_payload") == {"columns": 2}
         assert properties["$feature_flag_response"] is False
         properties["$feature_flag_response"] = None
         properties["$feature/server-failed"] = None
@@ -96,7 +109,7 @@ def test_an_unreadable_record_fails_only_itself(results):
     # or metadata, and its siblings read as before.
     assert RELEASED["getters with an unreadable record"]["get_all_flags"] == {}
 
-    as_disabled = RELEASED["getters with the unreadable record read as disabled"]
+    as_disabled = _released("getters with the unreadable record read as disabled")
     assert results["getters with the unreadable record read as disabled"] == as_disabled
 
     # A single-flag read of the unreadable record still reports what 7.82.1
@@ -120,14 +133,13 @@ def test_fallback_cache_histories_match_7_82_1(results, name):
     # An unreadable record now fails only itself, but a single-flag read of it
     # still reports what 7.82.1 reported when the whole response failed: an
     # unknown_error, no request details, and the cached value.
-    expected = copy.deepcopy(RELEASED["cache histories"][name])
+    expected = _released("cache histories", name)
     if name == "good, server failed, timeout":
         # Explicit failure supplies no result and cannot poison the last good
         # cache entry. The later timeout still returns that successful pair.
         expected["results"][1] = None
         expected["results"][2] = copy.deepcopy(expected["results"][0])
         failed = expected["events"][1][1]
-        assert failed.pop("$feature_flag_payload") == {"theme": "dark"}
         failed["$feature_flag_response"] = None
         failed["$feature/cached"] = None
         failed["$feature_flag_error"] = "evaluation_failed"

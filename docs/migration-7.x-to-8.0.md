@@ -218,7 +218,7 @@ An event's options and properties come from five steps, in this order. Steps 2 t
    - `$is_server` from `is_server`
    - `$geoip_disable` from the client's `disable_geoip` setting
    - System properties such as `$os` and `$python_version`
-   - The `$feature/<key>` and `$active_feature_flags` properties from `flags` or `send_feature_flags`
+   - The `$feature/<key>` properties from `flags` or `send_feature_flags`
    - `$trace_id` and `$span_id` from the active OpenTelemetry span (in `capture` and `capture_ai` only with `capture_trace_context=True`, and always in `capture_exception`)
    - `options.process_person_profile = false` for events without a distinct ID
    - `$release_id` from `POSTHOG_RELEASE_ID`
@@ -238,6 +238,7 @@ These changes follow from this order:
 - **SDK values.** A `$is_server`, `$geoip_disable`, `$lib`, `$lib_version`, or system property such as `$os` that you set in a call or a context tag now wins over the SDK's value. In 7.x.x the SDK overwrote it.
 - **SDK values and `super_properties`.** `super_properties` win over the SDK's value too. So `super_properties={"$geoip_disable": False}` turns GeoIP lookup on for events, even with `disable_geoip=True`. So does `None`, in the event's properties, a context tag or `super_properties`: a `None` property counts as set, so the SDK adds no `True`.
 - **Feature flag properties.** Feature flag properties from `flags` or `send_feature_flags` still lose to the same key in the call's `properties`, a context tag, or `super_properties`, as in 7.x.x.
+- **Removed feature flag properties.** Later 8.x releases no longer add `$active_feature_flags` to events captured with `flags` or `send_feature_flags`, or `$feature_flag_payload` to `$feature_flag_called` events. 7.x.x and earlier 8.x releases add both. A `before_send` hook that reads either one finds nothing unless the caller sets it. Use the `$feature/<key>` properties or the payload getters instead.
 - **Trace IDs.** A `$trace_id` or `$span_id` in a context tag or `super_properties` now replaces the active OpenTelemetry span's IDs. In 7.x.x the span's IDs beat context tags.
 - **Trace ID pairs.** Setting either key in the call's `properties`, a context tag, or `super_properties` stops the SDK adding both. In 7.x.x the SDK still added the other key.
 - **The `disable_geoip` argument.** A `disable_geoip` argument to a call belongs to that event, so it wins over context tags and `super_properties`. A `$geoip_disable` in the call's own `properties` still wins over it.

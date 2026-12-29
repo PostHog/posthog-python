@@ -1465,12 +1465,13 @@ def test_a_version_1_match_value_read_reports_the_match_value(client):
 
     recording, events = _record_events(client)
     with _no_remote_request(), recording:
-        _payload(client, "legacy-plan", True, send_feature_flag_events=True)
+        payload = _payload(client, "legacy-plan", True, send_feature_flag_events=True)
 
+    assert payload == {"tier": "pro"}
     [called] = events
     assert called.name == FLAG_CALLED
     assert called.properties["$feature_flag_response"] is True
-    assert called.properties["$feature_flag_payload"] == {"tier": "pro"}
+    assert "$feature_flag_payload" not in called.properties
     assert called.properties["locally_evaluated"] is True
     assert called.properties["$feature_flag_id"] == 31
 

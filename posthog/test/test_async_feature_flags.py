@@ -164,10 +164,12 @@ async def test_snapshot_access_captures_one_flag_called_event_and_attaches_flags
     assert len(called) == 1
     assert called[0]["properties"]["$feature_flag_request_id"] == "request-1"
     assert called[0]["properties"]["$feature_flag_response"] == "control"
+    assert "$feature_flag_payload" not in called[0]["properties"]
+    assert snapshot.get_flag_payload("beta") == {"color": "blue"}
     business = next(event for event in events if event["event"] == "business event")
     assert business["properties"]["$feature/beta"] == "control"
     assert business["properties"]["$feature/disabled"] is False
-    assert business["properties"]["$active_feature_flags"] == ["beta"]
+    assert "$active_feature_flags" not in business["properties"]
 
 
 @pytest.mark.asyncio
