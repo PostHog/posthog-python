@@ -751,7 +751,7 @@ def test_shared_item_model_survives_partial_bulk_failure_and_recovery(
         EvaluationResult(
             item=item, scorer_version_id=uuid5(UUID(VERSION_ID), str(index)), value=True
         )
-        for index in range(1002)
+        for index in range(2001)
     ]
 
     pending = tuple(results[1000:])
@@ -777,11 +777,47 @@ def test_shared_item_model_survives_partial_bulk_failure_and_recovery(
     error.failed_chunk["items"][0]["model_version"] = "changed"
     assert error.failed_chunk["items"] == [item.to_dict()]
     transport.request.side_effect = respond
-    invoke(experiment.upload_results, error.pending_results)
-    assert transport.request.call_args.kwargs["body"] == failed_body
-    assert transport.request.call_count == 3
+    receipt = invoke(experiment.upload_results, error.pending_results)
+    assert [len(chunk.results) for chunk in receipt.chunks] == [1000, 1]
+    assert transport.request.call_args_list[2].kwargs["body"] == failed_body
+    assert transport.request.call_count == 4
     for call in transport.request.call_args_list:
         assert json.loads(call.kwargs["body"])["items"] == [item.to_dict()]
+
+
+def test_bulk_failure_preserves_undeclared_item_id_references(client, monkeypatch):
+    evaluations, transport = client
+    monkeypatch.setattr(_client, "_MAX_RESULTS", 1)
+    declared = EvaluationItem(model_version="model-b")
+    external_id = str(uuid4())
+    results = [
+        EvaluationResult(item=declared, scorer_version_id=VERSION_ID, value=True),
+        EvaluationResult(
+            item=declared.id, scorer_version_id=OTHER_VERSION_ID, value=True
+        ),
+        EvaluationResult(item=external_id, scorer_version_id=VERSION_ID, value=False),
+    ]
+
+    def fail_second(method, path, *, body):
+        if transport.request.call_count == 2:
+            raise EvaluationAPIError(persistence="unknown")
+        return upload_response(body)
+
+    transport.request.side_effect = fail_second
+    experiment = evaluations.resume_experiment(EXPERIMENT_ID)
+    with pytest.raises(BulkUploadError) as caught:
+        invoke(experiment.upload_results, results)
+    error = caught.value
+    assert error.failed_index == 1
+    assert error.pending_results[0].item == declared
+    assert error.pending_results[1].item == external_id
+    failed_body = transport.request.call_args.kwargs["body"]
+
+    transport.request.side_effect = respond
+    receipt = invoke(experiment.upload_results, error.pending_results)
+    assert [len(chunk.results) for chunk in receipt.chunks] == [1, 1]
+    assert transport.request.call_args_list[2].kwargs["body"] == failed_body
+    assert json.loads(transport.request.call_args_list[3].kwargs["body"])["items"] == []
 
 
 def test_shared_item_is_redeclared_in_each_independently_replayable_chunk(
