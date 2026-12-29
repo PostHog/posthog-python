@@ -1971,3 +1971,121 @@ def test_non_dict_client_default_posthog_options_are_ignored(
 
     assert "posthog_options must be a dict" in caplog.text
     assert "options" not in mock_client.capture_ai.call_args.kwargs
+
+
+def _candidate(index, *parts, finish_reason=None):
+    from google.genai import types
+
+    return types.Candidate(
+        index=index,
+        content=types.Content(role="model", parts=list(parts)) if parts else None,
+        finish_reason=finish_reason,
+    )
+
+
+def _candidate_stream_cases():
+    """Pairs of streamed chunks and the candidates a full response would hold."""
+    from google.genai import types
+
+    def text(value):
+        return types.Part(text=value)
+
+    weather = types.Part(
+        function_call=types.FunctionCall(name="get_weather", args={"city": "Paris"})
+    )
+    full = [
+        _candidate(0, text("Hello world"), finish_reason="STOP"),
+        _candidate(1, text("Bonjour monde"), finish_reason="MAX_TOKENS"),
+    ]
+
+    return {
+        "candidates_in_separate_chunks": (
+            [
+                [_candidate(0, text("Hello "))],
+                [_candidate(1, text("Bonjour "))],
+                [_candidate(0, text("world"), finish_reason="STOP")],
+                [_candidate(1, text("monde"), finish_reason="MAX_TOKENS")],
+            ],
+            full,
+        ),
+        "candidates_sharing_chunks": (
+            [
+                [_candidate(0, text("Hello ")), _candidate(1, text("Bonjour "))],
+                [
+                    _candidate(0, text("world"), finish_reason="STOP"),
+                    _candidate(1, text("monde"), finish_reason="MAX_TOKENS"),
+                ],
+            ],
+            full,
+        ),
+        "candidates_without_an_index": (
+            [
+                [_candidate(None, text("Hello ")), _candidate(None, text("Bonjour "))],
+                [
+                    _candidate(None, text("world"), finish_reason="STOP"),
+                    _candidate(None, text("monde"), finish_reason="MAX_TOKENS"),
+                ],
+            ],
+            full,
+        ),
+        "tool_call_from_the_second_candidate_first": (
+            [
+                [_candidate(1, weather, finish_reason="MAX_TOKENS")],
+                [_candidate(0, text("Hello "))],
+                [_candidate(0, text("world"), finish_reason="STOP")],
+            ],
+            [full[0], _candidate(1, weather, finish_reason="MAX_TOKENS")],
+        ),
+        "candidate_without_content": (
+            [
+                [_candidate(0, text("Hello "))],
+                [_candidate(0, text("world"), finish_reason="STOP")],
+                [_candidate(1, finish_reason="SAFETY")],
+            ],
+            [full[0], _candidate(1, finish_reason="SAFETY")],
+        ),
+    }
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "candidates_in_separate_chunks",
+        "candidates_sharing_chunks",
+        "candidates_without_an_index",
+        "tool_call_from_the_second_candidate_first",
+        "candidate_without_content",
+    ],
+)
+@pytest.mark.parametrize(
+    "surface", GEMINI_SURFACES, ids=[surface[0] for surface in GEMINI_SURFACES]
+)
+async def test_streaming_keeps_candidates_apart(
+    surface, case, mock_client, gemini_provider
+):
+    from google.genai import types
+
+    _, class_name, models_of, is_async = surface
+    chunks, candidates = _candidate_stream_cases()[case]
+    stream = [types.GenerateContentResponse(candidates=chunk) for chunk in chunks]
+    full = types.GenerateContentResponse(candidates=candidates)
+
+    gemini_provider.models.generate_content_stream.side_effect = lambda **_: iter(
+        stream
+    )
+    gemini_provider.models.generate_content.return_value = full
+    gemini_provider.aio.models.generate_content_stream.side_effect = (
+        lambda **_: RecordingAsyncStream(stream)
+    )
+    gemini_provider.aio.models.generate_content.return_value = full
+
+    models = models_of(_gemini_client(class_name, posthog_client=mock_client))
+    await _call_gemini(models, "generate_content_stream", is_async)
+    await _call_gemini(models, "generate_content", is_async)
+
+    streamed, complete = (
+        call[1]["properties"] for call in mock_client.capture_ai.call_args_list
+    )
+    # A stream is recorded with the same output as the complete response.
+    assert streamed["$ai_output_choices"] == complete["$ai_output_choices"]
+    assert streamed["$ai_stop_reason"] == complete["$ai_stop_reason"] == "STOP"
