@@ -125,3 +125,35 @@ def test_caller_token_counts_win_over_streamed_usage(mock_client, provider):
     props = mock_client.capture_ai.call_args[1]["properties"]
     assert {key: props.get(key) for key in caller_counts} == caller_counts
     assert props["$ai_tokens_source"] == "passthrough"
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "gemini", "openai"])
+def test_caller_falsy_and_partial_token_counts_win_over_streamed_usage(
+    mock_client, provider
+):
+    usage_stats = TokenUsage(
+        input_tokens=100,
+        output_tokens=10,
+        cache_read_input_tokens=60,
+        cache_creation_input_tokens=40,
+        reasoning_tokens=30,
+        cache_reporting_exclusive=False,
+    )
+    caller_counts = {
+        "$ai_cache_read_input_tokens": 0,
+        "$ai_reasoning_tokens": 0,
+    }
+
+    capture_streaming_event(
+        mock_client,
+        _event_data(usage_stats, provider=provider, properties=caller_counts),
+    )
+
+    props = mock_client.capture_ai.call_args[1]["properties"]
+    assert props["$ai_input_tokens"] == 100
+    assert props["$ai_output_tokens"] == 10
+    assert props["$ai_cache_read_input_tokens"] == 0
+    assert props["$ai_cache_creation_input_tokens"] == 40
+    assert props["$ai_reasoning_tokens"] == 0
+    assert props["$ai_tokens_source"] == "passthrough"
+    assert "$ai_cache_reporting_exclusive" not in props
