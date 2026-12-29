@@ -105,14 +105,17 @@ def format_openai_response(response: Any) -> List[FormattedMessage]:
     if response is None:
         return output
 
+    # OpenAI-compatible providers can answer HTTP 200 with an error body, which the
+    # SDK parses into a response whose `choices` or `output` is None.
+
     # Handle Chat Completions response format
-    if hasattr(response, "choices"):
+    if getattr(response, "choices", None) is not None:
         message = _format_chat_completion_choices(response.choices)
         if message is not None:
             output.append(message)
 
     # Handle Responses API format
-    if hasattr(response, "output"):
+    if getattr(response, "output", None) is not None:
         content = _format_responses_output_items(response.output)
         role = _responses_output_role(response.output)
 
@@ -619,7 +622,7 @@ def _format_response_input_item(item: Any) -> FormattedMessage:
 def _count_response_web_search_calls(response: Any) -> int:
     # Priority 1: exact count in Responses API output.
     count = 0
-    if hasattr(response, "output"):
+    if getattr(response, "output", None) is not None:
         for item in response.output:
             if hasattr(item, "type") and item.type == "web_search_call":
                 count += 1
@@ -650,7 +653,7 @@ def _has_url_citation_annotations(item: Any) -> bool:
 
 
 def _has_choice_web_citations(response: Any) -> bool:
-    if hasattr(response, "choices"):
+    if getattr(response, "choices", None) is not None:
         for choice in response.choices:
             # Check message before delta, including streaming chunks.
             for field in ("message", "delta"):
@@ -661,7 +664,7 @@ def _has_choice_web_citations(response: Any) -> bool:
 
 
 def _has_response_web_citations(response: Any) -> bool:
-    if hasattr(response, "output"):
+    if getattr(response, "output", None) is not None:
         for item in response.output:
             if hasattr(item, "content") and isinstance(item.content, list):
                 for content_item in item.content:
