@@ -21,10 +21,11 @@ from ._shared import (
     _GeminiModelsPolicy,
     _build_gemini_client,
 )
+from ._streaming import _GeminiStreamOutput
 from .gemini_converter import (
-    extract_gemini_content_from_chunk,
+    extract_gemini_content_from_chunk as extract_gemini_content_from_chunk,
     extract_gemini_embedding_token_count as extract_gemini_embedding_token_count,
-    extract_gemini_stop_reason_from_chunk,
+    extract_gemini_stop_reason_from_chunk as extract_gemini_stop_reason_from_chunk,
     extract_gemini_usage_from_chunk,
     has_gemini_url_context,
     format_gemini_streaming_output as format_gemini_streaming_output,
@@ -260,8 +261,7 @@ class AsyncModels(_GeminiModelsPolicy):
     ):
         start_time = time.time()
         usage_stats: TokenUsage = TokenUsage()
-        accumulated_content: list[Any] = []
-        stop_reason: Optional[str] = None
+        stream_output = _GeminiStreamOutput()
 
         kwargs_without_stream = {"model": model, "contents": contents, **kwargs}
         try:
@@ -281,8 +281,8 @@ class AsyncModels(_GeminiModelsPolicy):
                     kwargs,
                     usage_stats,
                     time.time() - start_time,
-                    accumulated_content,
-                    stop_reason=stop_reason,
+                    stream_output.formatted_output(),
+                    stop_reason=stream_output.stop_reason,
                     error=exc,
                     options=options,
                 )
@@ -294,8 +294,6 @@ class AsyncModels(_GeminiModelsPolicy):
 
         async def async_generator():
             nonlocal usage_stats
-            nonlocal accumulated_content
-            nonlocal stop_reason
 
             stream_error: Optional[BaseException] = None
             url_context_seen = False
@@ -311,16 +309,7 @@ class AsyncModels(_GeminiModelsPolicy):
                         # Gemini reports cumulative totals, not incremental values
                         merge_usage_stats(usage_stats, chunk_usage, mode="cumulative")
 
-                    # Extract content from chunk (now returns content blocks)
-                    content_blocks = extract_gemini_content_from_chunk(chunk)
-
-                    if content_blocks is not None:
-                        accumulated_content.extend(content_blocks)
-
-                    # Extract stop reason from chunk
-                    chunk_stop_reason = extract_gemini_stop_reason_from_chunk(chunk)
-                    if chunk_stop_reason is not None:
-                        stop_reason = chunk_stop_reason
+                    stream_output.process_chunk(chunk)
 
                     yield chunk
 
@@ -342,8 +331,8 @@ class AsyncModels(_GeminiModelsPolicy):
                     kwargs,
                     usage_stats,
                     latency,
-                    accumulated_content,
-                    stop_reason=stop_reason,
+                    stream_output.formatted_output(),
+                    stop_reason=stream_output.stop_reason,
                     error=stream_error,
                     options=options,
                 )

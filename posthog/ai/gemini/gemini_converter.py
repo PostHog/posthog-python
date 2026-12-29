@@ -5,7 +5,7 @@ This module handles the conversion of Gemini API responses and inputs
 into standardized formats for PostHog tracking.
 """
 
-from typing import Any, Dict, List, Optional, TypedDict, Union, cast
+from typing import Any, Dict, List, Optional, Tuple, TypedDict, Union, cast
 
 from posthog.ai.media import bytes_to_base64, normalize_part_keys, to_plain
 from posthog.ai.types import (
@@ -224,13 +224,7 @@ def format_gemini_response(response: Any) -> List[FormattedMessage]:
 def extract_gemini_stop_reason(response: Any) -> Optional[str]:
     """Extract stop reason from Gemini response."""
     if response and hasattr(response, "candidates") and response.candidates:
-        candidate = response.candidates[0]
-        finish_reason = getattr(candidate, "finish_reason", None)
-        if finish_reason is not None:
-            # Gemini uses enum values — convert to string name
-            if hasattr(finish_reason, "name"):
-                return finish_reason.name
-            return str(finish_reason)
+        return _candidate_stop_reason(response.candidates[0])
     return None
 
 
@@ -515,13 +509,8 @@ def extract_gemini_content_from_chunk(
     """
 
     blocks: List[FormattedContentItem] = []
-
-    if hasattr(chunk, "candidates") and chunk.candidates:
-        for candidate in chunk.candidates:
-            blocks.extend(_format_candidate_parts(candidate, streaming=True))
-
-    if not blocks and hasattr(chunk, "text") and chunk.text:
-        blocks.append({"type": "text", "text": chunk.text})
+    for candidate_blocks in _extract_content_by_candidate(chunk).values():
+        blocks.extend(candidate_blocks)
 
     return blocks or None
 
@@ -778,6 +767,43 @@ def _format_streaming_function(item: Dict[str, Any]) -> FormattedContentItem:
     if isinstance(item.get("id"), str):
         function_block["id"] = item["id"]
     return function_block
+
+
+def _candidate_stop_reason(candidate: Any) -> Optional[str]:
+    finish_reason = getattr(candidate, "finish_reason", None)
+    if finish_reason is None:
+        return None
+    # Gemini uses enum values — convert to string name
+    if hasattr(finish_reason, "name"):
+        return finish_reason.name
+    return str(finish_reason)
+
+
+def _indexed_candidates(chunk: Any) -> List[Tuple[int, Any]]:
+    """
+    Pair each candidate in a chunk with its index in the full response.
+
+    With ``candidate_count > 1`` a chunk can carry any of the candidates, so the
+    position in the chunk only stands in for an index the provider left out.
+    """
+    indexed = []
+    for position, candidate in enumerate(getattr(chunk, "candidates", None) or []):
+        index = getattr(candidate, "index", None)
+        indexed.append((index if isinstance(index, int) else position, candidate))
+    return indexed
+
+
+def _extract_content_by_candidate(chunk: Any) -> Dict[int, List[FormattedContentItem]]:
+    content: Dict[int, List[FormattedContentItem]] = {}
+    for index, candidate in _indexed_candidates(chunk):
+        blocks = _format_candidate_parts(candidate, streaming=True)
+        if blocks:
+            content.setdefault(index, []).extend(blocks)
+
+    if not content and hasattr(chunk, "text") and chunk.text:
+        content[0] = [{"type": "text", "text": chunk.text}]
+
+    return content
 
 
 def _format_candidate_parts(

@@ -23,10 +23,7 @@ from ..utils import (
     merge_system_prompt,
     with_privacy_mode,
 )
-from .gemini_converter import (
-    extract_gemini_embedding_token_count,
-    format_gemini_streaming_output,
-)
+from .gemini_converter import extract_gemini_embedding_token_count
 
 _GEMINI_BASE_URL = "https://generativelanguage.googleapis.com"
 
@@ -219,7 +216,7 @@ class _GeminiModelsPolicy:
             base_url=self._base_url,
             kwargs=kwargs,
             formatted_input=formatted_input,
-            formatted_output=format_gemini_streaming_output(output),
+            formatted_output=output,
             usage_stats=usage_stats,
             latency=latency,
             distinct_id=distinct_id,
