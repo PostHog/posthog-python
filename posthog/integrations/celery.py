@@ -374,14 +374,24 @@ class PosthogCeleryIntegration:
             **kwargs,
         )
 
-    def _on_task_postrun(self, *args, **kwargs):
-        # Ignore and Reject send no success, failure or retry signal, so the
-        # context entered in task_prerun is still open. For other outcomes it
-        # is already closed, and exiting it again does nothing.
-        request = getattr(kwargs.get("sender"), "request", None)
-        ctx = getattr(request, "_posthog_ctx", None)
-        if ctx is not None:
-            ctx.__exit__(None, None, None)
+    def _exit_task_context(self, request: Any) -> None:
+        try:
+            ctx = getattr(request, "_posthog_ctx", None)
+            if ctx is not None:
+                request._posthog_ctx = None
+                ctx.__exit__(None, None, None)
+        except Exception:
+            logger.exception("Failed to exit PostHog context for Celery task")
+
+    def _on_task_postrun(self, *args, **kwargs) -> None:
+        # Ignore and Reject send no success, failure, or retry signal (except
+        # non-requeued Reject on Celery 5.7+), so the context entered in
+        # task_prerun may still be open here.
+        try:
+            request = getattr(kwargs.get("sender"), "request", None)
+            self._exit_task_context(request)
+        except Exception:
+            logger.exception("Failed to process Celery task_postrun")
 
     def _handle_task_end(
         self,
@@ -416,9 +426,7 @@ class PosthogCeleryIntegration:
         except Exception:
             logger.exception("Failed to process Celery %s state", state)
         finally:
-            ctx = getattr(request, "_posthog_ctx", None)
-            if ctx is not None:
-                ctx.__exit__(None, None, None)
+            self._exit_task_context(request)
 
     def _capture_task_end(
         self, state: str, task_properties: dict, exception: Any

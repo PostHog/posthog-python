@@ -2,7 +2,7 @@ import json
 import unittest
 from types import ModuleType
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from celery import Celery
 from celery.exceptions import Ignore, Reject
@@ -986,7 +986,13 @@ class TestCeleryContextOptionsOnTheWire(unittest.TestCase):
 class TestCeleryTaskEndedEarly(unittest.TestCase):
     """Ignore and Reject end a task without a success, failure or retry signal."""
 
-    @parameterized.expand([("ignore", Ignore()), ("reject", Reject("no"))])
+    @parameterized.expand(
+        [
+            ("ignore", Ignore()),
+            ("reject", Reject("no")),
+            ("reject_requeue", Reject("no", requeue=True)),
+        ]
+    )
     def test_context_is_closed(self, _name, outcome):
         app = Celery("ended-early")
 
@@ -1005,3 +1011,18 @@ class TestCeleryTaskEndedEarly(unittest.TestCase):
 
             self.assertEqual(contexts.get_context_distinct_id(), "caller")
             self.assertEqual(contexts.get_tags(), {})
+
+    def test_postrun_clears_context_once_and_does_not_raise_on_unexpected_sender(self):
+        integration = PosthogCeleryIntegration(client=Mock())
+        ctx = MagicMock()
+        request = SimpleNamespace(id="task-1", _posthog_ctx=ctx)
+        sender = SimpleNamespace(name="tasks.sample", request=request)
+
+        integration._on_task_success(sender=sender)
+        integration._on_task_postrun(sender=sender)
+
+        ctx.__exit__.assert_called_once_with(None, None, None)
+        self.assertIsNone(request._posthog_ctx)
+
+        # Should degrade gracefully if a mocked/custom sender lacks a valid context manager
+        integration._on_task_postrun(sender=Mock())
