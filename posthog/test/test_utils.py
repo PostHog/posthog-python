@@ -295,6 +295,7 @@ class TestUtils(unittest.TestCase):
             ("fraction", Fraction(1, 4), 0.25, float),
             ("huge_fraction_pos", Fraction(10**400), float("inf"), float),
             ("huge_fraction_neg", Fraction(-(10**400)), float("-inf"), float),
+            ("unordered_huge_real", _NumpyLikeFloat(10**400), None, type(None)),
             ("complex", 1 + 2j, None, type(None)),
         ]
     )
