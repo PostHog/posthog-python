@@ -2081,6 +2081,7 @@ class TestClient(unittest.TestCase):
         msg = sent_batch(mock_post)[0]
         self.assertEqual(msg["timestamp"], "2026-06-27T12:30:00.000000+00:00")
         mock_warning.assert_called_once()
+        self.assertNotIn(str(timestamp), repr(mock_warning.call_args))
 
     @parameterized.expand(["2026-06-27", "not-an-iso-timestamp"])
     def test_capture_replaces_invalid_timestamp_with_current_utc_time(self, timestamp):

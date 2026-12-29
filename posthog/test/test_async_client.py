@@ -6,6 +6,7 @@ import logging
 import subprocess
 import sys
 import threading
+from datetime import date, datetime, timezone
 from unittest import mock
 from uuid import UUID
 
@@ -99,6 +100,51 @@ async def test_capture_replaces_unusable_uuid_and_warns_only_when_invalid(
     assert len(logged) == warnings
     assert all(r.levelname == "WARNING" for r in logged)
     assert all(str(supplied) not in r.getMessage() for r in logged)
+
+
+@pytest.mark.asyncio
+async def test_capture_replaces_non_datetime_and_before_send_invalid_timestamps(caplog):
+    now = datetime(2026, 6, 27, 12, 30, tzinfo=timezone.utc)
+    bodies = []
+
+    def fake_post_v1(api_key, host, batch_body, **kwargs):
+        bodies.append(batch_body)
+        return mock.Mock(
+            status_code=200, headers={}, json=lambda: {"results": {}}, text=""
+        )
+
+    def mutate_timestamp(event):
+        if event["event"] == "hook_bad_ts":
+            event["timestamp"] = date(2026, 6, 27)
+        return event
+
+    with (
+        caplog.at_level(logging.WARNING, logger="posthog"),
+        mock.patch("posthog.capture_send._post_v1", side_effect=fake_post_v1),
+        mock.patch("posthog.async_client.datetime", wraps=datetime) as mock_ac_dt,
+        mock.patch("posthog.capture_event.datetime", wraps=datetime) as mock_ce_dt,
+    ):
+        mock_ac_dt.now.return_value = now
+        mock_ce_dt.now.return_value = now
+        async with AsyncPosthog(
+            "test-key", before_send=mutate_timestamp, flush_interval=30
+        ) as client:
+            uid1 = client.capture(
+                "caller_bad_ts", distinct_id="user-1", timestamp=1782563400
+            )
+            uid2 = client.capture("hook_bad_ts", distinct_id="user-1")
+            await client.flush(timeout_seconds=1)
+
+    assert uid1 is not None and uid2 is not None
+    events = [event for body in bodies for event in body["batch"]]
+    assert [event["event"] for event in events] == ["caller_bad_ts", "hook_bad_ts"]
+    assert all(
+        event["timestamp"] == "2026-06-27T12:30:00.000000+00:00" for event in events
+    )
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 2
+    assert all("Invalid timestamp" in msg for msg in warnings)
+    assert all("1782563400" not in msg and "2026-06-27" not in msg for msg in warnings)
 
 
 def test_capture_from_worker_thread_wakes_loop_bound_queue():
