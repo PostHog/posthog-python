@@ -81,6 +81,23 @@ async def test_evaluate_flags_uses_remote_async_request_and_returns_snapshot():
 
 
 @pytest.mark.asyncio
+async def test_evaluate_flags_empty_variant_is_disabled_but_renders_as_empty_string():
+    with mock.patch(
+        "posthog.async_client._async_flags",
+        new=mock.AsyncMock(
+            return_value={"flags": {"legacy-ui": {"key": "legacy-ui", "value": ""}}}
+        ),
+    ):
+        client = AsyncPosthog("project-key", send=False)
+        snapshot = await client.evaluate_flags("user-1")
+        await client.shutdown()
+
+    assert snapshot.is_enabled("legacy-ui", send_feature_flag_events=False) is False
+    assert snapshot.get_flag("legacy-ui", send_feature_flag_events=False) == ""
+    assert snapshot._get_event_properties() == {"$feature/legacy-ui": ""}
+
+
+@pytest.mark.asyncio
 async def test_evaluate_flags_uses_context_device_id():
     with mock.patch(
         "posthog.async_client._async_flags",
