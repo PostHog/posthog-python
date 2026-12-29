@@ -41,75 +41,29 @@ jobs:
             echo "No changesets to release"
           fi
 
-  notify-approval-needed:
-    name: Notify Slack - Approval Needed
+  # Runs every credential-free step before approval and saves the result as a patch artifact,
+  # so approvers can review the exact version, changelog and reference changes.
+  prepare-release:
+    name: Prepare release
     needs: check-changesets
     if: needs.check-changesets.outputs.has-changesets == 'true'
-    uses: posthog/.github/.github/workflows/notify-approval-needed.yml@5ba5d24966f2c416ca792654638e4ce6f19f545b
-    with:
-      slack_channel_id: ${{ vars.SLACK_APPROVALS_CLIENT_LIBRARIES_CHANNEL_ID }}
-      slack_user_group_id: ${{ vars.GROUP_CLIENT_LIBRARIES_SLACK_GROUP_ID }}
-    secrets:
-      slack_bot_token: ${{ secrets.SLACK_CLIENT_LIBRARIES_BOT_TOKEN }}
-      posthog_project_api_key: ${{ secrets.POSTHOG_PROJECT_API_KEY }}
-
-  preserve-slack-thread:
-    name: Preserve Slack thread
-    needs: notify-approval-needed
-    if: needs.notify-approval-needed.outputs.slack_ts != ''
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    continue-on-error: true
-    permissions: {}
-    steps:
-      - name: Save approval thread timestamp
-        env:
-          THREAD_TS: ${{ needs.notify-approval-needed.outputs.slack_ts }}
-        run: printf '%s' "$THREAD_TS" > thread-ts.txt
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-slack-thread-${{ github.run_attempt }}
-          path: thread-ts.txt
-          retention-days: 30
-          if-no-files-found: error
-
-  # Bump versions, commit to main, and regenerate references. This is the single
-  # approval-gated job (environment "Release"). It does NOT publish — publishing
-  # happens in the `publish` matrix job below, which has no environment so the
-  # matrix never multiplies approval prompts.
-  version-bump:
-    name: Bump versions and commit to main
-    needs: [check-changesets, notify-approval-needed]
-    runs-on: ubuntu-latest
-    # Use `always()` to ensure the job runs even if notify-approval-needed is skipped,
-    # but still depend on it to access `needs.notify-approval-needed.outputs.slack_ts`
-    if: always() && needs.check-changesets.outputs.has-changesets == 'true'
-    environment: "Release" # This will require an approval from a maintainer, they are notified in Slack above
     permissions:
       contents: read
     outputs:
-      commit-hash: ${{ steps.commit-release.outputs.commit-hash }}
+      changed: ${{ steps.patch.outputs.changed }}
+      source: ${{ steps.patch.outputs.source }}
+      patch-sha256: ${{ steps.patch.outputs.patch_sha256 }}
+      artifact: release-patch-${{ github.run_attempt }}
       new_version: ${{ steps.sampo-release.outputs.new_version }}
     steps:
-      - name: Notify Slack - Approved
-        if: needs.notify-approval-needed.outputs.slack_ts != ''
-        uses: posthog/.github/.github/actions/slack-thread-reply@cb0979b67dcd585828b61ac45927eef4da8f6287 # main
-        with:
-          slack_bot_token: ${{ secrets.SLACK_CLIENT_LIBRARIES_BOT_TOKEN }}
-          slack_channel_id: ${{ vars.SLACK_APPROVALS_CLIENT_LIBRARIES_CHANNEL_ID }}
-          thread_ts: ${{ needs.notify-approval-needed.outputs.slack_ts }}
-          message: "✅ Release approved! Version bump in progress..."
-          emoji_reaction: "white_check_mark"
-
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
+          persist-credentials: false
 
-      # The approval can wait for hours, and another release run may consume the
-      # changesets in the meantime, so re-check them on the approved checkout.
       - name: Check for pending changesets
         id: pending
         run: |
@@ -191,40 +145,11 @@ jobs:
         run: |
           echo "VERSION = \"$NEW_VERSION\"" > posthog/version.py
 
-      # Mint the App token only after installs and the Sampo run, right before it is used.
-      - name: Get GitHub App token
-        if: steps.pending.outputs.has-changesets == 'true'
-        id: releaser
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ secrets.GH_APP_POSTHOG_PYTHON_RELEASER_APP_ID }}
-          private-key: ${{ secrets.GH_APP_POSTHOG_PYTHON_RELEASER_PRIVATE_KEY }}
-          permission-contents: write
-
-      - name: Commit release changes
-        if: steps.pending.outputs.has-changesets == 'true'
-        id: commit-release
-        uses: planetscale/ghcommit-action@a6b150b81dca5dd027baa898604418eec9e11465 # v0.2.22
-        with:
-          commit_message: "chore: Release v${{ steps.sampo-release.outputs.new_version }} [skip ci]"
-          repo: ${{ github.repository }}
-          branch: main
-        env:
-          GITHUB_TOKEN: ${{ steps.releaser.outputs.token }}
-
-      - name: Sync checkout to release commit
-        if: steps.commit-release.outputs.commit-hash != ''
-        env:
-          COMMIT_HASH: ${{ steps.commit-release.outputs.commit-hash }}
-        run: |
-          git fetch origin main
-          git reset --hard "$COMMIT_HASH"
-
       # The reference headings come from the sdk-specs capabilities.
       - name: Check out sdk-specs
         # Best-effort: a failure never blocks the release. Run generate-references.yml to retry.
         continue-on-error: true
-        if: steps.commit-release.outputs.commit-hash != ''
+        if: steps.pending.outputs.has-changesets == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: PostHog/sdk-specs
@@ -235,7 +160,7 @@ jobs:
         id: reference
         # Best-effort: a failure never blocks the release. Run generate-references.yml to retry.
         continue-on-error: true
-        if: steps.commit-release.outputs.commit-hash != ''
+        if: steps.pending.outputs.has-changesets == 'true'
         run: |
           uv run --locked bin/docs --sdk-specs .sdk-specs
 
@@ -243,29 +168,42 @@ jobs:
         if: steps.reference.outcome == 'failure'
         run: echo "::warning::The SDK reference didn't regenerate. Run generate-references.yml to retry."
 
-      - name: Check for changes in references
-        if: steps.commit-release.outputs.commit-hash != ''
-        id: references-changes
+      - name: Create release patch
+        id: patch
         run: |
-          if [ -n "$(git status --porcelain references/)" ]; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            echo "New references generated in references directory:"
-            git status --porcelain references/
-          else
+          set -euo pipefail
+          rm -rf .sdk-specs
+          mkdir -p "$RUNNER_TEMP/release"
+          git add -A
+          git diff --cached --binary > "$RUNNER_TEMP/release/release.patch"
+          echo "source=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [ ! -s "$RUNNER_TEMP/release/release.patch" ]; then
+            echo "No changes to release"
             echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "No new references generated in references directory"
+            exit 0
           fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "patch_sha256=$(sha256sum "$RUNNER_TEMP/release/release.patch" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          {
+            echo '## Release patch'
+            echo
+            echo '```'
+            git diff --cached --stat
+            echo '```'
+            echo
+            echo '```diff'
+            git diff --cached -- pyproject.toml openfeature-provider/pyproject.toml posthog/version.py posthog/CHANGELOG.md openfeature-provider/CHANGELOG.md
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Commit generated references
-        if: steps.commit-release.outputs.commit-hash != '' && steps.references-changes.outputs.changed == 'true'
-        uses: planetscale/ghcommit-action@a6b150b81dca5dd027baa898604418eec9e11465 # v0.2.22
+      - name: Upload release patch
+        if: steps.patch.outputs.changed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          commit_message: "Update generated references"
-          repo: ${{ github.repository }}
-          branch: main
-          file_pattern: references/
-        env:
-          GITHUB_TOKEN: ${{ steps.releaser.outputs.token }}
+          name: release-patch-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release/release.patch
+          retention-days: 30
+          if-no-files-found: error
 
       # Notify in case of a failure
       - name: Send failure event to PostHog
@@ -282,12 +220,12 @@ jobs:
               "ref": "${{ github.ref }}",
               "repository": "${{ github.repository }}",
               "sdk": "posthog-python",
-              "jobName": "version-bump",
+              "jobName": "prepare-release",
               "packageName": "posthog-python",
               "packageVersion": "${{ steps.sampo-release.outputs.new_version || 'unknown' }}",
               "actionUrl": "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}",
               "alertText": ":rotating_light: Failed to prepare release posthog-python@${{ steps.sampo-release.outputs.new_version }} :rotating_light:",
-              "alertContext": "The version bump/changelog step failed before packages were published."
+              "alertContext": "The version bump/changelog step failed before approval."
             }
 
   # Build, publish, and tag each package whose version was bumped in this release.
@@ -299,48 +237,72 @@ jobs:
   # Each package uses PyPI OIDC trusted publishing (no API tokens). A trusted
   # publisher must be registered for every package name (this workflow,
   # `publish` job) before its first release.
-  publish:
-    name: Publish ${{ matrix.package.name }}
-    needs: [check-changesets, notify-approval-needed, version-bump]
+
+  notify-approval-needed:
+    name: Notify Slack - Approval Needed
+    needs: prepare-release
+    if: needs.prepare-release.outputs.changed == 'true'
+    uses: posthog/.github/.github/workflows/notify-approval-needed.yml@5ba5d24966f2c416ca792654638e4ce6f19f545b
+    with:
+      slack_channel_id: ${{ vars.SLACK_APPROVALS_CLIENT_LIBRARIES_CHANNEL_ID }}
+      slack_user_group_id: ${{ vars.GROUP_CLIENT_LIBRARIES_SLACK_GROUP_ID }}
+    secrets:
+      slack_bot_token: ${{ secrets.SLACK_CLIENT_LIBRARIES_BOT_TOKEN }}
+      posthog_project_api_key: ${{ secrets.POSTHOG_PROJECT_API_KEY }}
+
+  preserve-slack-thread:
+    name: Preserve Slack thread
+    needs: notify-approval-needed
+    if: needs.notify-approval-needed.outputs.slack_ts != ''
     runs-on: ubuntu-latest
-    if: always() && needs.version-bump.outputs.commit-hash != ''
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions: {}
+    steps:
+      - name: Save approval thread timestamp
+        env:
+          THREAD_TS: ${{ needs.notify-approval-needed.outputs.slack_ts }}
+        run: printf '%s' "$THREAD_TS" > thread-ts.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-slack-thread-${{ github.run_attempt }}
+          path: thread-ts.txt
+          retention-days: 30
+          if-no-files-found: error
+
+  # Bump versions, commit to main, and regenerate references. This is the single
+  # approval-gated job (environment "Release"). It does NOT publish — publishing
+  # happens in the `publish` matrix job below, which has no environment so the
+  # matrix never multiplies approval prompts.
+  # The only job that uses the Release environment, so a release needs one approval.
+  # PyPI trusted publishing runs only after that approval.
+  release:
+    name: Release packages
+    needs: [prepare-release, notify-approval-needed]
+    runs-on: ubuntu-latest
+    if: always() && !cancelled() && needs.prepare-release.result == 'success' && needs.prepare-release.outputs.changed == 'true'
+    environment: "Release" # This will require an approval from a maintainer, they are notified in Slack above
     permissions:
       actions: write
       contents: write
       id-token: write
-    strategy:
-      fail-fast: true
-      max-parallel: 1
-      matrix:
-        package:
-          - name: posthog
-            version_file: pyproject.toml
-            build: uv run --locked make build_release
-            packages_dir: dist
-            tag_prefix: "posthog-v"
-            changelog: posthog/CHANGELOG.md
-            github_release: true
-          # posthoganalytics is a build-time mirror of posthog (same version, no
-          # separate tag/release); it always ships alongside posthog.
-          - name: posthoganalytics
-            version_file: pyproject.toml
-            build: uv run --locked make build_release_analytics
-            packages_dir: dist
-            tag_prefix: ""
-            changelog: ""
-            github_release: false
-          - name: openfeature-provider-posthog
-            version_file: openfeature-provider/pyproject.toml
-            build: uv build --package openfeature-provider-posthog --out-dir openfeature-provider/dist
-            packages_dir: openfeature-provider/dist
-            tag_prefix: "openfeature-provider-posthog-v"
-            changelog: openfeature-provider/CHANGELOG.md
-            github_release: true
     steps:
-      - name: Checkout release commit
+      - name: Notify Slack - Approved
+        if: needs.notify-approval-needed.outputs.slack_ts != ''
+        continue-on-error: true
+        uses: posthog/.github/.github/actions/slack-thread-reply@cb0979b67dcd585828b61ac45927eef4da8f6287 # main
+        with:
+          slack_bot_token: ${{ secrets.SLACK_CLIENT_LIBRARIES_BOT_TOKEN }}
+          slack_channel_id: ${{ vars.SLACK_APPROVALS_CLIENT_LIBRARIES_CHANNEL_ID }}
+          thread_ts: ${{ needs.notify-approval-needed.outputs.slack_ts }}
+          message: "✅ Release approved! Committing versions and publishing packages..."
+          emoji_reaction: "white_check_mark"
+
+      - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.version-bump.outputs.commit-hash }}
+          ref: main
           fetch-depth: 0
           persist-credentials: false
 
@@ -348,6 +310,97 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Download release patch
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.prepare-release.outputs.artifact }}
+          path: ${{ runner.temp }}/release
+
+      # A rerun after a partial publication finds the version bump commit already on main. It then
+      # publishes the missing packages from that commit, not from later main commits, so every
+      # package in the release is built from the same approved source.
+      - name: Apply the approved release patch
+        id: apply
+        env:
+          PATCH_FILE: ${{ runner.temp }}/release/release.patch
+          EXPECTED_PATCH_SHA256: ${{ needs.prepare-release.outputs.patch-sha256 }}
+          SOURCE: ${{ needs.prepare-release.outputs.source }}
+        run: |
+          set -euo pipefail
+          echo "$EXPECTED_PATCH_SHA256  $PATCH_FILE" | sha256sum --check --strict
+          if git apply --index --check "$PATCH_FILE"; then
+            if [ "$(git rev-parse HEAD)" != "$SOURCE" ]; then
+              echo "::notice::main moved from $SOURCE to $(git rev-parse HEAD) after the patch was prepared; the patch still applies cleanly."
+            fi
+            git apply --index "$PATCH_FILE"
+            echo "commit=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          stale() {
+            echo "::error::$1 Use the latest release run for main instead of re-running this one."
+            exit 1
+          }
+          git merge-base --is-ancestor "$SOURCE" HEAD || stale "main no longer contains $SOURCE, the commit this release was prepared from."
+          # The version bump commit is the first commit after SOURCE whose tree equals its parent plus the patch.
+          export GIT_INDEX_FILE="$RUNNER_TEMP/release-index"
+          RELEASE_COMMIT=""
+          for commit in $(git rev-list --first-parent --reverse "$SOURCE..HEAD"); do
+            git read-tree "$commit^"
+            if git apply --cached "$PATCH_FILE" 2>/dev/null && [ "$(git write-tree)" = "$(git rev-parse "$commit^{tree}")" ]; then
+              RELEASE_COMMIT="$commit"
+              break
+            fi
+          done
+          rm -f "$GIT_INDEX_FILE"
+          [ -n "$RELEASE_COMMIT" ] || stale "The release patch doesn't apply to main and no version bump commit for it was found after $SOURCE."
+          echo "::notice::main already contains the release patch in $RELEASE_COMMIT; publishing from that commit."
+          echo "commit=false" >> "$GITHUB_OUTPUT"
+          echo "release-commit=$RELEASE_COMMIT" >> "$GITHUB_OUTPUT"
+
+      # Revoked before installing dependencies, so dependency code never runs while the token exists.
+      - name: Get GitHub App token
+        id: releaser
+        if: steps.apply.outputs.commit == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.GH_APP_POSTHOG_PYTHON_RELEASER_APP_ID }}
+          private-key: ${{ secrets.GH_APP_POSTHOG_PYTHON_RELEASER_PRIVATE_KEY }}
+          permission-contents: write
+          skip-token-revoke: true # zizmor: ignore[github-app] revoked explicitly before installing dependencies
+
+      - name: Commit release changes
+        id: commit-release
+        if: steps.apply.outputs.commit == 'true'
+        uses: planetscale/ghcommit-action@a6b150b81dca5dd027baa898604418eec9e11465 # v0.2.22
+        with:
+          commit_message: "chore: Release v${{ needs.prepare-release.outputs.new_version }} [skip ci]"
+          repo: ${{ github.repository }}
+          branch: main
+        env:
+          GITHUB_TOKEN: ${{ steps.releaser.outputs.token }}
+
+      - name: Revoke GitHub App token
+        if: always() && steps.releaser.outputs.token != ''
+        env:
+          GH_TOKEN: ${{ steps.releaser.outputs.token }}
+        run: gh api --method DELETE /installation/token
+
+      - name: Check out the release commit
+        id: release-commit
+        env:
+          COMMITTED: ${{ steps.apply.outputs.commit }}
+          COMMIT: ${{ steps.apply.outputs.commit == 'true' && steps.commit-release.outputs.commit-hash || steps.apply.outputs.release-commit }}
+        run: |
+          set -euo pipefail
+          test -n "$COMMIT"
+          if [ "$COMMITTED" = true ]; then
+            git fetch --no-tags origin "$COMMIT"
+            git diff --cached --exit-code "$COMMIT"
+          fi
+          git reset --hard "$COMMIT"
+          echo "sha=$COMMIT" >> "$GITHUB_OUTPUT"
 
       - name: Fetch tags
         run: git fetch --tags --force
@@ -366,93 +419,41 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked --extra dev
 
-      # Publish a package only if this release actually changed its version. The
-      # release commit (HEAD) is compared to its parent: posthog/posthoganalytics
-      # gate on the root pyproject, the provider on its own pyproject.
-      - name: Detect ${{ matrix.package.name }} version change
-        id: detect
-        env:
-          VERSION_FILE: ${{ matrix.package.version_file }}
-          TAG_PREFIX: ${{ matrix.package.tag_prefix }}
-        run: |
-          if git diff --quiet HEAD~1 HEAD -- "$VERSION_FILE"; then
-            echo "has-new-version=false" >> "$GITHUB_OUTPUT"
-            echo "${{ matrix.package.name }}: no version change in this release; skipping."
-          else
-            version=$(python3 -c "import tomllib; print(tomllib.load(open('$VERSION_FILE','rb'))['project']['version'])")
-            tag="${TAG_PREFIX}${version}"
-            if [ -n "$TAG_PREFIX" ] && git rev-parse "$tag" >/dev/null 2>&1; then
-              echo "has-new-version=false" >> "$GITHUB_OUTPUT"
-              echo "${{ matrix.package.name }}: tag $tag already exists; skipping."
-            else
-              echo "version=$version" >> "$GITHUB_OUTPUT"
-              echo "tag=$tag" >> "$GITHUB_OUTPUT"
-              echo "has-new-version=true" >> "$GITHUB_OUTPUT"
-              echo "${{ matrix.package.name }}: releasing $version"
-            fi
-          fi
-
-      - name: Build ${{ matrix.package.name }}
-        if: steps.detect.outputs.has-new-version == 'true'
-        run: ${{ matrix.package.build }}
-
-      - name: Publish ${{ matrix.package.name }} to PyPI
-        if: steps.detect.outputs.has-new-version == 'true'
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+      # Order matters: posthog publishes before its posthoganalytics mirror, and
+      # build_release_analytics clears dist/, so posthog must be published first.
+      # A failure stops the remaining steps.
+      - name: Publish posthog
+        id: publish-posthog
+        uses: ./.github/actions/publish-pypi-package
         with:
-          packages-dir: ${{ matrix.package.packages_dir }}
+          name: posthog
+          version-file: pyproject.toml
+          build-command: uv run --locked make build_release
+          packages-dir: dist
+          tag-prefix: "posthog-v"
+          changelog: "posthog/CHANGELOG.md"
+          github-release: "true"
+          release-commit: ${{ steps.release-commit.outputs.sha }}
+          github-token: ${{ github.token }}
 
-      - name: Tag ${{ matrix.package.name }} release
-        if: steps.detect.outputs.has-new-version == 'true' && matrix.package.tag_prefix != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.detect.outputs.tag }}
-          COMMIT_HASH: ${{ needs.version-bump.outputs.commit-hash }}
-          PACKAGE_NAME: ${{ matrix.package.name }}
-          VERSION: ${{ steps.detect.outputs.version }}
-        run: |
-          git tag -a "$TAG" -m "$PACKAGE_NAME $VERSION" "$COMMIT_HASH"
-          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$TAG"
-
-      - name: Create ${{ matrix.package.name }} GitHub Release
-        if: steps.detect.outputs.has-new-version == 'true' && matrix.package.github_release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.detect.outputs.tag }}
-          CHANGELOG_FILE: ${{ matrix.package.changelog }}
-        run: |
-          # Use the latest changelog section (lines between the first '## ' and the
-          # next '## ') as release notes. Fall back to a pointer if the file is
-          # missing or has no section yet, so a release is never blocked on notes.
-          fallback="See $CHANGELOG_FILE for details."
-          if [ -f "$CHANGELOG_FILE" ]; then
-            awk '
-              /^## / { if (found_version) exit; found_version=1; next }
-              found_version { lines[++n] = $0 }
-              END {
-                start = 1
-                while (start <= n && lines[start] ~ /^[[:space:]]*$/) start++
-                end = n
-                while (end >= start && lines[end] ~ /^[[:space:]]*$/) end--
-                for (i = start; i <= end; i++) print lines[i]
-              }
-            ' "$CHANGELOG_FILE" > release-notes.md
-            if [ -z "$(tr -d '[:space:]' < release-notes.md)" ]; then
-              echo "$fallback" > release-notes.md
-            fi
-          else
-            echo "$fallback" > release-notes.md
-          fi
-
-          gh release create "$TAG" \
-            --target "${{ needs.version-bump.outputs.commit-hash }}" \
-            --title "$TAG" \
-            --notes-file release-notes.md
+      - name: Publish posthoganalytics
+        id: publish-posthoganalytics
+        uses: ./.github/actions/publish-pypi-package
+        with:
+          name: posthoganalytics
+          version-file: pyproject.toml
+          build-command: uv run --locked make build_release_analytics
+          packages-dir: dist
+          tag-prefix: ""
+          changelog: ""
+          github-release: "false"
+          release-commit: ${{ steps.release-commit.outputs.sha }}
+          github-token: ${{ github.token }}
 
       - name: Dispatch PostHog upgrade
-        if: steps.detect.outputs.has-new-version == 'true' && matrix.package.name == 'posthoganalytics'
+        if: steps.publish-posthoganalytics.outputs.published == 'true'
         env:
-          PACKAGE_VERSION: ${{ steps.detect.outputs.version }}
+          PACKAGE_VERSION: ${{ steps.publish-posthoganalytics.outputs.version }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           curl -f -sS -X POST \
@@ -466,7 +467,20 @@ jobs:
                  '{ref: $ref, inputs: {package_name: $package_name, package_version: $package_version}}' \
                )"
 
-      # Notify in case of a failure
+      - name: Publish openfeature-provider-posthog
+        id: publish-openfeature
+        uses: ./.github/actions/publish-pypi-package
+        with:
+          name: openfeature-provider-posthog
+          version-file: openfeature-provider/pyproject.toml
+          build-command: uv build --package openfeature-provider-posthog --out-dir openfeature-provider/dist
+          packages-dir: openfeature-provider/dist
+          tag-prefix: "openfeature-provider-posthog-v"
+          changelog: "openfeature-provider/CHANGELOG.md"
+          github-release: "true"
+          release-commit: ${{ steps.release-commit.outputs.sha }}
+          github-token: ${{ github.token }}
+
       - name: Send failure event to PostHog
         if: ${{ failure() }}
         continue-on-error: true
@@ -481,19 +495,19 @@ jobs:
               "ref": "${{ github.ref }}",
               "repository": "${{ github.repository }}",
               "sdk": "posthog-python",
-              "jobName": "publish",
-              "packageName": "${{ matrix.package.name }}",
-              "packageVersion": "${{ needs.version-bump.outputs.new_version || 'unknown' }}",
+              "jobName": "release",
+              "packageName": "${{ env.RELEASE_PACKAGE_NAME || 'posthog-python' }}",
+              "packageVersion": "${{ env.RELEASE_PACKAGE_VERSION || needs.prepare-release.outputs.new_version || 'unknown' }}",
               "actionUrl": "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}",
-              "alertText": ":rotating_light: Failed to release ${{ matrix.package.name }}@${{ needs.version-bump.outputs.new_version }} :rotating_light:",
-              "alertContext": "The package publish step failed."
+              "alertText": ":rotating_light: Failed to release ${{ env.RELEASE_PACKAGE_NAME || 'posthog-python' }}@${{ env.RELEASE_PACKAGE_VERSION || needs.prepare-release.outputs.new_version }} :rotating_light:",
+              "alertContext": "The release commit or a package publish step failed after approval."
             }
 
   notify-released:
     name: Notify Slack - Released
-    needs: [check-changesets, notify-approval-needed, version-bump, publish]
+    needs: [notify-approval-needed, release]
     runs-on: ubuntu-latest
-    if: always() && needs.publish.result == 'success' && needs.notify-approval-needed.outputs.slack_ts != ''
+    if: always() && needs.release.result == 'success' && needs.notify-approval-needed.outputs.slack_ts != ''
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -509,9 +523,9 @@ jobs:
 
   notify-rejected:
     name: Notify Slack - Rejected
-    needs: [version-bump, notify-approval-needed]
+    needs: [release, notify-approval-needed]
     runs-on: ubuntu-latest
-    if: always() && needs.version-bump.result == 'failure' && needs.notify-approval-needed.outputs.slack_ts != ''
+    if: always() && needs.release.result == 'failure' && needs.notify-approval-needed.outputs.slack_ts != ''
     permissions:
       actions: read
     steps:

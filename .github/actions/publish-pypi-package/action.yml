@@ -1,0 +1,141 @@
+name: "Publish PyPI package"
+description: "Builds and publishes one package to PyPI, then tags it and creates its GitHub release, unless its version didn't change"
+
+inputs:
+  name:
+    description: "PyPI package name"
+    required: true
+  version-file:
+    description: "pyproject.toml that holds the package version"
+    required: true
+  build-command:
+    description: "Command that builds the package"
+    required: true
+  packages-dir:
+    description: "Directory the build writes the distributions to"
+    required: true
+  tag-prefix:
+    description: "Git tag prefix. Empty for packages without their own tag"
+    required: false
+    default: ""
+  changelog:
+    description: "Changelog file for the GitHub release notes"
+    required: false
+    default: ""
+  github-release:
+    description: "Whether to create a GitHub release"
+    required: false
+    default: "false"
+  release-commit:
+    description: "The version bump commit the release is built from"
+    required: true
+  github-token:
+    required: true
+
+outputs:
+  published:
+    description: "Whether this run published the package"
+    value: ${{ steps.detect.outputs.has-new-version }}
+  version:
+    description: "The published version"
+    value: ${{ steps.detect.outputs.version }}
+
+runs:
+  using: "composite"
+  steps:
+    # Publish a package only if this release changed its version. The release commit (HEAD) is
+    # compared to its parent: posthog/posthoganalytics gate on the root pyproject, the provider on its own.
+    - name: Detect ${{ inputs.name }} version change
+      id: detect
+      shell: bash
+      env:
+        PACKAGE_NAME: ${{ inputs.name }}
+        VERSION_FILE: ${{ inputs.version-file }}
+        TAG_PREFIX: ${{ inputs.tag-prefix }}
+      run: |
+        version=$(python3 -c "import sys, tomllib; print(tomllib.load(open(sys.argv[1],'rb'))['project']['version'])" "$VERSION_FILE")
+        {
+          echo "RELEASE_PACKAGE_NAME=$PACKAGE_NAME"
+          echo "RELEASE_PACKAGE_VERSION=$version"
+        } >> "$GITHUB_ENV"
+        if git diff --quiet HEAD~1 HEAD -- "$VERSION_FILE"; then
+          echo "has-new-version=false" >> "$GITHUB_OUTPUT"
+          echo "$PACKAGE_NAME: no version change in this release; skipping."
+          exit 0
+        fi
+        tag="${TAG_PREFIX}${version}"
+        if [ -n "$TAG_PREFIX" ] && git rev-parse "$tag" >/dev/null 2>&1; then
+          echo "has-new-version=false" >> "$GITHUB_OUTPUT"
+          echo "$PACKAGE_NAME: tag $tag already exists; skipping."
+        else
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "has-new-version=true" >> "$GITHUB_OUTPUT"
+          echo "$PACKAGE_NAME: releasing $version"
+        fi
+
+    - name: Build ${{ inputs.name }}
+      if: steps.detect.outputs.has-new-version == 'true'
+      shell: bash
+      env:
+        BUILD_COMMAND: ${{ inputs.build-command }}
+      run: bash -c "$BUILD_COMMAND"
+
+    # skip-existing keeps a rerun from failing on a version that an earlier attempt already uploaded.
+    - name: Publish ${{ inputs.name }} to PyPI
+      if: steps.detect.outputs.has-new-version == 'true'
+      uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+      with:
+        packages-dir: ${{ inputs.packages-dir }}
+        skip-existing: true
+
+    - name: Tag ${{ inputs.name }} release
+      if: steps.detect.outputs.has-new-version == 'true' && inputs.tag-prefix != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        TAG: ${{ steps.detect.outputs.tag }}
+        COMMIT_HASH: ${{ inputs.release-commit }}
+        PACKAGE_NAME: ${{ inputs.name }}
+        VERSION: ${{ steps.detect.outputs.version }}
+      run: |
+        git tag -a "$TAG" -m "$PACKAGE_NAME $VERSION" "$COMMIT_HASH"
+        git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$TAG"
+
+    - name: Create ${{ inputs.name }} GitHub Release
+      if: steps.detect.outputs.has-new-version == 'true' && inputs.github-release == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        TAG: ${{ steps.detect.outputs.tag }}
+        CHANGELOG_FILE: ${{ inputs.changelog }}
+        COMMIT_HASH: ${{ inputs.release-commit }}
+      run: |
+        # Use the latest changelog section (lines between the first '## ' and the
+        # next '## ') as release notes. Fall back to a pointer if the file is
+        # missing or has no section yet, so a release is never blocked on notes.
+        notes="$RUNNER_TEMP/release-notes.md"
+        fallback="See $CHANGELOG_FILE for details."
+        if [ -f "$CHANGELOG_FILE" ]; then
+          awk '
+            /^## / { if (found_version) exit; found_version=1; next }
+            found_version { lines[++n] = $0 }
+            END {
+              start = 1
+              while (start <= n && lines[start] ~ /^[[:space:]]*$/) start++
+              end = n
+              while (end >= start && lines[end] ~ /^[[:space:]]*$/) end--
+              for (i = start; i <= end; i++) print lines[i]
+            }
+          ' "$CHANGELOG_FILE" > "$notes"
+          if [ -z "$(tr -d '[:space:]' < "$notes")" ]; then
+            echo "$fallback" > "$notes"
+          fi
+        else
+          echo "$fallback" > "$notes"
+        fi
+
+        gh release create "$TAG" \
+          --target "$COMMIT_HASH" \
+          --title "$TAG" \
+          --notes-file "$notes"
