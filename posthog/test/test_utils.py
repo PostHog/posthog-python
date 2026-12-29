@@ -242,6 +242,20 @@ class TestUtils(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Expected an ISO 8601 datetime string"):
             utils._normalize_timestamp(timestamp)
 
+    @parameterized.expand(
+        [
+            ("unix_seconds", 1782563400),
+            ("unix_seconds_float", 1782563400.5),
+            ("date", date(2026, 6, 27)),
+            ("bool", True),
+        ]
+    )
+    def test_normalize_timestamp_rejects_non_datetime_types(self, _name, timestamp):
+        with self.assertRaisesRegex(
+            ValueError, "Expected a datetime or an ISO 8601 datetime string"
+        ):
+            utils._normalize_timestamp(timestamp)
+
     def test_total_seconds(self):
         delta = timedelta(days=2, seconds=3, microseconds=4)
         assert utils.total_seconds(delta) == 172803.000004
