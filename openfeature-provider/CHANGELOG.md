@@ -4,6 +4,13 @@ All notable changes to `openfeature-provider-posthog` are documented here. This
 file is maintained by [Sampo](https://github.com/bruits/sampo) from changesets in
 `.sampo/changesets/` that target `pypi/openfeature-provider-posthog`.
 
+## 0.2.70 — 2026-12-29
+
+### Patch changes
+
+- [4b57eac8](https://github.com/posthog/posthog-python/commit/4b57eac8a01da15c8333d20f95291cb5a550f764) Preload flag definitions at startup for a client configured with `workload_identity`, as for one with a `secret_key`. — Thanks @rafaeelaudibert!
+- Updated dependencies: posthog@8.21.0
+
 ## 0.2.69 — 2026-12-21
 
 ### Patch changes
