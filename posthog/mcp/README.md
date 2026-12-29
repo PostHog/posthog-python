@@ -40,7 +40,7 @@ The client's other events, request headers and feature flag requests keep report
 
 ## Defaults and opt-outs
 
-A valid echoed conversation handle takes precedence over transport sessions. A request that already carries a transport session or a PostHog session token does not mint a new handle or append a prompt-back block. Requests carrying neither use the conversation fallback.
+A valid echoed conversation handle takes precedence over transport sessions. A request that already carries a transport session or a PostHog session token does not mint a new handle or add it to the result. Requests carrying neither use the conversation fallback.
 
 Some MCP clients name the conversation in each tool call's `params._meta`: ChatGPT's and OpenAI's
 hosted connector's `openai/session`, Codex's `sessionId`, VS Code's `vscode.conversationId`, Claude's
@@ -274,6 +274,10 @@ enforces it, so servers keep working. Strict-schema clients see the new field. S
 `capture_model=False` to leave schemas untouched.
 Conversation correlation adds an optional `conversation_id` argument and returns a handle in
 eligible tool results. Clients must echo it to group later calls. Calls without it mint new handles.
+When the result is exactly one text block holding a JSON object, the handle is added to that object
+as `"conversation_id"`, and the rest of the text stays as the tool wrote it. Other results, including
+an object with its own top-level `conversation_id`, get a separate `{"conversation_id": "..."}`
+block. `$mcp_response` records the tool's own result, without the handle.
 Set `enable_conversation_id=False` to retain transport-based session grouping and unchanged
 response content. Custom `PostHogMCP` dispatchers also enable model capture and conversation
 correlation by default. The reasoning is recorded in posthog-js `docs/adr/0013`.
@@ -363,8 +367,10 @@ handshake bound to the request, if you hold one) so the SDK can recognize the cl
 recognized client metadata and client conversation ids without changing the arguments sent to the
 tool. Pass the same `headers` to `prepare_tool_list()`. Pass an existing transport or request
 session as `session_id`. A client conversation id or a valid echoed `conversation_id` takes
-precedence. Otherwise the existing session stays, and no new handle is minted. `prepare_tool_result()` appends a new handle to the result's `content` and mirrors it
-into `structuredContent` when the tool declares an output schema. If the result has no channel
+precedence. Otherwise the existing session stays, and no new handle is minted. `prepare_tool_result()` adds a new handle to the result's `content`, folded into a
+lone JSON-object text block or appended as its own block, and mirrors it into
+`structuredContent` when the tool declares an output schema. Pass the tool's own result, not
+the prepared one, as `response=`. If the result has no channel
 that can carry a new handle, `conversation_id` is `None` and the derived `session_id` is kept.
 Set `enable_conversation_id=False` on `PostHogMCP` to keep the previous custom-dispatcher
 behavior.

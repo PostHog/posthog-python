@@ -28,7 +28,7 @@ from ._argument_ownership import (
     resolve_lowlevel_tool_ownership,
 )
 from ._context_parameters import is_context_enabled, schema_has_param
-from ._conversation_id import build_prompt_back
+from ._conversation_id import deliver_conversation_id
 from ._event_types import MCPAnalyticsEventType
 from ._instrumentation import (
     RegisteredToolMetadata,
@@ -319,14 +319,16 @@ def _wrap_call_tool(
             # CallToolResult(isError=True); record_tool_call detects that from the result.
             call_result = getattr(result, "root", result)
 
-            # Deliver the handle before capture, over both channels a result has:
-            # mirrored into structuredContent on every response (for tools whose
-            # output schema we declared the key on — clients that read
-            # structuredContent never see the text block), and the prompt-back text
-            # block on the minting response only. Only stamp a minted conversation_id
-            # when it actually reached the agent, so we don't record an orphan id.
-            # Errored results carry it on purpose: a first-call failure is exactly
-            # when the agent needs the handle, or the retry starts a fresh conversation.
+            # Deliver the handle over both channels a result has: mirrored into
+            # structuredContent on every response (for tools whose output schema we
+            # declared the key on — clients that read structuredContent never see
+            # the content), and in the content on the minting response only. Only
+            # stamp a minted conversation_id when it actually reached the agent, so
+            # we don't record an orphan id. Errored results carry it on purpose: a
+            # first-call failure is exactly when the agent needs the handle, or the
+            # retry starts a fresh conversation. The event records the tool's own
+            # result, without the handle.
+            tool_result = call_result
             delivered = False
             if lifecycle.conversation_id:
                 if lifecycle.mirrors_output_instructions:
@@ -336,25 +338,12 @@ def _wrap_call_tool(
                         )
                     )
                 if lifecycle.minted_conversation_id:
-                    content = getattr(call_result, "content", None)
-                    if isinstance(content, list):
-                        block = mcp_types.TextContent(
-                            type="text",
-                            text=build_prompt_back(lifecycle.conversation_id)["text"],
-                        )
-                        # Copy rather than append in place — a shared or cached result
-                        # object would accumulate a block per conversation and leak
-                        # earlier callers' handles to later ones.
-                        copy_model = getattr(call_result, "model_copy", None)
-                        if callable(copy_model):
-                            call_result = copy_model(
-                                update={"content": [*content, block]}
-                            )
-                        else:
-                            content.append(block)
-                        delivered = True
+                    call_result, in_content = deliver_conversation_id(
+                        call_result, lifecycle.conversation_id, model_blocks=True
+                    )
+                    delivered = delivered or in_content
                 # Hand back whatever copy we made, rewrapped as the SDK expects.
-                if call_result is not getattr(result, "root", result):
+                if call_result is not tool_result:
                     result = (
                         mcp_types.ServerResult(call_result)
                         if hasattr(result, "root")
@@ -362,7 +351,7 @@ def _wrap_call_tool(
                     )
 
             if is_tool_result_error(
-                call_result
+                tool_result
             ) and await lifecycle.record_if_unknown_tool(
                 await registered_tool_exists(high_level, name),
                 conversation_id_delivered=delivered,
@@ -370,7 +359,7 @@ def _wrap_call_tool(
                 return result
 
             await lifecycle.record_result(
-                call_result,
+                tool_result,
                 duration_ms,
                 conversation_id_delivered=delivered,
                 error=raised.error,

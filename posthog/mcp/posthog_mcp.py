@@ -30,7 +30,7 @@ from ._context_parameters import (
 from ._conversation_id import (
     add_conversation_id_to_schema,
     can_inject_conversation_id,
-    inject_prompt_back,
+    deliver_conversation_id,
     resolve_conversation_id,
 )
 from ._event_types import MCPAnalyticsEventType
@@ -934,9 +934,12 @@ class PostHogMCP(Client):
         self, result: TResult, prepared_call: PreparedToolCall
     ) -> PreparedToolResult[TResult]:
         """Add the conversation handle to a tool result without changing the
-        original value. A newly minted handle is appended to the text
-        ``content`` once. When the advertised output schema declares it, the
-        handle is also mirrored into ``structuredContent`` on every result.
+        original value. A newly minted handle rides the ``content`` once:
+        folded into the JSON object of a result that is exactly one text block
+        holding one, else appended as a ``{"conversation_id": ...}`` text block.
+        When the advertised output schema declares it, the handle is also
+        mirrored into ``structuredContent`` on every result. Capture the tool's
+        own result as ``response``, not the prepared one.
 
         Return the prepared ``result`` to the client, and capture with its
         ``session_id`` and ``conversation_id``. If a new handle could not reach
@@ -960,7 +963,8 @@ class PostHogMCP(Client):
                 prepared, handle
             )
         if minted_conversation_id:
-            prepared, delivered = _deliver_minted_handle(prepared, handle, delivered)
+            prepared, in_content = deliver_conversation_id(prepared, handle)
+            delivered = delivered or in_content
             if delivered:
                 conversation_id = handle
                 session_id = derive_session_id_from_conversation(handle)
@@ -1281,15 +1285,6 @@ def _tool_schema(tool: Any) -> Optional[Dict[str, Any]]:
         if schema is None:
             schema = getattr(tool, "inputSchema", None)
     return schema if isinstance(schema, dict) else None
-
-
-def _deliver_minted_handle(
-    prepared: Any, handle: str, delivered: bool
-) -> Tuple[Any, bool]:
-    injected = inject_prompt_back(prepared, handle)
-    if injected is not prepared:
-        delivered = True
-    return injected, delivered
 
 
 def _apply_client_conversation(
