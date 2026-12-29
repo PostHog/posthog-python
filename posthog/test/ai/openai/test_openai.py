@@ -26,6 +26,7 @@ try:
         ParsedResponse,
         Response,
         ResponseCompletedEvent,
+        ResponseFailedEvent,
         ResponseFunctionToolCall,
         ResponseOutputMessage,
         ResponseOutputText,
@@ -1184,6 +1185,37 @@ def test_null_responses_output_does_not_crash(mock_client):
     assert props["$ai_output_choices"] == []
     assert props["$ai_input_tokens"] == 20
     assert props["$ai_stop_reason"] == "failed"
+
+
+def test_null_responses_output_on_a_stream_event_does_not_crash(mock_client):
+    event = ResponseFailedEvent.construct(
+        type="response.failed",
+        sequence_number=1,
+        response=Response.construct(
+            status="failed",
+            output=None,
+            error={"code": "server_error", "message": "Upstream failed"},
+            usage={"input_tokens": 20, "output_tokens": 0, "total_tokens": 20},
+        ),
+    )
+    with patch("openai.resources.responses.Responses.create", return_value=[event]):
+        client = OpenAI(api_key="test-key", posthog_client=mock_client)
+        received = list(
+            client.responses.create(
+                model="gpt-4",
+                input="Hello",
+                stream=True,
+                posthog_distinct_id="test-id",
+            )
+        )
+
+    assert received == [event]
+    props = mock_client.capture_ai.call_args[1]["properties"]
+    assert props["$ai_output_choices"] == []
+    assert props["$ai_input_tokens"] == 20
+    assert props["$ai_stop_reason"] == "failed"
+    assert props["$ai_is_error"] is True
+    assert props["$ai_error"] == "Upstream failed"
 
 
 def test_tool_calls(mock_client, mock_openai_response_with_tool_calls):
