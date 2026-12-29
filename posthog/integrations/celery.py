@@ -152,6 +152,7 @@ class PosthogCeleryIntegration:
         signals.task_success.connect(self._on_task_success, weak=False)
         signals.task_failure.connect(self._on_task_failure, weak=False)
         signals.task_retry.connect(self._on_task_retry, weak=False)
+        signals.task_postrun.connect(self._on_task_postrun, weak=False)
         signals.before_task_publish.connect(self._on_before_task_publish, weak=False)
         signals.after_task_publish.connect(self._on_after_task_publish, weak=False)
 
@@ -170,6 +171,7 @@ class PosthogCeleryIntegration:
         self._signals.task_success.disconnect(self._on_task_success)
         self._signals.task_failure.disconnect(self._on_task_failure)
         self._signals.task_retry.disconnect(self._on_task_retry)
+        self._signals.task_postrun.disconnect(self._on_task_postrun)
         self._signals.before_task_publish.disconnect(self._on_before_task_publish)
         self._signals.after_task_publish.disconnect(self._on_after_task_publish)
 
@@ -372,6 +374,25 @@ class PosthogCeleryIntegration:
             **kwargs,
         )
 
+    def _exit_task_context(self, request: Any) -> None:
+        try:
+            ctx = getattr(request, "_posthog_ctx", None)
+            if ctx is not None:
+                request._posthog_ctx = None
+                ctx.__exit__(None, None, None)
+        except Exception:
+            logger.exception("Failed to exit PostHog context for Celery task")
+
+    def _on_task_postrun(self, *args, **kwargs) -> None:
+        # Ignore and Reject send no success, failure, or retry signal (except
+        # non-requeued Reject on Celery 5.7+), so the context entered in
+        # task_prerun may still be open here.
+        try:
+            request = getattr(kwargs.get("sender"), "request", None)
+            self._exit_task_context(request)
+        except Exception:
+            logger.exception("Failed to process Celery task_postrun")
+
     def _handle_task_end(
         self,
         state: str,
@@ -405,9 +426,7 @@ class PosthogCeleryIntegration:
         except Exception:
             logger.exception("Failed to process Celery %s state", state)
         finally:
-            ctx = getattr(request, "_posthog_ctx", None)
-            if ctx is not None:
-                ctx.__exit__(None, None, None)
+            self._exit_task_context(request)
 
     def _capture_task_end(
         self, state: str, task_properties: dict, exception: Any
