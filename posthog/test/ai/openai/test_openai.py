@@ -1068,6 +1068,124 @@ def test_null_token_details_do_not_crash(
         assert "$ai_reasoning_tokens" not in props
 
 
+def _chat_error_body(**fields):
+    # Built like the SDK builds it from an HTTP 200 body that holds only an error.
+    return ChatCompletion.construct(
+        error={"code": 502, "message": "Provider returned error"}, **fields
+    )
+
+
+_NULL_CHOICES_BODIES = [
+    pytest.param({}, None, id="error_only"),
+    pytest.param(
+        {"usage": {"prompt_tokens": 20, "completion_tokens": 0, "total_tokens": 20}},
+        20,
+        id="error_with_usage",
+    ),
+]
+
+
+@pytest.mark.parametrize("fields, input_tokens", _NULL_CHOICES_BODIES)
+def test_null_choices_do_not_crash(mock_client, fields, input_tokens):
+    body = _chat_error_body(choices=None, **fields)
+    with patch(
+        "openai.resources.chat.completions.Completions.create", return_value=body
+    ):
+        client = OpenAI(api_key="test-key", posthog_client=mock_client)
+        response = client.chat.completions.create(
+            model="gpt-4",
+            messages=[{"role": "user", "content": "Hello"}],
+            posthog_distinct_id="test-id",
+        )
+
+    assert response is body
+    assert mock_client.capture_ai.call_count == 1
+    props = mock_client.capture_ai.call_args[1]["properties"]
+    assert props["$ai_output_choices"] == []
+    assert props.get("$ai_input_tokens") == input_tokens
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fields, input_tokens", _NULL_CHOICES_BODIES)
+async def test_null_choices_do_not_crash_async(mock_client, fields, input_tokens):
+    body = _chat_error_body(choices=None, **fields)
+    with patch(
+        "openai.resources.chat.completions.AsyncCompletions.create",
+        new=AsyncMock(return_value=body),
+    ):
+        client = AsyncOpenAI(api_key="test-key", posthog_client=mock_client)
+        response = await client.chat.completions.create(
+            model="gpt-4",
+            messages=[{"role": "user", "content": "Hello"}],
+            posthog_distinct_id="test-id",
+        )
+
+    assert response is body
+    assert mock_client.capture_ai.call_count == 1
+    props = mock_client.capture_ai.call_args[1]["properties"]
+    assert props["$ai_output_choices"] == []
+    assert props.get("$ai_input_tokens") == input_tokens
+
+
+def test_null_choices_on_a_stream_chunk_do_not_crash(mock_client):
+    chunks = [
+        ChatCompletionChunk(
+            id="chunk1",
+            model="gpt-4",
+            object="chat.completion.chunk",
+            created=1,
+            choices=[
+                ChoiceChunk(
+                    index=0, delta=ChoiceDelta(content="Hello"), finish_reason="stop"
+                )
+            ],
+        ),
+        ChatCompletionChunk.construct(
+            choices=None,
+            usage={"prompt_tokens": 20, "completion_tokens": 1, "total_tokens": 21},
+        ),
+    ]
+    with patch(
+        "openai.resources.chat.completions.Completions.create", return_value=chunks
+    ):
+        client = OpenAI(api_key="test-key", posthog_client=mock_client)
+        received = list(
+            client.chat.completions.create(
+                model="gpt-4",
+                messages=[{"role": "user", "content": "Hello"}],
+                stream=True,
+                posthog_distinct_id="test-id",
+            )
+        )
+
+    assert received == chunks
+    props = mock_client.capture_ai.call_args[1]["properties"]
+    assert props["$ai_output_choices"] == [
+        {"role": "assistant", "content": [{"type": "text", "text": "Hello"}]}
+    ]
+    assert props["$ai_input_tokens"] == 20
+    assert "$ai_is_error" not in props
+
+
+def test_null_responses_output_does_not_crash(mock_client):
+    body = Response.construct(
+        status="failed",
+        output=None,
+        usage={"input_tokens": 20, "output_tokens": 0, "total_tokens": 20},
+    )
+    with patch("openai.resources.responses.Responses.create", return_value=body):
+        client = OpenAI(api_key="test-key", posthog_client=mock_client)
+        response = client.responses.create(
+            model="gpt-4", input="Hello", posthog_distinct_id="test-id"
+        )
+
+    assert response is body
+    props = mock_client.capture_ai.call_args[1]["properties"]
+    assert props["$ai_output_choices"] == []
+    assert props["$ai_input_tokens"] == 20
+    assert props["$ai_stop_reason"] == "failed"
+
+
 def test_tool_calls(mock_client, mock_openai_response_with_tool_calls):
     with patch(
         "openai.resources.chat.completions.Completions.create",
