@@ -1022,6 +1022,10 @@ def finalize_ai_content(value: Any, ph_client: Any = None) -> Any:
 
 
 def _privacy_mode_enabled(ph_client: Any, privacy_mode: Optional[bool]) -> bool:
+    from .. import default_client, privacy_mode as module_privacy_mode
+
+    if ph_client is not None and ph_client is default_client and module_privacy_mode:
+        return True
     return bool(getattr(ph_client, "privacy_mode", False) or privacy_mode)
 
 
@@ -1556,6 +1560,13 @@ def capture_streaming_event(
                 )
             elif value is not None and isinstance(value, int) and value > 0:
                 event_properties[property_name] = value
+
+    # Token counts the caller passed win over the stream's, as in a
+    # non-streamed call.
+    caller_properties = event_data.get("properties") or {}
+    for key in _TOKEN_PROPERTY_KEYS:
+        if key in caller_properties:
+            event_properties[key] = caller_properties[key]
 
     cache_reporting_exclusive = _sdk_cache_reporting_exclusive(
         event_data["usage_stats"], event_data.get("properties")

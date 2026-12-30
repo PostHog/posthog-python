@@ -6,7 +6,9 @@ import threading
 import unittest
 
 from decimal import Decimal
+from enum import Enum
 from unittest import mock
+from uuid import UUID
 from zoneinfo import ZoneInfo
 from dateutil import parser
 from dateutil.relativedelta import relativedelta
@@ -140,6 +142,14 @@ class _NumpyLikeInt:
 numbers.Integral.register(_NumpyLikeInt)
 
 
+class _Region(str, Enum):
+    EU = "eu"
+    NO = "no"
+
+
+UUID_GROUP_KEY = UUID("0190e6a4-0000-7000-8000-0000000000c9")
+
+
 class TestGroupKeyBucketing(unittest.TestCase):
     def setUp(self):
         self.client = Client(FAKE_TEST_API_KEY, send=False)
@@ -182,6 +192,27 @@ class TestGroupKeyBucketing(unittest.TestCase):
                     only_evaluate_locally=True,
                 )
                 self.assertTrue(flags.get_flag("group-beta"))
+        patch_flags.assert_not_called()
+
+    @parameterized.expand([(False,), (True,)])
+    @mock.patch("posthog.client.flags")
+    def test_group_key_objects_use_the_text_a_request_sends(self, mixed, patch_flags):
+        self.set_group_flag(mixed)
+        texts = {UUID(int=number): str(UUID(int=number)) for number in range(6)}
+        texts |= {datetime.date(2026, 1, day): f"2026-01-0{day}" for day in range(1, 7)}
+        texts |= {region: region.value for region in _Region}
+
+        def values(group_keys):
+            return [
+                self.client.evaluate_flags(
+                    "user-1", groups={"company": group_key}
+                ).get_flag("group-beta")
+                for group_key in group_keys
+            ]
+
+        expected = values(texts.values())
+        self.assertEqual(set(expected), {True, False})
+        self.assertEqual(values(texts), expected)
         patch_flags.assert_not_called()
 
     @parameterized.expand([(False,), (True,)])
@@ -231,6 +262,7 @@ UNUSABLE_GROUP_KEYS = [
     ("false", False),
     ("list", []),
     ("dict", {}),
+    ("bytes", b"acme"),
 ]
 
 
@@ -846,6 +878,70 @@ class TestGroupFlagHoldoutWithoutGroupKey(unittest.TestCase):
             ),
             False,
         )
+        patch_flags.assert_not_called()
+
+
+class TestUUIDGroupKey(unittest.TestCase):
+    """A request sends a UUID as its text, so a UUID group key evaluates as its text."""
+
+    GROUP_KEY_FILTER = {
+        "key": "$group_key",
+        "value": str(UUID_GROUP_KEY),
+        "operator": "exact",
+        "type": "group",
+        "group_type_index": 0,
+    }
+    DEPENDENCY = {
+        "key": "dep",
+        "value": True,
+        "operator": "flag_evaluates_to",
+        "type": "flag",
+        "dependency_chain": ["dep"],
+    }
+
+    @parameterized.expand(
+        [
+            ("group_key_filter", [GROUP_KEY_FILTER], {}, True),
+            ("cohort_leaf", [{"key": "id", "value": 5, "type": "cohort"}], {}, True),
+            ("dependency", [DEPENDENCY], {"aggregation_group_type_index": None}, True),
+            (
+                "holdout",
+                [],
+                {"holdout": {"id": 727, "exclusion_percentage": 100}},
+                "holdout-727",
+            ),
+        ]
+    )
+    @mock.patch("posthog.client.flags")
+    def test_evaluates_as_its_text(
+        self, _name, properties, filters, expected, patch_flags
+    ):
+        client = Client(FAKE_TEST_API_KEY, send=False)
+        self.addCleanup(client.shutdown)
+        client.group_type_mapping = {"0": "company"}
+        client.cohorts = {"5": {"type": "AND", "values": [self.GROUP_KEY_FILTER]}}
+        everyone = {"properties": [], "rollout_percentage": 100}
+        client.feature_flags = [
+            _company_flag("flag", [{**everyone, "properties": properties}], **filters),
+            _company_flag("dep", [everyone]),
+        ]
+        groups = {"company": UUID_GROUP_KEY}
+
+        value = client.get_feature_flag(
+            "flag", "user-1", groups=groups, send_feature_flag_events=False
+        )
+        self.assertEqual(value, expected)
+        snapshot = client.evaluate_flags("user-1", groups=groups)
+        self.assertEqual(snapshot.get_flag("flag"), expected)
+        with mock.patch.object(client, "_enqueue") as enqueue:
+            client.capture(
+                "event",
+                distinct_id="user-1",
+                groups=groups,
+                send_feature_flags={"only_evaluate_locally": True},
+            )
+        captured = enqueue.call_args.kwargs["flag_properties"]
+        self.assertEqual(captured["$feature/flag"], expected)
         patch_flags.assert_not_called()
 
 
@@ -6831,6 +6927,14 @@ class TestEvaluationRuntime(unittest.TestCase):
         )
 
 
+class _VersionObject:
+    def __init__(self, text):
+        self.text = text
+
+    def __str__(self):
+        return self.text
+
+
 class TestMatchProperties(unittest.TestCase):
     def property(self, key, value, operator=None):
         result = {"key": key, "value": value}
@@ -6863,13 +6967,6 @@ class TestMatchProperties(unittest.TestCase):
                 "semver_gt",
                 {"key": "1.2.3"},
                 "UNSUPPORTED_DEFINITION",
-            ),
-            (
-                "invalid_property_semver",
-                "1.2.3",
-                "semver_gt",
-                {"key": "x.y"},
-                "MISSING_CONTEXT",
             ),
             (
                 "invalid_flag_and_property_semver",
@@ -6975,6 +7072,62 @@ class TestMatchProperties(unittest.TestCase):
                 "regex",
                 {"key": "é"},
                 "UNSUPPORTED_DEFINITION",
+            ),
+            (
+                "icontains_multi_scalar_string",
+                "pro",
+                "icontains_multi",
+                {"key": "pro account"},
+                "UNSUPPORTED_DEFINITION",
+            ),
+            (
+                "not_icontains_multi_scalar_string_and_missing_property",
+                "pro",
+                "not_icontains_multi",
+                {},
+                "UNSUPPORTED_DEFINITION",
+            ),
+            (
+                "icontains_multi_none_condition",
+                None,
+                "icontains_multi",
+                {"key": "pro account"},
+                "UNSUPPORTED_DEFINITION",
+            ),
+            (
+                "icontains_multi_int_condition",
+                42,
+                "icontains_multi",
+                {"key": "42"},
+                "UNSUPPORTED_DEFINITION",
+            ),
+            (
+                "icontains_multi_eager_nan_after_matching_element",
+                ["pro", float("nan")],
+                "icontains_multi",
+                {"key": "pro account"},
+                "UNSUPPORTED_DEFINITION",
+            ),
+            (
+                "icontains_multi_nan_element_and_missing_property",
+                [float("nan")],
+                "icontains_multi",
+                {},
+                "UNSUPPORTED_DEFINITION",
+            ),
+            (
+                "icontains_multi_missing_property",
+                ["pro"],
+                "icontains_multi",
+                {},
+                "MISSING_CONTEXT",
+            ),
+            (
+                "not_icontains_multi_empty_list_missing_property",
+                [],
+                "not_icontains_multi",
+                {},
+                "MISSING_CONTEXT",
             ),
         ]
     )
@@ -7209,6 +7362,75 @@ class TestMatchProperties(unittest.TestCase):
     @parameterized.expand(
         [
             (
+                "match_any_case_insensitive",
+                "icontains_multi",
+                ["enterprise", "PRO"],
+                "pro account",
+                True,
+            ),
+            (
+                "negated_match_any",
+                "not_icontains_multi",
+                ["enterprise", "PRO"],
+                "pro account",
+                False,
+            ),
+            ("no_match", "icontains_multi", ["enterprise", "PRO"], "starter", False),
+            (
+                "negated_no_match",
+                "not_icontains_multi",
+                ["enterprise", "PRO"],
+                "starter",
+                True,
+            ),
+            ("empty_list_positive", "icontains_multi", [], "pro account", False),
+            ("empty_list_negative", "not_icontains_multi", [], "pro account", True),
+            (
+                "non_string_int_candidate",
+                "icontains_multi",
+                [2, {"a": 1}],
+                "item 2",
+                True,
+            ),
+            (
+                "non_string_object_candidate",
+                "icontains_multi",
+                [2, {"a": 1}],
+                'prefix {"a":1} suffix',
+                True,
+            ),
+            (
+                "non_string_property_value",
+                "icontains_multi",
+                ["true", "false"],
+                True,
+                True,
+            ),
+            (
+                "ascii_only_case_folding_positive",
+                "icontains_multi",
+                ["ä"],
+                "Äbc",
+                False,
+            ),
+            (
+                "ascii_only_case_folding_negative",
+                "not_icontains_multi",
+                ["ä"],
+                "Äbc",
+                True,
+            ),
+        ]
+    )
+    def test_match_properties_icontains_multi(
+        self, _name, operator, flag_value, property_value, expected
+    ):
+        prop = self.property(key="key", value=flag_value, operator=operator)
+        self.assertEqual(expected, match_property(prop, {"key": property_value}))
+
+    @parameterized.expand(
+        [
+            (
                 "starts_with",
                 "Val",
                 ["value", "VALUE", "vaLue4"],
@@ -7296,6 +7518,12 @@ class TestMatchProperties(unittest.TestCase):
             ("not_regex", "^None$", True),
             ("regex", "[", False),
             ("not_regex", "[", False),
+            ("icontains_multi", ["pro"], False),
+            ("not_icontains_multi", ["pro"], True),
+            ("icontains_multi", ["ULL"], True),
+            ("not_icontains_multi", ["ULL"], False),
+            ("icontains_multi", [], False),
+            ("not_icontains_multi", [], True),
         ]
     )
     def test_string_operators_match_explicit_null(self, operator, value, expected):
@@ -7304,9 +7532,15 @@ class TestMatchProperties(unittest.TestCase):
 
     def test_string_operators_with_omitted_key_are_inconclusive(self):
         for operator in posthog.feature_flags.STRING_OPERATORS:
+            value = (
+                ["x"] if operator in ("icontains_multi", "not_icontains_multi") else "x"
+            )
             with self.subTest(operator=operator):
-                with self.assertRaises(InconclusiveMatchError):
-                    match_property(self.property("key", "x", operator), {})
+                with self.assertRaises(InconclusiveMatchError) as ctx:
+                    match_property(self.property("key", value, operator), {})
+                self.assertEqual(
+                    ctx.exception.reason, UnresolvedFlagReason.MISSING_CONTEXT
+                )
 
     def test_match_properties_regex(self):
         property_a = self.property(key="key", value=r"\.com$", operator="regex")
@@ -7797,12 +8031,14 @@ class TestMatchProperties(unittest.TestCase):
         self.assertFalse(match_property(prop, {"version": "1.2.2"}))
         self.assertFalse(match_property(prop, {"version": "2.0.0"}))
 
-        # Pre-release suffix is stripped for comparison
-        self.assertTrue(match_property(prop, {"version": "1.2.3-alpha.1"}))
+        # Pre-release and build metadata distinguish versions on direct equality
+        self.assertFalse(match_property(prop, {"version": "1.2.3-alpha.1"}))
+        self.assertFalse(match_property(prop, {"version": "1.2.3+build.7"}))
 
-        # Partial versions default missing parts to 0
+        # Partial versions default missing parts to 0 and JSON numbers are supported
         prop_partial = self.property(key="version", value="1.2", operator="semver_eq")
         self.assertTrue(match_property(prop_partial, {"version": "1.2.0"}))
+        self.assertTrue(match_property(prop_partial, {"version": 1.2}))
         self.assertFalse(match_property(prop_partial, {"version": "1.2.1"}))
 
     def test_match_properties_semver_neq(self):
@@ -7810,6 +8046,8 @@ class TestMatchProperties(unittest.TestCase):
         self.assertFalse(match_property(prop, {"version": "1.2.3"}))
         self.assertTrue(match_property(prop, {"version": "1.2.4"}))
         self.assertTrue(match_property(prop, {"version": "2.0.0"}))
+        # Invalid property version is a definitive no-match even for semver_neq
+        self.assertFalse(match_property(prop, {"version": "not-a-version"}))
 
     def test_match_properties_semver_gt(self):
         prop = self.property(key="version", value="1.2.3", operator="semver_gt")
@@ -7819,6 +8057,13 @@ class TestMatchProperties(unittest.TestCase):
         self.assertFalse(match_property(prop, {"version": "1.2.3"}))
         self.assertFalse(match_property(prop, {"version": "1.2.2"}))
         self.assertFalse(match_property(prop, {"version": "0.9.0"}))
+
+        # Build metadata participates in direct ordering
+        prop_build = self.property(
+            key="version", value="1.2.3+build.1", operator="semver_gt"
+        )
+        self.assertTrue(match_property(prop_build, {"version": "1.2.3+build.2"}))
+        self.assertFalse(match_property(prop_build, {"version": "1.2.3"}))
 
     def test_match_properties_semver_gte(self):
         prop = self.property(key="version", value="1.2.3", operator="semver_gte")
@@ -7855,6 +8100,17 @@ class TestMatchProperties(unittest.TestCase):
         self.assertFalse(match_property(prop, {"version": "1.2.2"}))
         self.assertFalse(match_property(prop, {"version": "2.0.0"}))
 
+        # ~1 pads to ~1.0.0 (>=1.0.0 <1.1.0)
+        prop_major = self.property(key="version", value="1", operator="semver_tilde")
+        self.assertTrue(match_property(prop_major, {"version": "1.0.5"}))
+        self.assertFalse(match_property(prop_major, {"version": "1.1.0"}))
+
+        # Range matching ignores build metadata
+        prop_build = self.property(
+            key="version", value="1.2.3+build.7", operator="semver_tilde"
+        )
+        self.assertTrue(match_property(prop_build, {"version": "1.2.4+other"}))
+
     def test_match_properties_semver_caret(self):
         # ^1.2.3 means >=1.2.3 <2.0.0
         prop = self.property(key="version", value="1.2.3", operator="semver_caret")
@@ -7882,6 +8138,11 @@ class TestMatchProperties(unittest.TestCase):
         self.assertFalse(match_property(prop_zero_minor, {"version": "0.0.4"}))
         self.assertFalse(match_property(prop_zero_minor, {"version": "0.1.0"}))
 
+        # ^0 pads to ^0.0.0 (matches 0.0.0 only)
+        prop_zero = self.property(key="version", value="0", operator="semver_caret")
+        self.assertTrue(match_property(prop_zero, {"version": "0.0.0"}))
+        self.assertFalse(match_property(prop_zero, {"version": "0.0.1"}))
+
     def test_match_properties_semver_wildcard(self):
         # 1.2.* means >=1.2.0 <1.3.0
         prop = self.property(key="version", value="1.2.*", operator="semver_wildcard")
@@ -7892,22 +8153,46 @@ class TestMatchProperties(unittest.TestCase):
         self.assertFalse(match_property(prop, {"version": "1.1.9"}))
         self.assertFalse(match_property(prop, {"version": "2.0.0"}))
 
-        # 1.* means >=1.0.0 <2.0.0
-        prop_major = self.property(
-            key="version", value="1.*", operator="semver_wildcard"
+        # 1.* and 1.*.* mean >=1.0.0 <2.0.0
+        for pattern in ("1.*", "1.*.*", "1.x", "1.X"):
+            prop_major = self.property(
+                key="version", value=pattern, operator="semver_wildcard"
+            )
+            self.assertTrue(match_property(prop_major, {"version": "1.0.0"}))
+            self.assertTrue(match_property(prop_major, {"version": "1.99.99"}))
+            self.assertFalse(match_property(prop_major, {"version": "2.0.0"}))
+            self.assertFalse(match_property(prop_major, {"version": "0.9.0"}))
+
+        # Bare wildcard (*, x, X) matches any non-prerelease version
+        for pattern in ("*", "x", "X"):
+            prop_any = self.property(
+                key="version", value=pattern, operator="semver_wildcard"
+            )
+            self.assertTrue(match_property(prop_any, {"version": "0.0.0"}))
+            self.assertTrue(match_property(prop_any, {"version": "9.8.7"}))
+            self.assertFalse(match_property(prop_any, {"version": "1.2.3-beta.1"}))
+
+        # Without a wildcard token, uses caret semantics (1.2 -> >=1.2.0 <2.0.0,
+        # 0 -> >=0.0.0 <1.0.0 without padding)
+        prop_bare = self.property(
+            key="version", value="1.2", operator="semver_wildcard"
         )
-        self.assertTrue(match_property(prop_major, {"version": "1.0.0"}))
-        self.assertTrue(match_property(prop_major, {"version": "1.99.99"}))
-        self.assertFalse(match_property(prop_major, {"version": "2.0.0"}))
-        self.assertFalse(match_property(prop_major, {"version": "0.9.0"}))
+        self.assertTrue(match_property(prop_bare, {"version": "1.9.0"}))
+        self.assertFalse(match_property(prop_bare, {"version": "1.1.0"}))
+
+        prop_bare_zero = self.property(
+            key="version", value="0", operator="semver_wildcard"
+        )
+        self.assertTrue(match_property(prop_bare_zero, {"version": "0.5.0"}))
+        self.assertFalse(match_property(prop_bare_zero, {"version": "1.0.0"}))
 
     def test_match_properties_semver_with_prerelease(self):
-        # Pre-release suffixes are stripped before comparison
+        # Standard SemVer pre-release ordering
         prop = self.property(key="version", value="1.2.3", operator="semver_gt")
         self.assertTrue(match_property(prop, {"version": "1.3.0-beta.1"}))
+        self.assertFalse(match_property(prop, {"version": "1.2.3-beta.1"}))
         self.assertFalse(match_property(prop, {"version": "1.2.2-rc.1"}))
 
-        # Flag value can also have pre-release suffix
         prop_pre = self.property(
             key="version", value="1.2.3-alpha", operator="semver_gte"
         )
@@ -7915,18 +8200,59 @@ class TestMatchProperties(unittest.TestCase):
         self.assertTrue(match_property(prop_pre, {"version": "2.0.0"}))
         self.assertFalse(match_property(prop_pre, {"version": "1.2.2"}))
 
+        prop_alpha9 = self.property(
+            key="version", value="1.2.3-alpha.9", operator="semver_gt"
+        )
+        self.assertTrue(match_property(prop_alpha9, {"version": "1.2.3-alpha.10"}))
+
+        # Range prerelease admission: matches only when range names a prerelease
+        # for the same major.minor.patch tuple
+        self.assertFalse(
+            match_property(
+                self.property(key="version", value="1.2.3", operator="semver_tilde"),
+                {"version": "1.2.4-beta.1"},
+            )
+        )
+        self.assertFalse(
+            match_property(
+                self.property(key="version", value="1.2.3", operator="semver_caret"),
+                {"version": "1.3.0-beta.1"},
+            )
+        )
+        self.assertFalse(
+            match_property(
+                self.property(key="version", value="1.2.*", operator="semver_wildcard"),
+                {"version": "1.2.4-beta.1"},
+            )
+        )
+        self.assertTrue(
+            match_property(
+                self.property(
+                    key="version", value="1.2.3-beta.1", operator="semver_tilde"
+                ),
+                {"version": "1.2.3-beta.2"},
+            )
+        )
+        self.assertFalse(
+            match_property(
+                self.property(
+                    key="version", value="1.2.3-beta.1", operator="semver_tilde"
+                ),
+                {"version": "1.2.4-beta.1"},
+            )
+        )
+
     def test_match_properties_semver_edge_cases(self):
-        """Test semver parsing handles v-prefix, whitespace, and other common formats."""
+        """Test semver parsing handles v-prefix, whitespace, and invalid formats."""
         prop = self.property(key="version", value="1.2.3", operator="semver_eq")
 
-        # v-prefix: "v1.2.3" -> extracts "1.2.3"
+        # Lowercase v-prefix is stripped before trimming whitespace
         self.assertTrue(match_property(prop, {"version": "v1.2.3"}))
-
-        # Leading space: " 1.2.3" -> extracts "1.2.3"
+        self.assertTrue(match_property(prop, {"version": "v 1.2.3"}))
         self.assertTrue(match_property(prop, {"version": " 1.2.3"}))
-
-        # Trailing space: "1.2.3 " -> extracts "1.2.3"
         self.assertTrue(match_property(prop, {"version": "1.2.3 "}))
+        self.assertFalse(match_property(prop, {"version": " v1.2.3 "}))
+        self.assertFalse(match_property(prop, {"version": "V1.2.3"}))
 
         # Flag value with v-prefix
         prop_v = self.property(key="version", value="v1.2.3", operator="semver_eq")
@@ -7940,20 +8266,15 @@ class TestMatchProperties(unittest.TestCase):
         self.assertTrue(match_property(prop_gt_min, {"version": "0.0.1"}))
         self.assertFalse(match_property(prop_gt_min, {"version": "0.0.0"}))
 
-        # 4-part version: regex extracts "1.2.3.4" -> takes first 3 parts
-        prop_four = self.property(key="version", value="1.2.3", operator="semver_eq")
-        self.assertTrue(match_property(prop_four, {"version": "1.2.3.4"}))
-
-        # Truly invalid values raise InconclusiveMatchError
-        with self.assertRaises(InconclusiveMatchError):
-            match_property(prop, {"version": "abc"})
-
-        with self.assertRaises(InconclusiveMatchError):
-            match_property(prop, {"version": ""})
-
-        # Leading dot: ".1.2.3" -> invalid, empty first component
-        with self.assertRaises(InconclusiveMatchError):
-            match_property(prop, {"version": ".1.2.3"})
+        # More than 3 core components and invalid syntax are definitive no-matches
+        self.assertFalse(match_property(prop, {"version": "1.2.3.4"}))
+        self.assertFalse(match_property(prop, {"version": "abc"}))
+        self.assertFalse(match_property(prop, {"version": ""}))
+        self.assertFalse(match_property(prop, {"version": ".1.2.3"}))
+        self.assertFalse(match_property(prop, {"version": "1.2.3-"}))
+        self.assertFalse(match_property(prop, {"version": "1.2.3+"}))
+        self.assertFalse(match_property(prop, {"version": "1.2.3-rc.01"}))
+        self.assertFalse(match_property(prop, {"version": "18446744073709551616.0.0"}))
 
         # Caret with v-prefix in flag value
         prop_caret_v = self.property(
@@ -7972,39 +8293,53 @@ class TestMatchProperties(unittest.TestCase):
     def test_match_properties_semver_invalid_values(self):
         prop = self.property(key="version", value="1.2.3", operator="semver_eq")
 
-        # Invalid person property value
-        with self.assertRaises(InconclusiveMatchError):
-            match_property(prop, {"version": "not-a-version"})
+        # Invalid person property value returns False (no fallback)
+        self.assertFalse(match_property(prop, {"version": "not-a-version"}))
 
-        # Missing key
+        # Missing key stays inconclusive
         with self.assertRaises(InconclusiveMatchError):
             match_property(prop, {"other_key": "1.2.3"})
 
-        # None override value returns False (handled before semver logic)
+        # None override value returns False
         self.assertFalse(match_property(prop, {"version": None}))
 
-        # Invalid flag value
-        prop_bad = self.property(key="version", value="not-valid", operator="semver_gt")
-        with self.assertRaises(InconclusiveMatchError):
-            match_property(prop_bad, {"version": "1.2.3"})
+        # Invalid flag values raise InconclusiveMatchError (unsupported_definition)
+        for operator, bad_flag in (
+            ("semver_gt", "not-valid"),
+            ("semver_eq", "1.2.3-"),
+            ("semver_tilde", "1.2.*"),
+            ("semver_caret", "1.2.*"),
+            ("semver_wildcard", "1.*.3"),
+            ("semver_wildcard", "*.*"),
+            ("semver_gt", None),
+        ):
+            prop_bad = self.property(key="version", value=bad_flag, operator=operator)
+            with self.assertRaises(InconclusiveMatchError) as exc:
+                match_property(prop_bad, {"version": "1.2.3"})
+            self.assertEqual(
+                exc.exception.reason, UnresolvedFlagReason.UNSUPPORTED_DEFINITION
+            )
 
-    # Semver 2.0.0 §2: numeric identifiers MUST NOT include leading zeros.
+    # Leading zeros in ASCII numeric core components are stripped to match the flags
+    # service and sdk-specs (e.g., mobile versions like "3.08" -> "3.8.0").
     @parameterized.expand(
         [
-            ("major", "01.2.3"),
-            ("minor", "1.02.3"),
-            ("patch", "1.2.03"),
-            ("all_components", "01.02.03"),
-            ("two_digit_minor", "1.07.3"),
-            ("triple_zero_major", "001.2.3"),
+            ("major", "01.2.3", "1.2.3"),
+            ("minor", "1.02.3", "1.2.3"),
+            ("patch", "1.2.03", "1.2.3"),
+            ("all_components", "01.02.03", "1.2.3"),
+            ("two_digit_minor", "v1.02", "1.2.0"),
+            ("mobile_two_part", "3.08", "3.8.0"),
+            ("triple_zero_major", "001.2.3", "1.2.3"),
         ]
     )
-    def test_match_properties_semver_rejects_leading_zero_override_value(
-        self, _name, bad_value
+    def test_match_properties_semver_strips_leading_zero_override_value(
+        self, _name, override_value, expected_version
     ):
-        prop = self.property(key="version", value="1.2.3", operator="semver_eq")
-        with self.assertRaises(InconclusiveMatchError):
-            match_property(prop, {"version": bad_value})
+        prop = self.property(
+            key="version", value=expected_version, operator="semver_eq"
+        )
+        self.assertTrue(match_property(prop, {"version": override_value}))
 
     @parameterized.expand(
         [
@@ -8019,18 +8354,205 @@ class TestMatchProperties(unittest.TestCase):
 
     @parameterized.expand(
         [
-            ("semver_gt", "01.2.3"),
-            ("semver_caret", "1.07.0"),
-            ("semver_tilde", "1.07.0"),
-            ("semver_wildcard", "01.*"),
+            ("semver_eq", "01.2.3", "1.2.3"),
+            ("semver_caret", "1.07.0", "1.7.5"),
+            ("semver_tilde", "1.07.0", "1.7.5"),
+            ("semver_wildcard", "01.02.*", "1.2.5"),
         ]
     )
-    def test_match_properties_semver_rejects_leading_zero_flag_value(
+    def test_match_properties_semver_strips_leading_zero_flag_value(
+        self, operator, flag_value, override_value
+    ):
+        prop = self.property(key="version", value=flag_value, operator=operator)
+        self.assertTrue(match_property(prop, {"version": override_value}))
+
+    # Semver numeric identifiers are ASCII digits only; non-ASCII digits are invalid
+    # property versions (definitive False) and invalid filter values (inconclusive).
+    @parameterized.expand(
+        [
+            ("arabic_indic_major_gt", "semver_gt", "\u0661\u0662.0.0"),
+            ("arabic_indic_minor_gt", "semver_gt", "1.\u0662.0"),
+            ("fullwidth_patch_gt", "semver_gt", "1.2.\uff13"),
+            ("arabic_indic_major_neq", "semver_neq", "\u0661\u0662.0.0"),
+            ("arabic_indic_leading_zero", "semver_eq", "\u0660\u0661.0.0"),
+        ]
+    )
+    def test_match_properties_semver_rejects_non_ascii_digits_override_value(
+        self, _name, operator, bad_value
+    ):
+        prop = self.property(key="version", value="1.0.0", operator=operator)
+        self.assertFalse(match_property(prop, {"version": bad_value}))
+
+    @parameterized.expand(
+        [
+            ("semver_gt", "\u0661\u0662.0.0"),
+            ("semver_caret", "1.\u0662.0"),
+            ("semver_tilde", "1.\u0662.0"),
+            ("semver_wildcard", "\uff11.*"),
+        ]
+    )
+    def test_match_properties_semver_rejects_non_ascii_digits_flag_value(
         self, operator, flag_value
     ):
         prop = self.property(key="version", value=flag_value, operator=operator)
-        with self.assertRaises(InconclusiveMatchError):
+        with self.assertRaises(InconclusiveMatchError) as exc:
             match_property(prop, {"version": "1.2.0"})
+        self.assertEqual(
+            exc.exception.reason, UnresolvedFlagReason.UNSUPPORTED_DEFINITION
+        )
+
+    def test_parse_semver_public_helper(self):
+        from posthog.feature_flags import parse_semver
+
+        self.assertEqual(parse_semver("1.2.3"), (1, 2, 3))
+        self.assertEqual(parse_semver("v1.02"), (1, 2, 0))
+        self.assertEqual(parse_semver("3.08"), (3, 8, 0))
+        self.assertEqual(parse_semver("1.2.3-beta.1+build.7"), (1, 2, 3))
+        for bad in (
+            "\u0661\u0662.0.0",
+            "1.2.\uff13",
+            "1.2.3.4",
+            "1.2.3-",
+            "1.2.3+",
+            "1.2.3-rc.01",
+            " v1.2.3 ",
+            "V1.2.3",
+            "not-a-version",
+        ):
+            with self.assertRaises(ValueError):
+                parse_semver(bad)
+
+    @parameterized.expand(
+        [
+            ("version_object", "semver_gte", _VersionObject("1.2.3"), True),
+            ("version_object_in_range", "semver_caret", _VersionObject("1.2.3"), True),
+            ("version_object_below", "semver_gte", _VersionObject("1.1.9"), False),
+            ("decimal", "semver_gte", Decimal("1.2"), True),
+            ("object_without_version", "semver_gte", object(), False),
+            ("object_without_version_neq", "semver_neq", object(), False),
+            ("non_finite_float", "semver_gte", float("nan"), False),
+        ]
+    )
+    @mock.patch("posthog.client.flags")
+    def test_semver_non_json_property_uses_its_string_form(
+        self, _name, operator, value, expected, patch_flags
+    ):
+        client = Client(FAKE_TEST_API_KEY, send=False)
+        self.addCleanup(client.shutdown)
+        client.feature_flags = [
+            {
+                "id": 1,
+                "key": "semver-flag",
+                "active": True,
+                "filters": {
+                    "groups": [
+                        {
+                            "properties": [
+                                {
+                                    "key": "version",
+                                    "type": "person",
+                                    "value": "1.2.0",
+                                    "operator": operator,
+                                }
+                            ],
+                            "rollout_percentage": 100,
+                        }
+                    ]
+                },
+            }
+        ]
+
+        self.assertIs(
+            client.get_feature_flag(
+                "semver-flag", "user", person_properties={"version": value}
+            ),
+            expected,
+        )
+        patch_flags.assert_not_called()
+
+    @mock.patch("posthog.client.flags")
+    def test_semver_invalid_property_resolves_locally_without_fallback(
+        self, patch_flags
+    ):
+        client = Client(FAKE_TEST_API_KEY, send=False)
+        try:
+            client.feature_flags = [
+                {
+                    "id": 1,
+                    "name": "Semver flag",
+                    "key": "semver-flag",
+                    "active": True,
+                    "filters": {
+                        "groups": [
+                            {
+                                "properties": [
+                                    {
+                                        "key": "version",
+                                        "type": "person",
+                                        "value": "3.8.0",
+                                        "operator": "semver_gte",
+                                    }
+                                ],
+                                "rollout_percentage": 100,
+                            }
+                        ]
+                    },
+                },
+                {
+                    "id": 2,
+                    "name": "Bad semver filter",
+                    "key": "semver-bad-filter",
+                    "active": True,
+                    "filters": {
+                        "groups": [
+                            {
+                                "properties": [
+                                    {
+                                        "key": "version",
+                                        "type": "person",
+                                        "value": "\u0661\u0662.0.0",
+                                        "operator": "semver_gt",
+                                    }
+                                ],
+                                "rollout_percentage": 100,
+                            }
+                        ]
+                    },
+                },
+            ]
+
+            for bad_version in ("\u0661\u0662.0.0", "not-a-version"):
+                self.assertFalse(
+                    client.get_feature_flag(
+                        "semver-flag",
+                        "user-1",
+                        person_properties={"version": bad_version},
+                        send_feature_flag_events=False,
+                    )
+                )
+                evaluated = client.evaluate_flags(
+                    "user-1",
+                    person_properties={"version": bad_version},
+                    only_evaluate_locally=True,
+                )
+                self.assertFalse(evaluated.get_flag("semver-flag"))
+                self.assertEqual(
+                    dict(evaluated.unresolved_flags),
+                    {"semver-bad-filter": UnresolvedFlagReason.UNSUPPORTED_DEFINITION},
+                )
+
+            # Leading zeros normalize locally without fallback
+            self.assertTrue(
+                client.get_feature_flag(
+                    "semver-flag",
+                    "user-1",
+                    person_properties={"version": "3.08"},
+                    send_feature_flag_events=False,
+                )
+            )
+            patch_flags.assert_not_called()
+        finally:
+            client.shutdown()
 
     def test_unknown_operator(self):
         property_a = self.property(key="key", value="2022-05-01", operator="is_unknown")

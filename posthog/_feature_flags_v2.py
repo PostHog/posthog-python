@@ -25,9 +25,9 @@ flags service, not to ``False`` or to the flag default. :func:`_evaluate_definit
 does that for the client: it turns a result into the record a ``/flags?v=4`` response
 gives, and anything else into the unresolved reason of the client's fallback.
 
-The ``exact`` and text operators and regular expressions use the helpers of the version
-1 evaluator, which already follow the flags service. Numbers, semantic versions and
-dates are matched here, because version 1 reads them differently. Where Python cannot
+The ``exact``, text, regular-expression and semantic-version operators use the helpers
+of the version 1 evaluator, which already follow the flags service. Numbers and dates
+are matched here, because version 1 reads them differently. Where Python cannot
 reproduce the flags service, such as a date in a form only the service reads, the
 result is inconclusive.
 
@@ -62,16 +62,26 @@ from typing import (
 )
 
 from .feature_flags import (
+    _MAX_U64,
+    _WHITESPACE,
     InconclusiveMatchError,
     _ascii_lower,
+    _canonical_version,
     _compile_regex,
     _is_config_version_1,
+    _is_u64,
     _match_exact_property,
     _match_regex,
     _match_text_property,
+    _parse_requirement,
+    _parse_version,
+    _satisfies,
+    _strip_leading_zeros,
     _subtract_months,
     _subtract_years,
+    _trim_version,
     _value_to_string,
+    _version_key,
 )
 from .types import (
     FeatureFlag,
@@ -96,7 +106,6 @@ _MAX_SAFE_INTEGER = 9_007_199_254_740_991
 _MAX_OBJECT_DEPTH = 20
 # The reference's JSON reader gives up on deeper nesting.
 _MAX_JSON_DEPTH = 127
-_MAX_U64 = 2**64 - 1
 _MIN_I64 = -(2**63)
 
 _CONFIG_FIELDS = frozenset(
@@ -1056,124 +1065,10 @@ def _read_numeric_string(text: str) -> Optional[float]:
 
 # --- Semantic versions ---------------------------------------------------------------
 #
-# The reference compares versions with full semantic version ordering, so a pre-release
-# sorts below its release, and a range matches a pre-release only when the range names
-# one for the same version.
+# Shared parsing, ordering and range matching live in ``feature_flags.py``. Config
+# version 2 adds its stricter filter-value admission rule here.
 
-# What the reference trims from a version string: the Unicode White_Space characters.
-# Python's str.strip() also trims U+001C to U+001F.
-_WHITESPACE = "".join(
-    map(
-        chr,
-        [*range(0x09, 0x0E), 0x20, 0x85, 0xA0, 0x1680, *range(0x2000, 0x200B)]
-        + [0x2028, 0x2029, 0x202F, 0x205F, 0x3000],
-    )
-)
-_INTEGER = "(?:0|[1-9][0-9]*)"
-_PRE_RELEASE_PART = f"(?:{_INTEGER}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
-_PRE_RELEASE = rf"{_PRE_RELEASE_PART}(?:\.{_PRE_RELEASE_PART})*"
-_BUILD = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
-_VERSION_PATTERN = re.compile(
-    rf"({_INTEGER})\.({_INTEGER})\.({_INTEGER})(?:-({_PRE_RELEASE}))?(?:\+({_BUILD}))?"
-)
-# A version requirement: a version that may end early, or in wildcard components.
-_REQUIREMENT_PATTERN = re.compile(
-    rf"(?P<major>{_INTEGER})"
-    rf"(?:(?P<any_minor>\.[xX*](?:\.[xX*])?)"
-    rf"|\.(?P<minor>{_INTEGER})"
-    rf"(?:(?P<any_patch>\.[xX*])"
-    rf"|\.(?P<patch>{_INTEGER})(?:-(?P<pre>{_PRE_RELEASE}))?(?:\+{_BUILD})?)?)?"
-)
 _UNSIGNED_INTEGER_PATTERN = re.compile(r"\+?([0-9]+)")
-
-
-class _Version(NamedTuple):
-    major: int
-    minor: int
-    patch: int
-    pre: str
-    build: str
-
-
-class _Requirement(NamedTuple):
-    """A version range. ``minor`` and ``patch`` are ``None`` where any number matches."""
-
-    kind: str  # "tilde", "caret" or "wildcard"
-    major: int
-    minor: Optional[int]
-    patch: Optional[int]
-    pre: str
-
-
-def _is_u64(digits: str) -> bool:
-    digits = digits.lstrip("0")
-    return len(digits) <= 20 and int(digits or "0") <= _MAX_U64
-
-
-def _parse_version(text: str) -> Optional[_Version]:
-    """Read a version the way the reference does, or ``None`` when it is not one.
-
-    One leading ``v`` is dropped, a missing minor or patch number is zero, and leading
-    zeros of the three numbers are ignored.
-    """
-    match = _VERSION_PATTERN.fullmatch(_canonical_version(_trim_version(text)))
-    if match is None or not all(_is_u64(number) for number in match.group(1, 2, 3)):
-        return None
-    major, minor, patch = (int(number) for number in match.group(1, 2, 3))
-    return _Version(major, minor, patch, match.group(4) or "", match.group(5) or "")
-
-
-def _trim_version(text: str) -> str:
-    return (text[1:] if text.startswith("v") else text).strip(_WHITESPACE)
-
-
-def _canonical_version(version: str) -> str:
-    suffix = re.search("[-+]", version)
-    core = version[: suffix.start()] if suffix else version
-    parts = [_strip_leading_zeros(part) for part in core.split(".")]
-    parts += ["0"] * (3 - len(parts))
-    return ".".join(parts) + version[len(core) :]
-
-
-def _strip_leading_zeros(part: str) -> str:
-    if not re.fullmatch("[0-9]+", part):
-        return part
-    return part.lstrip("0") or "0"
-
-
-def _pre_release_key(pre: str) -> Tuple[Any, ...]:
-    """Order pre-releases: a release is above each of its pre-releases."""
-    if pre == "":
-        return (1,)
-    # A numeric part is below a text part, and numeric parts compare as numbers.
-    return (
-        0,
-        [
-            (0, len(part), part) if part.isdigit() else (1, part)
-            for part in pre.split(".")
-        ],
-    )
-
-
-def _build_key(build: str) -> List[Tuple[Any, ...]]:
-    parts: List[Tuple[Any, ...]] = []
-    for part in build.split("."):
-        if part == "" or part.isdigit():
-            digits = part.lstrip("0")
-            parts.append((0, len(digits), digits, len(part)))
-        else:
-            parts.append((1, part))
-    return parts
-
-
-def _version_key(version: _Version) -> Tuple[Any, ...]:
-    return (
-        version.major,
-        version.minor,
-        version.patch,
-        _pre_release_key(version.pre),
-        _build_key(version.build),
-    )
 
 
 def _read_semver_filter(name: str, text: str) -> Any:
@@ -1206,26 +1101,6 @@ def _is_plain_number(text: str) -> bool:
     return number is not None and _is_u64(number.group(1))
 
 
-def _parse_requirement(text: str, kind: Optional[str]) -> Optional[_Requirement]:
-    match = _REQUIREMENT_PATTERN.fullmatch(text)
-    if match is None:
-        return None
-    major, minor, patch = match.group("major", "minor", "patch")
-    if not all(_is_u64(number) for number in (major, minor, patch) if number):
-        return None
-    if kind is None:
-        # Without a wildcard the reference reads a bare version as a caret range.
-        wildcard = match.group("any_minor") or match.group("any_patch")
-        kind = "wildcard" if wildcard else "caret"
-    return _Requirement(
-        kind,
-        int(major),
-        int(minor) if minor else None,
-        int(patch) if patch else None,
-        match.group("pre") or "",
-    )
-
-
 def _match_semver(predicate: _Predicate, value: Any) -> bool:
     text = _value_to_string(value, UnresolvedFlagReason.MISSING_CONTEXT)
     version = _parse_version(text)
@@ -1239,52 +1114,6 @@ def _match_semver(predicate: _Predicate, value: Any) -> bool:
             f"The filter value for '{predicate.key}' is not a version range"
         )
     return _satisfies(version, predicate.operand)
-
-
-def _satisfies(version: _Version, requirement: _Requirement) -> bool:
-    if not _in_range(version, requirement):
-        return False
-    # A pre-release matches only a range that names a pre-release of the same version.
-    return version.pre == "" or (
-        requirement.pre != "" and version[:3] == requirement[1:4]
-    )
-
-
-def _in_range(version: _Version, requirement: _Requirement) -> bool:
-    kind, major, minor, patch, pre = requirement
-    if version.major != major:
-        return False
-    if kind == "wildcard":
-        return (
-            minor in (None, version.minor)
-            and patch in (None, version.patch)
-            and version.pre == pre
-        )
-    reached = _pre_release_key(version.pre) >= _pre_release_key(pre)
-    if kind == "tilde":
-        if minor is not None and version.minor != minor:
-            return False
-        if patch is not None and version.patch != patch:
-            return version.patch > patch
-        return reached
-    # A caret range keeps the leftmost number that is not zero.
-    if minor is None:
-        return True
-    if patch is None:
-        return version.minor >= minor if major > 0 else version.minor == minor
-    if major > 0:
-        if version.minor != minor:
-            return version.minor > minor
-        if version.patch != patch:
-            return version.patch > patch
-    elif minor > 0:
-        if version.minor != minor:
-            return False
-        if version.patch != patch:
-            return version.patch > patch
-    elif (version.minor, version.patch) != (minor, patch):
-        return False
-    return reached
 
 
 # --- Dates ---------------------------------------------------------------------------

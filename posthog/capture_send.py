@@ -32,7 +32,6 @@ import time
 import zlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from gzip import GzipFile
 from io import BytesIO
 from typing import TYPE_CHECKING, NamedTuple, Optional, Sequence
@@ -53,6 +52,7 @@ from ._event_limit import (
     EventLimit,
     parse_max_event_bytes,
 )
+from .request import _parse_retry_after
 from posthog.capture_compression import CaptureCompression, _zstandard
 from posthog.capture_event import _build_v1_batch_body, _to_v1_event
 from posthog.request import (
@@ -305,21 +305,6 @@ def _capture_loss_message(error: Exception, batch_size: int, endpoint: str) -> s
     if status is not None:
         detail = f"{detail} (status={status})"
     return f"{count} event(s) not persisted by {endpoint}: {detail}"
-
-
-def _parse_retry_after(header_value: Optional[str]) -> Optional[float]:
-    """Parse a ``Retry-After`` header (delta-seconds or HTTP-date) to seconds."""
-    if not header_value:
-        return None
-    try:
-        return float(header_value)
-    except (ValueError, TypeError):
-        pass
-    try:
-        delta = parsedate_to_datetime(header_value) - datetime.now(timezone.utc)
-        return max(0.0, delta.total_seconds())
-    except (ValueError, TypeError):
-        return None
 
 
 def _compress_v1(

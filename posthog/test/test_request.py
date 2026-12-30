@@ -7,6 +7,7 @@ from uuid import UUID
 
 import pytest
 import requests
+from freezegun import freeze_time
 from parameterized import parameterized
 
 import posthog.request as request_module
@@ -414,6 +415,23 @@ class TestGet(unittest.TestCase):
         ("https://eu.posthog.com/", "https://eu.i.posthog.com"),
         ("https://us.posthog.com/", "https://us.i.posthog.com"),
         (" \nhttps://eu.posthog.com/\t ", "https://eu.i.posthog.com"),
+        # The same Cloud origin spelled differently still routes to ingestion:
+        # hostnames are case-insensitive and :443 is the default https port.
+        ("https://US.POSTHOG.COM", "https://us.i.posthog.com"),
+        ("HTTPS://eu.posthog.com", "https://eu.i.posthog.com"),
+        ("https://eu.posthog.com:443/", "https://eu.i.posthog.com"),
+        ("https://us.i.posthog.com/", "https://us.i.posthog.com"),
+        ("https://us.i.posthog.com:443", "https://us.i.posthog.com"),
+        # Non-origin spellings (path, credentials, query, fragment, non-default
+        # port, non-https, or invalid port) are kept as configured without raising.
+        ("https://us.posthog.com//", "https://us.posthog.com//"),
+        ("https://us.posthog.com/custom", "https://us.posthog.com/custom"),
+        ("https://us.posthog.com:8443", "https://us.posthog.com:8443"),
+        ("http://us.posthog.com", "http://us.posthog.com"),
+        ("https://user:pass@us.posthog.com", "https://user:pass@us.posthog.com"),
+        ("https://us.posthog.com?a=1", "https://us.posthog.com?a=1"),
+        ("https://us.posthog.com#frag", "https://us.posthog.com#frag"),
+        ("https://us.posthog.com:notaport", "https://us.posthog.com:notaport"),
         (" \n\t ", "https://us.i.posthog.com"),
         (None, "https://us.i.posthog.com"),
     ],
@@ -801,6 +819,18 @@ def test_post_serializes_non_finite_floats_as_null():
             {"n": float("nan"), "l": [float("inf"), (float("-inf"), 2.5)]},
             '{"n": null, "l": [null, [null, 2.5]]}',
         ),
+        (
+            {float("inf"): 1, float("nan"): 2, "nested": {float("-inf"): 3}},
+            '{"Infinity": 1, "NaN": 2, "nested": {"-Infinity": 3}}',
+        ),
+        (
+            {float("nan"): 1, float("nan"): 2, "Infinity": "a", float("inf"): "b"},
+            '{"NaN": 2, "Infinity": "b"}',
+        ),
+        (
+            {float("inf"): float("nan")},
+            '{"Infinity": null}',
+        ),
     ],
 )
 def test_datetime_serializer_writes_non_finite_floats_as_null(
@@ -817,5 +847,102 @@ def test_datetime_serializer_copies_only_events_with_non_finite_floats():
     ) as copy:
         json.dumps({"n": [1.5]}, cls=DatetimeSerializer, allow_nan=False)
         copy.assert_not_called()
+        json.dumps({1.5: "ok"}, cls=DatetimeSerializer, allow_nan=False)
+        copy.assert_not_called()
         json.dumps({"n": [float("nan")]}, cls=DatetimeSerializer, allow_nan=False)
         copy.assert_called()
+
+
+@pytest.mark.parametrize(
+    "header_value, expected",
+    [
+        ("12", 12.0),
+        ("0", 0.0),
+        ("-5", 0.0),
+        ("nan", None),
+        ("NaN", None),
+        ("inf", None),
+        ("-inf", None),
+        ("not-a-date", None),
+    ],
+)
+def test_retry_after_parsers_clamp_negative_and_reject_non_finite(
+    header_value, expected
+):
+    from posthog.capture_send import _parse_retry_after
+    from posthog.request import _response_retry_after
+
+    res = requests.Response()
+    res.headers["Retry-After"] = header_value
+
+    assert _parse_retry_after(header_value) == expected
+    assert _response_retry_after(res) == expected
+
+
+def test_retry_after_parsers_accept_rfc5322_negative_zero_utc_offset():
+    from posthog.capture_send import _parse_retry_after
+    from posthog.request import _response_retry_after
+
+    # RFC 5322 "-0000" yields a naive datetime from email.utils.parsedate_to_datetime.
+    header_value = "Wed, 21 Oct 2026 07:28:00 -0000"
+    res = requests.Response()
+    res.headers["Retry-After"] = header_value
+
+    with freeze_time("2026-10-21T07:27:30Z"):
+        assert _parse_retry_after(header_value) == 30.0
+        assert _response_retry_after(res) == 30.0
+
+
+@pytest.mark.parametrize(
+    "header_value",
+    [
+        "Wed, 21 Oct 2026 07:28:00 +9999999999999",
+        "1 Jan 9999999999999999999999 00:00:00 GMT",
+    ],
+)
+def test_retry_after_parsers_handle_overflow_dates(header_value):
+    from posthog.capture_send import _parse_retry_after
+    from posthog.request import _response_retry_after
+
+    res = requests.Response()
+    res.headers["Retry-After"] = header_value
+
+    assert _parse_retry_after(header_value) is None
+    assert _response_retry_after(res) is None
+
+
+@pytest.mark.parametrize("exc_cls", [OverflowError, IndexError])
+def test_retry_after_parsers_catch_overflow_and_index_error(exc_cls):
+    from posthog.capture_send import _parse_retry_after
+    from posthog.request import _response_retry_after
+
+    res = requests.Response()
+    res.headers["Retry-After"] = "Wed, 21 Oct 2026 07:28:00 GMT"
+
+    with mock.patch("posthog.request.parsedate_to_datetime", side_effect=exc_cls):
+        assert _parse_retry_after(res.headers["Retry-After"]) is None
+        assert _response_retry_after(res) is None
+
+
+def test_process_response_sanitizes_non_finite_retry_after():
+    res = requests.Response()
+    res.status_code = 429
+    res.headers["Retry-After"] = "inf"
+    res._content = b'{"detail": "rate limited"}'
+
+    with pytest.raises(APIError) as exc_info:
+        request_module._process_response(res, "ok")
+
+    assert exc_info.value.retry_after is None
+
+
+def test_parse_v1_response_sanitizes_non_finite_retry_after():
+    from posthog.capture_send import _parse_v1_response
+
+    res = requests.Response()
+    res.status_code = 429
+    res.headers["Retry-After"] = "inf"
+    res._content = b'{"error": "rate limited"}'
+
+    parsed = _parse_v1_response(res)
+    assert parsed.retry_after is None

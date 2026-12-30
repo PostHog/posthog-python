@@ -665,6 +665,13 @@ class CallbackHandler(BaseCallbackHandler):
         )
         if exception_id:
             event_properties["$exception_event_id"] = exception_id
+        # before_send can enable privacy mode even when it drops the exception.
+        if _privacy_mode_enabled(self._ph_client, self._privacy_mode):
+            for key in {"$ai_input", "$ai_input_state"} & event_properties.keys():
+                event_properties[key] = None
+            event_properties["$ai_error"] = _format_ai_error(
+                self._ph_client, self._privacy_mode, exception, _stringify_exception
+            )
         return event_properties
 
     def _pop_run_and_capture_generation(
@@ -703,8 +710,8 @@ class CallbackHandler(BaseCallbackHandler):
         # The served tier comes from the response, because a requested tier can be refused.
         model_params = run.model_params
         served_tier = None
-        if isinstance(output, LLMResult) and isinstance(output.llm_output, dict):
-            served_tier = output.llm_output.get("service_tier")
+        if isinstance(output, LLMResult):
+            served_tier = _get_served_tier(output)
             if served_tier is not None:
                 model_params = {**(model_params or {}), "service_tier": served_tier}
 
@@ -854,6 +861,17 @@ def _extract_stop_reason(generation: Any) -> Optional[str]:
     return _responses_stop_reason(metadata)
 
 
+def _get_served_tier(output: LLMResult) -> Optional[str]:
+    tier = (output.llm_output or {}).get("service_tier")
+    if tier is None and output.generations and output.generations[-1]:
+        # Streamed and Responses API calls report the tier only on the message.
+        message = getattr(output.generations[-1][-1], "message", None)
+        metadata = getattr(message, "response_metadata", None)
+        if isinstance(metadata, dict):
+            tier = metadata.get("service_tier")
+    return tier
+
+
 def _extract_raw_response(last_response):
     """Extract the response from the last response of the LLM call."""
     # We return the text of the response if not empty
@@ -966,6 +984,14 @@ def _extract_thinking_tokens(usage: Any) -> Optional[int]:
     return None
 
 
+def _get_token_detail(details: dict, key: str) -> Optional[int]:
+    # langchain-openai prefixes these keys with the tier on flex and priority calls.
+    for name in (key, f"flex_{key}", f"priority_{key}"):
+        if details.get(name) is not None:
+            return details[name]
+    return None
+
+
 def _parse_usage_model(
     usage: Union[BaseModel, dict],
     provider: Optional[str] = None,
@@ -1017,20 +1043,26 @@ def _parse_usage_model(
         usage["input_token_details"], dict
     ):
         input_token_details = usage["input_token_details"]
-        parsed_usage["cache_write"] = input_token_details.get("cache_creation")
+        parsed_usage["cache_write"] = _get_token_detail(
+            input_token_details, "cache_creation"
+        )
         cache_write_ttl = _extract_cache_creation_ttl_breakdown(input_token_details)
         if cache_write_ttl is not None:
             cache_write_5m, cache_write_1h = cache_write_ttl
             parsed_usage["cache_write_5m"] = cache_write_5m
             parsed_usage["cache_write_1h"] = cache_write_1h
             parsed_usage["cache_write"] = cache_write_5m + cache_write_1h
-        parsed_usage["cache_read"] = input_token_details.get("cache_read")
+        parsed_usage["cache_read"] = _get_token_detail(
+            input_token_details, "cache_read"
+        )
 
     # Reasoning (OpenAI & langchain 0.3.9+)
     if "output_token_details" in usage and isinstance(
         usage["output_token_details"], dict
     ):
-        parsed_usage["reasoning"] = usage["output_token_details"].get("reasoning")
+        parsed_usage["reasoning"] = _get_token_detail(
+            usage["output_token_details"], "reasoning"
+        )
 
     # Anthropic reports the exact number of web searches of a response
     web_search_requests = _extract_web_search_requests(usage)

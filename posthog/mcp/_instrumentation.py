@@ -37,7 +37,7 @@ from ._context_parameters import (
 )
 from ._conversation_id import (
     add_conversation_id_to_schema,
-    build_prompt_back,
+    content_with_handle,
     resolve_conversation_id,
 )
 from ._error_classifier import classify_tool_error
@@ -706,10 +706,14 @@ class ToolCallLifecycle:
                 log(f"custom event dropped while settling a call: {err}")
 
     def virtual_result_texts(self, primary_text: str) -> List[str]:
-        """Build the text payload for an SDK virtual-tool result."""
+        """Build the text payload for an SDK virtual-tool result, with a minted
+        handle folded into it or appended, as for any tool's result."""
         if not self.conversation_id or not self.minted_conversation_id:
             return [primary_text]
-        return [primary_text, build_prompt_back(self.conversation_id)["text"]]
+        content = content_with_handle(
+            [{"type": "text", "text": primary_text}], self.conversation_id
+        )
+        return [block["text"] for block in content]
 
     def _anchored_conversation_id(self, delivered: bool) -> Optional[str]:
         if self.minted_conversation_id and not delivered:
@@ -823,21 +827,12 @@ class ToolCallLifecycle:
         duration_ms: float,
         *,
         conversation_id_delivered: bool,
-        tool_result: Any = None,
         error: Optional[BaseException] = None,
     ) -> None:
-        """``result`` is what the client gets, conversation handle included, and
-        ``tool_result`` the same result as the tool produced it, when the two can
-        differ. A failure is read from the latter: the handle is a fresh id in
-        every conversation, so it would split one recurring error into many."""
-        if tool_result is None:
-            tool_result = result
         conversation_id = self._anchored_conversation_id(conversation_id_delivered)
         session = await self.prepare_session(conversation_id)
         self._settle_custom_events(session)
         failure: Any = error
-        if failure is None and is_tool_result_error(tool_result):
-            failure = tool_result
         error_type: Optional[str] = None
         requests = input_requests(result, content=self.data.options.capture_responses)
         if requests is not None and not is_legacy_revision(self.protocol_version):

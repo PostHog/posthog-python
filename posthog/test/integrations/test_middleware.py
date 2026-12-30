@@ -273,6 +273,27 @@ class TestPosthogContextMiddleware(unittest.TestCase):
 
         self.assertEqual(tags["$current_url"], "http://example.com/a%3Fb/")
 
+    @parameterized.expand(
+        [
+            ("missing", None, None),
+            ("single", "203.0.113.5", "203.0.113.5"),
+            ("proxy_chain", "203.0.113.5, 10.0.0.1, 10.0.0.2", "203.0.113.5"),
+            ("no_spaces", "2001:db8::1,10.0.0.1", "2001:db8::1"),
+            ("padded", " 203.0.113.5 , 10.0.0.1", "203.0.113.5"),
+            ("empty_first_entry", ", 10.0.0.1", None),
+            ("blank", " ", None),
+        ]
+    )
+    def test_extract_tags_ip_is_first_forwarded_address(self, _name, header, expected):
+        with new_context():
+            headers = {} if header is None else {"X-Forwarded-For": header}
+            tags = self.create_middleware().extract_tags(MockRequest(headers=headers))
+
+        if expected is None:
+            self.assertNotIn("$ip", tags)
+        else:
+            self.assertEqual(tags["$ip"], expected)
+
     def test_extract_tags_partial_headers(self):
         """Test tag extraction with only some PostHog headers present"""
 

@@ -617,10 +617,18 @@ class PostHogTracingProcessor(TracingProcessor):
                 properties["$ai_cache_reporting_exclusive"] = False
         if cache_read_tokens:
             properties["$ai_cache_read_input_tokens"] = cache_read_tokens
-        if usage.get("cache_creation_input_tokens"):
-            properties["$ai_cache_creation_input_tokens"] = usage[
-                "cache_creation_input_tokens"
-            ]
+        cache_write_tokens = usage.get("cache_creation_input_tokens")
+        if not cache_write_tokens:
+            cache_write_tokens = _usage_detail(
+                usage,
+                ("input_tokens_details", "prompt_tokens_details"),
+                "cache_write_tokens",
+            )
+            if cache_write_tokens:
+                # input_tokens include cache writes too, with or without reads.
+                properties["$ai_cache_reporting_exclusive"] = False
+        if cache_write_tokens:
+            properties["$ai_cache_creation_input_tokens"] = cache_write_tokens
 
         # Extract stop reason from response if available
         response = getattr(span_data, "response", None)
@@ -800,9 +808,15 @@ class PostHogTracingProcessor(TracingProcessor):
             cache_read_tokens = _usage_detail(
                 usage, ("input_tokens_details",), "cached_tokens"
             )
+            cache_write_tokens = _usage_detail(
+                usage, ("input_tokens_details",), "cache_write_tokens"
+            )
             if cache_read_tokens:
                 properties["$ai_cache_read_input_tokens"] = cache_read_tokens
-                # Responses input_tokens include cached tokens.
+            if cache_write_tokens:
+                properties["$ai_cache_creation_input_tokens"] = cache_write_tokens
+            if cache_read_tokens or cache_write_tokens:
+                # Responses input_tokens include cache reads and writes.
                 properties["$ai_cache_reporting_exclusive"] = False
 
         # Extract output content from response
