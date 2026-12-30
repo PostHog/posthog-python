@@ -1,6 +1,7 @@
 """``classify_error`` and ``$mcp_error_expected`` (sdk-specs mcp-analytics
 "Failure capture")."""
 
+import asyncio
 import warnings
 
 import pytest
@@ -15,6 +16,7 @@ from posthog.mcp import (  # noqa: E402
     instrument,
     set_logger,
 )
+from posthog.mcp._internal import get_server_tracking_data  # noqa: E402
 from posthog.test.mcp._helpers import (  # noqa: E402
     FakeClient,
     events_named,
@@ -237,6 +239,13 @@ async def test_gets_the_exception_a_standalone_fastmcp_tool_raised():
             "not_found [redacted]",
             None,
         ),
+        (
+            ToolErrorClassification(
+                error_type="botocore.errorfactory.ResourceNotFoundException"
+            ),
+            "botocore.errorfactory.ResourceNotFoundException",
+            None,
+        ),
     ],
 )
 async def test_applies_only_what_the_classification_says(
@@ -287,6 +296,34 @@ async def test_a_broken_classifier_changes_nothing(classify):
     assert call["$mcp_error_type"] == "Error"
     assert "$mcp_error_expected" not in call
     assert len([m for m in messages if "classify_error" in m]) == 1
+    assert "classifier bug" not in "".join(messages)
+
+
+async def test_an_event_it_captures_belongs_to_the_failed_call():
+    captures = []
+
+    def classify(_failure):
+        captures.append(asyncio.ensure_future(analytics.capture("tool_failed")))
+
+    def fail_after_another_request_took_the_session():
+        get_server_tracking_data(
+            getattr(server, "_mcp_server", server)
+        ).session_id = "ses_other"
+        _raise_not_found()
+
+    server = _official_server(fail_after_another_request_took_the_session)
+    sink = FakeClient()
+    analytics = instrument(server, sink, MCPAnalyticsOptions(classify_error=classify))
+    async with await _official_client(server) as client:
+        await client.call_tool("get_record", {})
+    await flush_background()
+    await asyncio.gather(*captures)
+    await flush_background()
+
+    [call] = events_named(sink, "$mcp_tool_call")
+    [custom] = events_named(sink, "tool_failed")
+    assert call["properties"]["$session_id"] != "ses_other"
+    assert custom["properties"]["$session_id"] == call["properties"]["$session_id"]
 
 
 async def test_gets_the_placeholder_when_error_messages_are_off():

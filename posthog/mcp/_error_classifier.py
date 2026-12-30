@@ -11,11 +11,15 @@ from ._posthog_events import is_error_type, raised_by_tool, sent_error_details
 from ._sanitization import sanitize_event
 from ._truncation import truncate_event
 from .logger import log
+from .session import ResolvedSession, bind_in_tool_session
 from .types import ToolErrorClassification, ToolErrorContext
 
 
 def classify_tool_error(
-    event: Dict[str, Any], data: MCPAnalyticsData, error: Any
+    event: Dict[str, Any],
+    data: MCPAnalyticsData,
+    session: ResolvedSession,
+    error: Any,
 ) -> None:
     """Apply the host's classification to a failed ``$mcp_tool_call`` event. Call
     it once per call, after the failure is set on ``event``. A classifier that
@@ -41,15 +45,16 @@ def classify_tool_error(
         error_type, error_message = sent_error_details(
             truncate_event(sanitize_event(failure))
         )
-        # Host code, so the declared return type is not a guarantee.
-        classification: Any = classify(
-            ToolErrorContext(
-                tool_name=event.get("resource_name") or "",
-                error_type=error_type or "Error",
-                error_message=error_message or "",
-                error=raised_by_tool(error, event["error"]),
-            )
+        failed_call = ToolErrorContext(
+            tool_name=event.get("resource_name") or "",
+            error_type=error_type or "Error",
+            error_message=error_message or "",
+            error=raised_by_tool(error, event["error"]),
         )
+        # An event the classifier captures belongs to this call's session.
+        with bind_in_tool_session(data, session):
+            # Host code, so the declared return type is not a guarantee.
+            classification: Any = classify(failed_call)
         if classification is None:
             return
         if not isinstance(classification, ToolErrorClassification):
@@ -66,4 +71,5 @@ def classify_tool_error(
         if isinstance(classification.expected, bool):
             event["error_expected"] = classification.expected
     except Exception as err:  # noqa: BLE001 - analytics callbacks are isolated
-        log(f"Warning: classify_error failed: {err}")
+        # Not its message, which can repeat the tool's failure text.
+        log(f"Warning: classify_error raised {type(err).__name__}")

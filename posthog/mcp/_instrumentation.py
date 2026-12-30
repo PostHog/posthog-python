@@ -1046,7 +1046,7 @@ async def record_tool_call(
             event["error_type"] = error_type
             event["error_status"] = http_status(error)
             _set_error(event, error, data.options.capture_error_messages)
-            classify_tool_error(event, data, error)
+            classify_tool_error(event, data, session, error)
 
         props = await resolve_event_properties(data, request, extra)
         await _apply_event_options(data, event, request, extra)

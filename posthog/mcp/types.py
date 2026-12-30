@@ -213,7 +213,8 @@ class ToolErrorContext:
     # placeholder when `capture_error_messages` is off.
     error_message: str
     # The exception the tool raised, without the wrapper the MCP SDK puts around
-    # it, or else the `isError` result the tool returned.
+    # it, or else the `isError` result the tool returned. The client gets that same
+    # object, so treat it as read-only.
     error: Any
 
 

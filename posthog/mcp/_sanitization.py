@@ -934,7 +934,7 @@ def sanitize_free_text_value(value: Any) -> Any:
     number that holds an identifier becomes ``[redacted]``, so the text stays
     valid JSON."""
     return _sanitize_value_with(
-        value, _sanitize_free_text_leaf, _sanitize_free_text_key
+        value, _sanitize_free_text_leaf, _sanitize_free_text_name
     )
 
 
@@ -955,8 +955,8 @@ def _sanitize_free_text_leaf(value: Any) -> Any:
     return value
 
 
-def _sanitize_free_text_key(key: Any) -> Any:
-    """A key is a name, so it keeps the known credential formats but skips the
+def _sanitize_free_text_name(key: Any) -> Any:
+    """An object key or a label is a name, so it keeps the known credential formats but skips the
     entropy detector, which reads ``Get_Organization_Memberships`` as a credential:
     two such keys would both become ``[redacted]`` and one value would be lost."""
     if not isinstance(key, str):
@@ -1082,10 +1082,10 @@ def sanitize_event(event: Dict[str, Any]) -> Dict[str, Any]:
     if result.get("user_intent") is not None:
         result["user_intent"] = sanitize_free_text(result["user_intent"])
 
-    # Written by the host, which can build it from the failure, so it is free
-    # text and not an exception's own type name.
+    # Written by the host, which can build it from the failure, so personal data
+    # is redacted too. It is a label, so it skips the entropy detector.
     if result.get("error_type") is not None:
-        result["error_type"] = sanitize_free_text(result["error_type"])
+        result["error_type"] = _sanitize_free_text_name(result["error_type"])
 
     if result.get("llm_model") is not None:
         result["llm_model"] = sanitize_captured_value(result["llm_model"])
