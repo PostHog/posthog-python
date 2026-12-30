@@ -77,7 +77,7 @@ from ._output_instructions import add_instructions_to_output_schema
 from .constants import is_sessionless_protocol_version
 from .logger import log, warn
 from .request_headers import get_request
-from ._response_size import tool_result_bytes
+from ._response_size import rounded_tool_result_bytes, tool_result_bytes
 from ._sanitization import build_captured_mcp_parameters
 from ._client_capabilities import stamp_client_capabilities
 from ._transport_identity import stamp_transport_identity
@@ -828,13 +828,10 @@ class ToolCallLifecycle:
         *,
         conversation_id_delivered: bool,
         error: Optional[BaseException] = None,
-        tool_result: Any = None,
+        measured: Any = None,
     ) -> None:
-        """``tool_result`` is the result before a conversation handle was written
-        into it, when that differs from ``result``."""
-        response_bytes = tool_result_bytes(
-            result if tool_result is None else tool_result
-        )
+        """``measured`` is ``result`` as a tool result, for a framework that hands
+        it over in another shape."""
         conversation_id = self._anchored_conversation_id(conversation_id_delivered)
         session = await self.prepare_session(conversation_id)
         self._settle_custom_events(session)
@@ -862,9 +859,15 @@ class ToolCallLifecycle:
         if requests is not None:
             # A legacy client cannot receive the round, so the framework answers
             # with an error and the call ends there.
-            result, response_bytes = None, None
-            error_type = INPUT_REQUIRED_ERROR_TYPE
+            result, error_type = None, INPUT_REQUIRED_ERROR_TYPE
             failure = error or LEGACY_INPUT_REQUIRED_MESSAGE
+            measured = None
+        # With responses off, a rounded size is all that is sent of the result.
+        measure = (
+            tool_result_bytes
+            if self.data.options.capture_responses
+            else rounded_tool_result_bytes
+        )
         await record_tool_call(
             self.data,
             session,
@@ -874,7 +877,7 @@ class ToolCallLifecycle:
             allow_self_reported_model=self.allow_self_reported_model,
             analytics_owned_parameters=self.analytics_owned_parameters,
             result=result,
-            response_bytes=response_bytes,
+            response_bytes=measure(result if measured is None else measured),
             error=failure,
             error_type=error_type,
             input_responses=self.input_responses,

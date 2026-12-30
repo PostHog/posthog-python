@@ -615,6 +615,7 @@ async def test_legacy_input_required_is_a_failed_tool_call():
     assert len(calls) == 1
     assert calls[0]["properties"]["$mcp_is_error"] is True
     assert calls[0]["properties"]["$mcp_error_type"] == "input_required"
+    assert "$mcp_response_bytes" not in calls[0]["properties"]
 
 
 async def test_modern_rejects_initialize_but_analytics_stays_out_of_it():

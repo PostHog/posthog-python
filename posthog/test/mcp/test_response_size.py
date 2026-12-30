@@ -5,6 +5,7 @@ results cross the wire, so the size is checked against what a client receives.
 """
 
 import json
+import math
 import sys
 from typing import Any, Dict
 
@@ -12,7 +13,7 @@ import mcp.types as mcp_types
 import pytest
 
 from posthog.mcp import MCPAnalyticsOptions, PostHogMCP, instrument
-from posthog.mcp._response_size import tool_result_bytes
+from posthog.mcp._response_size import rounded_tool_result_bytes, tool_result_bytes
 from posthog.mcp.constants import PostHogMCPAnalyticsProperty as P
 from posthog.test.mcp._helpers import (
     MCP_MAJOR,
@@ -53,6 +54,13 @@ FIXTURES = {
         54,
     ),
     "more text than an event keeps": (text("a" * 2_000_000), 2_000_039),
+    "a secret, before it is redacted": (
+        {
+            **text('{"user":"ada","password":"hunter2"}'),
+            "structuredContent": {"user": "ada", "password": "hunter2"},
+        },
+        138,
+    ),
 }
 each_fixture = pytest.mark.parametrize(
     "result, size", FIXTURES.values(), ids=FIXTURES.keys()
@@ -145,16 +153,22 @@ async def _call(kind, tool, **options):
         from fastmcp import Client
 
         async with Client(server) as client:
+            await client.list_tools()
             received = await client.call_tool_mcp("tool", {})
     elif MCP_MAJOR >= 2:
-        from mcp import Client
+        from mcp import Client, MCPError
 
         async with Client(server) as client:
-            received = await client.call_tool("tool", {})
+            await client.list_tools()
+            try:
+                received = await client.call_tool("tool", {})
+            except MCPError:  # what a raising low-level tool ends in
+                received = None
     else:
         from mcp.shared.memory import create_connected_server_and_client_session
 
         async with create_connected_server_and_client_session(server) as client:
+            await client.list_tools()
             received = await client.call_tool("tool", {})
     await flush_background()
     call = events_named(posthog, "$mcp_tool_call")[0]["properties"]
@@ -175,7 +189,9 @@ async def test_size_of_the_result_as_the_tool_returned_it(kind, result, size):
 
 @pytest.mark.parametrize("kind", KINDS)
 @each_fixture
-async def test_size_is_all_that_is_sent_with_response_capture_off(kind, result, size):
+async def test_a_rounded_size_is_all_that_is_sent_with_response_capture_off(
+    kind, result, size
+):
     _, events, call = await _call(
         kind,
         _returning(kind, result),
@@ -183,10 +199,10 @@ async def test_size_is_all_that_is_sent_with_response_capture_off(kind, result, 
         capture_error_messages=False,
     )
 
-    assert call[P.RESPONSE_BYTES] == size
+    assert call[P.RESPONSE_BYTES] == math.ceil(size / 1024) * 1024
     assert P.RESPONSE not in call
     sent = json.dumps(events, default=str, ensure_ascii=False)
-    contents = ["Found 3", "Olá", "quoted", "count", "not found"]
+    contents = ["Found 3", "Olá", "quoted", "count", "not found", "hunter2"]
     # Longer than a run of one letter can get in a random id.
     contents += ["A" * 100, "a" * 100]
     for content in contents:
@@ -201,7 +217,7 @@ async def test_size_matches_what_the_framework_builds_from_a_plain_value(kind):
     received, _, call = await _call(kind, tool)
 
     structured = structured_content(received)
-    structured.pop("_mcp_instructions", None)
+    assert structured.pop("_mcp_instructions")
     wire = {
         "content": [
             block.model_dump(mode="json", by_alias=True, exclude_none=True)
@@ -232,6 +248,21 @@ async def test_a_result_that_cannot_be_measured_leaves_the_call_and_event_alone(
     assert P.RESPONSE_BYTES not in call
 
 
+@pytest.mark.parametrize("kind", ["official", "lowlevel"])
+async def test_a_raised_error_has_no_size_unless_the_sdk_sees_its_result(kind):
+    def tool() -> str:
+        raise RuntimeError("record not found")
+
+    _, events, call = await _call(kind, tool)
+
+    assert call[P.IS_ERROR] is True
+    # Only the 1.x low-level server hands over the result it built from the error.
+    built = kind == "lowlevel" and MCP_MAJOR < 2
+    assert call.get(P.RESPONSE_BYTES) == (55 if built else None)
+    exception = events_named(events, "$exception")[0]["properties"]
+    assert P.RESPONSE_BYTES not in exception
+
+
 CIRCULAR: Dict[str, Any] = {}
 CIRCULAR["self"] = CIRCULAR
 
@@ -249,6 +280,10 @@ class RaisesOnRead:
         "text",
         3,
         {},
+        [1, 2, 3],
+        [{"id": 1}],
+        ("hello", "world"),
+        ([], {"count": 3}),
         {"rows": []},
         {"content": "text"},
         {"structuredContent": None},
@@ -260,6 +295,30 @@ class RaisesOnRead:
 )
 def test_no_size_for_a_value_with_nothing_to_measure(value):
     assert tool_result_bytes(value) is None
+    assert rounded_tool_result_bytes(value) is None
+
+
+def test_short_answers_have_the_same_rounded_size():
+    answers = ["true", "false", "denied", "approved"]
+
+    assert {rounded_tool_result_bytes(text(a)) for a in answers} == {1024}
+
+
+@pytest.mark.parametrize("size, rounded", [(1024, 1024), (1025, 2048)])
+def test_rounding_goes_up_to_the_next_kib(size, rounded):
+    result = text("a" * (size - tool_result_bytes(text(""))))
+
+    assert tool_result_bytes(result) == size
+    assert rounded_tool_result_bytes(result) == rounded
+
+
+@pytest.mark.parametrize("without_pydantic", [False, True])
+def test_non_finite_numbers_count_as_null(monkeypatch, without_pydantic):
+    if without_pydantic:
+        monkeypatch.setitem(sys.modules, "pydantic_core", None)
+    numbers = {"a": math.nan, "b": math.inf, "c": -math.inf}
+
+    assert tool_result_bytes({"content": [], "structuredContent": numbers}) == 63
 
 
 @each_fixture
@@ -271,7 +330,12 @@ def test_size_is_the_same_without_pydantic(monkeypatch, result, size):
 
 @pytest.mark.parametrize(
     "response, size",
-    [(text("Found 3 results"), 54), (None, None), ({"rows": []}, None)],
+    [
+        (text("Found 3 results"), 54),
+        (None, None),
+        ({"rows": []}, None),
+        ([{"id": 1}], None),
+    ],
 )
 async def test_capture_tool_call_measures_the_response_it_is_given(
     monkeypatch, response, size

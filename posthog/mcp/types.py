@@ -269,7 +269,8 @@ class MCPAnalyticsOptions:
     # Send tool results as `$mcp_response`. On by default. False sends no
     # `$mcp_response` on `$mcp_tool_call`, and keeps only the method (and an
     # elicitation's mode) of each request in `$mcp_input_requests`. The result
-    # is still measured, and only its size is sent, as `$mcp_response_bytes`.
+    # is still measured, and only its size is sent, as `$mcp_response_bytes`,
+    # rounded up to 1 KB.
     capture_responses: bool = True
     # Send a failure's text as `$mcp_error_message` and the `$exception`
     # value. On by default. False sends `Tool <name> returned an error` in both
