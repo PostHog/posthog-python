@@ -74,6 +74,7 @@ class PostHogMCPAnalyticsEvent:
     PROMPTS_LIST = "$mcp_prompts_list"
     RESOURCE_READ = "$mcp_resource_read"
     RESOURCES_LIST = "$mcp_resources_list"
+    TASK_CREATED = "$mcp_task_created"
     TOOL_CALL = "$mcp_tool_call"
     TOOLS_LIST = "$mcp_tools_list"
 
@@ -102,6 +103,7 @@ class PostHogMCPAnalyticsProperty:
     FEEDBACK_TYPE = "$mcp_feedback_type"
     INTERFACE = "$mcp_interface"
     IS_ERROR = "$mcp_is_error"
+    IS_TASK = "$mcp_is_task"
     INTENT = "$mcp_intent"
     INTENT_SOURCE = "$mcp_intent_source"
     INPUT_ALIASES_USED = "$mcp_input_aliases_used"
