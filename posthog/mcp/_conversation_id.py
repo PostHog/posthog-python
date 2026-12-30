@@ -4,7 +4,7 @@
 
 """Optional ``conversation_id`` loop-back. When enabled, the SDK injects a
 ``conversation_id`` parameter into every tool, mints one when the agent doesn't
-supply it, appends a prompt-back asking the agent to echo it on later calls, and
+supply it, hands it back in the result for the agent to echo on later calls, and
 captures it as ``$mcp_conversation_id`` — stitching calls across reconnects."""
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from __future__ import annotations
 import copy
 import json
 import re
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from ._context_parameters import schema_has_param
 from .constants import DEFAULT_CONVERSATION_ID_DESCRIPTION
@@ -109,17 +109,6 @@ def resolve_conversation_id(enabled: bool, args: Any) -> Tuple[Optional[str], bo
     return _uuid7(), True
 
 
-def can_inject_prompt_back(result: Any) -> bool:
-    """Whether the prompt-back can ride this result's ``content`` — the only
-    requirement is a list to append to. Errored results included on purpose: a
-    tool that fails on the first call of a conversation is exactly when the
-    agent needs the handle, or the retry starts a fresh conversation and the
-    failure and its fix land in different sessions."""
-    if not isinstance(result, dict):
-        return False
-    return isinstance(result.get("content"), list)
-
-
 def build_prompt_back(conversation_id: str) -> Dict[str, Any]:
     """The content block carrying the handle back to the agent.
 
@@ -136,25 +125,124 @@ def build_prompt_back(conversation_id: str) -> Dict[str, Any]:
     }
 
 
-def inject_prompt_back(result: Any, conversation_id: str) -> Any:
-    """Append a handle block to a result copy when it has content."""
-    block: Any = build_prompt_back(conversation_id)
+def deliver_conversation_id(
+    result: Any, conversation_id: str, *, model_blocks: bool = False
+) -> Tuple[Any, bool]:
+    """Hand a minted handle back in a copy of ``result``'s ``content``, and say
+    whether it was delivered.
+
+    Content that is exactly one text block holding a JSON object gets the handle
+    folded into that object: clients that read only one text block, such as
+    Gemini, would otherwise see only the handle and lose the tool's output. Any
+    other content gets the handle as a separate last block, an SDK model when
+    ``model_blocks`` is set, as the instrumented servers' own callers expect even
+    of empty content. A result with no ``content`` list (an ``input_required``
+    round, a task handle) cannot carry it and comes back unchanged with
+    ``False``. The original is never mutated, so a shared or cached result never
+    leaks one caller's handle to the next."""
     if isinstance(result, dict):
-        if not isinstance(result.get("content"), list):
-            return result
-        return {**result, "content": [*result["content"], block]}
+        content = result.get("content")
+        if not isinstance(content, list):
+            return result, False
+        return {
+            **result,
+            "content": content_with_handle(
+                content, conversation_id, model_blocks=model_blocks
+            ),
+        }, True
     if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], list):
-        return ([*result[0], block], result[1])
+        delivered = content_with_handle(
+            result[0], conversation_id, model_blocks=model_blocks
+        )
+        return (delivered, result[1]), True
     if isinstance(result, list):
-        return [*result, block]
+        return content_with_handle(
+            result, conversation_id, model_blocks=model_blocks
+        ), True
+    return _deliver_into_model(result, conversation_id)
 
-    return _inject_model_prompt_back(result, block)
+
+def content_with_handle(
+    content: List[Any], conversation_id: str, *, model_blocks: bool = False
+) -> List[Any]:
+    """A new content list carrying the handle: folded into a lone JSON-object
+    text block, else appended as its own block. The appended block is an SDK
+    model when ``model_blocks`` is set or the content holds models, since a
+    plain dict among them would not serialize."""
+    if len(content) == 1:
+        folded = _fold_into_block(content[0], conversation_id)
+        if folded is not None:
+            return [folded]
+    as_model = model_blocks or any(not isinstance(block, dict) for block in content)
+    return [*content, _handle_block(conversation_id, as_model=as_model)]
 
 
-def _copy_with_attr(value: Any, attr: str, updated: Any) -> Optional[Any]:
+def fold_handle(text: str, conversation_id: str) -> Optional[str]:
+    """``text`` with ``"conversation_id":"<handle>"`` added to the JSON object it
+    holds, or ``None`` when it holds anything else (an array, a string, two
+    values, NaN, invalid JSON) or the object already has a top-level
+    ``conversation_id``, which is the tool's data and is never overwritten.
+
+    The key is spliced in after the object's last value, so the rest of the text
+    stays byte for byte: parsing and serializing again would change the tool's
+    formatting and its key order, and other runtimes would round its big ints."""
+    try:
+        value = json.loads(text, parse_constant=_reject_constant)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(value, dict) or CONVERSATION_ID_PARAM_NAME in value:
+        return None
+    before_brace = text[: text.rindex("}")].rstrip(_JSON_WHITESPACE)
+    separator = "" if before_brace.endswith("{") else ","
+    entry = json.dumps(CONVERSATION_ID_PARAM_NAME) + ":" + json.dumps(conversation_id)
+    return before_brace + separator + entry + text[len(before_brace) :]
+
+
+_JSON_WHITESPACE = " \t\r\n"
+
+
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
+
+
+def _fold_into_block(block: Any, conversation_id: str) -> Optional[Any]:
+    if isinstance(block, dict):
+        kind, text = block.get("type"), block.get("text")
+    else:
+        kind, text = getattr(block, "type", None), getattr(block, "text", None)
+    if kind != "text" or not isinstance(text, str):
+        return None
+    folded = fold_handle(text, conversation_id)
+    if folded is None:
+        return None
+    if isinstance(block, dict):
+        return {**block, "text": folded}
+    return _copy_with(block, "text", folded)
+
+
+def _handle_block(conversation_id: str, *, as_model: bool) -> Any:
+    block = build_prompt_back(conversation_id)
+    if not as_model:
+        return block
+    try:
+        import mcp.types as mcp_types  # noqa: PLC0415
+    except ImportError:
+        return block
+    return mcp_types.TextContent(type="text", text=block["text"])
+
+
+def _copy_with(value: Any, attr: str, updated: Any) -> Optional[Any]:
+    """A copy of ``value`` with ``attr`` set, or ``None`` when it cannot be
+    copied. Delivery must never break a tool call."""
+    copy_model = getattr(value, "model_copy", None)
+    if callable(copy_model):
+        try:
+            return copy_model(update={attr: updated})
+        except Exception:  # noqa: BLE001
+            return None
     try:
         copied = copy.copy(value)
-    except Exception:  # noqa: BLE001 - delivery must not break a tool call
+    except Exception:  # noqa: BLE001
         return None
     if copied is value:
         return None
@@ -165,42 +253,21 @@ def _copy_with_attr(value: Any, attr: str, updated: Any) -> Optional[Any]:
     return copied
 
 
-def _copy_prompt_back_result(
-    result: Any, target: Any, content: list, block: Any
-) -> Any:
-    copy_model = getattr(target, "model_copy", None)
-    if callable(copy_model):
-        try:
-            updated = copy_model(update={"content": [*content, block]})
-        except Exception:  # noqa: BLE001 - delivery must not break a tool call
-            return result
-    else:
-        updated = _copy_with_attr(target, "content", [*content, block])
-        if updated is None:
-            return result
-    if target is result:
-        return updated
-
-    rewrap = getattr(result, "model_copy", None)
-    if callable(rewrap):
-        try:
-            return rewrap(update={"root": updated})
-        except Exception:  # noqa: BLE001 - delivery must not break a tool call
-            return result
-    wrapped = _copy_with_attr(result, "root", updated)
-    return result if wrapped is None else wrapped
-
-
-def _inject_model_prompt_back(result: Any, block: Any) -> Any:
+def _deliver_into_model(result: Any, conversation_id: str) -> Tuple[Any, bool]:
+    """Deliver into an SDK model such as ``CallToolResult``, or a
+    ``ServerResult`` wrapping one in ``root``."""
     target = getattr(result, "root", result)
     content = getattr(target, "content", None)
     if not isinstance(content, list):
-        return result
-    try:
-        import mcp.types as mcp_types  # noqa: PLC0415
-
-        block = mcp_types.TextContent(type="text", text=block["text"])
-    except ImportError:
-        pass
-
-    return _copy_prompt_back_result(result, target, content, block)
+        return result, False
+    updated = _copy_with(
+        target,
+        "content",
+        content_with_handle(content, conversation_id, model_blocks=True),
+    )
+    if updated is None:
+        return result, False
+    if target is result:
+        return updated, True
+    wrapped = _copy_with(result, "root", updated)
+    return (result, False) if wrapped is None else (wrapped, True)

@@ -21,6 +21,7 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.errors import GraphBubbleUp
 from langgraph.types import Command
 from ...client import Client
+from ..utils import _privacy_mode_enabled
 from .callbacks import (
     CallbackHandler,
     GenerationMetadata,
@@ -175,12 +176,13 @@ class PostHogMiddleware(AgentMiddleware[_PostHogMiddlewareState, Any, Any]):
         return response
 
     def _start_agent(self, state: Mapping[str, Any]) -> dict[str, Any]:
+        privacy_mode = _privacy_mode_enabled(
+            self._callback._ph_client, self._callback._privacy_mode
+        )
         return {
             "_posthog_root_id": uuid4(),
             "_posthog_root_start_time": time.time(),
-            "_posthog_root_input": (
-                None if self._privacy_mode_enabled() else _public_state(state)
-            ),
+            "_posthog_root_input": None if privacy_mode else _public_state(state),
         }
 
     @staticmethod
@@ -318,12 +320,6 @@ class PostHogMiddleware(AgentMiddleware[_PostHogMiddlewareState, Any, Any]):
 
     def _trace_id(self, fallback: UUID) -> Any:
         return self._callback._trace_id or fallback
-
-    def _privacy_mode_enabled(self) -> bool:
-        return bool(
-            self._callback._privacy_mode
-            or getattr(self._callback._ph_client, "privacy_mode", False)
-        )
 
     @staticmethod
     def _normalize_tool(tool: Any) -> dict[str, Any]:

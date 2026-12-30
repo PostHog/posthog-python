@@ -6,6 +6,7 @@ import socket
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, List, Optional, Tuple, Union, cast
 from urllib.parse import SplitResult, quote, urlsplit
 from uuid import UUID
@@ -221,18 +222,6 @@ def normalize_host(host: Optional[str]) -> str:
     return normalized_host
 
 
-def determine_server_host(host: Optional[str]) -> str:
-    """Determines the server host to use."""
-    host_or_default = normalize_host(host)
-    trimmed_host = remove_trailing_slash(host_or_default)
-    if trimmed_host in ("https://app.posthog.com", "https://us.posthog.com"):
-        return US_INGESTION_ENDPOINT
-    elif trimmed_host == "https://eu.posthog.com":
-        return EU_INGESTION_ENDPOINT
-    else:
-        return host_or_default
-
-
 _CLOUD_APP_HOSTS = {
     "us.i.posthog.com": US_APP_ENDPOINT,
     "us.posthog.com": US_APP_ENDPOINT,
@@ -280,6 +269,30 @@ def _cloud_app_host(value: str) -> Optional[str]:
     ):
         return None
     return _CLOUD_APP_HOSTS.get(parts.hostname or "")
+
+
+_CLOUD_INGESTION_ENDPOINTS = {
+    US_APP_ENDPOINT: US_INGESTION_ENDPOINT,
+    EU_APP_ENDPOINT: EU_INGESTION_ENDPOINT,
+}
+
+
+def determine_server_host(host: Optional[str]) -> str:
+    """Determines the server host to use.
+
+    A PostHog Cloud origin (app or ingestion host) is mapped to its region's
+    canonical ingestion host, however the origin is spelled: hostnames are
+    case-insensitive and ``:443`` is the default https port, so
+    ``https://EU.posthog.com:443/`` maps to ``https://eu.i.posthog.com`` just
+    as ``https://eu.posthog.com`` does. Anything that is not exactly a Cloud
+    origin — a custom host, or a Cloud host with a path prefix, which may be a
+    proxy — is returned as configured.
+    """
+    host_or_default = normalize_host(host)
+    app_host = _cloud_app_host(host_or_default)
+    if app_host is not None:
+        return _CLOUD_INGESTION_ENDPOINTS[app_host]
+    return host_or_default
 
 
 def determine_app_host(host: Optional[str]) -> str:
@@ -527,10 +540,21 @@ def _replace_non_finite_floats(value: Any) -> Any:
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     if isinstance(value, dict):
-        return {key: _replace_non_finite_floats(item) for key, item in value.items()}
+        return {
+            # A non-finite float key fails the strict encode just as a value
+            # does; write it as the string json itself uses for the key.
+            _non_finite_key(key): _replace_non_finite_floats(item)
+            for key, item in value.items()
+        }
     if isinstance(value, (list, tuple)):
         return [_replace_non_finite_floats(item) for item in value]
     return value
+
+
+def _non_finite_key(key: Any) -> Any:
+    if isinstance(key, float) and not math.isfinite(key):
+        return "NaN" if math.isnan(key) else "Infinity" if key > 0 else "-Infinity"
+    return key
 
 
 class DatetimeSerializer(json.JSONEncoder):
@@ -552,24 +576,23 @@ class DatetimeSerializer(json.JSONEncoder):
         return super().encode(_replace_non_finite_floats(o))
 
 
-def _response_retry_after(res: requests.Response) -> Optional[float]:
-    retry_after = None
-    retry_after_header = res.headers.get("Retry-After")
-    if retry_after_header:
+def _parse_retry_after(header_value: Optional[str]) -> Optional[float]:
+    """Parse a ``Retry-After`` header (delta-seconds or HTTP-date) to seconds."""
+    if not header_value:
+        return None
+    try:
+        seconds = float(header_value)
+    except (ValueError, TypeError):
         try:
-            retry_after = float(retry_after_header)
-        except (ValueError, TypeError):
-            try:
-                from email.utils import parsedate_to_datetime
+            retry_at = parsedate_to_datetime(header_value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            seconds = (retry_at - datetime.now(timezone.utc)).total_seconds()
+        except (ValueError, TypeError, OverflowError, IndexError):
+            return None
+    # Clamp negative delays to 0.0 (matches emails.py and ai/evaluations/_transport.py).
+    return max(0.0, seconds) if math.isfinite(seconds) else None
 
-                retry_after = max(
-                    0.0,
-                    (
-                        parsedate_to_datetime(retry_after_header)
-                        - datetime.now(timezone.utc)
-                    ).total_seconds(),
-                )
-            except (ValueError, TypeError):
-                pass
 
-    return retry_after
+def _response_retry_after(res: requests.Response) -> Optional[float]:
+    return _parse_retry_after(res.headers.get("Retry-After"))

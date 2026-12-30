@@ -65,6 +65,9 @@ tableOfContents:
   - value: "Flag definition loader"
     url: flag-definition-loader
     depth: 0
+  - value: "Workload identity"
+    url: workload-identity
+    depth: 0
   - value: "SDK utils"
     url: sdk-utils
     depth: 0
@@ -165,7 +168,7 @@ app.add_middleware(PosthogASGIMiddleware)
 ### `Client(...)`
 
 ```python
-Client(project_api_key: str, host=None, *, debug=False, max_queue_size=10000, send=True, on_error=None, flush_at=100, flush_interval=5.0, max_retries=3, sync_mode=False, timeout: float = 15, thread=1, poll_interval: Optional[float] = 30, personal_api_key=None, disabled=False, disable_geoip=True, is_server=True, historical_migration=False, feature_flags_request_timeout_seconds: float = 3, feature_flags_request_max_retries=1, super_properties=None, super_options=None, enable_exception_autocapture=False, log_captured_exceptions=False, project_root=None, privacy_mode=False, before_send=None, flag_fallback_cache_url=None, enable_local_evaluation=True, flag_definition_cache_provider: Optional[FlagDefinitionCacheProvider] = None, capture_exception_code_variables=False, code_variables_mask_patterns=None, code_variables_ignore_patterns=None, code_variables_mask_url_credentials=None, code_variables_detect_secrets=None, in_app_modules: list[str] | None = None, enable_exception_autocapture_rate_limiting=False, exception_autocapture_bucket_size=ExceptionCapture.DEFAULT_BUCKET_SIZE, exception_autocapture_refill_rate=ExceptionCapture.DEFAULT_REFILL_RATE, exception_autocapture_refill_interval_seconds=ExceptionCapture.DEFAULT_REFILL_INTERVAL_SECONDS, capture_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_max_queue_size: int = 1000, capture_ai_timeout: float = 30, capture_ai_max_event_bytes: Optional[int] = None, secret_key=None, metrics: Optional[dict] = None, enable_full_ai_capture=False, capture_trace_context=False, traces: Optional[dict] = None, app_host: Optional[str] = None, email_request_timeout_seconds: float = 15, email_request_max_retries: int = 2, migrated_from: Optional[str] = None, ai_trace_sample_rate: Optional[float] = None)
+Client(project_api_key: str, host=None, *, debug=False, max_queue_size=10000, send=True, on_error=None, flush_at=100, flush_interval=5.0, max_retries=3, sync_mode=False, timeout: float = 15, thread=1, poll_interval: Optional[float] = 30, personal_api_key=None, disabled=False, disable_geoip=True, is_server=True, historical_migration=False, feature_flags_request_timeout_seconds: float = 3, feature_flags_request_max_retries=1, super_properties=None, super_options=None, enable_exception_autocapture=False, log_captured_exceptions=False, project_root=None, privacy_mode=False, before_send=None, flag_fallback_cache_url=None, enable_local_evaluation=True, flag_definition_cache_provider: Optional[FlagDefinitionCacheProvider] = None, capture_exception_code_variables=False, code_variables_mask_patterns=None, code_variables_ignore_patterns=None, code_variables_mask_url_credentials=None, code_variables_detect_secrets=None, in_app_modules: list[str] | None = None, enable_exception_autocapture_rate_limiting=False, exception_autocapture_bucket_size=ExceptionCapture.DEFAULT_BUCKET_SIZE, exception_autocapture_refill_rate=ExceptionCapture.DEFAULT_REFILL_RATE, exception_autocapture_refill_interval_seconds=ExceptionCapture.DEFAULT_REFILL_INTERVAL_SECONDS, capture_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_compression: Optional[Union[CaptureCompression, str]] = None, capture_ai_max_queue_size: int = 1000, capture_ai_timeout: float = 30, capture_ai_max_event_bytes: Optional[int] = None, secret_key=None, metrics: Optional[dict] = None, enable_full_ai_capture=False, capture_trace_context=False, traces: Optional[dict] = None, app_host: Optional[str] = None, email_request_timeout_seconds: float = 15, email_request_max_retries: int = 2, migrated_from: Optional[str] = None, ai_trace_sample_rate: Optional[float] = None, workload_identity: Optional[WorkloadIdentity] = None)
 ```
 
 Initialize a new PostHog client instance.
@@ -189,13 +192,14 @@ Name | Description
 `poll_interval` | `Optional[float]`. Seconds between local feature flag definition refreshes. Defaults to 30. Values below 5, including negative values, are raised to 5 with a warning. `0` or `None` disables background polling; definitions still load once and `load_feature_flags()` still refreshes them. A value that isn't a number, such as a string read from an environment variable, falls back to 30 with a warning, and a value above one year is lowered to one year. Default: `30`.
 `secret_key` | A Personal API Key or Project Secret API Key, used to authenticate local feature flag evaluation, remote config payloads, and decrypted flag payloads. `emails` needs a Project Secret API Key with the `transactional_email:write` scope to send, and `transactional_email:read` or `transactional_email:write` for `emails.get`. Keep it on your server. For example, `posthog.Client(project_api_key, secret_key="phs_...")`. Default: `None`.
 `personal_api_key` | Deprecated alias for `secret_key`. Still honored for backwards compatibility; prefer `secret_key`, which also accepts a Project Secret API Key. Default: `None`.
+`workload_identity` | `Optional[WorkloadIdentity]`. A `posthog.WorkloadIdentity` that fetches local evaluation flag definitions with a short-lived PostHog token, which the client gets by exchanging the OIDC token the platform issues to the workload, such as a Kubernetes service account token. It enables local evaluation without `secret_key` and cannot be combined with `secret_key` or `personal_api_key`, so `get_remote_config_payload` and `emails` are unavailable. Event capture and remote flag evaluation keep using the project API key. A failed exchange never stops flag evaluation. Raises `ValueError` for an invalid configuration. Default: `None`.
 `disabled` | If True, disable captures and API requests. Useful in tests. Default: `False`.
 `disable_geoip` | Whether to disable server-side GeoIP enrichment. Defaults to True. Events get `$geoip_disable` only when the event, context tags and `super_properties` leave it unset. Set `disable_geoip=False` (or `$geoip_disable: False` on the event) and pass `$ip` in event properties to geolocate from a client IP. Default: `True`.
 `is_server` | Whether events are emitted from a server-side runtime. Defaults to True; set to False when using the SDK as a client/CLI so the device OS is attributed to the person normally. Events get `$is_server` only when the event, context tags and `super_properties` leave it unset. Default: `True`.
 `historical_migration` | Mark events as historical migration imports. Pass past `timestamp` values on those `capture()` calls. Default: `False`.
 `feature_flags_request_timeout_seconds` | `float`. Timeout in seconds for feature flag and remote config requests. Default: `3`.
 `feature_flags_request_max_retries` | Number of retries for feature flag requests after network, transport, or timeout failures. Defaults to 1. Set to 0 to disable retries. Default: `1`.
-`app_host` | `Optional[str]`. Your PostHog app host, such as `https://posthog.example.com`. `emails` sends there. Needed only when `host` is not PostHog Cloud, for example a reverse proxy, which must not receive the secret key, or a self-hosted PostHog. `emails` is the only part of this client that uses `app_host`. Feature flag methods, such as `get_feature_flag`, `feature_enabled` and `evaluate_flags`, load flag definitions from `host` with `secret_key`, even with `enable_local_evaluation=False`, and `get_remote_config_payload` sends it to `host` too. With `enable_local_evaluation=True`, a process forked after this client is created, such as a gunicorn or Celery worker, polls `host` with it. When `host` must not see the key, send email from a standalone `posthog.emails.Emails(secret_key, host=app_host)` and leave `secret_key` off this client. Default: `None`.
+`app_host` | `Optional[str]`. Your PostHog app host, such as `https://posthog.example.com`. `emails` sends there. Needed only when `host` is not PostHog Cloud, for example a reverse proxy, which must not receive the secret key, or a self-hosted PostHog. `workload_identity` also exchanges its tokens there, unless it sets its own `exchange_host`. No other part of this client uses `app_host`. Feature flag methods, such as `get_feature_flag`, `feature_enabled` and `evaluate_flags`, load flag definitions from `host` with `secret_key`, even with `enable_local_evaluation=False`, and `get_remote_config_payload` sends it to `host` too. With `enable_local_evaluation=True`, a process forked after this client is created, such as a gunicorn or Celery worker, polls `host` with it. When `host` must not see the key, send email from a standalone `posthog.emails.Emails(secret_key, host=app_host)` and leave `secret_key` off this client. Default: `None`.
 `email_request_timeout_seconds` | `float`. Timeout in seconds for each email send request. Defaults to 15. Default: `15`.
 `email_request_max_retries` | `int`. Number of retries for an email send after a network error, a rate limit, or an unavailable service. Defaults to 2. Set to 0 when a job runner already retries the send. See `posthog.emails.Emails` for which errors retry and the backoff. Default: `2`.
 `migrated_from` | `Optional[str]`. The email provider you moved from, such as `"resend"`. `emails` sends it with every request. Default: `None`.
@@ -209,12 +213,12 @@ Name | Description
 `enable_full_ai_capture` | Capture full AI content in PostHog AI wrapper events: skips string truncation and passes media (base64/data URIs) through unredacted. `privacy_mode` always wins. Wrapper events use the AI capture endpoint whether or not this is set. Defaults to False. Default: `False`.
 `before_send` | Optional callback that can modify or drop events before upload. Return `None` to drop an event. Context tags, context options, `super_properties`, `super_options` and the values the SDK adds, such as `$is_server`, `$geoip_disable` and `$os`, fill in before it runs, so it can change or remove them. If `before_send` raises or returns a non-dict, the SDK logs the error and drops the event. A hook returning a new dict must copy `event["options"]` to preserve capture options. Default: `None`.
 `flag_fallback_cache_url` | Optional feature flag fallback cache URL, such as `memory://local/?ttl=300&size=10000` or a Redis URL. Default: `None`.
-`enable_local_evaluation` | Whether to poll feature flag definitions for local evaluation when `secret_key` is configured with a [personal API key](https://app.posthog.com/settings/user-api-keys) or [project secret API key](https://app.posthog.com/settings/environment-secret-api-keys), or when `flag_definition_cache_provider` is configured. With `secret_key`, `False` only stops background polling; definitions still load on first use and flags are still evaluated locally. Deprecated: use `poll_interval=0` to stop polling. In 9.0.0, `enable_local_evaluation=False` will turn local evaluation off. A client with only `flag_definition_cache_provider` already evaluates nothing locally when it is `False`. Default: `True`.
-`flag_definition_cache_provider` | `Optional[FlagDefinitionCacheProvider]`. Optional external cache provider for sharing feature flag definitions across workers, such as in Redis, rather than polling in each worker. Without `secret_key`, the client reads definitions only from this cache, and never asks the provider whether to fetch or makes a definitions request. Default: `None`.
+`enable_local_evaluation` | Whether to poll feature flag definitions for local evaluation when `secret_key` is configured with a [personal API key](https://app.posthog.com/settings/user-api-keys) or [project secret API key](https://app.posthog.com/settings/environment-secret-api-keys), or `workload_identity`, or when `flag_definition_cache_provider` is configured. With `secret_key` or `workload_identity`, `False` only stops background polling; definitions still load on first use and flags are still evaluated locally. Deprecated: use `poll_interval=0` to stop polling. In 9.0.0, `enable_local_evaluation=False` will turn local evaluation off. A client with only `flag_definition_cache_provider` already evaluates nothing locally when it is `False`. Default: `True`.
+`flag_definition_cache_provider` | `Optional[FlagDefinitionCacheProvider]`. Optional external cache provider for sharing feature flag definitions across workers, such as in Redis, rather than polling in each worker. Without `secret_key` or `workload_identity`, the client reads definitions only from this cache, and never asks the provider whether to fetch or makes a definitions request. Default: `None`.
 `capture_exception_code_variables` | Capture local variable values on exception stack frames. Default: `False`.
 `capture_trace_context` | When OpenTelemetry is installed and a valid span is active at capture time, add its trace and span IDs as `$trace_id` and `$span_id` properties to events captured with `capture()` and `capture_ai()`, so they can be correlated with backend traces. They fill after context tags and `super_properties`, before `before_send`. A `$trace_id` or `$span_id` from the event, a context tag or `super_properties` stops the SDK adding either ID. Exception events (`capture_exception`) always attach these IDs regardless of this setting. Defaults to False. Default: `False`.
 `traces` | `Optional[dict]`. Config dict for distributed tracing. Non-empty string values for `service.name`, `service.version` and `deployment.environment` in `resource_attributes` take precedence over `service_name`, `service_version` and `environment`, respectively. Options include `service_name`, `service_version`, `environment`, `resource_attributes`, `flush_interval` (5 s), `max_queue_size` (2048), `max_export_batch_size` (512), `max_live_spans` (10000), `max_span_age` (3600 s), `max_attributes_per_span` (128), `max_events_per_span` (128), `max_attribute_value_length` (8192). `before_span_send` is a callable, or a list run in order, that receives each finished span as a dict (`trace_id`, `span_id` and `parent_span_id` are read-only) and returns it, edited, or `None` to drop it; a hook that raises drops the span. The span dict has `name`, `kind`, `status`, `attributes`, `events`, `start_time_ns`, `end_time_ns`, `trace_id`, `span_id` and `parent_span_id`, and its attributes are plain Python values. The hook runs after `posthogDistinctId` and `sessionId` are attached, so it can scrub them. It must be a regular function. An `async` hook drops every span. In a list of hooks, the first one to return `None` stops the chain. An entry that isn't callable turns tracing off for the client. Past a per-span cap, the earliest attributes and events are kept and the span reports how many were dropped. `posthogDistinctId` and `sessionId` don't count toward the attribute cap and are never dropped. `max_attribute_value_length` also applies to strings nested in lists and dictionaries. All caps are applied again after `before_span_send`. Spans beyond `max_queue_size` are dropped. An invalid value falls back to its default with a warning. Tracing is off until this is provided. Spans export on a background timer even with `sync_mode`; serverless handlers should call `flush()` before returning. Defaults to None. Default: `None`.
-`code_variables_mask_patterns` | Variable-name patterns to mask when capturing code variables. Default: `None`.
+`code_variables_mask_patterns` | Variable-name patterns to mask when capturing code variables. A few cookie, session and password names, such as `cookie`, `session` and `pw`, are also masked whenever this list is not empty. Default: `None`.
 `code_variables_ignore_patterns` | Variable-name patterns to omit when capturing code variables. Default: `None`.
 `code_variables_mask_url_credentials` | Scrub credentials embedded in URLs/DSNs (e.g. `user:pass@host`) from captured code variables, regardless of the surrounding variable name. Defaults to True. Default: `None`.
 `code_variables_detect_secrets` | Last-resort entropy-based detection that redacts high-entropy secret-looking values (API keys, tokens, strong passwords) sitting in innocuously-named variables, after the name and URL checks. Skips structured ids (UUIDs, ObjectIds, hashes). Defaults to True. Default: `None`.
@@ -1920,7 +1924,7 @@ load_feature_flags()
 
 Load feature flags for local evaluation.
 
-Requires `secret_key`, or a `flag_definition_cache_provider` with `enable_local_evaluation=True`, in which case definitions are read only from the provider cache. Loads definitions synchronously on the calling thread, and starts background polling every `poll_interval` seconds unless `poll_interval` is `0` or `None`, or `enable_local_evaluation=False`.
+Requires `secret_key` or `workload_identity`, or a `flag_definition_cache_provider` with `enable_local_evaluation=True`, in which case definitions are read only from the provider cache. Loads definitions synchronously on the calling thread, and starts background polling every `poll_interval` seconds unless `poll_interval` is `0` or `None`, or `enable_local_evaluation=False`.
 
 **Examples:**
 
@@ -1941,6 +1945,229 @@ Return feature flag definitions loaded for local evaluation.
 Type | Description
 ---- | -----------
 - | The currently loaded feature flag definitions, or `None` before local evaluation has loaded definitions.
+
+## Workload identity
+
+### `WorkloadIdentity`
+
+```python
+WorkloadIdentity(*, project_id: Union[int, str], subject_token: SubjectTokenSource, exchange_host: Optional[str] = None, on_exchange: Optional[Callable[[WorkloadExchangeEvent], None]] = None, allow_http: bool = False) -> None
+```
+
+Fetch local-evaluation flag definitions with a short-lived PostHog token.
+
+Pass it as `workload_identity` to `Client`. It replaces `secret_key` for flag definitions and cannot be combined with `secret_key` or `personal_api_key`, so features that need one of those keys, such as `get_remote_config_payload` and `emails`, are unavailable. A failed exchange never stops flag evaluation: the client keeps the definitions it has, keeps using its current token until it expires, and retries.
+
+**Attributes:**
+
+Name | Type | Description
+---- | ---- | -----------
+`project_id` | `Union[int, str]` | The ID of the PostHog project the token is for, as an integer or a string of digits.
+`subject_token` | `SubjectTokenSource` | The source of the platform's OIDC token. Use `file_subject_token` for a token the platform writes to a file, such as a Kubernetes projected service account token, `gcp_subject_token` on Google Cloud, or any callable that takes the audience and returns the token.
+`exchange_host` | `Optional[str]` | The PostHog app host that exchanges tokens, such as `https://posthog.example.com`. The token source gets a token for this audience. When unset, it is the client's `app_host`, or the app host of a PostHog Cloud `host`: `https://us.posthog.com` for `https://us.i.posthog.com` and `https://eu.posthog.com` for `https://eu.i.posthog.com`. Set it for a self-hosted PostHog behind an ingestion proxy. It must be an origin with no path, credentials, query or fragment.
+`on_exchange` | `Optional[Callable[[WorkloadExchangeEvent], None]]` | Called with a `WorkloadExchangeEvent` after every exchange, for logs and metrics. It runs on the thread that fetches flag definitions, so keep it short. An exception it raises is logged and changes nothing else.
+`allow_http` | `bool` | Allow an `http` exchange host, such as `http://localhost:8010` during local development. The exchange sends the platform's OIDC token, which then travels unencrypted.
+
+#### `posthog.workload_identity.WorkloadIdentity.allow_http`
+
+```python
+allow_http: bool = False
+```
+
+#### `posthog.workload_identity.WorkloadIdentity.exchange_host`
+
+```python
+exchange_host: Optional[str] = None
+```
+
+#### `posthog.workload_identity.WorkloadIdentity.on_exchange`
+
+```python
+on_exchange: Optional[Callable[[WorkloadExchangeEvent], None]] = field(default=None, repr=False)
+```
+
+#### `posthog.workload_identity.WorkloadIdentity.project_id`
+
+```python
+project_id: Union[int, str]
+```
+
+#### `posthog.workload_identity.WorkloadIdentity.subject_token`
+
+```python
+subject_token: SubjectTokenSource
+```
+
+### `WorkloadExchangeEvent`
+
+```python
+WorkloadExchangeEvent(expires_at: Optional[datetime] = None, error: Optional[WorkloadIdentityError] = None, next_retry: Optional[datetime] = None) -> None
+```
+
+The outcome of one workload token exchange.
+
+**Attributes:**
+
+Name | Type | Description
+---- | ---- | -----------
+`expires_at` | `Optional[datetime]` | When the new PostHog token expires (UTC), or `None` when the exchange failed.
+`error` | `Optional[WorkloadIdentityError]` | Why the exchange failed, or `None` when it succeeded.
+`next_retry` | `Optional[datetime]` | The earliest time (UTC) the client exchanges again after a failure, or `None` when the exchange succeeded.
+
+#### `posthog.workload_identity.WorkloadExchangeEvent.error`
+
+```python
+error: Optional[WorkloadIdentityError] = None
+```
+
+#### `posthog.workload_identity.WorkloadExchangeEvent.expires_at`
+
+```python
+expires_at: Optional[datetime] = None
+```
+
+#### `posthog.workload_identity.WorkloadExchangeEvent.next_retry`
+
+```python
+next_retry: Optional[datetime] = None
+```
+
+### `WorkloadIdentityError`
+
+```python
+WorkloadIdentityError(code: str, message: str, *, terminal: bool = False, status_code: Optional[int] = None, details: Optional[Dict[str, Any]] = None) -> None
+```
+
+Bases: `Exception`
+
+A failed workload token exchange.
+
+The client never raises it from flag evaluation or background polling. It reaches `WorkloadIdentity.on_exchange` and the logs.
+
+**Attributes:**
+
+Name | Type | Description
+---- | ---- | -----------
+`code` |  | PostHog's `error_code`, or its OAuth `error` when there is no `error_code`, passed through unchanged, so it can be a code not listed here. When PostHog sent neither, one of the client's own codes: `SUBJECT_TOKEN_UNAVAILABLE`, `NETWORK_ERROR`, `RATE_LIMITED`, `SERVER_ERROR` or `EXCHANGE_REJECTED`.
+`terminal` |  | True when PostHog refused the exchange with a status other than 200, 429 or 5xx, so retrying soon will not help until something changes, such as a trust policy. The client retries a terminal failure every 5 minutes, a 429 after its `Retry-After`, and any other failure with exponential backoff up to 5 minutes.
+`message` |  | PostHog's `error_description`, or the client's description when PostHog sent none.
+`status_code` |  | The HTTP status of the exchange response, or `None` when there was none.
+`details` | `Dict[str, Any]` | The other fields of PostHog's error response as sent, such as the link that approves a pending trust policy request.
+
+#### `posthog.workload_identity.WorkloadIdentityError.EXCHANGE_REJECTED`
+
+```python
+EXCHANGE_REJECTED = 'exchange_rejected'
+```
+
+PostHog refused the exchange with another status and no error code.
+
+#### `posthog.workload_identity.WorkloadIdentityError.NETWORK_ERROR`
+
+```python
+NETWORK_ERROR = 'network_error'
+```
+
+The exchange request got no response, for example because it timed out.
+
+#### `posthog.workload_identity.WorkloadIdentityError.RATE_LIMITED`
+
+```python
+RATE_LIMITED = 'rate_limited'
+```
+
+PostHog answered 429 without an error code.
+
+#### `posthog.workload_identity.WorkloadIdentityError.SERVER_ERROR`
+
+```python
+SERVER_ERROR = 'server_error'
+```
+
+PostHog answered 5xx without an error code, or 200 with a body the client can't read.
+
+#### `posthog.workload_identity.WorkloadIdentityError.SUBJECT_TOKEN_UNAVAILABLE`
+
+```python
+SUBJECT_TOKEN_UNAVAILABLE = 'subject_token_unavailable'
+```
+
+The token source raised, timed out, or returned an empty token.
+
+#### `posthog.workload_identity.WorkloadIdentityError.code`
+
+```python
+code = code
+```
+
+#### `posthog.workload_identity.WorkloadIdentityError.details`
+
+```python
+details: Dict[str, Any] = details or {}
+```
+
+#### `posthog.workload_identity.WorkloadIdentityError.message`
+
+```python
+message = message
+```
+
+#### `posthog.workload_identity.WorkloadIdentityError.status_code`
+
+```python
+status_code = status_code
+```
+
+#### `posthog.workload_identity.WorkloadIdentityError.terminal`
+
+```python
+terminal = terminal
+```
+
+### `file_subject_token`
+
+```python
+file_subject_token(path: Union[str, os.PathLike[str]]) -> SubjectTokenSource
+```
+
+Return a token source that reads the OIDC token from the file at `path`.
+
+It reads the file on every exchange and strips surrounding whitespace, so a token the platform rotates in place is always current. It ignores the audience, because the platform writes the token with the audience set in the deployment, such as a Kubernetes projected volume's `audience`.
+
+**Parameters:**
+
+Name | Description
+---- | -----------
+`path` | `Union[str, PathLike[str]]`. The token file, such as `/var/run/secrets/posthog/token`. Required.
+
+**Examples:**
+
+```python
+from posthog import WorkloadIdentity, file_subject_token
+
+WorkloadIdentity(
+    project_id=12345,
+    subject_token=file_subject_token("/var/run/secrets/posthog/token"),
+)
+```
+
+### `gcp_subject_token`
+
+```python
+gcp_subject_token() -> SubjectTokenSource
+```
+
+Return a token source that gets an identity token from the Google Cloud metadata server.
+
+It asks for a token for the default service account with the audience the client passes, on Compute Engine, Cloud Run, Cloud Functions and GKE. The request bypasses any HTTP proxy and does not follow redirects.
+
+**Examples:**
+
+```python
+from posthog import WorkloadIdentity, gcp_subject_token
+
+WorkloadIdentity(project_id=12345, subject_token=gcp_subject_token())
+```
 
 ## SDK utils
 

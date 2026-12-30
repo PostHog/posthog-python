@@ -170,7 +170,8 @@ The AI OpenTelemetry processor is a separate integration with different attribut
 `PosthogCeleryIntegration` carries context through its existing task message
 headers when `propagate_context=True` (the default). Instrument the producer and
 each worker process. A worker starts a fresh PostHog context before each task and
-restores the prior context after success, failure, or retry. A task without
+restores the prior context when the task finishes (including tasks that end with
+`Ignore` or `Reject`). A task without
 PostHog headers does not inherit identity or session IDs from an enclosing scope.
 
 Add `PostHogContextSpanProcessor` to the application's existing provider for

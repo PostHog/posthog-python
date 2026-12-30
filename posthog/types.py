@@ -255,7 +255,8 @@ class FeatureFlag:
     Attributes:
         key: Feature flag key.
         enabled: Whether the flag is enabled for the evaluated user or group.
-        variant: Variant key for multivariate flags, otherwise ``None``.
+        variant: Variant key for multivariate flags, otherwise ``None``. An empty
+            string ``""`` reads as disabled.
         reason: Optional reason metadata explaining the result.
         metadata: Payload and other metadata returned by the API.
     """
@@ -292,7 +293,7 @@ class FeatureFlag:
 
     def get_value(self) -> FlagValue:
         """Return the variant for a multivariate flag, otherwise whether the flag is enabled."""
-        return self.variant or self.enabled
+        return self.variant if self.variant is not None else self.enabled
 
     @classmethod
     def from_json(cls, resp: Any) -> "FeatureFlag":
@@ -308,8 +309,14 @@ class FeatureFlag:
     def from_value_and_payload(
         cls, key: str, value: FlagValue, payload: Any
     ) -> "FeatureFlag":
-        """Build a flag from its value and payload. A string value is a variant, so the flag is enabled."""
-        enabled, variant = (True, value) if isinstance(value, str) else (value, None)
+        """Build a flag from its value and payload.
+
+        A string value is a variant. A non-empty variant is enabled and the empty
+        string is disabled, as the get-feature-flag-result spec requires.
+        """
+        enabled, variant = (
+            (value != "", value) if isinstance(value, str) else (value, None)
+        )
         return cls(
             key=key,
             enabled=enabled,
@@ -356,13 +363,14 @@ def _read_value(value: Any) -> Any:
 def _legacy_rendering(value: Any) -> tuple[bool, Optional[str], Optional[str]]:
     """Render a typed value as ``(enabled, variant, encoded payload)``.
 
-    A string is the variant, ``None`` is disabled, and a number or object is enabled
-    with the value as a JSON-encoded payload, as servers before ``/flags?v=4`` sent it.
+    A string is the variant, enabled unless it is empty. ``None`` is disabled, and a
+    number or object is enabled with the value as a JSON-encoded payload, as servers
+    before ``/flags?v=4`` sent it.
     """
     if value is None or isinstance(value, bool):
         return bool(value), None, None
     if isinstance(value, str):
-        return True, value, None
+        return value != "", value, None
     return True, None, json.dumps(value, separators=(",", ":"), ensure_ascii=False)
 
 
@@ -496,12 +504,13 @@ def _parse_older_record(cls: Type[_F], key: str, resp: Dict[str, Any]) -> _F:
     if failed and raw_metadata:
         # A failed record has no payload, even when the record carries one.
         raw_metadata = {**raw_metadata, "payload": None}
+    variant = resp.get("variant")
     flag = cls(
         key=key,
         # An older server always sends ``enabled``; a record without it keeps
-        # ``None``, as before.
-        enabled=cast(bool, resp.get("enabled")),
-        variant=resp.get("variant"),
+        # ``None``, as before. An empty variant reads as disabled.
+        enabled=False if variant == "" else cast(bool, resp.get("enabled")),
+        variant=variant,
         reason=FlagReason.from_json(raw_reason),
         metadata=FlagMetadata.from_json(raw_metadata),
     )
@@ -588,7 +597,7 @@ class FeatureFlagResult:
     Attributes:
         key (str): The unique identifier of the feature flag.
         enabled (bool): Whether the feature flag is enabled for the current context.
-        variant (Optional[str]): The variant value if the flag is enabled and has variants, None otherwise.
+        variant (Optional[str]): The variant key for multivariate flags, None otherwise. An empty string "" reads as disabled.
         payload (Optional[Any]): Additional data associated with the feature flag, if any.
         reason (Optional[str]): A description of why the flag was enabled or disabled, if available.
     """
@@ -607,7 +616,7 @@ class FeatureFlagResult:
         Returns:
             FlagValue: Either a string variant or boolean value representing the flag's state.
         """
-        return self.variant or self.enabled
+        return self.variant if self.variant is not None else self.enabled
 
     @classmethod
     def from_value_and_payload(
@@ -626,7 +635,10 @@ class FeatureFlagResult:
         """
         if value is None:
             return None
-        enabled, variant = (True, value) if isinstance(value, str) else (value, None)
+        # The empty string is a variant that reads as disabled.
+        enabled, variant = (
+            (value != "", value) if isinstance(value, str) else (value, None)
+        )
         return cls(
             key=key,
             enabled=enabled,
@@ -661,7 +673,7 @@ class FeatureFlagResult:
 
         if override_match_value is not None:
             enabled, variant = (
-                (True, override_match_value)
+                (override_match_value != "", override_match_value)
                 if isinstance(override_match_value, str)
                 else (override_match_value, None)
             )
