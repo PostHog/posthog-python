@@ -7,6 +7,7 @@ except ImportError:
 
 import json
 import logging
+import sys
 import time
 from dataclasses import dataclass, field
 from typing import (
@@ -591,7 +592,17 @@ class CallbackHandler(BaseCallbackHandler):
         if self._properties:
             event_properties.update(self._properties)
 
-        if isinstance(outputs, BaseException):
+        if _is_langgraph_control_flow(outputs, is_root=parent_run_id is None):
+            # An interrupt or handoff, not a failure. An interrupt reports what it
+            # is waiting on under the key `invoke` returns it in.
+            if interrupts := _pending_interrupts(outputs):
+                event_properties["$ai_output_state"] = with_privacy_mode(
+                    self._ph_client,
+                    self._privacy_mode,
+                    finalize_ai_content({"__interrupt__": interrupts}, self._ph_client),
+                )
+
+        elif isinstance(outputs, BaseException):
             event_properties["$ai_error"] = _format_ai_error(
                 self._ph_client, self._privacy_mode, outputs, _stringify_exception
             )
@@ -1268,6 +1279,39 @@ def _get_langchain_run_name(
     except (KeyError, TypeError):
         pass
     return None
+
+
+def _is_langgraph_control_flow(value: Any, is_root: bool) -> bool:
+    """Whether LangGraph raised `value` to pause a run or hand it off."""
+    # Looked up, not imported: LangGraph is optional, and is loaded if it raised.
+    errors = sys.modules.get("langgraph.errors")
+    bubble_up = getattr(errors, "GraphBubbleUp", None)
+    if bubble_up is None or not isinstance(value, bubble_up):
+        return False
+    # A handoff that leaves the root run had no parent graph to take it, so the
+    # caller gets it as an exception. A pause is not a failure at any depth.
+    parent_command = getattr(errors, "ParentCommand", None)
+    return not (
+        is_root and parent_command is not None and isinstance(value, parent_command)
+    )
+
+
+def _pending_interrupts(error: BaseException) -> List[Dict[str, Any]]:
+    """The interrupts a `GraphInterrupt` carries. Other control flow has none."""
+    errors = sys.modules.get("langgraph.errors")
+    graph_interrupt = getattr(errors, "GraphInterrupt", None)
+    if graph_interrupt is None or not isinstance(error, graph_interrupt):
+        return []
+    # Plain dicts, so that media redaction can walk the values.
+    pending = error.args[0] if error.args else None
+    if not isinstance(pending, (list, tuple)):
+        return []
+    # Older LangGraph interrupts have no `id`, and code can raise with any value.
+    return [
+        {"value": item.value, "id": getattr(item, "id", None)}
+        for item in pending
+        if hasattr(item, "value")
+    ]
 
 
 def _stringify_exception(exception: BaseException) -> str:
