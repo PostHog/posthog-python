@@ -107,10 +107,6 @@ def remove_trailing_slash(host: str) -> str:
 
 
 def clean(item):
-    return _clean_value(item, allow_model=True)
-
-
-def _clean_value(item, *, allow_model: bool):
     if isinstance(item, numbers.Number):
         return _clean_number(item)
     if isinstance(item, UUID):
@@ -120,13 +116,29 @@ def _clean_value(item, *, allow_model: bool):
     if isinstance(item, (set, frozenset, list, tuple, deque)):
         return _clean_list(item)
 
-    dumped = _clean_pydantic_model(item) if allow_model else item
+    dumped = _clean_pydantic_model(item)
     if isinstance(dumped, dict):
         return _clean_dict(dumped)
     # Pydantic v2 RootModel can dump to a scalar or collection. Apply the
     # same conversions as for a regular property without dumping it again.
     if dumped is not item:
-        return _clean_value(dumped, allow_model=False)
+        return _clean_dumped_value(dumped)
+    return _clean_fallback(item)
+
+
+def _clean_dumped_value(item):
+    if isinstance(item, numbers.Number):
+        return _clean_number(item)
+    if isinstance(item, UUID):
+        return str(item)
+    if isinstance(item, (str, datetime, date, type(None))):
+        return item
+    if isinstance(item, (set, frozenset, list, tuple, deque)):
+        return _clean_list(item)
+    return _clean_fallback(item)
+
+
+def _clean_fallback(item):
     if is_dataclass(item) and not isinstance(item, type):
         return _clean_dataclass(item)
     return _coerce_unicode(item)
