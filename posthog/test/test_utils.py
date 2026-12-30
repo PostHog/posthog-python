@@ -403,6 +403,7 @@ class TestUtils(unittest.TestCase):
         sent = record_sync_capture_sends(self)
         client = Client(FAKE_TEST_API_KEY, sync_mode=True)
         item_id = UUID("12345678123456781234567812345678")
+        created_at = datetime(2025, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
 
         client.capture(
             "event",
@@ -410,11 +411,15 @@ class TestUtils(unittest.TestCase):
             properties={
                 "ids": RootModel[list[UUID]]([item_id]),
                 "count": RootModel[int](0),
+                "primary_id": RootModel[UUID](item_id),
+                "created_at": RootModel[datetime](created_at),
             },
         )
 
         self.assertEqual(sent[0]["properties"]["ids"], [str(item_id)])
         self.assertEqual(sent[0]["properties"]["count"], 0)
+        self.assertEqual(sent[0]["properties"]["primary_id"], str(item_id))
+        self.assertEqual(sent[0]["properties"]["created_at"], created_at)
 
     def test_clean_pydantic_model_dumps_only_once(self) -> None:
         calls = 0
