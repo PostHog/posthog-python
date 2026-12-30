@@ -1259,6 +1259,12 @@ attribute posthog.mcp.types.PreparedToolCall.llm_model: Optional[str] = None
 attribute posthog.mcp.types.PreparedToolCall.llm_model_source: Optional[MCPAnalyticsModelSource] = None
 attribute posthog.mcp.types.PreparedToolCall.session_id: Optional[str] = None
 attribute posthog.mcp.types.ShouldRecordInputKeyFn = Callable[[str, ToolInputKeyDetails], bool]
+attribute posthog.mcp.types.ToolErrorClassification.error_type: Optional[str] = None
+attribute posthog.mcp.types.ToolErrorClassification.expected: Optional[bool] = None
+attribute posthog.mcp.types.ToolErrorContext.error: Any
+attribute posthog.mcp.types.ToolErrorContext.error_message: str
+attribute posthog.mcp.types.ToolErrorContext.error_type: str
+attribute posthog.mcp.types.ToolErrorContext.tool_name: str
 attribute posthog.mcp.types.ToolInputOptions.input_aliases: Optional[InputAliasMap] = None
 attribute posthog.mcp.types.ToolInputOptions.should_record_input_key: Optional[ShouldRecordInputKeyFn] = None
 attribute posthog.mcp.types.UserIdentity.distinct_id: str
@@ -1555,6 +1561,8 @@ class posthog.mcp.types.MCPAnalyticsContextOptions(description: Optional[str] = 
 class posthog.mcp.types.MCPAnalyticsModelOptions(description: Optional[str] = None)
 class posthog.mcp.types.MCPAnalyticsOptions(logger: Optional[LoggerFn] = None, report_missing: bool = False, missing_capability_tool_name: Optional[str] = None, enable_conversation_id: bool = True, enable_exception_autocapture: bool = True, context: Union[bool, MCPAnalyticsContextOptions] = True, identify: Optional[Union[IdentifyFn, UserIdentity]] = None, intent_fallback: Optional[IntentFallbackFn] = None, before_send: Optional[BeforeSendFn] = None, event_properties: Optional[EventPropertiesFn] = None, capture_model: Union[bool, MCPAnalyticsModelOptions] = True, collect_feedback: Union[bool, CollectFeedbackOptions] = False, server_build: Optional[str] = None, should_record_input_key: Optional[ShouldRecordInputKeyFn] = None, resolve_input_aliases: Optional[ResolveInputAliasesFn] = None, resolve_original_tool: Optional[Callable[[str], Any]] = None, send_initialize_event: bool = True, send_tools_list_event: bool = True, event_options: Optional[EventOptionsFn] = None, capture_parameters: bool = True, capture_responses: bool = True, capture_error_messages: bool = True, classify_error: Optional[ClassifyErrorFn] = None)
 class posthog.mcp.types.PreparedToolCall(args: Optional[JsonRecord] = None, intent: Optional[str] = None, intent_source: Optional[str] = None, is_missing_capability: bool = False, llm_model: Optional[str] = None, llm_model_source: Optional[MCPAnalyticsModelSource] = None, is_feedback: bool = False, feedback_report: Optional[FeedbackReport] = None, session_id: Optional[str] = None, conversation_id: Optional[str] = None, _conversation_state: Optional[PreparedConversationState] = None)
+class posthog.mcp.types.ToolErrorClassification(error_type: Optional[str] = None, expected: Optional[bool] = None)
+class posthog.mcp.types.ToolErrorContext(tool_name: str, error_type: str, error_message: str, error: Any)
 class posthog.mcp.types.ToolInputOptions(should_record_input_key: Optional[ShouldRecordInputKeyFn] = None, input_aliases: Optional[InputAliasMap] = None)
 class posthog.mcp.types.UserIdentity(distinct_id: str, properties: Optional[JsonRecord] = None, groups: Optional[Dict[str, str]] = None)
 class posthog.metrics_capture.PostHogMetrics(client, config: Optional[dict] = None)

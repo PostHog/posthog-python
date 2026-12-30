@@ -150,8 +150,9 @@ It runs once for each tool call that raises or returns an `isError` result.
 `error_type` sets `$mcp_error_type`, and `expected` sets `$mcp_error_expected`.
 An expected error keeps `$mcp_is_error: true` and is still sent to error
 tracking, so you can still find it. The function cannot be async. If it raises,
-the event is sent as if there were no classifier, and the tool's response never
-changes.
+the event is sent as if there were no classifier, and the client still gets the
+tool's response. Treat `failure.error` as read-only: the client gets that same
+object.
 
 With `PostHogMCP`, pass `error_type=` and `error_expected=` to
 `capture_tool_call()` instead.

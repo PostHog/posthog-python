@@ -48,6 +48,8 @@ __all__ = [
     "InputAliasMap",
     "PreparedToolCall",
     "ShouldRecordInputKeyFn",
+    "ToolErrorClassification",
+    "ToolErrorContext",
     "ToolInputOptions",
 ]
 
@@ -210,7 +212,8 @@ class ToolErrorContext:
     # The `$mcp_error_type` the call has without a classification.
     error_type: str
     # The `$mcp_error_message` of the call: redacted, cut to size, and a
-    # placeholder when `capture_error_messages` is off.
+    # placeholder when `capture_error_messages` is off. An event over 100 KiB can
+    # lose its details, so the classifier can see a message the event does not have.
     error_message: str
     # The exception the tool raised, without the wrapper the MCP SDK puts around
     # it, or else the `isError` result the tool returned. The client gets that same
