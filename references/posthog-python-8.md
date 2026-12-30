@@ -4503,7 +4503,7 @@ Name | Type | Description
 ---- | ---- | -----------
 `key` | `str` | The unique identifier of the feature flag.
 `enabled` | `bool` | Whether the feature flag is enabled for the current context.
-`variant` | `Optional[str]` | The variant value if the flag is enabled and has variants, None otherwise.
+`variant` | `Optional[str]` | The variant key for multivariate flags, None otherwise. An empty string "" reads as disabled.
 `payload` | `Optional[Any]` | Additional data associated with the feature flag, if any.
 `reason` | `Optional[str]` | A description of why the flag was enabled or disabled, if available.
 
@@ -4618,7 +4618,7 @@ Name | Type | Description
 ---- | ---- | -----------
 `key` | `str` | Feature flag key.
 `enabled` | `bool` | Whether the flag is enabled for the evaluated user or group.
-`variant` | `Optional[str]` | Variant key for multivariate flags, otherwise `None`.
+`variant` | `Optional[str]` | Variant key for multivariate flags, otherwise `None`. An empty string `""` reads as disabled.
 `reason` | `Optional[FlagReason]` | Optional reason metadata explaining the result.
 `metadata` | `Union[FlagMetadata, LegacyFlagMetadata]` | Payload and other metadata returned by the API.
 
@@ -4627,7 +4627,7 @@ Name | Type | Description
 Name | Description
 ---- | -----------
 `from_json` | Parse one flag record of a `/flags` response.
-`from_value_and_payload` | Build a flag from its value and payload. A string value is a variant, so the flag is enabled.
+`from_value_and_payload` | Build a flag from its value and payload.
 `get_value` | Return the variant for a multivariate flag, otherwise whether the flag is enabled.
 
 #### `posthog.types.FeatureFlag.enabled`
@@ -4652,7 +4652,9 @@ A record with a `value` member is a `/flags?v=4` record. A record without one co
 from_value_and_payload(key: str, value: FlagValue, payload: Any) -> FeatureFlag
 ```
 
-Build a flag from its value and payload. A string value is a variant, so the flag is enabled.
+Build a flag from its value and payload.
+
+A string value is a variant. A non-empty variant is enabled and the empty string is disabled, as the get-feature-flag-result spec requires.
 
 #### `posthog.types.FeatureFlag.get_value`
 
