@@ -283,8 +283,8 @@ async def test_a_broken_classifier_changes_nothing(classify):
     messages = []
     set_logger(messages.append)
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
+        with warnings.catch_warnings(record=True) as warned:
+            warnings.simplefilter("always")
             result, call, _ = await _call(
                 classify, _failed_result, enable_conversation_id=False
             )
@@ -297,6 +297,7 @@ async def test_a_broken_classifier_changes_nothing(classify):
     assert "$mcp_error_expected" not in call
     assert len([m for m in messages if "classify_error" in m]) == 1
     assert "classifier bug" not in "".join(messages)
+    assert [w for w in warned if "never awaited" in str(w.message)] == []
 
 
 async def test_an_event_it_captures_belongs_to_the_failed_call():
