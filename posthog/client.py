@@ -2320,6 +2320,9 @@ class Client(object):
         Works on both sync and ``async def`` functions. Put ``scoped`` closest to
         the function when stacking decorators.
 
+        Generator and async generator functions work too: the context is active while
+        the generator's own code runs, and not in the code that iterates over it.
+
         Args:
             fresh: Whether to create a fresh context that doesn't inherit from parent.
             capture_exceptions: Whether to automatically capture exceptions in this context. If omitted, defaults to this client's exception autocapture setting.
