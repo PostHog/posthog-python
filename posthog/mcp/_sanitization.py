@@ -1038,6 +1038,10 @@ def sanitize_input_requests(requests: Any) -> Any:
     return _sanitize_round(requests)
 
 
+# Stops at the second word, because a label can be long before it is cut to size.
+_SECOND_WORD = re.compile(r"\S\s+\S")
+
+
 def sanitize_event(event: Dict[str, Any]) -> Dict[str, Any]:
     """Sanitize an event's response, parameters, user_intent and error. Returns
     a new shallow copy; does not mutate the input."""
@@ -1085,10 +1089,11 @@ def sanitize_event(event: Dict[str, Any]) -> Dict[str, Any]:
     # Written by the host, which can build it from the failure, so personal data
     # is redacted too. A single word is a name, so it skips the entropy detector.
     if result.get("error_type") is not None:
-        is_sentence = len(str(result["error_type"]).split()) > 1
+        error_type = result["error_type"]
+        is_sentence = isinstance(error_type, str) and _SECOND_WORD.search(error_type)
         result["error_type"] = (
             _sanitize_free_text_leaf if is_sentence else _sanitize_free_text_name
-        )(result["error_type"])
+        )(error_type)
 
     if result.get("llm_model") is not None:
         result["llm_model"] = sanitize_captured_value(result["llm_model"])

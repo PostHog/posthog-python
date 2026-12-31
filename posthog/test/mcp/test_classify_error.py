@@ -2,6 +2,7 @@
 "Failure capture")."""
 
 import asyncio
+import tracemalloc
 import warnings
 
 import pytest
@@ -425,3 +426,19 @@ async def test_its_details_are_read_without_the_stack_frames(monkeypatch):
     [failure] = prepared
     assert all("stacktrace" not in e for e in failure["error"]["$exception_list"])
     assert all(e["stacktrace"]["frames"] for e in exception["$exception_list"])
+
+
+def test_a_huge_type_is_cut_without_copying_it():
+    label = "word " * 400_000
+    tracemalloc.start()
+    try:
+        sanitize_event({"error_type": label})
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < len(label) / 4
+
+
+def test_a_type_that_is_not_text_is_left_alone():
+    assert sanitize_event({"error_type": 5})["error_type"] == 5
