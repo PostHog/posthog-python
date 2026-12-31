@@ -1,5 +1,6 @@
 import contextvars
 import os
+import sys
 from contextlib import contextmanager
 from typing import Optional, Any, Callable, Dict, TypeVar, cast, TYPE_CHECKING
 
@@ -552,6 +553,27 @@ def get_code_variables_detect_secrets_context() -> Optional[bool]:
 F = TypeVar("F", bound=Callable[..., Any])
 
 
+def _start_async_generator(generator: Any) -> Any:
+    """
+    Return the first step of an async generator that another one wraps, without
+    registering it with the event loop.
+
+    The event loop closes every async generator it knows about when it shuts down.
+    If it knew about the wrapped one too, it would close both at the same time, and
+    one of them would fail with "asynchronous generator is already running". Only
+    the wrapper is registered, and closing it closes the wrapped generator.
+    """
+    hooks = sys.get_asyncgen_hooks()
+    # The finalizer does nothing, instead of being None, so that the garbage
+    # collector leaves closing the wrapped generator to the wrapper
+    sys.set_asyncgen_hooks(firstiter=None, finalizer=lambda _: None)
+    try:
+        # Python reads the hooks here, before any of the generator's code runs
+        return generator.asend(None)
+    finally:
+        sys.set_asyncgen_hooks(*hooks)
+
+
 def _scoped(
     fresh: bool = False,
     capture_exceptions: Optional[bool] = None,
@@ -600,6 +622,11 @@ def _scoped(
                             try:
                                 argument = yield value
                                 resume = generator.send
+                            except GeneratorExit:
+                                # Not the exception raised here. Its traceback points
+                                # to this frame, and then Python 3.11 can crash if
+                                # the function doesn't stop.
+                                resume, argument = generator.throw, GeneratorExit()
                             except BaseException as error:
                                 resume, argument = generator.throw, error
                             caller_context = _context_stack.get()
@@ -621,19 +648,21 @@ def _scoped(
                         client=client,
                     ):
                         generator = func(*args, **kwargs)
-                        resume, argument = generator.asend, None
+                        step = _start_async_generator(generator)
                         while True:
                             try:
-                                value = await resume(argument)
+                                value = await step
                             except StopAsyncIteration:
                                 return
                             body_context = _context_stack.get()
                             _context_stack.set(caller_context)
                             try:
-                                argument = yield value
-                                resume = generator.asend
+                                step = generator.asend((yield value))
+                            except GeneratorExit:
+                                # A new exception, for the reason given above
+                                step = generator.athrow(GeneratorExit())
                             except BaseException as error:
-                                resume, argument = generator.athrow, error
+                                step = generator.athrow(error)
                             caller_context = _context_stack.get()
                             _context_stack.set(body_context)
                 finally:
