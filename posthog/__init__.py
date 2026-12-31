@@ -153,6 +153,9 @@ def scoped(fresh=False, capture_exceptions: Optional[bool] = None):
     Works on both sync and ``async def`` functions. Put ``scoped`` closest to
     the function when stacking decorators.
 
+    Generator and async generator functions work too: the context is active while
+    the generator's own code runs, and not in the code that iterates over it.
+
     Args:
         fresh: Whether to start with a fresh context (default: False)
         capture_exceptions: Whether to capture and track exceptions with posthog error tracking. If omitted, defaults to the global exception autocapture setting.
