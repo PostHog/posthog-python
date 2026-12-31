@@ -1,5 +1,6 @@
 import contextvars
 import os
+import sys
 from contextlib import contextmanager
 from typing import Optional, Any, Callable, Dict, TypeVar, cast, TYPE_CHECKING
 
@@ -552,6 +553,27 @@ def get_code_variables_detect_secrets_context() -> Optional[bool]:
 F = TypeVar("F", bound=Callable[..., Any])
 
 
+def _start_async_generator(generator: Any) -> Any:
+    """
+    Return the first step of an async generator that another one wraps, without
+    registering it with the event loop.
+
+    The event loop closes every async generator it knows about when it shuts down.
+    If it knew about the wrapped one too, it would close both at the same time, and
+    one of them would fail with "asynchronous generator is already running". Only
+    the wrapper is registered, and closing it closes the wrapped generator.
+    """
+    hooks = sys.get_asyncgen_hooks()
+    # The finalizer does nothing, instead of being None, so that the garbage
+    # collector leaves closing the wrapped generator to the wrapper
+    sys.set_asyncgen_hooks(firstiter=None, finalizer=lambda _: None)
+    try:
+        # Python reads the hooks here, before any of the generator's code runs
+        return generator.asend(None)
+    finally:
+        sys.set_asyncgen_hooks(*hooks)
+
+
 def _scoped(
     fresh: bool = False,
     capture_exceptions: Optional[bool] = None,
@@ -559,7 +581,7 @@ def _scoped(
 ):
     def decorator(func: F) -> F:
         from functools import wraps
-        from inspect import iscoroutinefunction
+        from inspect import isasyncgenfunction, iscoroutinefunction, isgeneratorfunction
 
         if iscoroutinefunction(func):
 
@@ -571,6 +593,82 @@ def _scoped(
                     return await func(*args, **kwargs)
 
             return cast(F, async_wrapper)
+
+        # Calling a generator function doesn't run its body, so the context has to
+        # stay open across the steps of the generator. It is only active while the
+        # body runs: at each `yield`, the caller gets its own context back. Both are
+        # kept in local variables, because each step may run in a different
+        # `contextvars` context, as in a thread pool.
+        if isgeneratorfunction(func):
+
+            @wraps(func)
+            def generator_wrapper(*args, **kwargs):
+                caller_context = _context_stack.get()
+                try:
+                    with new_context(
+                        fresh=fresh,
+                        capture_exceptions=capture_exceptions,
+                        client=client,
+                    ):
+                        generator = func(*args, **kwargs)
+                        resume, argument = generator.send, None
+                        while True:
+                            try:
+                                value = resume(argument)
+                            except StopIteration as stop:
+                                return stop.value
+                            body_context = _context_stack.get()
+                            _context_stack.set(caller_context)
+                            try:
+                                argument = yield value
+                                resume = generator.send
+                            except GeneratorExit:
+                                # Not the exception raised here. Its traceback points
+                                # to this frame, and then Python 3.11 can crash if
+                                # the function doesn't stop.
+                                resume, argument = generator.throw, GeneratorExit()
+                            except BaseException as error:
+                                resume, argument = generator.throw, error
+                            caller_context = _context_stack.get()
+                            _context_stack.set(body_context)
+                finally:
+                    _context_stack.set(caller_context)
+
+            return cast(F, generator_wrapper)
+
+        if isasyncgenfunction(func):
+
+            @wraps(func)
+            async def async_generator_wrapper(*args, **kwargs):
+                caller_context = _context_stack.get()
+                try:
+                    with new_context(
+                        fresh=fresh,
+                        capture_exceptions=capture_exceptions,
+                        client=client,
+                    ):
+                        generator = func(*args, **kwargs)
+                        step = _start_async_generator(generator)
+                        while True:
+                            try:
+                                value = await step
+                            except StopAsyncIteration:
+                                return
+                            body_context = _context_stack.get()
+                            _context_stack.set(caller_context)
+                            try:
+                                step = generator.asend((yield value))
+                            except GeneratorExit:
+                                # A new exception, for the reason given above
+                                step = generator.athrow(GeneratorExit())
+                            except BaseException as error:
+                                step = generator.athrow(error)
+                            caller_context = _context_stack.get()
+                            _context_stack.set(body_context)
+                finally:
+                    _context_stack.set(caller_context)
+
+            return cast(F, async_generator_wrapper)
 
         @wraps(func)
         def wrapper(*args, **kwargs):
@@ -588,6 +686,9 @@ def scoped(fresh: bool = False, capture_exceptions: Optional[bool] = None):
     """
     Decorator that creates a new context for the function. Simply wraps
     the function in a with posthog.new_context(): block.
+
+    Generator and async generator functions work too: the context is active while
+    the generator's own code runs, and not in the code that iterates over it.
 
     Args:
         fresh: Whether to start with a fresh context (default: False)
