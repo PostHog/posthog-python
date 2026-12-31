@@ -229,7 +229,8 @@ class ToolErrorClassification:
     # A low-cardinality label, sent as `$mcp_error_type`. Prefer `validation`,
     # `permission`, `missing_context`, `not_found`, `timeout`, `rate_limited`,
     # `api_4xx`, `api_5xx`, `cancelled`, `input_required` or `internal`, so
-    # failures group the same way across servers.
+    # failures group the same way across servers. Do not pass the error's own
+    # text, which can hold a secret.
     error_type: Optional[str] = None
     # Whether the server returns this error by design, sent as
     # `$mcp_error_expected`.

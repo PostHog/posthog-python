@@ -1083,9 +1083,12 @@ def sanitize_event(event: Dict[str, Any]) -> Dict[str, Any]:
         result["user_intent"] = sanitize_free_text(result["user_intent"])
 
     # Written by the host, which can build it from the failure, so personal data
-    # is redacted too. It is a label, so it skips the entropy detector.
+    # is redacted too. A single word is a name, so it skips the entropy detector.
     if result.get("error_type") is not None:
-        result["error_type"] = _sanitize_free_text_name(result["error_type"])
+        is_sentence = len(str(result["error_type"]).split()) > 1
+        result["error_type"] = (
+            _sanitize_free_text_leaf if is_sentence else _sanitize_free_text_name
+        )(result["error_type"])
 
     if result.get("llm_model") is not None:
         result["llm_model"] = sanitize_captured_value(result["llm_model"])

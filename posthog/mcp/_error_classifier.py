@@ -10,7 +10,7 @@ from ._internal import MCPAnalyticsData
 from ._posthog_events import is_error_type, raised_by_tool, sent_error_details
 from ._sanitization import sanitize_event
 from ._truncation import truncate_event
-from .logger import log
+from .logger import warn
 from .session import ResolvedSession, bind_in_tool_session
 from .types import ToolErrorClassification, ToolErrorContext
 
@@ -37,11 +37,11 @@ def classify_tool_error(
             for key in (
                 "event_type",
                 "resource_name",
-                "error",
                 "error_type",
                 "withhold_error_text",
             )
         }
+        failure["error"] = _without_stack_frames(event["error"])
         error_type, error_message = sent_error_details(
             truncate_event(sanitize_event(failure))
         )
@@ -61,7 +61,7 @@ def classify_tool_error(
             if inspect.iscoroutine(classification):
                 # Never awaited on purpose; closing it avoids Python's warning.
                 classification.close()
-            log(
+            warn(
                 "Warning: classify_error must return a ToolErrorClassification or "
                 "None and cannot be async, so its value is ignored"
             )
@@ -72,4 +72,15 @@ def classify_tool_error(
             event["error_expected"] = classification.expected
     except Exception as err:  # noqa: BLE001 - analytics callbacks are isolated
         # Not its message, which can repeat the tool's failure text.
-        log(f"Warning: classify_error raised {type(err).__name__}")
+        warn(f"Warning: classify_error raised {type(err).__name__}")
+
+
+def _without_stack_frames(error: Dict[str, Any]) -> Dict[str, Any]:
+    """The details never read the frames, which are most of the sanitizing work."""
+    return {
+        **error,
+        "$exception_list": [
+            {key: value for key, value in entry.items() if key != "stacktrace"}
+            for entry in error.get("$exception_list") or []
+        ],
+    }

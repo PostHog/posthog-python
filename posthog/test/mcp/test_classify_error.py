@@ -8,6 +8,7 @@ import pytest
 
 mcp_types = pytest.importorskip("mcp.types")
 
+from posthog.mcp import _error_classifier  # noqa: E402
 from posthog.mcp import (  # noqa: E402
     MCPAnalyticsOptions,
     PostHogMCP,
@@ -17,6 +18,7 @@ from posthog.mcp import (  # noqa: E402
     set_logger,
 )
 from posthog.mcp._internal import get_server_tracking_data  # noqa: E402
+from posthog.mcp._sanitization import sanitize_event  # noqa: E402
 from posthog.test.mcp._helpers import (  # noqa: E402
     FakeClient,
     events_named,
@@ -28,6 +30,7 @@ try:
 except ImportError:
     from mcp.server.mcpserver import MCPServer as OfficialServer
 
+RANDOM_KEY = "q7Zt_X2vLm9-RbK4wPc8Hs1N"
 EXPECTED_NOT_FOUND = ToolErrorClassification(error_type="not_found", expected=True)
 NOT_FOUND_TEXT = "record not found"
 
@@ -240,6 +243,11 @@ async def test_gets_the_exception_a_standalone_fastmcp_tool_raised():
             None,
         ),
         (
+            ToolErrorClassification(error_type=f"rejected key {RANDOM_KEY}"),
+            "rejected key [redacted]",
+            None,
+        ),
+        (
             ToolErrorClassification(
                 error_type="botocore.errorfactory.ResourceNotFoundException"
             ),
@@ -298,6 +306,14 @@ async def test_a_broken_classifier_changes_nothing(classify):
     assert len([m for m in messages if "classify_error" in m]) == 1
     assert "classifier bug" not in "".join(messages)
     assert [w for w in warned if "never awaited" in str(w.message)] == []
+
+
+@pytest.mark.parametrize("classify", [_raising, _async, _returning_a_dict])
+async def test_a_broken_classifier_is_reported_without_a_logger(classify, caplog):
+    await _call(classify, _failed_result)
+
+    [message] = [m for m in caplog.messages if "classify_error" in m]
+    assert "classifier bug" not in message
 
 
 async def test_an_event_it_captures_belongs_to_the_failed_call():
@@ -380,3 +396,32 @@ async def test_manual_capture_sends_error_expected(is_error, error_expected, sen
     [properties] = [k["properties"] for e, k in captured if e == "$mcp_tool_call"]
     assert properties.get("$mcp_error_expected") is sent
     assert properties.get("$mcp_error_type") == ("rate_limited" if is_error else None)
+
+
+async def test_manual_capture_falls_back_to_the_exception_for_a_blank_type():
+    posthog = PostHogMCP("phc_test", sync_mode=True, send=False)
+    captured = []
+    posthog.capture = lambda event, **kwargs: captured.append((event, kwargs))
+
+    posthog.capture_tool_call(
+        "get_record", is_error=True, error=RecordNotFound("gone"), error_type=" "
+    )
+    await flush_background()
+
+    [properties] = [k["properties"] for e, k in captured if e == "$mcp_tool_call"]
+    assert properties["$mcp_error_type"].endswith("RecordNotFound")
+
+
+async def test_its_details_are_read_without_the_stack_frames(monkeypatch):
+    prepared = []
+    monkeypatch.setattr(
+        _error_classifier,
+        "sanitize_event",
+        lambda event: prepared.append(event) or sanitize_event(event),
+    )
+
+    _, _, exception = await _call(Recorder(), _raise_not_found)
+
+    [failure] = prepared
+    assert all("stacktrace" not in e for e in failure["error"]["$exception_list"])
+    assert all(e["stacktrace"]["frames"] for e in exception["$exception_list"])
