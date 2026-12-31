@@ -1,5 +1,6 @@
 import asyncio
 import contextvars
+import gc
 import os
 import unittest
 from unittest.mock import MagicMock, patch
@@ -700,3 +701,151 @@ class TestContexts(unittest.TestCase):
             assert step == ("user_2", {"nested": "user_2"})
         second.close()
         assert get_context_distinct_id() is None
+
+    @patch("posthog.capture_exception")
+    def test_scoped_decorator_unclosed_async_generator(self, mock_capture):
+        closed = []
+
+        @scoped(capture_exceptions=True)
+        async def generator():
+            identify_context("generator_user")
+            try:
+                yield 1
+                yield 2
+            finally:
+                await asyncio.sleep(0)
+                closed.append(get_context_distinct_id())
+
+        async def held_at_shutdown():
+            gen = generator()
+            await gen.__anext__()
+            await asyncio.get_running_loop().shutdown_asyncgens()
+            assert closed == ["generator_user"]
+
+        async def consumer_raises():
+            # The traceback keeps the generator alive until the event loop closes
+            gen = generator()
+            async for _ in gen:
+                raise ValueError("consumer failed")
+
+        async def garbage_collected():
+            gen = generator()
+            await gen.__anext__()
+            cycle = [gen]
+            cycle.append(cycle)
+            del gen, cycle
+            gc.collect()
+            while not closed:
+                await asyncio.sleep(0)
+
+        for case in (held_at_shutdown, consumer_raises, garbage_collected):
+            with self.subTest(case=case.__name__):
+                closed.clear()
+                errors = []
+
+                async def run():
+                    asyncio.get_running_loop().set_exception_handler(
+                        lambda _, context: errors.append(context)
+                    )
+                    await asyncio.wait_for(case(), timeout=1)
+
+                if case is consumer_raises:
+                    with self.assertRaises(ValueError):
+                        asyncio.run(run())
+                else:
+                    asyncio.run(run())
+
+                # It is closed once, in its own context, without any errors
+                assert closed == ["generator_user"]
+                assert errors == []
+                mock_capture.assert_not_called()
+
+    def test_scoped_decorator_generator_close_traceback(self):
+        # If the traceback pointed to the decorator's frame, Python 3.11 could crash
+        # when the function yields or awaits again instead of stopping
+        tracebacks = []
+
+        @scoped()
+        def generator():
+            try:
+                yield 1
+            except GeneratorExit as error:
+                tracebacks.append(error.__traceback__)
+
+        @scoped()
+        async def async_generator():
+            try:
+                yield 1
+            except GeneratorExit as error:
+                tracebacks.append(error.__traceback__)
+
+        def close():
+            gen = generator()
+            next(gen)
+            gen.close()
+
+        async def async_close():
+            gen = async_generator()
+            await gen.__anext__()
+            await gen.aclose()
+
+        cases = [("sync", close), ("async", lambda: asyncio.run(async_close()))]
+
+        for name, run in cases:
+            with self.subTest(name=name):
+                tracebacks.clear()
+                run()
+                assert len(tracebacks) == 1
+                assert tracebacks[0].tb_next is None
+
+    def test_client_scoped_decorator_generator_unhandled_throw(self):
+        client = Client(
+            "phc_test",
+            sync_mode=True,
+            disabled=True,
+            enable_exception_autocapture=True,
+        )
+        self.addCleanup(client.shutdown)
+        captured = []
+        client.capture_exception = MagicMock(
+            side_effect=lambda exception, **kwargs: captured.append(
+                (exception, get_tags())
+            )
+        )
+
+        @client.scoped()
+        def generator():
+            tag("source", "generator")
+            yield 1
+
+        @client.scoped()
+        async def async_generator():
+            tag("source", "generator")
+            yield 1
+
+        def throw(exception):
+            gen = generator()
+            next(gen)
+            gen.throw(exception)
+
+        def async_throw(exception):
+            async def run():
+                gen = async_generator()
+                await gen.__anext__()
+                await gen.athrow(exception)
+
+            asyncio.run(run())
+
+        for name, run in (("sync", throw), ("async", async_throw)):
+            with self.subTest(name=name), new_context(fresh=True):
+                captured.clear()
+                identify_context("caller")
+                thrown = RuntimeError("unhandled")
+
+                with self.assertRaises(RuntimeError) as raised:
+                    run(thrown)
+
+                assert raised.exception is thrown
+                assert captured == [(thrown, {"source": "generator"})]
+                assert get_context_distinct_id() == "caller"
+                assert get_tags() == {}
