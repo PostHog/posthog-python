@@ -420,6 +420,7 @@ def get_model_params(
         "temperature",
         "max_tokens",  # Deprecated field
         "max_completion_tokens",
+        "max_output_tokens",
         "top_p",
         "frequency_penalty",
         "presence_penalty",
