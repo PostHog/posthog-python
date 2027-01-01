@@ -109,9 +109,23 @@ instrument(
 | `capture_error_messages` | `$mcp_error_message` and the `$exception` value are `Tool <name> returned an error`, or `tools/list returned an error` and the like for a failed listing or resource read. The failure and `$mcp_error_type` are still captured, and so is `$mcp_error_status` on a tool call. |
 
 An option that is off skips the work, not only the property: the SDK does not
-serialize, sanitize or truncate that payload, so a large result adds nothing to
-the call. `before_send` runs after that work, so use it to edit a payload you
-still want and these options to leave one out.
+build, sanitize or truncate that payload. `before_send` runs after that work, so
+use it to edit a payload you still want and these options to leave one out.
+
+`$mcp_response_bytes` on `$mcp_tool_call` shows which tools return enough to fill
+an agent's context. It is the UTF-8 size, as JSON, of the `content` and
+`structuredContent` the tool returned, before redaction and truncation and
+without the conversation handle. Bytes are a proxy for tokens, and images and
+other base64 data count in full. A tool that raises on an official `FastMCP` or
+`MCPServer` server has no size, because the SDK sees the exception and not the
+result the framework builds from it.
+
+With `capture_responses=False` it is still sent, rounded up to the next 1,024
+bytes, because an exact size can give a short answer away: `true` and `false`
+differ by one byte. Rounding hides differences between short answers, but not
+between a short answer and one of several kilobytes. To send no size, delete the
+property in `before_send`. The SDK still serializes each result once to measure
+it, about 1 ms for 1 MB.
 
 A tool error often repeats its arguments, and an `isError` result's content is
 part of `$mcp_response`. To keep argument values out of failures, turn all three

@@ -50,6 +50,7 @@ from ._model_parameters import (
     request_meta_from_context,
 )
 from ._output_instructions import mirror_instructions_into_structured_content
+from ._response_size import converted_tool_result
 from ._tool_input import get_registered_tool_input_schema
 from .logger import log
 from .request_headers import read_transport_session_id
@@ -205,6 +206,7 @@ def _wrap_tool_manager_call(server: Any, data: MCPAnalyticsData) -> None:
                 tool_result,
                 (time.monotonic() - start) * 1000,
                 conversation_id_delivered=delivered,
+                measured=converted_tool_result(tool_result) if convert_result else None,
             )
             return result
         finally:

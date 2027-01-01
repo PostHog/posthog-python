@@ -439,6 +439,8 @@ def _add_payload_properties(event: Event, properties: Dict[str, Any]) -> None:
         properties[_P.PARAMETERS] = event["parameters"]
     if event.get("response") is not None:
         properties[_P.RESPONSE] = event["response"]
+    if event.get("response_bytes") is not None:
+        properties[_P.RESPONSE_BYTES] = event["response_bytes"]
     identify_actor_data = event.get("identify_actor_data")
     if identify_actor_data and len(identify_actor_data) > 0:
         # Person properties from identify().properties go straight to $set.
