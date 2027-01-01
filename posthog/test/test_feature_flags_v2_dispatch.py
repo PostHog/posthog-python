@@ -73,6 +73,9 @@ MISSING_ROLLOUT_SEED = "reading-room"
 RULE = "5c2e9a14-7b3d-4f61-a8e0-2d4c6b8f1e3a"
 SECOND_RULE = "9e1f3b27-4c5a-4d8e-b6f2-7a0c1e3d5b49"
 SPLIT_RULE = "c47d2e90-1a3b-4c5d-9e6f-8b0a2c4e6d1f"
+# A holdout that has DISTINCT_ID and not OTHER_DISTINCT_ID.
+HOLDOUT = {"seed": "quiet-readers", "exclusion_percentage": 50}
+OTHER_DISTINCT_ID = "reader-32"
 
 UNSUPPORTED = UnresolvedFlagReason.UNSUPPORTED_DEFINITION
 MISSING_CONTEXT = UnresolvedFlagReason.MISSING_CONTEXT
@@ -230,6 +233,11 @@ UNKNOWN_RULE_FIELD = _definition(
 NEEDS_PLAN = _definition(
     "plan-gate",
     _filters(_targeted(True, properties=(_person("plan", "exact", "pro"),))),
+)
+
+
+HELD_OUT_SPLIT = _definition(
+    "shelf-order", {**SPLIT["filters"], "holdout": HOLDOUT}, has_experiment=True
 )
 
 
@@ -435,8 +443,26 @@ def test_a_config_version_2_flag_is_evaluated_locally_on_every_read(
                 "metadata": {},
             },
         ),
+        (
+            HELD_OUT_SPLIT,
+            {},
+            {
+                "value": "by-title",
+                "reason": {"code": "holdout", "condition_index": None},
+                "metadata": {"has_experiment": True},
+            },
+        ),
+        (
+            _definition("empty-shelf", {**_filters(), "holdout": HOLDOUT}),
+            {},
+            {
+                "value": False,
+                "reason": {"code": "holdout", "condition_index": None},
+                "metadata": {},
+            },
+        ),
     ],
-    ids=["split", "number", "no_rule_match"],
+    ids=["split", "number", "no_rule_match", "holdout", "holdout_without_rules"],
 )
 def test_the_local_record_is_the_record_a_v4_response_gives(
     client, definition, properties, record
@@ -696,6 +722,19 @@ UNDECIDED = {
         {},
         UNSUPPORTED,
     ),
+    "rule_level_holdout": (
+        _definition(
+            "held-out-rule",
+            _filters(
+                {
+                    **_experiment(("plain", 50, False), ("bold", 50, True)),
+                    "holdout": HOLDOUT,
+                }
+            ),
+        ),
+        {},
+        UNSUPPORTED,
+    ),
     "group_aggregation": (
         _definition(
             "company-shelf",
@@ -783,6 +822,29 @@ def test_a_rule_that_needs_a_missing_property_ends_the_evaluation(client):
         snapshot = client.evaluate_flags(DISTINCT_ID, only_evaluate_locally=True)
 
     assert snapshot.unresolved_flags == {"plan-gate": MISSING_CONTEXT}
+
+
+def test_a_holdout_decides_before_a_rule_that_needs_a_missing_property(client):
+    filters = {**NEEDS_PLAN["filters"], "holdout": HOLDOUT}
+    _load(client, _definition("plan-gate", filters))
+
+    with _no_remote_request():
+        held_out = client.get_feature_flag_result("plan-gate", DISTINCT_ID)
+        snapshot = client.evaluate_flags(DISTINCT_ID)
+        # Anyone else reaches the rule, which cannot be decided.
+        other = client.evaluate_flags(OTHER_DISTINCT_ID, only_evaluate_locally=True)
+
+    assert held_out is not None and held_out.get_value() is False
+    assert snapshot.get_flag("plan-gate") is False
+    assert snapshot.unresolved_flags == {}
+    assert other.unresolved_flags == {"plan-gate": MISSING_CONTEXT}
+
+    remote = _response(_record("targeting_match", True, key="plan-gate"))
+    with _serving(remote) as flags:
+        fallback = client.get_feature_flag_result("plan-gate", OTHER_DISTINCT_ID)
+
+    assert fallback is not None and fallback.get_value() is True
+    assert flags.call_count == 1
 
 
 # --- The project's timezone ---------------------------------------------------------
@@ -1230,6 +1292,30 @@ def test_a_local_rollout_miss_names_its_rule(client):
         "$feature_flag_rule_id": RULE,
         "$feature_flag_rule_type": "percentage_rollout",
     }
+
+
+@pytest.mark.parametrize("read", list(READS))
+def test_a_local_holdout_names_no_rule_and_sends_no_exposure(client, read):
+    _load(client, HELD_OUT_SPLIT)
+
+    recording, events = _record_events(client)
+    with _no_remote_request(), recording:
+        READS[read](client)
+
+    [called] = events
+    assert called.name == FLAG_CALLED
+    assert called.properties == {
+        "$feature_flag": "shelf-order",
+        "$feature_flag_response": "by-title",
+        "locally_evaluated": True,
+        "$feature/shelf-order": "by-title",
+        "$feature_flag_id": 41,
+        "$feature_flag_version": 6,
+        "$feature_flag_has_experiment": True,
+        "$feature_flag_config_version": 2,
+        "$feature_flag_reason_code": "holdout",
+    }
+    FLAG_CALLED_SCHEMA.validate(_projection(FLAG_CALLED_SCHEMA, called.properties))
 
 
 def test_repeated_local_reads_send_each_event_once(client):
@@ -2056,7 +2142,6 @@ RULE_REASONS = {
     "experiment_split",
     "rollout_miss",
     "experiment_paused",
-    "holdout",
 }
 
 
@@ -2170,4 +2255,4 @@ def test_the_client_replay_covers_the_corpora():
         len(unknown_timezone),
         len(succeeding) - len(reachable),
         len(REPLAYED) - len(succeeding),
-    ) == (218, 8, 4, 8, 51)
+    ) == (220, 8, 4, 8, 51)

@@ -663,7 +663,6 @@ _RULE_TYPES_BY_REASON_CODE: Dict[str, FrozenSet[str]] = {
     _EXPERIMENT_SPLIT_REASON: frozenset({_EXPERIMENT_RULE_TYPE}),
     "rollout_miss": frozenset({"percentage_rollout", _EXPERIMENT_RULE_TYPE}),
     "experiment_paused": frozenset({_EXPERIMENT_RULE_TYPE}),
-    "holdout": frozenset({_EXPERIMENT_RULE_TYPE}),
 }
 
 # Properties a super property must not add to, or change on, a config version 2
@@ -758,18 +757,18 @@ def _rule_attribution(details: Optional[FeatureFlag]) -> Optional[_RuleAttributi
 
     The config version and reason code are always reported. The rule ID and rule
     type are reported together or not at all, only for a targeting match, a rollout
-    miss, a paused experiment, a holdout and a complete experiment split, and only
-    with a rule type the reason code allows (``_RULE_TYPES_BY_REASON_CODE``). A
-    record with no rule ID, no rule type or another rule type, such as a targeting
-    match that names an experiment rule, reports neither. A rule ID that is not a
-    UUID counts as missing. So does a failed record or any other reason code,
-    including one this SDK does not know, and a record with no reason code. The
-    variant key is reported only for a complete experiment split: reason
-    ``experiment_split``, rule type ``experiment``, a rule ID and a variant key (any
-    string, including an empty one). A split without all of them is malformed. A
-    record that reports no rule keeps its reason, reports no rule ID, rule type or
-    variant, and sends no exposure. Its identity is never guessed from the value,
-    the key or an earlier result.
+    miss, a paused experiment and a complete experiment split, and only with a rule
+    type the reason code allows (``_RULE_TYPES_BY_REASON_CODE``). A record with no
+    rule ID, no rule type or another rule type, such as a targeting match that names
+    an experiment rule, reports neither. A rule ID that is not a UUID counts as
+    missing. So does a failed record or any other reason code, including ``holdout``
+    and one this SDK does not know, and a record with no reason code. The variant key
+    is reported only for a complete experiment split: reason ``experiment_split``,
+    rule type ``experiment``, a rule ID and a variant key (any string, including an
+    empty one). A split without all of them is malformed. A record that reports no
+    rule keeps its reason, reports no rule ID, rule type or variant, and sends no
+    exposure. Its identity is never guessed from the value, the key or an earlier
+    result.
     """
     if details is None or not isinstance(details.metadata, FlagMetadata):
         return None
