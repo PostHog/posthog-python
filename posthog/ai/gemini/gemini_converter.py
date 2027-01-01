@@ -71,6 +71,13 @@ def _format_part(part: Any) -> Optional[FormattedContentItem]:
     if "file_data" in plain:
         media = _format_media_payload(plain["file_data"])
         return {"type": _kind_from_mime(media.get("mime_type")), "file_data": media}
+    # An uploaded File can be passed as a part. google-genai sends it as file_data.
+    uri, mime_type = plain.get("uri"), plain.get("mime_type")
+    if isinstance(uri, str) and isinstance(mime_type, str):
+        return {
+            "type": _kind_from_mime(mime_type),
+            "file_data": {"file_uri": uri, "mime_type": mime_type},
+        }
     return _format_gemini_tool_part(plain)
 
 
@@ -300,7 +307,9 @@ def format_gemini_input_with_system(
     formatted_messages = format_gemini_input(contents)
 
     # Check if system instruction is provided in config parameter
-    system_instruction = extract_gemini_system_instruction(config)
+    system_instruction = _format_system_instruction(
+        extract_gemini_system_instruction(config)
+    )
 
     if system_instruction is not None:
         has_system = any(msg.get("role") == "system" for msg in formatted_messages)
@@ -614,6 +623,42 @@ def _format_message_content(content: Any) -> Any:
     if not isinstance(content, str):
         return str(content)
     return content
+
+
+def _format_system_instruction(instruction: Any) -> Any:
+    # This runs while a failed call is being reported, so an instruction that the
+    # provider rejects must not raise here and hide the provider's error.
+    try:
+        parts = _system_instruction_parts(instruction)
+        if parts is None:
+            return instruction
+        blocks = _format_parts_as_content_blocks(parts)
+    except Exception:
+        return instruction
+
+    if not blocks:
+        return None
+    # Text on its own is recorded as one string, as @posthog/ai does. Blocks are
+    # only needed to keep other kinds of part.
+    if all(block.get("type") == "text" for block in blocks):
+        return "".join(str(block.get("text")) for block in blocks)
+    return blocks
+
+
+def _system_instruction_parts(instruction: Any) -> Optional[List[Any]]:
+    # Besides a string, google-genai accepts a Content, a Part, a File or a list of
+    # parts, typed or as dicts. None means the instruction is not one of those.
+    if isinstance(instruction, (list, tuple)):
+        return list(instruction)
+    plain = to_plain(instruction)
+    if not isinstance(plain, dict):
+        return None
+    if "parts" in plain or "role" in plain:
+        parts = plain.get("parts")
+        if parts is None:
+            return []
+        return list(parts) if isinstance(parts, (list, tuple)) else None
+    return [plain]
 
 
 def _is_bare_part(plain: Any) -> bool:

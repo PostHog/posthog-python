@@ -14,15 +14,125 @@ from posthog.ai.gemini.gemini_converter import (
     extract_gemini_content_from_chunk,
     extract_gemini_usage_from_response,
     format_gemini_input,
+    format_gemini_input_with_system,
     format_gemini_response,
     format_gemini_streaming_output,
 )
+from posthog.ai.utils import finalize_ai_content
 
 pytestmark = pytest.mark.skipif(
     not GEMINI_AVAILABLE, reason="google-genai not available"
 )
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 40
+
+
+FILE_URI = "https://generativelanguage.googleapis.com/v1beta/files/abc"
+
+
+def _system_instructions():
+    if not GEMINI_AVAILABLE:
+        return []
+    text = {"type": "text", "text": "Be brief. "}
+    part, more_part = types.Part(text="Be brief. "), types.Part(text="Use French.")
+    joined = "Be brief. Use French."
+    image = types.Part(inline_data=types.Blob(data=PNG, mime_type="image/png"))
+    image_block = {
+        "type": "image",
+        "inline_data": {
+            "data": base64.b64encode(PNG).decode(),
+            "mime_type": "image/png",
+        },
+    }
+    file = types.File(name="files/abc", uri=FILE_URI, mime_type="text/plain")
+    file_block = {
+        "type": "file",
+        "file_data": {"file_uri": FILE_URI, "mime_type": "text/plain"},
+    }
+    return [
+        pytest.param("Be brief.", "Be brief.", id="string"),
+        pytest.param(part, "Be brief. ", id="part"),
+        pytest.param([part, more_part], joined, id="part_list"),
+        pytest.param(["Be brief. ", "Use French."], joined, id="string_list"),
+        pytest.param(["Be brief. ", more_part], joined, id="mixed_list"),
+        pytest.param(types.Content(parts=[part, more_part]), joined, id="content"),
+        pytest.param([part, image], [text, image_block], id="image_part"),
+        pytest.param(file, [file_block], id="file"),
+        pytest.param([part, file], [text, file_block], id="file_in_list"),
+        pytest.param({"text": "Be brief."}, "Be brief.", id="part_dict"),
+        pytest.param(
+            {"role": "user", "parts": [{"text": "Be brief."}]},
+            "Be brief.",
+            id="content_dict",
+        ),
+    ]
+
+
+class TestGeminiSystemInstruction:
+    @pytest.mark.parametrize("config_form", ["snake_case", "camelCase", "typed"])
+    @pytest.mark.parametrize("instruction, expected", _system_instructions())
+    def test_accepted_forms(self, instruction, expected, config_form):
+        if config_form == "typed":
+            config = types.GenerateContentConfig(system_instruction=instruction)
+        elif config_form == "camelCase":
+            config = {"systemInstruction": instruction}
+        else:
+            config = {"system_instruction": instruction}
+
+        assert format_gemini_input_with_system("hi", config) == [
+            {"role": "system", "content": expected},
+            {"role": "user", "content": "hi"},
+        ]
+
+    @pytest.mark.parametrize("parts", [None, []])
+    def test_instruction_without_parts_is_left_out(self, parts):
+        config = types.GenerateContentConfig(
+            system_instruction=types.Content(role="user", parts=parts)
+        )
+
+        assert format_gemini_input_with_system("hi", config) == [
+            {"role": "user", "content": "hi"}
+        ]
+
+    @pytest.mark.parametrize(
+        "instruction",
+        [
+            {"parts": 123},
+            {"parts": "Be brief."},
+            {"parts": {"text": "Be brief."}},
+            {"parts": [{"inline_data": "not a blob"}]},
+            {"function_call": "not a call"},
+        ],
+    )
+    def test_malformed_instruction_is_recorded_as_given(self, instruction):
+        config = {"system_instruction": instruction}
+
+        assert format_gemini_input_with_system("hi", config) == [
+            {"role": "system", "content": instruction},
+            {"role": "user", "content": "hi"},
+        ]
+
+    def test_image_is_redacted(self):
+        image = types.Blob(data=PNG + b"\xab" * 200, mime_type="image/png")
+        config = types.GenerateContentConfig(
+            system_instruction=[
+                types.Part(text="Be brief."),
+                types.Part(inline_data=image),
+            ]
+        )
+
+        sanitized = finalize_ai_content(format_gemini_input_with_system("hi", config))
+
+        assert sanitized[0]["content"] == [
+            {"type": "text", "text": "Be brief."},
+            {
+                "type": "image",
+                "inline_data": {
+                    "data": "[base64 image redacted]",
+                    "mime_type": "image/png",
+                },
+            },
+        ]
 
 
 class TestGeminiInputParts:
