@@ -1763,6 +1763,37 @@ def test_exception_fan_out():
     assert exc["properties"][PostHogMCPAnalyticsProperty.TOOL_NAME] == "broken_tool"
 
 
+def test_exception_names_the_tool_call_capture_boundary():
+    """Error tracking groups by the integration that captured the failure, so the
+    sibling says which boundary it came from."""
+    event = {
+        "event_type": MCPAnalyticsEventType.MCP_TOOLS_CALL,
+        "session_id": "ses_abc",
+        "resource_name": "broken_tool",
+        "is_error": True,
+        "error": capture_exception(ValueError("boom")),
+        "properties": {"$exception_source": "somewhere.else"},
+        "timestamp": datetime.now(timezone.utc),
+    }
+    _, exc = build_posthog_capture_events(event)
+    assert exc["properties"]["$exception_source"] == "mcp.tool_call"
+
+
+def test_exception_from_another_method_names_no_capture_boundary():
+    """A tool call is the only boundary this SDK knows concretely; the rest leave
+    the property out rather than guess one."""
+    event = {
+        "event_type": MCPAnalyticsEventType.MCP_RESOURCES_READ,
+        "session_id": "ses_abc",
+        "resource_name": "file:///missing",
+        "is_error": True,
+        "error": capture_exception(ValueError("boom")),
+        "timestamp": datetime.now(timezone.utc),
+    }
+    _, exc = build_posthog_capture_events(event)
+    assert "$exception_source" not in exc["properties"]
+
+
 def test_exception_fan_out_disabled():
     event = {
         "event_type": MCPAnalyticsEventType.MCP_TOOLS_CALL,
@@ -1799,10 +1830,37 @@ def test_capture_exception_from_call_tool_result_dict():
     assert props["$exception_list"][0]["value"] == "tool failed badly"
 
 
+def test_capture_exception_from_call_tool_result_is_synthetic():
+    """The framework answered the client with the failure instead of raising it,
+    so the exception the SDK reports for it was never thrown."""
+    result = {"isError": True, "content": [{"type": "text", "text": "nope"}]}
+    mechanism = capture_exception(result)["$exception_list"][0]["mechanism"]
+    assert mechanism["synthetic"] is True
+    assert mechanism["handled"] is True
+
+
+def test_capture_exception_from_a_thrown_error_is_not_synthetic():
+    try:
+        raise RuntimeError("kaboom")
+    except RuntimeError as e:
+        mechanism = capture_exception(e)["$exception_list"][0]["mechanism"]
+    assert mechanism["synthetic"] is False
+    assert mechanism["handled"] is True
+
+
+def test_withheld_text_keeps_a_failed_result_synthetic():
+    """Withholding the message must not cost the thrown/returned distinction."""
+    result = {"isError": True, "content": [{"type": "text", "text": "secret"}]}
+    entry = capture_exception(result, withhold_text=True)["$exception_list"][0]
+    assert entry["value"] == ""
+    assert entry["mechanism"]["synthetic"] is True
+
+
 def test_capture_exception_from_string():
     props = capture_exception("plain message")
     assert props["$exception_list"][0]["value"] == "plain message"
     assert props["$exception_list"][0]["type"] == "Error"
+    assert props["$exception_list"][0]["mechanism"]["synthetic"] is False
 
 
 # --- process_mcp_event (full pipeline) ---------------------------------------

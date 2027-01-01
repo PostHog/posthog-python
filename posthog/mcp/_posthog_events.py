@@ -43,6 +43,10 @@ _P = PostHogMCPAnalyticsProperty
 # `$mcp_session_source` is `conversation`, `transport`, `client_metadata` or
 # `generated`. A session token and a transport MCP session id are both transport
 # carried, so they share one value, and the SDK generates a request's own session.
+# The capture boundary a tool-call `$exception` is reported from, per the
+# exception contract's stable lowercase technology-plus-hook naming.
+_TOOL_CALL_EXCEPTION_SOURCE = "mcp.tool_call"
+
 _WIRE_SESSION_SOURCE = {
     "token": "transport",
     "mcp": "transport",
@@ -352,6 +356,15 @@ def _add_client_capabilities(event: Event, properties: Dict[str, Any]) -> None:
         properties[_P.CLIENT_CAPABILITIES] = capabilities
 
 
+def _add_exception_source(event: Event, properties: Dict[str, Any]) -> None:
+    """Name the capture boundary the exception came from. Applied after custom
+    properties, which the exception contract does not let replace it. A tool call
+    is the only boundary this SDK knows concretely, so every other MCP failure
+    leaves the property unset rather than guessing one."""
+    if _is_tool_call(event):
+        properties[_P.EXCEPTION_SOURCE] = _TOOL_CALL_EXCEPTION_SOURCE
+
+
 def _build_exception_event(
     event: Event, options: Dict[str, Any]
 ) -> PostHogCaptureEvent:
@@ -388,6 +401,7 @@ def _build_exception_event(
     _add_custom_properties(event, properties)
     _add_groups(event, properties)
     _add_server_build(event, properties)
+    _add_exception_source(event, properties)
 
     return {
         "event": PostHogMCPAnalyticsEvent.EXCEPTION,

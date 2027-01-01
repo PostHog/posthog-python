@@ -10,27 +10,37 @@ same way as exceptions from any other PostHog SDK.
 
 from __future__ import annotations
 
-from typing import Any, Iterator, List, Optional, Set
+from typing import Any, Dict, Iterator, List, Optional, Set
 
 from posthog.exception_utils import exceptions_from_error_tuple
 
 from .types import ErrorProperties
 
 
-def capture_exception(error: Any) -> ErrorProperties:
+def capture_exception(error: Any, *, withhold_text: bool = False) -> ErrorProperties:
     """Return the ``$exception_list`` shape for any thrown value (Exception,
-    string, CallToolResult, or arbitrary object)."""
-    # MCP SDK converts tool errors to a CallToolResult, which carries only a
-    # human-readable message — extract it so the exception still says something.
-    if _is_call_tool_result(error):
-        return _from_message(_extract_call_tool_result_message(error))
+    string, CallToolResult, or arbitrary object).
 
+    ``withhold_text`` keeps the failure's own words out of the result, for a
+    value whose message is all it carries."""
     if isinstance(error, BaseException):
         exc_info = (type(error), error, error.__traceback__)
         return {
             "$exception_list": exceptions_from_error_tuple(exc_info),
             "$exception_level": "error",
         }
+
+    if withhold_text:
+        # Reading the result's content is what withholding the text forbids, so
+        # the error flag alone decides the shape and the message stays empty.
+        return _from_message("", synthetic=_has_error_flag(error))
+
+    # MCP SDK converts tool errors to a CallToolResult, which carries only a
+    # human-readable message — extract it so the exception still says something.
+    if _is_call_tool_result(error):
+        # Nothing was thrown: the framework turned the failure into a response,
+        # so the exception the SDK reports for it is synthetic.
+        return _from_message(_extract_call_tool_result_message(error), synthetic=True)
 
     if isinstance(error, str):
         return _from_message(error)
@@ -85,17 +95,31 @@ def _attribute(value: Any, name: str) -> Any:
         return None
 
 
-def _from_message(message: str) -> ErrorProperties:
+def _from_message(message: str, synthetic: bool = False) -> ErrorProperties:
     return {
         "$exception_list": [
             {
-                "mechanism": {"type": "generic", "handled": True},
+                # `synthetic` is stated either way, as the core exception path
+                # does, because the SDK knows whether anything was thrown.
+                "mechanism": {
+                    "type": "generic",
+                    "handled": True,
+                    "synthetic": synthetic,
+                },
                 "type": "Error",
                 "value": message,
             }
         ],
         "$exception_level": "error",
     }
+
+
+def _has_error_flag(value: Any) -> bool:
+    """The CallToolResult check minus the content read, for a result whose text
+    must not be touched."""
+    if isinstance(value, dict):
+        return "isError" in value
+    return hasattr(value, "is_error") or hasattr(value, "isError")
 
 
 def _is_call_tool_result(value: Any) -> bool:

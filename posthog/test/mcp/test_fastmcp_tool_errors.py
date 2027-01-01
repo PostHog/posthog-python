@@ -124,6 +124,10 @@ async def test_failed_call_carries_the_raised_exception(
     raised = [e for e in exception_list if e["type"] in chain]
     assert [e["type"] for e in raised] == chain
     assert all(e["stacktrace"]["frames"] for e in raised)
+    assert exception["properties"]["$exception_source"] == "mcp.tool_call"
+    mechanism = exception_list[0]["mechanism"]
+    assert mechanism["handled"] is True
+    assert mechanism["synthetic"] is False
 
 
 @pytest.mark.parametrize(
