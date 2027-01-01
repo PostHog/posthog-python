@@ -132,7 +132,9 @@ class TestClientReleaseId(unittest.TestCase):
             client.capture("python test event", distinct_id="user-1")
         self.assertEqual(events[0]["properties"]["$release_id"], "at-init")
 
-    def test_minimal_flag_called_events_keep_their_strict_allowlist(self) -> None:
+    def test_minimal_flag_called_events_keep_the_release_id(self) -> None:
+        """A minimized `$feature_flag_called` keeps `$release_id`: it is static,
+        low-cardinality runtime identity, the category the allowlist keeps."""
         client, events = self._client("0198c1a2-release")
         client._enqueue(
             {
@@ -145,6 +147,22 @@ class TestClientReleaseId(unittest.TestCase):
             property_allowlist=_MINIMAL_FLAG_CALLED_EVENT_PROPERTIES,
         )
         self.assertEqual(events[0]["properties"]["$feature_flag"], "my-flag")
+        self.assertEqual(events[0]["properties"]["$release_id"], "0198c1a2-release")
+
+    def test_minimal_flag_called_events_send_no_release_id_without_a_value(
+        self,
+    ) -> None:
+        client, events = self._client(None)
+        client._enqueue(
+            {
+                "event": "$feature_flag_called",
+                "distinct_id": "user-1",
+                "timestamp": None,
+                "properties": {"$feature_flag": "my-flag"},
+            },
+            None,
+            property_allowlist=_MINIMAL_FLAG_CALLED_EVENT_PROPERTIES,
+        )
         self.assertNotIn("$release_id", events[0]["properties"])
 
 
