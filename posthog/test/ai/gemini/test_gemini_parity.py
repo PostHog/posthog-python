@@ -4,10 +4,83 @@ import pytest
 
 try:
     from google import genai as google_genai
+    from google.auth.credentials import AnonymousCredentials
 
     from posthog.ai.gemini import AsyncClient, Client
+    from posthog.ai.gemini.gemini import Models
+    from posthog.ai.gemini.gemini_async import AsyncModels
 except ImportError:
     pytest.skip("Google Gemini package is not available", allow_module_level=True)
+
+
+@pytest.fixture
+def gemini_auth_environment(monkeypatch):
+    for name in (
+        "GOOGLE_API_KEY",
+        "GEMINI_API_KEY",
+        "API_KEY",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "GOOGLE_GENAI_USE_ENTERPRISE",
+        "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_CLOUD_LOCATION",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.mark.parametrize("client_class", [Client, AsyncClient, Models, AsyncModels])
+@pytest.mark.parametrize(
+    "environment_value, vertexai",
+    [("true", None), ("TRUE", None), ("false", True)],
+)
+def test_clients_initialize_with_vertex_credentials_without_api_key(
+    client_class, monkeypatch, gemini_auth_environment, environment_value, vertexai
+):
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", environment_value)
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "test-project")
+    monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "us-central1")
+    credentials = AnonymousCredentials()
+
+    # Use the real provider, without ADC lookup or network requests.
+    client = client_class(
+        vertexai=vertexai,
+        credentials=credentials,
+        posthog_client=MagicMock(),
+    )
+    provider = (
+        client._provider_client
+        if isinstance(client, (Client, AsyncClient))
+        else client._client
+    )
+    try:
+        assert provider.vertexai is True
+        assert provider._api_client.project == "test-project"
+        assert provider._api_client.location == "us-central1"
+        assert provider._api_client._credentials is credentials
+        assert provider._api_client.api_key is None
+    finally:
+        provider.close()
+
+
+@pytest.mark.parametrize("client_class", [Client, AsyncClient])
+def test_explicit_developer_api_overrides_vertex_environment(
+    client_class, monkeypatch, gemini_auth_environment
+):
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
+    client = client_class(
+        vertexai=False, api_key="test-key", posthog_client=MagicMock()
+    )
+    try:
+        assert client._provider_client.vertexai is False
+    finally:
+        client._provider_client.close()
+
+
+@pytest.mark.parametrize("client_class", [Client, AsyncClient])
+def test_clients_still_reject_missing_credentials(
+    client_class, gemini_auth_environment
+):
+    with pytest.raises(ValueError):
+        client_class(posthog_client=MagicMock())
 
 
 @pytest.mark.parametrize("client_class", [Client, AsyncClient])
