@@ -95,6 +95,8 @@ from .types import (
     PreparedToolCall,
     PreparedToolResult,
     ShouldRecordInputKeyFn,
+    ToolErrorClassification,
+    ToolErrorContext,
     ToolInputOptions,
     UserIdentity,
 )
@@ -116,6 +118,8 @@ __all__ = [
     "PreparedToolCall",
     "PreparedToolResult",
     "ShouldRecordInputKeyFn",
+    "ToolErrorClassification",
+    "ToolErrorContext",
     "ToolInputOptions",
     "get_tool_input_properties",
     "get_more_tools_result",

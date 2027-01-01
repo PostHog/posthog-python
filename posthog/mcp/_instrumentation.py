@@ -40,6 +40,7 @@ from ._conversation_id import (
     content_with_handle,
     resolve_conversation_id,
 )
+from ._error_classifier import classify_tool_error
 from ._event_types import MCPAnalyticsEventType
 from ._exceptions import capture_exception, http_status
 from .feedback import (
@@ -1059,6 +1060,7 @@ async def record_tool_call(
             event["error_type"] = error_type
             event["error_status"] = http_status(error)
             _set_error(event, error, data.options.capture_error_messages)
+            classify_tool_error(event, data, session, error)
 
         props = await resolve_event_properties(data, request, extra)
         await _apply_event_options(data, event, request, extra)

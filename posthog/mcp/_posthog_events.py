@@ -8,7 +8,8 @@ payloads (the main ``$mcp_*`` event plus an optional ``$exception`` sibling)."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any, Dict, List
+from itertools import islice
+from typing import Any, Dict, List, Optional, Tuple
 
 from posthog.capture_event import _fill_library, _merge_groups
 from posthog.version import VERSION
@@ -20,6 +21,7 @@ from .constants import (
     PostHogMCPAnalyticsProperty,
 )
 from ._event_types import MCPAnalyticsEventType
+from ._exceptions import cause_chain
 from .logger import warn
 from .types import Event, PostHogCaptureEvent
 
@@ -240,20 +242,57 @@ def _primary_exception(error: Any) -> Dict[str, Any]:
     (a tool invoking a failing tool is wrapped once per dispatch) to the first
     real exception.
     """
-    if not isinstance(error, dict):
-        return {}
-    exception_list = error.get("$exception_list")
+    exception_list = error.get("$exception_list") if isinstance(error, dict) else None
     if not isinstance(exception_list, list) or not exception_list:
         return {}
-    index = 0
-    while (
-        index + 1 < len(exception_list)
-        and isinstance(exception_list[index + 1], dict)
-        and _is_dispatch_wrapper(exception_list[index])
-    ):
-        index += 1
-    entry = exception_list[index]
+    entry = exception_list[_dispatch_wrapper_count(exception_list)]
     return entry if isinstance(entry, dict) else {}
+
+
+def _dispatch_wrapper_count(exception_list: List[Any]) -> int:
+    count = 0
+    while (
+        count + 1 < len(exception_list)
+        and isinstance(exception_list[count + 1], dict)
+        and _is_dispatch_wrapper(exception_list[count])
+    ):
+        count += 1
+    return count
+
+
+def raised_by_tool(error: Any, captured: Dict[str, Any]) -> Any:
+    """The tool's own exception behind ``error``: the one ``$mcp_error_type``
+    names, past the same dispatch wrappers. ``captured`` is what
+    ``capture_exception`` built from ``error``. Any other value is returned as
+    it is."""
+    if not isinstance(error, BaseException):
+        return error
+    wrappers = _dispatch_wrapper_count(captured.get("$exception_list") or [])
+    return next(islice(cause_chain(error), wrappers, None), error)
+
+
+def is_error_type(value: Any) -> bool:
+    """Whether ``value`` names a failure category. A blank one counts as none,
+    so the next source applies."""
+    return isinstance(value, str) and value.strip() != ""
+
+
+def _error_type(event: Event) -> Optional[str]:
+    # An explicit coarse category (e.g. "validation", "timeout") beats the
+    # thrown type; a custom dispatcher can pass one that means something to the
+    # product, where the class name rarely does.
+    explicit = event.get("error_type")
+    if is_error_type(explicit):
+        return explicit
+    return _primary_exception(event.get("error")).get("type")
+
+
+def sent_error_details(event: Event) -> Tuple[Optional[str], Optional[str]]:
+    """The ``$mcp_error_type`` and ``$mcp_error_message`` that a sanitized and
+    truncated ``event`` sends."""
+    if event.get("withhold_error_text") and event.get("error"):
+        event = _without_error_text(event)
+    return _error_type(event), _primary_exception(event.get("error")).get("value")
 
 
 def _without_error_text(event: Event) -> Event:
@@ -270,7 +309,7 @@ def _without_error_text(event: Event) -> Event:
     )
     return {
         **event,
-        "error_type": event.get("error_type") or _primary_exception(error).get("type"),
+        "error_type": _error_type(event),
         "error": {
             **error,
             "$exception_list": [
@@ -313,17 +352,14 @@ def _add_error_details(event: Event, properties: Dict[str, Any]) -> None:
     ``_primary_exception`` picks; the message is already bounded to
     ``_MAX_ERROR_MESSAGE_LENGTH`` because truncation runs before this mapping.
     """
-    first = _primary_exception(event.get("error"))
-
-    # An explicit coarse category (e.g. "validation", "timeout") beats the
-    # thrown type; a custom dispatcher can pass one that means something to the
-    # product, where the class name rarely does.
-    error_type = event.get("error_type") or first.get("type")
+    error_type = _error_type(event)
     if error_type:
         properties[_P.ERROR_TYPE] = error_type
-    message = first.get("value")
+    message = _primary_exception(event.get("error")).get("value")
     if message:
         properties[_P.ERROR_MESSAGE] = message
+    if isinstance(event.get("error_expected"), bool):
+        properties[_P.ERROR_EXPECTED] = event["error_expected"]
     if event.get("error_status") is not None:
         properties[_P.ERROR_STATUS] = event["error_status"]
 

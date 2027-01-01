@@ -934,7 +934,7 @@ def sanitize_free_text_value(value: Any) -> Any:
     number that holds an identifier becomes ``[redacted]``, so the text stays
     valid JSON."""
     return _sanitize_value_with(
-        value, _sanitize_free_text_leaf, _sanitize_free_text_key
+        value, _sanitize_free_text_leaf, _sanitize_free_text_name
     )
 
 
@@ -955,8 +955,8 @@ def _sanitize_free_text_leaf(value: Any) -> Any:
     return value
 
 
-def _sanitize_free_text_key(key: Any) -> Any:
-    """A key is a name, so it keeps the known credential formats but skips the
+def _sanitize_free_text_name(key: Any) -> Any:
+    """An object key or a label is a name, so it keeps the known credential formats but skips the
     entropy detector, which reads ``Get_Organization_Memberships`` as a credential:
     two such keys would both become ``[redacted]`` and one value would be lost."""
     if not isinstance(key, str):
@@ -1038,6 +1038,9 @@ def sanitize_input_requests(requests: Any) -> Any:
     return _sanitize_round(requests)
 
 
+_SECOND_WORD = re.compile(r"\S\s+\S")
+
+
 def sanitize_event(event: Dict[str, Any]) -> Dict[str, Any]:
     """Sanitize an event's response, parameters, user_intent and error. Returns
     a new shallow copy; does not mutate the input."""
@@ -1081,6 +1084,18 @@ def sanitize_event(event: Dict[str, Any]) -> Dict[str, Any]:
     # legitimate data.
     if result.get("user_intent") is not None:
         result["user_intent"] = sanitize_free_text(result["user_intent"])
+
+    # Written by the host, which can build it from the failure, so personal data
+    # is redacted too. A single word is a name, so it skips the entropy detector.
+    # Only the part `_redact_bounded` keeps decides, since a label can be long.
+    if result.get("error_type") is not None:
+        error_type = result["error_type"]
+        is_sentence = isinstance(error_type, str) and _SECOND_WORD.search(
+            error_type, 0, _MAX_USER_INTENT_LENGTH + _SCAN_MARGIN
+        )
+        result["error_type"] = (
+            _sanitize_free_text_leaf if is_sentence else _sanitize_free_text_name
+        )(error_type)
 
     if result.get("llm_model") is not None:
         result["llm_model"] = sanitize_captured_value(result["llm_model"])
