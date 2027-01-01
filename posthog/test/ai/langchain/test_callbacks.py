@@ -2639,6 +2639,52 @@ def test_convert_message_to_dict_tool_calls():
     ]
 
 
+@pytest.mark.parametrize("with_valid_call", [False, True])
+def test_tool_calls_with_invalid_arguments_are_captured(mock_client, with_valid_call):
+    """LangChain keeps a tool call with unparsable arguments in `invalid_tool_calls`."""
+    valid_call = {"id": "call_1", "name": "get_time", "args": {"city": "Paris"}}
+    message = AIMessage(
+        content="",
+        tool_calls=[valid_call] if with_valid_call else [],
+        invalid_tool_calls=[
+            {
+                "id": "call_2",
+                "name": "get_weather",
+                "args": '{"city": "Par',
+                "error": "not valid JSON",
+            }
+        ],
+    )
+    expected = [
+        {
+            "type": "function",
+            "id": "call_2",
+            "function": {"name": "get_weather", "arguments": '{"city": "Par'},
+        }
+    ]
+    if with_valid_call:
+        expected.insert(
+            0,
+            {
+                "type": "function",
+                "id": "call_1",
+                "function": {"name": "get_time", "arguments": '{"city": "Paris"}'},
+            },
+        )
+    model = FakeMessagesListChatModel(responses=[message])
+
+    # The message is the output here and would be part of the input on the next turn.
+    model.invoke(
+        [HumanMessage(content="Hi"), message],
+        config={"callbacks": [CallbackHandler(mock_client)]},
+    )
+
+    props = mock_client.capture_ai.call_args[1]["properties"]
+    captured = {"role": "assistant", "content": "", "tool_calls": expected}
+    assert props["$ai_output_choices"] == [captured]
+    assert props["$ai_input"][1] == captured
+
+
 def test_tool_definition(mock_client):
     """Test that tools defined in invocation parameters are captured in $ai_tools property"""
     callbacks = CallbackHandler(mock_client)
