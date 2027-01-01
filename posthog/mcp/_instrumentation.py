@@ -78,6 +78,7 @@ from ._output_instructions import add_instructions_to_output_schema
 from .constants import is_sessionless_protocol_version
 from .logger import log, warn
 from .request_headers import get_request
+from ._response_size import rounded_tool_result_bytes, tool_result_bytes
 from ._sanitization import build_captured_mcp_parameters
 from ._client_capabilities import stamp_client_capabilities
 from ._transport_identity import stamp_transport_identity
@@ -828,7 +829,10 @@ class ToolCallLifecycle:
         *,
         conversation_id_delivered: bool,
         error: Optional[BaseException] = None,
+        measured: Any = None,
     ) -> None:
+        """``measured`` is ``result`` as a tool result, for a framework that hands
+        it over in another shape."""
         conversation_id = self._anchored_conversation_id(conversation_id_delivered)
         session = await self.prepare_session(conversation_id)
         self._settle_custom_events(session)
@@ -858,6 +862,13 @@ class ToolCallLifecycle:
             # with an error and the call ends there.
             result, error_type = None, INPUT_REQUIRED_ERROR_TYPE
             failure = error or LEGACY_INPUT_REQUIRED_MESSAGE
+            measured = None
+        # With responses off, a rounded size is all that is sent of the result.
+        measure = (
+            tool_result_bytes
+            if self.data.options.capture_responses
+            else rounded_tool_result_bytes
+        )
         await record_tool_call(
             self.data,
             session,
@@ -867,6 +878,7 @@ class ToolCallLifecycle:
             allow_self_reported_model=self.allow_self_reported_model,
             analytics_owned_parameters=self.analytics_owned_parameters,
             result=result,
+            response_bytes=measure(result if measured is None else measured),
             error=failure,
             error_type=error_type,
             input_responses=self.input_responses,
@@ -966,6 +978,7 @@ async def record_tool_call(
     request_meta: Optional[Dict[str, Any]] = None,
     allow_self_reported_model: bool = False,
     result: Any = None,
+    response_bytes: Optional[int] = None,
     error: Any = None,
     error_type: Optional[str] = None,
     input_responses: Optional[Dict[str, Any]] = None,
@@ -1014,6 +1027,7 @@ async def record_tool_call(
             "conversation_id": conversation_id,
             "is_error": False,
             "input_responses": input_responses,
+            "response_bytes": response_bytes,
         }
         set_event_intent(
             event,

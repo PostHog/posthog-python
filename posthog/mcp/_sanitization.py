@@ -1038,7 +1038,6 @@ def sanitize_input_requests(requests: Any) -> Any:
     return _sanitize_round(requests)
 
 
-# Stops at the second word, because a label can be long before it is cut to size.
 _SECOND_WORD = re.compile(r"\S\s+\S")
 
 
@@ -1088,9 +1087,12 @@ def sanitize_event(event: Dict[str, Any]) -> Dict[str, Any]:
 
     # Written by the host, which can build it from the failure, so personal data
     # is redacted too. A single word is a name, so it skips the entropy detector.
+    # Only the part `_redact_bounded` keeps decides, since a label can be long.
     if result.get("error_type") is not None:
         error_type = result["error_type"]
-        is_sentence = isinstance(error_type, str) and _SECOND_WORD.search(error_type)
+        is_sentence = isinstance(error_type, str) and _SECOND_WORD.search(
+            error_type, 0, _MAX_USER_INTENT_LENGTH + _SCAN_MARGIN
+        )
         result["error_type"] = (
             _sanitize_free_text_leaf if is_sentence else _sanitize_free_text_name
         )(error_type)

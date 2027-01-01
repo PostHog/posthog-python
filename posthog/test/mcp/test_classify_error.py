@@ -442,3 +442,14 @@ def test_a_huge_type_is_cut_without_copying_it():
 
 def test_a_type_that_is_not_text_is_left_alone():
     assert sanitize_event({"error_type": 5})["error_type"] == 5
+
+
+def test_a_space_past_the_scanned_part_does_not_make_a_type_a_sentence():
+    name = "botocore.errorfactory.ResourceNotFoundException"
+    varied = "".join(
+        f"{chr(65 + i % 26)}{chr(97 + i * 7 % 26)}{i % 10}" for i in range(1050)
+    )
+
+    sanitized = sanitize_event({"error_type": f"{name}_{varied} trailing"})
+
+    assert sanitized["error_type"].startswith(name)

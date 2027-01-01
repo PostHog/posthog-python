@@ -66,6 +66,7 @@ from ._output_instructions import (
     mirror_instructions_into_structured_content,
     tool_output_schema,
 )
+from ._response_size import tool_result_bytes
 from ._sink import McpCaptureOptions, McpEventSink
 from ._server_build import validate_server_build
 from .constants import PostHogMCPAnalyticsProperty
@@ -259,6 +260,10 @@ class PostHogMCP(Client):
         ``$mcp_error_expected`` on a call with ``is_error``, which PostHog then
         leaves out of failure rates. ``error_type`` names the kind of failure.
 
+        ``$mcp_response_bytes`` is the size of ``response``. Pass the tool's own
+        result, not the one :meth:`prepare_tool_result` returns, so the size
+        leaves out the conversation handle.
+
         ``request_meta`` is the ``tools/call`` request's ``_meta``. With the
         ``client_user_agent``, the ``_meta`` client name, or ``client_info`` (the
         ``initialize`` ``clientInfo``, as passed to :meth:`prepare_tool_call`)
@@ -297,6 +302,7 @@ class PostHogMCP(Client):
         event["protocol_version"] = protocol_version
         event["parameters"] = parameters
         event["response"] = response
+        event["response_bytes"] = tool_result_bytes(response)
         event["duration"] = duration_ms
         event["is_error"] = is_error
         event["error_type"] = error_type

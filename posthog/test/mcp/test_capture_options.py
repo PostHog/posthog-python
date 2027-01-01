@@ -1,8 +1,8 @@
 """``capture_parameters``, ``capture_responses`` and ``capture_error_messages``.
 
 A host whose tools carry data it must not send turns these off. An option that
-is off skips the payload entirely: the SDK neither serializes nor sanitizes it,
-so a large result costs the call nothing (posthog-python#1346).
+is off skips the payload entirely: the SDK neither builds nor sanitizes it
+(posthog-python#1346). A result is still measured, see test_response_size.py.
 """
 
 import json
