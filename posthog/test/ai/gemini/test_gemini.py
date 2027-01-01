@@ -1616,6 +1616,30 @@ def test_embed_content_error_handling(mock_client, mock_google_genai_client):
     assert props["$ai_http_status"] == 0
 
 
+@pytest.mark.parametrize(
+    "instruction", [{"parts": 123}, {"parts": [{"inline_data": "not a blob"}]}]
+)
+def test_malformed_system_instruction_keeps_provider_error(
+    mock_client, mock_google_genai_client, instruction
+):
+    mock_google_genai_client.models.generate_content.side_effect = ValueError(
+        "invalid system instruction"
+    )
+    client = Client(api_key="test-key", posthog_client=mock_client)
+
+    with pytest.raises(ValueError, match="invalid system instruction"):
+        client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents="Hello",
+            config={"system_instruction": instruction},
+            posthog_distinct_id="test-id",
+        )
+
+    props = mock_client.capture_ai.call_args[1]["properties"]
+    assert props["$ai_is_error"] is True
+    assert props["$ai_error"] == "invalid system instruction"
+
+
 def test_embed_content_kwargs_passthrough(
     mock_client, mock_google_genai_client, mock_embed_content_response
 ):
