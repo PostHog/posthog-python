@@ -3,8 +3,10 @@ import json
 import logging
 import math
 import os
+import sys
 import time
 import uuid
+from types import SimpleNamespace
 from typing import List, Literal, Optional, TypedDict, Union
 from unittest.mock import patch, MagicMock
 
@@ -21,8 +23,12 @@ try:
     from langchain_core.runnables import RunnableLambda
     from langchain_core.tools import tool
     from langchain_openai.chat_models import ChatOpenAI
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.errors import GraphInterrupt, ParentCommand
+    from langgraph.graph.message import MessagesState
     from langgraph.graph.state import END, START, StateGraph
-    from langgraph.prebuilt import create_react_agent
+    from langgraph.prebuilt import ToolNode, create_react_agent
+    from langgraph.types import Command, interrupt
 
     from posthog.ai.langchain import CallbackHandler
     from posthog.ai.langchain.callbacks import GenerationMetadata, SpanMetadata
@@ -1764,6 +1770,163 @@ def test_tool_span_unhandled_tool_error(mock_client):
     assert len(spans) == 1
     assert spans[0]["$ai_is_error"] is True
     assert spans[0]["$ai_error"] == "ValueError: boom"
+
+
+def _tool_graph(tool_to_call, checkpointer=None):
+    def model(state):
+        if state["messages"][-1].type == "tool":
+            return {"messages": [AIMessage(content="done")]}
+        tool_call = {"name": tool_to_call.name, "args": {}, "id": "call_1"}
+        return {"messages": [AIMessage(content="", tool_calls=[tool_call])]}
+
+    graph = StateGraph(MessagesState)
+    graph.add_node("model", model)
+    graph.add_node("tools", ToolNode([tool_to_call]))
+    graph.add_edge(START, "model")
+    graph.add_edge("tools", "model")
+    graph.add_conditional_edges(
+        "model", lambda s: "tools" if s["messages"][-1].tool_calls else END
+    )
+    return graph.compile(checkpointer=checkpointer)
+
+
+@pytest.mark.parametrize("privacy_mode", [False, True])
+def test_langgraph_interrupt_is_not_an_error(mock_client, privacy_mode):
+    mock_client.enable_exception_autocapture = True
+
+    @tool
+    def refund() -> str:
+        """Refund a customer."""
+        return "refunded" if interrupt("secret question") else "denied"
+
+    app = _tool_graph(refund, InMemorySaver())
+    handler = CallbackHandler(mock_client, privacy_mode=privacy_mode)
+    config = {"configurable": {"thread_id": "1"}, "callbacks": [handler]}
+    paused = app.invoke({"messages": [HumanMessage(content="hi")]}, config)
+    [pending] = paused["__interrupt__"]
+
+    events = [c[1]["properties"] for c in mock_client.capture_ai.call_args_list]
+    assert not any("$ai_is_error" in p or "$ai_error" in p for p in events)
+    mock_client.capture_exception.assert_not_called()
+    [span] = _tool_spans(mock_client)
+    if privacy_mode:
+        assert span["$ai_output_state"] is None
+        assert "secret question" not in str(events)
+    else:
+        assert span["$ai_output_state"] == {
+            "__interrupt__": [{"value": "secret question", "id": pending.id}]
+        }
+
+    resumed = app.invoke(Command(resume=True), config)
+    assert resumed["messages"][-1].content == "done"
+
+
+def test_langgraph_parent_command_is_not_an_error(mock_client):
+    mock_client.enable_exception_autocapture = True
+
+    @tool
+    def to_billing() -> Command:
+        """Hand off to billing."""
+        return Command(goto="billing", graph=Command.PARENT)
+
+    graph = StateGraph(MessagesState)
+    graph.add_node("triage", _tool_graph(to_billing), destinations=("billing",))
+    graph.add_node(
+        "billing", lambda s: {"messages": [AIMessage(content="billing here")]}
+    )
+    graph.add_edge(START, "triage")
+    graph.add_edge("billing", END)
+
+    output = graph.compile().invoke(
+        {"messages": [HumanMessage(content="hi")]},
+        {"callbacks": [CallbackHandler(mock_client)]},
+    )
+
+    assert output["messages"][-1].content == "billing here"
+    events = [c[1]["properties"] for c in mock_client.capture_ai.call_args_list]
+    assert {"to_billing", "tools", "triage"} <= {p.get("$ai_span_name") for p in events}
+    assert not any("$ai_is_error" in p or "$ai_error" in p for p in events)
+    mock_client.capture_exception.assert_not_called()
+
+
+@pytest.mark.parametrize("from_tool", [False, True], ids=["node", "tool"])
+def test_langgraph_parent_command_without_a_parent_graph_is_an_error(
+    mock_client, from_tool
+):
+    mock_client.enable_exception_autocapture = True
+    command = Command(goto="billing", graph=Command.PARENT)
+
+    @tool
+    def to_billing() -> Command:
+        """Hand off to billing."""
+        return command
+
+    if from_tool:
+        app = _tool_graph(to_billing)
+    else:
+        graph = StateGraph(MessagesState)
+        graph.add_node("triage", lambda s: command)
+        graph.add_edge(START, "triage")
+        app = graph.compile()
+
+    with pytest.raises(ParentCommand):
+        app.invoke(
+            {"messages": [HumanMessage(content="hi")]},
+            {"callbacks": [CallbackHandler(mock_client)]},
+        )
+
+    events = [c[1]["properties"] for c in mock_client.capture_ai.call_args_list]
+    [trace] = [p for p in events if "$ai_parent_id" not in p]
+    assert [p for p in events if "$ai_is_error" in p] == [trace]
+    assert trace["$ai_error"].startswith("ParentCommand: ")
+    mock_client.capture_exception.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "raised_with, expected_output",
+    [
+        (
+            [SimpleNamespace(value="Approve?")],
+            {"__interrupt__": [{"value": "Approve?", "id": None}]},
+        ),
+        ("Approve?", None),
+    ],
+    ids=["no-id", "not-interrupts"],
+)
+def test_langgraph_unusual_interrupt_still_captures_the_span(
+    mock_client, raised_with, expected_output
+):
+    handler = CallbackHandler(mock_client)
+    run_id = uuid.uuid4()
+    handler.on_chain_start({"name": "approval"}, {}, run_id=run_id)
+    handler.on_chain_error(GraphInterrupt(raised_with), run_id=run_id)
+
+    [call] = mock_client.capture_ai.call_args_list
+    properties = call[1]["properties"]
+    assert "$ai_is_error" not in properties
+    assert "$ai_error" not in properties
+    assert properties.get("$ai_output_state") == expected_output
+
+
+@pytest.mark.parametrize("langgraph_loaded", [True, False])
+def test_ordinary_exception_is_still_an_error(mock_client, langgraph_loaded):
+    mock_client.enable_exception_autocapture = True
+
+    @tool
+    def get_weather(city: str) -> str:
+        """Get the weather for a city."""
+        raise ValueError("boom")
+
+    with patch.dict("sys.modules"):
+        if not langgraph_loaded:
+            sys.modules.pop("langgraph.errors", None)
+        with pytest.raises(ValueError):
+            _invoke_tool_in_chain(mock_client, get_weather, {"city": "Paris"})
+
+    [span] = _tool_spans(mock_client)
+    assert span["$ai_is_error"] is True
+    assert span["$ai_error"] == "ValueError: boom"
+    assert mock_client.capture_exception.called
 
 
 def test_convert_message_to_dict_tool_message():
