@@ -15,6 +15,7 @@ from posthog.exception_utils import (
     DEFAULT_CODE_VARIABLES_MASK_PATTERNS,
     VariableSizeLimiter,
     _MAX_COLLECTION_ITEMS_TO_SCAN,
+    _MAX_EXCEPTION_ENTRIES,
     _MAX_MASK_DEPTH,
     _MAX_VALUE_LENGTH_FOR_PATTERN_MATCH,
     _MaskingConfig,
@@ -28,6 +29,7 @@ from posthog.exception_utils import (
     _safe_repr,
     _serialize_frame_variables,
     attach_code_variables_to_frames,
+    exceptions_from_error_tuple,
     iter_stacks,
 )
 from posthog.exception_utils import (
@@ -1475,6 +1477,110 @@ class TestFrameVariableExtraction:
         assert len(compile_calls) == 2
         # and multiple frames really were processed
         assert sum("code_variables" in frame for frame in frames) >= 2
+
+
+def _raise(marker, cause=None):
+    raise ValueError(marker) from cause
+
+
+def _caught(marker, cause=None):
+    try:
+        _raise(marker, cause)
+    except ValueError as error:
+        return error
+
+
+def _markers(error):
+    """(message, `marker` local of its `_raise` frame) for every captured exception."""
+    exc_info = (type(error), error, error.__traceback__)
+    exceptions = exceptions_from_error_tuple(exc_info)
+    for exception in exceptions:
+        for frame in exception.get("stacktrace", {}).get("frames", []):
+            frame["in_app"] = True
+    attach_code_variables_to_frames(exceptions, exc_info, [], [])
+    return [
+        (
+            exception["value"],
+            next(
+                (
+                    frame.get("code_variables", {}).get("marker")
+                    for frame in exception.get("stacktrace", {}).get("frames", [])
+                    if frame["function"] == "_raise"
+                ),
+                None,
+            ),
+        )
+        for exception in exceptions
+    ]
+
+
+class TestChainedExceptions:
+    """Every exception in the list gets variables from its own traceback."""
+
+    def test_explicit_cause(self):
+        error = _caught("outer", _caught("middle", _caught("root")))
+        assert _markers(error) == [
+            ("outer", "outer"),
+            ("middle", "middle"),
+            ("root", "root"),
+        ]
+
+    def test_implicit_context(self):
+        try:
+            try:
+                _raise("root")
+            except ValueError:
+                raise RuntimeError("outer")
+        except RuntimeError as error:
+            assert _markers(error) == [("outer", None), ("root", "root")]
+
+    def test_outer_exception_that_was_never_raised(self):
+        error = RuntimeError("outer")
+        error.__cause__ = _caught("root")
+        assert _markers(error) == [("outer", None), ("root", "root")]
+
+    def test_cause_that_was_never_raised(self):
+        cause = RuntimeError("middle")
+        cause.__cause__ = _caught("root")
+        assert _markers(_caught("outer", cause)) == [
+            ("outer", "outer"),
+            ("middle", None),
+            ("root", "root"),
+        ]
+
+    def test_cyclic_chain(self):
+        root = _caught("root")
+        outer = _caught("outer", root)
+        root.__cause__ = outer
+        assert _markers(outer) == [("outer", "outer"), ("root", "root")]
+
+    def test_chain_longer_than_the_exception_limit(self):
+        error = None
+        for index in range(_MAX_EXCEPTION_ENTRIES + 5):
+            error = _caught(str(index), error)
+        markers = _markers(error)
+        assert len(markers) == _MAX_EXCEPTION_ENTRIES
+        assert all(value == marker for value, marker in markers)
+
+    @pytest.mark.skipif(
+        sys.version_info < (3, 11), reason="ExceptionGroup requires Python 3.11"
+    )
+    def test_group_members_and_their_causes(self):
+        shared = _caught("shared")
+        inner = ExceptionGroup("inner", [_caught("c"), shared])  # noqa: F821
+        group = ExceptionGroup(  # noqa: F821
+            "group", [_caught("a", _caught("a cause")), shared, inner, _caught("b")]
+        )
+        assert _markers(_caught("outer", group)) == [
+            ("outer", "outer"),
+            ("group", None),
+            ("a", "a"),
+            ("a cause", "a cause"),
+            ("shared", "shared"),
+            ("inner", None),
+            ("c", "c"),
+            ("b", "b"),
+        ]
 
 
 # --- 10. end to end ------------------------------------------------------------------

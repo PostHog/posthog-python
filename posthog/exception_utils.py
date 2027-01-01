@@ -957,6 +957,31 @@ def _append_exception_group_members(
     return (exception_id, exceptions)
 
 
+def _exception_tracebacks(exc_info):
+    # type: (ExcInfo) -> Iterator[Optional[TracebackType]]
+    """Yield the traceback of each exception, in `_exceptions_from_error` order."""
+    _, exc_value, tb = exc_info
+    seen_exception_ids = set()  # type: Set[int]
+    pending = [(exc_value, tb)]  # type: List[Tuple[Optional[BaseException], Any]]
+    while pending:
+        exc_value, tb = pending.pop()
+        if exc_value is not None:
+            if id(exc_value) in seen_exception_ids:
+                continue
+            seen_exception_ids.add(id(exc_value))
+        yield tb
+
+        # The stack pops the cause first, then the group members in order.
+        if BaseExceptionGroup is not None and isinstance(exc_value, BaseExceptionGroup):
+            pending.extend(
+                (member, member.__traceback__)
+                for member in reversed(exc_value.exceptions)
+            )
+        cause, _ = _exception_cause(exc_value)
+        if cause is not None:
+            pending.append((cause, cause.__traceback__))
+
+
 def exceptions_from_error(
     exc_type,  # type: Optional[type]
     exc_value,  # type: Optional[BaseException]
@@ -2281,16 +2306,6 @@ def attach_code_variables_to_frames(
     mask_url_credentials=True,
     detect_secrets=DEFAULT_CODE_VARIABLES_DETECT_SECRETS,
 ):
-    exc_type, exc_value, traceback = exc_info
-
-    if traceback is None:
-        return
-
-    tb_frames = list(iter_stacks(traceback))
-
-    if not tb_frames:
-        return
-
     # Compile patterns once for the whole capture and share one budget across all frames.
     config = _MaskingConfig.build(
         mask_patterns=mask_patterns,
@@ -2300,12 +2315,15 @@ def attach_code_variables_to_frames(
     )
     limiter = VariableSizeLimiter()
 
-    for exception in all_exceptions:
+    # Each exception has its own traceback, so walk the tree that built the list.
+    for exception, traceback in zip(all_exceptions, _exception_tracebacks(exc_info)):
         stacktrace = exception.get("stacktrace")
         if not stacktrace or "frames" not in stacktrace:
             continue
 
-        for serialized_frame, tb_item in zip(stacktrace["frames"], tb_frames):
+        for serialized_frame, tb_item in zip(
+            stacktrace["frames"], iter_stacks(traceback)
+        ):
             if not serialized_frame.get("in_app"):
                 continue
 
