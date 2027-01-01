@@ -34,6 +34,7 @@ from langchain_core.messages import (
     BaseMessage,
     FunctionMessage,
     HumanMessage,
+    InvalidToolCall,
     SystemMessage,
     ToolCall,
     ToolMessage,
@@ -904,16 +905,36 @@ def _convert_lc_tool_calls_to_oai(
         return tool_calls
 
 
+def _convert_lc_invalid_tool_calls_to_oai(
+    tool_calls: list[InvalidToolCall],
+) -> list[dict[str, Any]]:
+    # The arguments are the raw string that the model returned.
+    return [
+        {
+            "type": "function",
+            "id": tool_call.get("id"),
+            "function": {
+                "name": tool_call.get("name"),
+                "arguments": tool_call.get("args"),
+            },
+        }
+        for tool_call in tool_calls
+    ]
+
+
 def _convert_message_to_dict(message: BaseMessage) -> dict[str, Any]:
     # assistant message
     if isinstance(message, HumanMessage):
         message_dict = {"role": "user", "content": message.content}
     elif isinstance(message, AIMessage):
         message_dict = {"role": "assistant", "content": message.content}
-        if message.tool_calls:
-            message_dict["tool_calls"] = _convert_lc_tool_calls_to_oai(
-                message.tool_calls
-            )
+        # LangChain moves a call whose arguments it can't parse, such as one cut off
+        # by the token limit, to `invalid_tool_calls`. The model still made the call.
+        tool_calls = _convert_lc_tool_calls_to_oai(
+            message.tool_calls
+        ) + _convert_lc_invalid_tool_calls_to_oai(message.invalid_tool_calls)
+        if tool_calls:
+            message_dict["tool_calls"] = tool_calls
     elif isinstance(message, SystemMessage):
         message_dict = {"role": "system", "content": message.content}
     elif isinstance(message, ToolMessage):
